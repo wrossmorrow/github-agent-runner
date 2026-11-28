@@ -60,7 +60,7 @@ jobs:
           ) &&
           github.event.review.user.login != github.event.pull_request.user.login &&
           (
-            endsWith(github.event.review.user.login, '[bot]') ||
+            (vars.AGENT_REVIEW_BOT_LOGIN != '' && github.event.review.user.login == vars.AGENT_REVIEW_BOT_LOGIN) ||
             contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association)
           )
         )
@@ -104,8 +104,9 @@ jobs:
           extra="$EXTRA_INSTRUCTIONS"
           if [ "$EVENT_NAME" = "issue_comment" ]; then
             if ! printf '%s' "$COMMENT_BODY" | grep -Eq '^/fix([[:space:]]|$)'; then
-              echo "::error::comment trigger must start with /fix"
-              exit 1
+              echo "::notice::Skipping comment that does not start with /fix."
+              emit_skip
+              exit 0
             fi
             extra="$(printf '%s' "$COMMENT_BODY" | sed -E '1s#^/fix[[:space:]]*##')"
           fi
