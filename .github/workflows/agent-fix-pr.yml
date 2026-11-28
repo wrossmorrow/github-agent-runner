@@ -154,17 +154,28 @@ jobs:
           fi
 
           if [ "$EVENT_NAME" = "pull_request_review" ]; then
-            commits_json="$(curl -fsSL \
-              -H "Accept: application/vnd.github+json" \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "${api_base}/pulls/${PR_NUMBER}/commits?per_page=100")"
-            fix_rounds="$(printf '%s' "$commits_json" | jq -r '
-              {
-                total: ([.[] | select(.commit.author.email == "agentrunner-bot@users.noreply.github.com")] | length),
-                first: (.[0].commit.author.email // "")
-              } | if .first == "agentrunner-bot@users.noreply.github.com" and .total > 0 then .total - 1 else .total end
-            ')"
+            bot_count=0
+            first_email=""
+            for page in 1 2 3; do
+              page_json="$(curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "${api_base}/pulls/${PR_NUMBER}/commits?per_page=100&page=${page}")"
+              page_len="$(printf '%s' "$page_json" | jq -r 'length')"
+              if [ "$page" = "1" ] && [ "$page_len" -gt 0 ]; then
+                first_email="$(printf '%s' "$page_json" | jq -r '.[0].commit.author.email // ""')"
+              fi
+              page_bot="$(printf '%s' "$page_json" | jq -r '[.[] | select(.commit.author.email == "agentrunner-bot@users.noreply.github.com")] | length')"
+              bot_count=$((bot_count + page_bot))
+              if [ "$page_len" -lt 100 ]; then
+                break
+              fi
+            done
+            fix_rounds="$bot_count"
+            if [ "$first_email" = "agentrunner-bot@users.noreply.github.com" ] && [ "$bot_count" -gt 0 ]; then
+              fix_rounds=$((bot_count - 1))
+            fi
             if [ "$fix_rounds" -ge "$MAX_ITERATIONS" ]; then
               echo "::warning::PR #${PR_NUMBER} reached autonomous fix cap (${fix_rounds}/${MAX_ITERATIONS}); add /fix manually or assign needs-human."
               emit_skip
