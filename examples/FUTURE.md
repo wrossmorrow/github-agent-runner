@@ -118,7 +118,7 @@ A full autonomous PR lifecycle (trigger → create PR → run CI & review → fi
 2. **Independent toolchains & models**: The author/fixer deployment can use a larger reasoning model + full build cache, while fast policy checks use a smaller/cheaper model.
 3. **Loop & blast-radius control**:
    - **Per-PR iteration cap** (e.g. max 3 fix cycles tracked via a PR label like `agent-iter:2` or commit count from `author-bot`), failing closed for human takeover once exceeded.
-   - **Workflow actor filtering**: Fixing only triggers from `review-runner` completion (`workflow_run` or explicit `/fix` dispatch), never blindly on every `pull_request` push (preventing infinite push/fix loops).
+   - **Workflow actor filtering**: [`.github/workflows/agent-fix-pr.yml`](../.github/workflows/agent-fix-pr.yml) triggers only on `pull_request_review` (`submitted`, pinned via Actions repository variable `AGENT_REVIEW_BOT_LOGIN` + maintainer `OWNER`/`MEMBER`/`COLLABORATOR` fallback when unset), maintainer `/fix` comments, or `workflow_dispatch` — never blindly on every `pull_request` push (preventing infinite push/fix loops).
    - **Hard branch & path protection**: `author-bot` is blocked from pushing to `main` and modifying `.github/workflows/**`.
    - **Merge queue / human gate**: Even if `reviewer-bot` emits `APPROVE`, repository branch protection can require a human owner or strict CI status checks before merge.
 
