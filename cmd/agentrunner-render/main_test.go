@@ -74,7 +74,7 @@ func writeTempFile(t *testing.T, content string) string {
 }
 
 func validMCPManifest(name, url string) string {
-	return fmt.Sprintf(`apiVersion: agentic.example.io/v1alpha1
+	return fmt.Sprintf(`apiVersion: agentrunner.wrossmorrow.org/v1alpha1
 kind: AgenticRunnerMCPServer
 metadata:
   name: %s
@@ -144,7 +144,7 @@ func TestLoadMCPServersErrors(t *testing.T) {
 		}
 	})
 	t.Run("unexpected kind", func(t *testing.T) {
-		path := writeTempFile(t, `apiVersion: agentic.example.io/v1alpha1
+		path := writeTempFile(t, `apiVersion: agentrunner.wrossmorrow.org/v1alpha1
 kind: AgenticRunnerToolchain
 metadata:
   name: go-1.26
@@ -173,7 +173,7 @@ spec:
 		}
 	})
 	t.Run("invalid spec", func(t *testing.T) {
-		path := writeTempFile(t, `apiVersion: agentic.example.io/v1alpha1
+		path := writeTempFile(t, `apiVersion: agentrunner.wrossmorrow.org/v1alpha1
 kind: AgenticRunnerMCPServer
 metadata:
   name: broken
@@ -205,7 +205,7 @@ spec:
 func TestLoadMCPServersBlockScalarSeparatorIsNotADocBreak(t *testing.T) {
 	// A line that is exactly "---" inside a block scalar is content, not a
 	// document separator: such a manifest must load successfully.
-	path := writeTempFile(t, `apiVersion: agentic.example.io/v1alpha1
+	path := writeTempFile(t, `apiVersion: agentrunner.wrossmorrow.org/v1alpha1
 kind: AgenticRunnerMCPServer
 metadata:
   name: jira

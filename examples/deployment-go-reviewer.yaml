@@ -1,4 +1,4 @@
-apiVersion: agentic.example.io/v1alpha1
+apiVersion: agentrunner.wrossmorrow.org/v1alpha1
 kind: AgenticRunnerDeployment
 metadata:
   name: go-reviewer

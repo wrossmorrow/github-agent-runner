@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	Group   = "agentic.example.io"
+	Group   = "agentrunner.wrossmorrow.org"
 	Version = "v1alpha1"
 
 	AgentModeReadOnly    = "read-only"

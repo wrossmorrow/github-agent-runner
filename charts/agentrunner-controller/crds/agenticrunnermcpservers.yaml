@@ -1,9 +1,9 @@
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
-  name: agenticrunnermcpservers.agentic.example.io
+  name: agenticrunnermcpservers.agentrunner.wrossmorrow.org
 spec:
-  group: agentic.example.io
+  group: agentrunner.wrossmorrow.org
   names:
     kind: AgenticRunnerMCPServer
     listKind: AgenticRunnerMCPServerList

@@ -48,7 +48,7 @@ func main() {
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         leaderElect,
-		LeaderElectionID:       "agentrunner-controller.agentic.example.io",
+		LeaderElectionID:       "agentrunner-controller.agentrunner.wrossmorrow.org",
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to create manager")

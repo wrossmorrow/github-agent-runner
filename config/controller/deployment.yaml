@@ -14,10 +14,10 @@ kind: ClusterRole
 metadata:
   name: agentrunner-controller
 rules:
-  - apiGroups: ["agentic.example.io"]
+  - apiGroups: ["agentrunner.wrossmorrow.org"]
     resources: ["agenticrunnertoolchains", "agenticrunnerdeployments", "agenticrunnermcpservers"]
     verbs: ["get", "list", "watch"]
-  - apiGroups: ["agentic.example.io"]
+  - apiGroups: ["agentrunner.wrossmorrow.org"]
     resources: ["agenticrunnerdeployments/status"]
     verbs: ["get", "patch", "update"]
   - apiGroups: [""]

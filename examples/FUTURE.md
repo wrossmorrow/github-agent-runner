@@ -176,7 +176,7 @@ Autonomous multi-agent loops (especially autonomous-style create → review → 
 `AgenticRunnerMCPServer` (`config/crd/agenticrunnermcpservers.yaml`), `spec.agent.mcpServerRefs` / inline `spec.agent.mcpServers`, controller watching/resolution, renderer egress/RBAC/secret wiring, and per-run `$PI_CODING_AGENT_DIR/mcp.json` generation are now implemented:
 
 ```yaml
-apiVersion: agentic.example.io/v1alpha1
+apiVersion: agentrunner.wrossmorrow.org/v1alpha1
 kind: AgenticRunnerMCPServer
 metadata:
   name: internal-docs
@@ -191,7 +191,7 @@ spec:
   agentsMd: |
     Use the `internal-docs` MCP server to look up service RFCs and API contracts before recommending architectural changes.
 ---
-apiVersion: agentic.example.io/v1alpha1
+apiVersion: agentrunner.wrossmorrow.org/v1alpha1
 kind: AgenticRunnerDeployment
 metadata:
   name: go-reviewer

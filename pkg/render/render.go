@@ -803,7 +803,7 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 		"spec": K8sObject{
 			"podSelector": K8sObject{
 				"matchLabels": map[string]string{
-					"agentic.example.io/deployment": dep.Metadata.Name,
+					"agentrunner.wrossmorrow.org/deployment": dep.Metadata.Name,
 				},
 			},
 			"policyTypes": []string{"Egress"},
@@ -890,9 +890,9 @@ func buildARCRBAC(dep *v1alpha1.AgenticRunnerDeployment, ns string, opts Options
 
 func commonLabels(dep *v1alpha1.AgenticRunnerDeployment) map[string]string {
 	return map[string]string{
-		"app.kubernetes.io/managed-by":  "agentrunner",
-		"agentic.example.io/deployment": dep.Metadata.Name,
-		"agentic.example.io/toolchain":  dep.Spec.ToolchainRef.Name,
-		"actions.github.com/scale-set":  dep.Spec.Runner.RunnerScaleSetName,
+		"app.kubernetes.io/managed-by":           "agentrunner",
+		"agentrunner.wrossmorrow.org/deployment": dep.Metadata.Name,
+		"agentrunner.wrossmorrow.org/toolchain":  dep.Spec.ToolchainRef.Name,
+		"actions.github.com/scale-set":           dep.Spec.Runner.RunnerScaleSetName,
 	}
 }
