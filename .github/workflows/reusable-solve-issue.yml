@@ -57,7 +57,7 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
       - id: hydrate
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.0.23
         with:
           mode: hydrate-issue
           repo: ${{ github.repository }}
@@ -76,7 +76,7 @@ jobs:
           persist-credentials: false
 
       - if: steps.hydrate.outputs.skip != 'true'
-        uses: wrossmorrow/github-agent-runner/action@main
+        uses: wrossmorrow/github-agent-runner/action@v0.0.23
         with:
           instructions: ${{ steps.hydrate.outputs.instructions }}
           model: ${{ inputs.model }}
