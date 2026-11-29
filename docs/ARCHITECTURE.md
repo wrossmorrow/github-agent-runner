@@ -1,0 +1,177 @@
+# Architecture & CRDs
+
+This note covers the security/isolation boundary, the three CRD schemas, the
+v0.0.x → v0.1.0 CRD migration path, the token/credential separation model, and a
+compact troubleshooting table. See [README.md](../README.md) for the platform
+overview and [ONBOARDING.md](ONBOARDING.md) for the step-by-step checklist.
+
+## Security / isolation boundary
+
+`AgenticRunnerDeployment` compiles into an ARC v2 `AutoscalingRunnerSet`. The
+stock `ghcr.io/actions/actions-runner` image stays unmodified; the toolchain and
+its security boundary are Kubernetes 1.29+ native sidecars (initContainers with
+`restartPolicy: Always`). Internal hosts (loopback, cluster-local DNS, `.svc`,
+`.svc.cluster.local`, `.internal`, private/loopback IPs) are excluded from the
+proxy via `NO_PROXY`; everything else is routed through a local Squid egress
+proxy that allowlists only the configured domains.
+
+```text
++----------------------------------------------------------------------+
+| Ephemeral ARC v2 Runner Pod (NetworkPolicy enforces egress)          |
+|                                                                      |
+|  runner (stock) ──────────── same netns via 127.0.0.1 ────────────┐ │
+|    /home/runner/run.sh    (MOUNT: work emptyDir)                   │ │
+|                                                                    │ │
+|  initContainers (restartPolicy: Always)                            │ │
+|                                                                    │ │
+|  egress-proxy (Squid)                                              │ │
+|    allowlist: cluster + toolchain + deployment + MCP +             │ │
+|    gateway/session-sink endpoint hosts                             │ │
+|    NO_PROXY: localhost, 127.0.0.1, ::1 + in-cluster hosts only     │ │
+|                                                                    │ │
+|  github-auth (sidecar)  ──► writes repo-scoped token               │ │
+|    /run/secrets/gh-app (RO mount)                                  │ │
+|    only into tmpfs /tokens (Memory emptyDir, RO into agent)        │ │
+|                                                                    │ │
+|  agent (AgenticRunnerToolchain image)                              │ │
+|    agentrunnerd + pi --mode rpc  /tokens (RO tmpfs)                │ │
+|    HTTP_PROXY=http://127.0.0.1:<port> (agent sidecar only)         │ │
+|    /etc/agentrunner (RO ConfigMap: config.json + prompt fragments) │ │
+|    repo checkout in $HOME (from work volume)                        │ │
++----------------------------------------------------------------------+
+  node network: NetworkPolicy allows port 53 (DNS) + port 443 and the
+  configured endpoint ports; the runner pod never receives the GitHub App key.
+```
+
+| Component | Trust | Notes |
+|---|---|---|
+| `runner` (stock) | trusted-ish (runs thin `uses: ./action`) | Never holds agent credentials; `work` volume only; no mounted token files. |
+| `agent` sidecar | less trusted (holds model + GitHub token) | Reads `/etc/agentrunner/config.json` (RO), token from tmpfs `/tokens` (RO), repo checkout from `work`; `NO_PROXY` scoped to in-cluster hosts only. |
+| `github-auth` sidecar | trusted (holds App key) | Runs only in the pod; mints short-lived repo-scoped tokens via `images/github-auth/github-token.sh`; never writes key material into the repo checkout or the stock runner. |
+| `egress-proxy` sidecar | trusted (holds allowlist) | Holds only the sorted/deduped domain list; only the agent sidecar is proxied (HTTP_PROXY env) — the stock runner has no proxy configuration and never talks to it. |
+
+Isolation properties:
+
+- `gh-token` tmpfs is a `Memory` `emptyDir` mounted read-only into the `agent` sidecar; `agent` never mounts the stock runner's filesystem.
+- The stock runner container never opens a connection to the model gateway or the session sink — only the `agent` sidecar does (via the proxy).
+- `mcp.json` written into `$PI_CODING_AGENT_DIR` (0600) contains the MCP server URLs and the resolved `Authorization: Bearer <token>` headers (not just the per-server token env-var name) — it is writable only by the process that owns the agent sidecar.
+- The in-namespace `*-arc-manager` Role (rendered by the renderer for the ARC controller's service account) grants: pods create/delete/get, pods/status get, secrets create/delete/get/list/patch/update, serviceaccounts create/delete/get/patch/update, roles/rolebindings create/delete/get/list/patch/update/watch in the runner namespace.
+- The `agentrunner-controller` chart's ClusterRole grants the agentrunner controller: read on the three CRDs, status update, RW on configmaps/networkpolicies/roles/rolebindings/autoscalingrunnersets (create/delete/get/list/patch/update/watch), create/delete/get on pods (plus pods/status get), create/delete/get/list/patch/update on secrets, create/delete/get/patch/update on serviceaccounts, and read-only on Deployments.
+
+## CRD schema summaries
+
+All three CRDs live in group `agentic.example.io/v1alpha1` (storage version
+`v1alpha1`) and are declared in [`config/crd/`](../config/crd/). The bundled
+chart CRDs ([`charts/agentrunner-controller/crds/`](../charts/agentrunner-controller/crds/))
+are kept byte-identical to `config/crd/` via `scripts/sync-chart-crds.sh`
+(`just sync-chart-crds`).
+
+### AgenticRunnerToolchain (cluster-scoped, `artc`)
+
+Shared image + resources + instructions for one toolchain. Referenced from
+Deployments by name.
+
+| Field | Required | Default | Purpose |
+|---|---|---|---|
+| `spec.image` | yes | — | Container image for the agent sidecar (`agentrunnerd` + `pi`). |
+| `spec.resources.requests` | no | — | Arbitrary key/value map (e.g. `cpu: 2`, `memory: 4Gi`, `ephemeral-storage: 8Gi`). |
+| `spec.resources.limits` | no | — | Arbitrary key/value map (e.g. `cpu: 4`, `memory: 8Gi`). |
+| `spec.egressAllowlist` | no | `[]` (+ cluster default) | Extra egress hosts for Squid/NetworkPolicy (e.g. `proxy.golang.org`, `sum.golang.org`). |
+| `spec.agentsMd` | no | — | AGENTS.md-style guidance appended as `15-toolchain-crd.md` to the agent prompt. |
+
+### AgenticRunnerDeployment (namespaced, `ard`; status subresource)
+
+One runner scale set. Compiles to an `AutoscalingRunnerSet` + agent/egress
+ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
+
+| Field | Required | Default | Purpose |
+|---|---|---|---|
+| `spec.runner.githubConfigUrl` | yes | — | GitHub repo URL (e.g. `https://github.com/<org>/<repo>`). |
+| `spec.runner.githubConfigSecret` | no | — | Secret name holding ARC registration auth (`github_token` PAT or `github_app_*` keys). |
+| `spec.runner.runnerScaleSetName` | yes | — | ARC runner scale-set name; the caller workflow uses it as `runs-on:`. |
+| `spec.runner.minRunners` / `maxRunners` | no | 0 / 0 (no schema defaults; unset renders as 0) | Autoscaling bounds. |
+| `spec.runner.runnerImage` | no | stock `actions-runner` | Override for the stock container; usually left empty. |
+| `spec.runner.serviceAccountName` | no | — | Dedicated SA for the pod. |
+| `spec.toolchainRef.name` | yes | — | Name of an `AgenticRunnerToolchain`. |
+| `spec.agent.harness` | no | `pi` | Agent harness (pi). |
+| `spec.agent.mode` | no | `read-only` | `read-only` (suggest) or `write-branch` (or unspecified = read-only). |
+| `spec.agent.provider` | no | — | Provider override for harness selection. |
+| `spec.agent.model` | yes | — | Model id (e.g. `claude-sonnet-4-5`). |
+| `spec.agent.allowedModels` | no | `[]` | Overrideable model allowlist passed to the harness (supports per-run overrides). |
+| `spec.agent.gateway.endpoint` | yes | — | Model gateway endpoint (OpenAI-compatible). |
+| `spec.agent.gateway.authSecretRef.name` | no | — | Secret carrying the gateway bearer token (required only for gateways that require auth). |
+| `spec.agent.limits` | no | — | `maxTurns`, `maxDuration` (e.g. `15m`), `maxCostUsd`, `contextWindow`, `maxTokens`, `maxTransportRetries`. |
+| `spec.agent.protectedBranches` | no | `[main, master, HEAD]` | Branches the agent must never push to in `write-branch` mode. |
+| `spec.agent.mcpServerRefs` | no | `[]` | Names of `AgenticRunnerMCPServer` resources (resolved by controller). |
+| `spec.agent.mcpServers` | no | `[]` | Inline MCP server declarations (same shape as `spec`). |
+| `spec.agent.sessionSink` | no | — | Fail-open session transcript archival (`endpoint` + `authSecretRef`). |
+| `spec.agent.systemPromptRef` | no | — | `configMapName` + `key` for the base prompt (e.g. `00-base.md`). |
+| `spec.agent.agentsMd` | no | — | Extra AGENTS.md-style instructions appended as `20-deployment.md`. |
+| `spec.agent.githubAppSecretRef` / `githubAppConfigMapRef` | no | — | Repo-scoped GitHub App App-side wiring (private key, app id / installation id). |
+| `spec.agent.githubAppId` / `githubAppInstallationId` | no | — | Inline App id / installation id (else read from secret/configMap ref). |
+| `status` | no | — | `Ready` condition. |
+
+### AgenticRunnerMCPServer (namespaced, `armcp`)
+
+One MCP server connection for the `agent` sidecar. Referenced from
+Deployments either by name (`mcpServerRefs`) or inline (`mcpServers[]`).
+
+| Field | Required | Default | Purpose |
+|---|---|---|---|
+| `spec.url` | one of `url`/`command` | — | Remote MCP server URL. |
+| `spec.command` | one of `url`/`command` | — | Local subprocess command (e.g. `npx`). |
+| `spec.args` / `spec.headers` | no | — | Extra subprocess args; per-request headers. |
+| `spec.authSecretRef` | no | — | Secret carrying the bearer token for the MCP server. |
+| `spec.egressAllowlist` | no | — | Extra egress hosts for Squid/NetworkPolicy (e.g. the MCP host). |
+| `spec.agentsMd` | no | — | MCP-server-specific `18-mcp-<name>.md` prompt guidance. |
+
+## v0.0.x → v0.1.0 CRD migration steps
+
+The CRDs are `v1alpha1` in both v0.0.x and v0.1.0 — there is no `apiVersion`
+rename or conversion webhook to install. Migration is a chart/controller
+upgrade, not a schema remap.
+
+1. **Inventory existing CRDs** before upgrading:
+   ```sh
+   kubectl get -A agenticrunnertoolchains,agenticrunnerdeployments,agenticrunnermcpservers -o yaml > ard-inventory.yaml
+   ```
+2. **Re-apply the CRD manifests out of the chart** to pick up any additive/field-level schema changes from v0.0.x → v0.1.0 (Helm applies CRDs at release install; explicit `kubectl apply` guarantees the current schema is installed):
+   ```sh
+   kubectl apply -f charts/agentrunner-controller/crds/
+   ```
+3. **Upgrade the controller** via the OCI chart:
+   ```sh
+   helm upgrade --install agentrunner-controller \
+     oci://ghcr.io/wrossmorrow/charts/agentrunner-controller \
+     --namespace agentrunner-system --create-namespace \
+     --version 0.1.0
+   ```
+4. **Verify** — `kubectl get crd` lists all three CRDs; `kubectl -n actions-runners get ard` (or your namespace) shows the Deployments; re-run `agentrunner-doctor` to confirm the controller health and schema parity.
+5. **Canary the runner pods** — render + deploy one toolchain/deployment (e.g. `go-1.26`) and check `kubectl -n actions-runners get runnersets` + `kubectl -n actions-runners get pods` before re-enabling auto-scale.
+6. **Rollback** — if the new controller has issues, `helm rollback agentrunner-controller` restores the previous controller pod; the CRDs are additive and remain valid (v1alpha1 storage).
+
+> Note: `config/crd/` and `charts/agentrunner-controller/crds/` are kept
+> byte-identical (`just sync-chart-crds`). If you fork the chart, run the same
+> check before bumping.
+
+## Token / credential separation
+
+| Actor | Where it lives | What it can / cannot access |
+|---|---|---|
+| `arc-github-auth` | Secret `arc-github-auth` in the runner namespace (`github_token` PAT, or `github_app_id` + `github_app_installation_id` + `github_app_private_key`). Read only by the ARC controller; never mounted in pods. | Registers/deregisters self-hosted runners on the repo; **cannot** read code, open PRs, or bypass the repo ruleset. |
+| `review-bot` (Contents: Read + Pull requests: Write) | Private-key.pem Secret (`review-bot-app-key`) mounted RO into `github-auth`. | Mints short-lived repo-scoped tokens into tmpfs `/tokens` for the `agent` sidecar; the reviewer cannot push commits or push to protected branches. |
+| `author-bot` (Contents: R/W + Pull requests: R/W, no Workflows) | Same wiring as review-bot (private-key Secret + App id/installation). Used by **write-branch** author deployments. | Implements and pushes to non-protected branches; relies on `protectedBranches` + ruleset (default `[main, master, HEAD]`) — cannot merge on its own. |
+| `merge-bot` (optional) | Actions var `MERGE_BOT_APP_ID` + secret `MERGE_BOT_PRIVATE_KEY` — **not** a Kubernetes object. Used only by `reusable-automerge.yml` merge job (approves and enables native auto-merge). | Approves PRs via the API and performs native auto-merge; never present in the runner pod. |
+| `SESSION_SINK_TOKEN` | `spec.agent.sessionSink.authSecretRef` → env `SESSION_SINK_TOKEN` (agent sidecar only). The ARC stack filters this from the repo checkout. | Posts session archives (`metadata.json` + gzipped `transcript.jsonl`) to the configured sink endpoint; fail-open (errors logged, run never loses the result). |
+| Repo-scoped RO MCP token | `spec.agent.mcpServers[]` / `mcpServerRefs[].authSecretRef` → env `AGENTRUNNER_MCP_TOKEN_<NAME>` (agent sidecar only). | Authenticates an MCP server (e.g. read-only issue/PR lookup); no write scope; filtered out of the child env and never widened by the agent. |
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `github-auth` exits 422 / token request fails | Repo missing from the App installation's repo list | Install the App on the repo (or adjust the installation list) and re-roll the pod. |
+| Agent run ends with Squid HTTP 403 on a host it needs (e.g. `storage.googleapis.com`) | Squid allowlist is missing the host | Add the host to the toolchain/deployment/MCP `egressAllowlist`, re-render, and re-roll. This also covers `proxy.golang.org` redirects to `storage.googleapis.com`. |
+| Agent pod evicted / exit 130 (or evicted on ephemeral storage) | `ephemeral-storage` (or `memory`) request too low for the toolchain | Raise `resources.requests.ephemeral-storage` (≥ 8Gi) and `memory` (≥ 4Gi) in the toolchain/deployment for compiled toolchains (Go/Rust/Java); verify on the pod status page. |
+| `pi` says the agent "couldn't write enough" / no workspace changes | Reasoning truncation — budget for continuation was spent on reasoning | Raise `spec.agent.limits.maxTokens` (e.g. 32768) and keep `limits.maxDuration` generous (e.g. 15m) for write-branch author deployments. |
+| Automerge step says "review approval does not match current HEAD" / "no current-HEAD approval" | Stale approval — the HEAD moved since the review | Re-run the loop after a fresh review; the reusable workflow requires a current-HEAD approval. |
+| Automerge step says "unresolved blocking review thread" | An unresolved human review thread requires eyes | Resolve or reply to the human thread; bot threads may remain unresolved when the bot approved. |
