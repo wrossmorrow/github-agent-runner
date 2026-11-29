@@ -26,3 +26,7 @@ bots
 *~
 .idea/
 .vscode/
+
+# Python bytecode cache
+__pycache__/
+*.pyc
