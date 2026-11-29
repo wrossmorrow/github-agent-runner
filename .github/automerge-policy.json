@@ -1,0 +1,21 @@
+{
+  "dryRun": true,
+  "requireAgentAudit": true,
+  "allowedBranchPrefixes": ["bot/"],
+  "optInLabel": "automerge",
+  "blockLabels": ["needs-human", "do-not-merge", "skip-automerge"],
+  "maxChangedFiles": 10,
+  "maxChangedLines": 500,
+  "blockedPaths": [
+    ".github/**",
+    "action/**",
+    "**/CODEOWNERS",
+    "config/crd/**",
+    "charts/**/crds/**",
+    "charts/**/templates/rbac.yaml",
+    "go.mod",
+    "go.sum",
+    "addons/**/go.mod",
+    "addons/**/go.sum"
+  ]
+}
