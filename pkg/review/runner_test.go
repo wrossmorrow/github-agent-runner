@@ -162,6 +162,49 @@ func TestHelperPiReview(t *testing.T) {
 			continue
 		}
 
+		if mode == "write_branch_plan_then_edit" {
+			if promptCount == 1 {
+				_ = enc.Encode(map[string]any{"type": "turn_start"})
+				_ = enc.Encode(map[string]any{
+					"type": "agent_end",
+					"messages": []any{
+						map[string]any{
+							"role":    "assistant",
+							"content": "I have finished exploring the repo and will now plan the edits.",
+						},
+					},
+				})
+				continue
+			}
+			msg, _ := cmd["message"].(string)
+			if !strings.Contains(msg, "Use your file and bash tools") || strings.Contains(msg, "Do not run any more tools") {
+				_ = enc.Encode(map[string]any{
+					"type": "agent_end",
+					"messages": []any{
+						map[string]any{
+							"role":         "assistant",
+							"stopReason":   "error",
+							"errorMessage": "expected tool-enabled continuation prompt, got: " + msg,
+							"content":      []any{},
+						},
+					},
+				})
+				continue
+			}
+			_ = os.WriteFile("implemented.txt", []byte("done\n"), 0o600)
+			_ = enc.Encode(map[string]any{"type": "turn_start"})
+			_ = enc.Encode(map[string]any{
+				"type": "agent_end",
+				"messages": []any{
+					map[string]any{
+						"role":    "assistant",
+						"content": `{"verdict":"APPROVE","title":"feat: implement fix","summary":"Wrote implemented.txt","comments":[]}`,
+					},
+				},
+			})
+			continue
+		}
+
 		if mode == "release_markdown" {
 			_ = enc.Encode(map[string]any{"type": "turn_start"})
 			_ = enc.Encode(map[string]any{
@@ -1166,5 +1209,50 @@ func TestRunnerArchiveMetadataModelOverride(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("expected session archive metadata to be uploaded")
+	}
+}
+
+func TestRunnerWriteBranchZeroEditsNudge(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_branch_plan_then_edit")
+
+	_, repo := initTestRepoWithBareRemote(t)
+	poster := &mockPoster{}
+	runner := &Runner{
+		Config: Config{
+			PiBin:  exe,
+			PiArgs: []string{"-test.run=TestHelperPiReview"},
+			Mode:   v1alpha1.AgentModeWriteBranch,
+			Limits: v1alpha1.LimitsSpec{MaxTurns: 5, MaxDuration: "5s"},
+		},
+		Poster: poster,
+	}
+
+	var logs bytes.Buffer
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Implement the requested file",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+		IssueNumber:  53,
+	}, &logs)
+	if err != nil {
+		t.Fatalf("expected zero-edits continuation nudge to recover, got %v\nlogs:\n%s", err, logs.String())
+	}
+	if outcome.Turns != 2 || outcome.Result.Title != "feat: implement fix" {
+		t.Fatalf("unexpected outcome: %+v", outcome)
+	}
+	if !poster.called {
+		t.Fatal("expected poster to be called")
+	}
+	if !strings.Contains(logs.String(), "workspace has no edits; nudging to implement changes") {
+		t.Fatalf("expected continuation log message, got:\n%s", logs.String())
+	}
+	if _, statErr := os.Stat(filepath.Join(repo, "implemented.txt")); statErr != nil {
+		t.Fatalf("expected implemented.txt in workspace after continuation: %v", statErr)
 	}
 }
