@@ -159,6 +159,19 @@ spec:
 			t.Fatalf("error should name the unexpected kind, got %v", err)
 		}
 	})
+	t.Run("multi-document file", func(t *testing.T) {
+		path := writeTempFile(t, validMCPManifest("jira", "https://jira.internal/mcp")+"\n---\n"+validMCPManifest("other", "https://other.internal/mcp"))
+		err := func() error { _, err := loadMCPServers([]string{path}); return err }()
+		if err == nil {
+			t.Fatal("expected error for multi-document file")
+		}
+		if !strings.Contains(err.Error(), "multiple YAML documents") {
+			t.Fatalf("error should reject the multi-document file, got %v", err)
+		}
+		if !strings.Contains(err.Error(), path) {
+			t.Fatalf("error should contain the path %q, got %v", path, err)
+		}
+	})
 	t.Run("invalid spec", func(t *testing.T) {
 		path := writeTempFile(t, `apiVersion: agentic.example.io/v1alpha1
 kind: AgenticRunnerMCPServer
@@ -187,6 +200,45 @@ spec:
 			t.Fatalf("error should name the duplicate server, got %v", err)
 		}
 	})
+}
+
+func TestLoadMCPServersBlockScalarSeparatorIsNotADocBreak(t *testing.T) {
+	// A line that is exactly "---" inside a block scalar is content, not a
+	// document separator: such a manifest must load successfully.
+	path := writeTempFile(t, `apiVersion: agentic.example.io/v1alpha1
+kind: AgenticRunnerMCPServer
+metadata:
+  name: jira
+spec:
+  url: https://jira.internal/mcp
+  egressAllowlist:
+    - jira.internal
+  agentsMd: |
+    ---
+    a literal separator line stays inside the block scalar
+`)
+	servers, err := loadMCPServers([]string{path})
+	if err != nil {
+		t.Fatalf("loadMCPServers: %v", err)
+	}
+	if len(servers) != 1 {
+		t.Fatalf("expected 1 server, got %d", len(servers))
+	}
+	if servers[0].Spec.AgentsMD != "---\na literal separator line stays inside the block scalar\n" {
+		t.Fatalf("unexpected agentsMd %q", servers[0].Spec.AgentsMD)
+	}
+}
+
+func TestLoadMCPServersTrailingEndMarkerIsSingleDocument(t *testing.T) {
+	// A trailing "..." document-end marker on a single document is valid.
+	path := writeTempFile(t, validMCPManifest("jira", "https://jira.internal/mcp")+"\n...\n")
+	servers, err := loadMCPServers([]string{path})
+	if err != nil {
+		t.Fatalf("loadMCPServers: %v", err)
+	}
+	if len(servers) != 1 {
+		t.Fatalf("expected 1 server, got %d", len(servers))
+	}
 }
 
 func TestPrintSummary(t *testing.T) {

@@ -3,7 +3,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
 	"github.com/wrossmorrow/github-agent-runner/pkg/render"
+	yamlv2 "go.yaml.in/yaml/v2"
 	"sigs.k8s.io/yaml"
 )
 
@@ -140,6 +143,32 @@ func main() {
 	}
 }
 
+// requireSingleDocument rejects multi-document YAML files. The YAML
+// unmarshal calls below only read the first document of a stream, so without
+// this guard a kubectl-style multi-document manifest would render as if the
+// trailing documents did not exist. Streaming the document stream is used
+// instead of a line-scan for "---"/"..." markers, which would false-positive
+// on a line that is exactly "---" inside a block scalar.
+func requireSingleDocument(raw []byte, path string) error {
+	dec := yamlv2.NewDecoder(bytes.NewReader(raw))
+	documents := 0
+	for {
+		var doc any
+		err := dec.Decode(&doc)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("parsing %s: %w", path, err)
+		}
+		documents++
+	}
+	if documents > 1 {
+		return fmt.Errorf("multiple YAML documents in %s (expected a single AgenticRunnerMCPServer manifest, got %d)", path, documents)
+	}
+	return nil
+}
+
 // loadMCPServers reads, parses, and validates AgenticRunnerMCPServer YAML
 // manifests. Each failure is wrapped with the offending path for a clear CLI error.
 func loadMCPServers(paths []string) ([]*v1alpha1.AgenticRunnerMCPServer, error) {
@@ -149,6 +178,9 @@ func loadMCPServers(paths []string) ([]*v1alpha1.AgenticRunnerMCPServer, error) 
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("reading %s: %w", path, err)
+		}
+		if err := requireSingleDocument(raw, path); err != nil {
+			return nil, err
 		}
 		var header struct {
 			Kind string `json:"kind"`
