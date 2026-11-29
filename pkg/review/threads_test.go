@@ -295,3 +295,87 @@ echo '{"id":1}'
 		t.Fatalf("comment output must not resolve threads: %s", string(raw))
 	}
 }
+
+func TestFetchUnresolvedBotThreadsNormalizesBotLogin(t *testing.T) {
+	dir := t.TempDir()
+	captureFile := filepath.Join(dir, "args.log")
+	canned := `{
+  "data": {
+    "viewer": {"login": "review-bot[bot]"},
+    "repository": {
+      "pullRequest": {
+        "reviewThreads": {
+          "nodes": [
+            {
+              "id": "thread-bot-bare",
+              "isResolved": false,
+              "path": "pkg/a.go",
+              "line": 1,
+              "comments": {"nodes": [{"author": {"__typename": "Bot", "login": "review-bot"}, "body": "bot thread"}]}
+            },
+            {
+              "id": "thread-user-bare",
+              "isResolved": false,
+              "path": "pkg/b.go",
+              "line": 2,
+              "comments": {"nodes": [{"author": {"__typename": "User", "login": "review-bot"}, "body": "human thread"}]}
+            },
+            {
+              "id": "thread-bot-suffixed",
+              "isResolved": false,
+              "path": "pkg/c.go",
+              "line": 3,
+              "comments": {"nodes": [{"author": {"__typename": "Bot", "login": "review-bot[bot]"}, "body": "already suffixed"}]}
+            },
+            {
+              "id": "thread-bot-empty",
+              "isResolved": false,
+              "path": "pkg/d.go",
+              "line": 4,
+              "comments": {"nodes": [{"author": {"__typename": "Bot", "login": ""}, "body": "empty login"}]}
+            }
+          ]
+        }
+      }
+    }
+  }
+}`
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "` + captureFile + `"
+cat <<'CANNED_EOF'
+` + canned + `
+CANNED_EOF
+`
+	ghScript := writeFakeGHScript(t, dir, "fake-gh.sh", script)
+
+	threads, err := fetchUnresolvedBotThreads(context.Background(), ghScript, "ghs_test", "org/repo", 7)
+	if err != nil {
+		t.Fatalf("fetchUnresolvedBotThreads: %v", err)
+	}
+
+	ids := map[string]bool{}
+	for _, th := range threads {
+		ids[th.ID] = true
+	}
+	if !ids["thread-bot-bare"] {
+		t.Errorf("bot author with bare login should match viewer %q: %+v", "review-bot[bot]", threads)
+	}
+	if !ids["thread-bot-suffixed"] {
+		t.Errorf("bot author already suffixed should match viewer %q (no double-append): %+v", "review-bot[bot]", threads)
+	}
+	if ids["thread-user-bare"] {
+		t.Errorf("user author with bare login must not match viewer %q: %+v", "review-bot[bot]", threads)
+	}
+	if ids["thread-bot-empty"] {
+		t.Errorf("bot author with empty login must not match: %+v", threads)
+	}
+
+	// The GraphQL query must request __typename alongside login.
+	raw, err := os.ReadFile(captureFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if args := string(raw); !strings.Contains(args, "__typename") {
+		t.Fatalf("query must request __typename, got args: %s", args)
+	}
+}
