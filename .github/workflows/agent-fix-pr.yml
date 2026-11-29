@@ -264,4 +264,5 @@ jobs:
           fail-on: none
           output: branch-commit
           branch: ${{ steps.pr.outputs.head_ref }}
+          pr-number: ${{ inputs.pr_number || github.event.pull_request.number || github.event.issue.number }}
           open-pr: "false"
