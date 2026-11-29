@@ -59,7 +59,7 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch || 'main' }}
           sparse-checkout: |
-            .github/automerge-policy.json
+            .github
           persist-credentials: false
 
       - id: eval
@@ -361,7 +361,7 @@ jobs:
 
   # Note: the deterministic `policy` job above is the authoritative security boundary.
   # Because linked issue titles/bodies from PR authors are untrusted text, this read-only
-  # `audit` verdict is an advisory defense-in-depth check (`stdout` only, no write token).
+  # `audit` verdict is a blocking defense-in-depth check (it can veto, never weaken `policy`).
   audit:
     name: "Audit Rules PR #${{ needs.policy.outputs.pr_number }}"
     needs: policy
