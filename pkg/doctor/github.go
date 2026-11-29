@@ -20,8 +20,8 @@ var expectedWorkflows = []string{
 
 type repoMeta struct {
 	DefaultBranch       string `json:"default_branch"`
-	AllowAutoMerge      bool   `json:"allow_auto_merge"`
-	DeleteBranchOnMerge bool   `json:"delete_branch_on_merge"`
+	AllowAutoMerge      *bool  `json:"allow_auto_merge"`
+	DeleteBranchOnMerge *bool  `json:"delete_branch_on_merge"`
 	HTMLURL             string `json:"html_url"`
 }
 
@@ -40,14 +40,14 @@ type workflowInfo struct {
 }
 
 type automergePolicy struct {
-	DryRun                bool     `json:"dryRun"`
-	RequireAgentAudit     bool     `json:"requireAgentAudit"`
-	AllowedBranchPrefixes []string `json:"allowedBranchPrefixes"`
-	OptInLabel            string   `json:"optInLabel"`
-	BlockLabels           []string `json:"blockLabels"`
-	MaxChangedFiles       int      `json:"maxChangedFiles"`
-	MaxChangedLines       int      `json:"maxChangedLines"`
-	BlockedPaths          []string `json:"blockedPaths"`
+	DryRun                bool      `json:"dryRun"`
+	RequireAgentAudit     bool      `json:"requireAgentAudit"`
+	AllowedBranchPrefixes *[]string `json:"allowedBranchPrefixes"`
+	OptInLabel            string    `json:"optInLabel"`
+	BlockLabels           []string  `json:"blockLabels"`
+	MaxChangedFiles       int       `json:"maxChangedFiles"`
+	MaxChangedLines       int       `json:"maxChangedLines"`
+	BlockedPaths          []string  `json:"blockedPaths"`
 }
 
 func ghAPI(ctx context.Context, runner CmdRunner, endpoint string) ([]byte, []byte, error) {
@@ -108,7 +108,15 @@ func checkGitHubRepo(ctx context.Context, runner CmdRunner, opts Options, report
 		report.Branch = meta.DefaultBranch
 	}
 
-	if meta.DeleteBranchOnMerge {
+	if meta.DeleteBranchOnMerge == nil {
+		report.Add(Check{
+			Category: CategoryGitHubRepo,
+			ID:       "repo.delete_branch_on_merge",
+			Status:   StatusWarn,
+			Message:  "unable to verify delete_branch_on_merge (omitted by GitHub API for non-admin tokens)",
+			Hint:     "Verify 'Automatically delete head branches' is enabled in GitHub repo Settings -> General (or run with an admin token).",
+		})
+	} else if *meta.DeleteBranchOnMerge {
 		report.Add(Check{
 			Category: CategoryGitHubRepo,
 			ID:       "repo.delete_branch_on_merge",
@@ -125,7 +133,7 @@ func checkGitHubRepo(ctx context.Context, runner CmdRunner, opts Options, report
 		})
 	}
 
-	checkRepoRulesets(ctx, runner, opts.Repo, report.Branch, report)
+	checkRepoRulesets(ctx, runner, opts.Repo, report.Branch, meta.DefaultBranch, report)
 	return meta, nil
 }
 
@@ -160,7 +168,7 @@ type rulesetDetail struct {
 	} `json:"rules"`
 }
 
-func checkRepoRulesets(ctx context.Context, runner CmdRunner, ownerRepo, branch string, report *Report) {
+func checkRepoRulesets(ctx context.Context, runner CmdRunner, ownerRepo, branch, defaultBranch string, report *Report) {
 	stdout, stderr, err := ghAPI(ctx, runner, fmt.Sprintf("repos/%s/rulesets?includes_parents=true", ownerRepo))
 	if err != nil {
 		if isForbidden(stderr, err) || isNotFound(stderr, err) {
@@ -215,7 +223,7 @@ func checkRepoRulesets(ctx context.Context, runner CmdRunner, ownerRepo, branch 
 		if err := json.Unmarshal(dOut, &detail); err != nil {
 			continue
 		}
-		if !rulesetTargetsBranch(detail.Conditions.RefName.Include, detail.Conditions.RefName.Exclude, branch) {
+		if !rulesetTargetsBranch(detail.Conditions.RefName.Include, detail.Conditions.RefName.Exclude, branch, defaultBranch) {
 			continue
 		}
 		for _, rule := range detail.Rules {
@@ -261,19 +269,61 @@ func checkRepoRulesets(ctx context.Context, runner CmdRunner, ownerRepo, branch 
 	})
 }
 
-func rulesetTargetsBranch(include, exclude []string, branch string) bool {
-	targetRef := "refs/heads/" + branch
+func rulesetTargetsBranch(include, exclude []string, branch, defaultBranch string) bool {
 	for _, ex := range exclude {
-		if ex == targetRef || ex == "~DEFAULT_BRANCH" {
+		if refPatternMatches(ex, branch, defaultBranch) {
 			return false
 		}
 	}
 	for _, inc := range include {
-		if inc == "~DEFAULT_BRANCH" || inc == "~ALL" || inc == targetRef || inc == "refs/heads/*" {
+		if refPatternMatches(inc, branch, defaultBranch) {
 			return true
 		}
 	}
 	return false
+}
+
+func refPatternMatches(pattern, branch, defaultBranch string) bool {
+	switch pattern {
+	case "~ALL":
+		return true
+	case "~DEFAULT_BRANCH":
+		return defaultBranch != "" && branch == defaultBranch
+	}
+	targetRef := "refs/heads/" + branch
+	if pattern == targetRef {
+		return true
+	}
+	if strings.HasSuffix(pattern, "/**") && strings.HasPrefix(targetRef, strings.TrimSuffix(pattern, "**")) {
+		return true
+	}
+	return matchRefGlob(pattern, targetRef)
+}
+
+// matchRefGlob matches GitHub ruleset ref_name patterns where `*` matches across `/`.
+func matchRefGlob(pattern, s string) bool {
+	p, t := 0, 0
+	starIdx, matchIdx := -1, 0
+	for t < len(s) {
+		if p < len(pattern) && (pattern[p] == '?' || pattern[p] == s[t]) {
+			p++
+			t++
+		} else if p < len(pattern) && pattern[p] == '*' {
+			starIdx = p
+			matchIdx = t
+			p++
+		} else if starIdx != -1 {
+			p = starIdx + 1
+			matchIdx++
+			t = matchIdx
+		} else {
+			return false
+		}
+	}
+	for p < len(pattern) && pattern[p] == '*' {
+		p++
+	}
+	return p == len(pattern)
 }
 
 type contentEntry struct {
@@ -383,7 +433,15 @@ func checkWorkflowsAndPolicy(ctx context.Context, runner CmdRunner, ownerRepo, b
 	}
 
 	// Evaluate allow_auto_merge once we know whether agent-automerge.yml exists.
-	if meta.AllowAutoMerge {
+	if meta.AllowAutoMerge == nil {
+		report.Add(Check{
+			Category: CategoryGitHubRepo,
+			ID:       "repo.allow_auto_merge",
+			Status:   StatusWarn,
+			Message:  "unable to verify allow_auto_merge (omitted by GitHub API for non-admin tokens)",
+			Hint:     "Verify 'Allow auto-merge' is enabled in GitHub repo Settings -> General (or run with an admin token).",
+		})
+	} else if *meta.AllowAutoMerge {
 		report.Add(Check{
 			Category: CategoryGitHubRepo,
 			ID:       "repo.allow_auto_merge",
@@ -408,7 +466,11 @@ func checkWorkflowsAndPolicy(ctx context.Context, runner CmdRunner, ownerRepo, b
 		})
 	}
 
-	checkAutomergePolicy(ctx, runner, ownerRepo, branch, info.hasAutomerge, report)
+	policyBranch := strings.TrimSpace(meta.DefaultBranch)
+	if policyBranch == "" {
+		policyBranch = branch
+	}
+	checkAutomergePolicy(ctx, runner, ownerRepo, policyBranch, info.hasAutomerge, report)
 	return info
 }
 
@@ -558,24 +620,31 @@ func checkAutomergePolicy(ctx context.Context, runner CmdRunner, ownerRepo, bran
 		Category: CategoryPolicy,
 		ID:       "policy.valid_json",
 		Status:   StatusPass,
-		Message: fmt.Sprintf("valid JSON (dryRun=%v, requireAgentAudit=%v, optInLabel=%q, maxChangedFiles=%d, maxChangedLines=%d)",
-			policy.DryRun, policy.RequireAgentAudit, policy.OptInLabel, policy.MaxChangedFiles, policy.MaxChangedLines),
+		Message: fmt.Sprintf("valid JSON on %s (dryRun=%v, requireAgentAudit=%v, optInLabel=%q, maxChangedFiles=%d, maxChangedLines=%d)",
+			branch, policy.DryRun, policy.RequireAgentAudit, policy.OptInLabel, policy.MaxChangedFiles, policy.MaxChangedLines),
 	})
 
-	if len(policy.AllowedBranchPrefixes) > 0 {
+	if policy.AllowedBranchPrefixes == nil {
 		report.Add(Check{
 			Category: CategoryPolicy,
 			ID:       "policy.branch_prefixes",
 			Status:   StatusPass,
-			Message:  fmt.Sprintf("allowedBranchPrefixes configured: %v", policy.AllowedBranchPrefixes),
+			Message:  `allowedBranchPrefixes omitted (policy gate defaults to ["bot/"])`,
+		})
+	} else if len(*policy.AllowedBranchPrefixes) > 0 {
+		report.Add(Check{
+			Category: CategoryPolicy,
+			ID:       "policy.branch_prefixes",
+			Status:   StatusPass,
+			Message:  fmt.Sprintf("allowedBranchPrefixes configured: %v", *policy.AllowedBranchPrefixes),
 		})
 	} else {
 		report.Add(Check{
 			Category: CategoryPolicy,
 			ID:       "policy.branch_prefixes",
 			Status:   StatusFail,
-			Message:  "allowedBranchPrefixes is empty (policy gate will reject all PRs)",
-			Hint:     `Set "allowedBranchPrefixes": ["bot/"] in .github/automerge-policy.json.`,
+			Message:  "allowedBranchPrefixes is explicitly empty (policy gate will reject all PRs)",
+			Hint:     `Set "allowedBranchPrefixes": ["bot/"] (or omit the key to use the default) in .github/automerge-policy.json.`,
 		})
 	}
 

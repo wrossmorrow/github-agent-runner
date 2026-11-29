@@ -414,6 +414,16 @@ func checkDeploymentRefs(kc *k8sChecker, dep v1alpha1.AgenticRunnerDeployment, r
 		}
 	}
 
+	for _, srv := range dep.Spec.Agent.MCPServers {
+		name := secretName(srv.AuthSecretRef)
+		if name == "" {
+			continue
+		}
+		if !kc.namespacedExists("secret", ns, name) {
+			missing = append(missing, fmt.Sprintf("Secret/%s (mcpServers[%s].authSecretRef)", name, srv.Name))
+		}
+	}
+
 	if len(missing) > 0 {
 		report.Add(Check{
 			Category: CategoryKubernetes,

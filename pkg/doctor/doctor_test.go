@@ -403,3 +403,153 @@ func TestFormatTextAndJSON(t *testing.T) {
 		t.Fatalf("decoded JSON mismatch: %+v vs %+v", decoded.Summary, report.Summary)
 	}
 }
+
+func TestRunNonAdminRepoOmitsBoolFields(t *testing.T) {
+	m := healthyMockRunner()
+	// GitHub /repos omits allow_auto_merge and delete_branch_on_merge when the token lacks admin rights.
+	m.responses["gh api repos/acme/demo"] = mockResp{
+		stdout: `{"default_branch":"main","html_url":"https://github.com/acme/demo"}`,
+	}
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo", SkipK8s: true})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	for _, id := range []string{"repo.allow_auto_merge", "repo.delete_branch_on_merge"} {
+		got := findCheck(t, report, id)
+		if got.Status != StatusWarn {
+			t.Errorf("%s: got %s, want WARN when field omitted by non-admin API (%s)", id, got.Status, got.Message)
+		}
+		if !strings.Contains(got.Message, "unable to verify") {
+			t.Errorf("%s: expected 'unable to verify' in message, got %q", id, got.Message)
+		}
+	}
+	if report.HasFailures(false) {
+		t.Fatal("expected HasFailures(strict=false) to be false when non-admin fields are omitted")
+	}
+}
+
+func TestRunNonDefaultBranchPolicyAndRulesets(t *testing.T) {
+	m := healthyMockRunner()
+	// Workflows checked on develop, but policy must still be fetched from default_branch (main).
+	m.responses["gh api repos/acme/demo/contents/.github/workflows?ref=develop"] = m.responses["gh api repos/acme/demo/contents/.github/workflows?ref=main"]
+	m.responses["gh api repos/acme/demo/contents/.github/workflows/agent-review.yml?ref=develop"] = m.responses["gh api repos/acme/demo/contents/.github/workflows/agent-review.yml?ref=main"]
+	m.responses["gh api repos/acme/demo/contents/.github/workflows/agent-solve-issue.yml?ref=develop"] = m.responses["gh api repos/acme/demo/contents/.github/workflows/agent-solve-issue.yml?ref=main"]
+	m.responses["gh api repos/acme/demo/contents/.github/workflows/agent-fix-pr.yml?ref=develop"] = m.responses["gh api repos/acme/demo/contents/.github/workflows/agent-fix-pr.yml?ref=main"]
+	m.responses["gh api repos/acme/demo/contents/.github/workflows/agent-automerge.yml?ref=develop"] = m.responses["gh api repos/acme/demo/contents/.github/workflows/agent-automerge.yml?ref=main"]
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo", Branch: "develop", SkipK8s: true})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	// Ruleset only includes ~DEFAULT_BRANCH, so targeting --branch develop must WARN instead of false-PASS.
+	if got := findCheck(t, report, "repo.ruleset_pr_protection"); got.Status != StatusWarn {
+		t.Errorf("repo.ruleset_pr_protection on non-default branch: got %s, want WARN (%s)", got.Status, got.Message)
+	}
+	// Policy must still be checked against main (the default branch), not develop.
+	if got := findCheck(t, report, "policy.valid_json"); got.Status != StatusPass || !strings.Contains(got.Message, "on main") {
+		t.Errorf("policy.valid_json: expected PASS on main, got %s (%q)", got.Status, got.Message)
+	}
+
+	if rulesetTargetsBranch([]string{"~DEFAULT_BRANCH"}, nil, "develop", "main") {
+		t.Error("~DEFAULT_BRANCH must not match develop when defaultBranch is main")
+	}
+	if !rulesetTargetsBranch([]string{"~DEFAULT_BRANCH"}, nil, "main", "main") {
+		t.Error("~DEFAULT_BRANCH must match main when defaultBranch is main")
+	}
+	if rulesetTargetsBranch([]string{"refs/heads/*"}, []string{"refs/heads/bot/*"}, "bot/foo", "main") {
+		t.Error("glob exclude refs/heads/bot/* must exclude bot/foo")
+	}
+	if !rulesetTargetsBranch([]string{"refs/heads/*"}, []string{"refs/heads/bot/*"}, "develop", "main") {
+		t.Error("refs/heads/* without matching exclude must match develop")
+	}
+}
+
+func TestRunOmittedAllowedBranchPrefixesDefaultsPass(t *testing.T) {
+	m := healthyMockRunner()
+	m.responses["gh api repos/acme/demo/contents/.github/automerge-policy.json?ref=main"] = mockResp{
+		stdout: b64JSONContent(`{"dryRun":false,"requireAgentAudit":true,"blockedPaths":[".github/**","**/CODEOWNERS"]}`),
+	}
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo", SkipK8s: true})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	got := findCheck(t, report, "policy.branch_prefixes")
+	if got.Status != StatusPass {
+		t.Fatalf("expected omitted allowedBranchPrefixes to PASS with default, got %s (%s)", got.Status, got.Message)
+	}
+}
+
+func TestRunMissingInlineMCPAuthSecret(t *testing.T) {
+	m := healthyMockRunner()
+	m.responses["kubectl get agenticrunnerdeployments -A -o json"] = mockResp{
+		stdout: `{
+  "items": [
+    {
+      "metadata": {"name": "review-runner", "namespace": "actions-runners"},
+      "spec": {
+        "runner": {
+          "githubConfigUrl": "https://github.com/acme/demo",
+          "githubConfigSecret": "arc-app-secret",
+          "runnerScaleSetName": "github-agent-runner-review"
+        },
+        "toolchainRef": {"name": "go-toolchain"},
+        "agent": {
+          "mode": "read-only",
+          "model": "claude-sonnet",
+          "gateway": {"endpoint": "http://router:8080", "authSecretRef": {"name": "gateway-auth"}},
+          "sessionSink": {"endpoint": "http://sink:8080", "authSecretRef": {"name": "sink-auth"}},
+          "mcpServerRefs": [{"name": "session-history"}],
+          "mcpServers": [
+            {"name": "inline-mcp", "url": "https://mcp.example.com", "authSecretRef": {"name": "inline-mcp-secret"}}
+          ],
+          "githubAppId": "111111",
+          "githubAppSecretRef": {"name": "review-app-pem"}
+        }
+      }
+    },
+    {
+      "metadata": {"name": "author-runner", "namespace": "actions-runners"},
+      "spec": {
+        "runner": {
+          "githubConfigUrl": "https://github.com/acme/demo",
+          "githubConfigSecret": "arc-app-secret",
+          "runnerScaleSetName": "github-agent-runner-author"
+        },
+        "toolchainRef": {"name": "go-toolchain"},
+        "agent": {
+          "mode": "write-branch",
+          "model": "claude-sonnet",
+          "gateway": {"endpoint": "http://router:8080", "authSecretRef": {"name": "gateway-auth"}},
+          "limits": {"maxTokens": 32768},
+          "protectedBranches": ["main"],
+          "githubAppId": "222222",
+          "githubAppSecretRef": {"name": "author-app-pem"}
+        }
+      }
+    }
+  ]
+}`,
+	}
+	m.responses["kubectl get secret inline-mcp-secret -n actions-runners -o name"] = mockResp{
+		stderr: `Error from server (NotFound): secrets "inline-mcp-secret" not found`,
+		err:    errors.New("exit status 1"),
+	}
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	got := findCheck(t, report, "k8s.refs.review-runner")
+	if got.Status != StatusFail {
+		t.Fatalf("expected k8s.refs.review-runner FAIL for missing inline MCP secret, got %s (%s)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "Secret/inline-mcp-secret (mcpServers[inline-mcp].authSecretRef)") {
+		t.Fatalf("expected missing inline MCP auth secret in message, got %q", got.Message)
+	}
+}
