@@ -10,6 +10,7 @@ import os
 import sys
 
 from gh_api import GhClient, write_github_output
+from automerge_policy import count_unresolved_blocking_threads
 
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 MERGE_BOT_APPROVAL_PREFIX = "Approved by merge-bot:"
@@ -72,6 +73,19 @@ def verify_merge(*, repo, pr_num, expected_sha, expected_base, block_labels,
     ]
     if not current_approvals:
         return fail(f"PR #{pr_num} has no active current-HEAD approval on {expected_sha}; aborting merge.", current_sha)
+
+    # Re-check unresolved reviewThreads right before merging; the audit job may
+    # have missed a thread opened after the policy gate ran.
+    bot_approved_head = bool(
+        bot_login and any(((r.get("user") or {}).get("login") or "") == bot_login for r in current_approvals)
+    )
+    unresolved, threads_error = count_unresolved_blocking_threads(
+        client, repo, pr_num, bot_login, bot_approved_head
+    )
+    if threads_error:
+        return fail(f"PR #{pr_num} {threads_error}; aborting merge.", current_sha)
+    if unresolved > 0:
+        return fail(f"PR #{pr_num} has {unresolved} unresolved blocking review thread(s); aborting merge.", current_sha)
 
     already_approved = any(
         r.get("state") == "APPROVED"

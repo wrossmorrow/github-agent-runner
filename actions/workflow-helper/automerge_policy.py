@@ -89,6 +89,52 @@ def load_policy(policy_path=DEFAULT_POLICY_PATH):
     return merged
 
 
+def count_unresolved_blocking_threads(client, repo, pr_num, bot_login, bot_approved_head):
+    """Count unresolved blocking review threads on a PR via GraphQL (paginated).
+
+    Returns a ``(unresolved, error)`` tuple: on success ``error`` is ``""`` and
+    ``unresolved`` is the number of unresolved threads that block merging. On a
+    GraphQL error or missing reviewThreads payload, ``unresolved`` is 0 and
+    ``error`` describes the failure so callers can fail closed.
+
+    Threads authored by ``bot_login`` / ``bot_slug`` are ignored once
+    ``bot_approved_head`` is true; all other unresolved threads count.
+    """
+    owner, name = repo.split("/", 1)
+    bot_slug = bot_login[:-len("[bot]")] if bot_login.endswith("[bot]") else bot_login
+    bot_logins = {x for x in (bot_login, bot_slug) if x}
+    unresolved = 0
+    cursor = None
+    while True:
+        gql = client.request(
+            GRAPHQL_URL,
+            data={
+                "query": _REVIEW_THREADS_QUERY,
+                "variables": {"owner": owner, "name": name, "pr": pr_num, "cursor": cursor},
+            },
+        )
+        if gql.get("errors"):
+            return 0, f"GraphQL reviewThreads query error: {gql['errors'][0].get('message', 'unknown')}"
+        rt = (((gql.get("data") or {}).get("repository") or {}).get("pullRequest") or {}).get("reviewThreads")
+        if not rt:
+            return 0, "failed to read PR reviewThreads from GraphQL"
+        for node in rt.get("nodes") or []:
+            if node.get("isResolved"):
+                continue
+            c_nodes = (node.get("comments") or {}).get("nodes") or []
+            root_author = ((c_nodes[0].get("author") or {}).get("login") or "") if c_nodes else ""
+            if bot_approved_head and root_author and root_author in bot_logins:
+                continue
+            unresolved += 1
+        page_info = rt.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            break
+        cursor = page_info.get("endCursor")
+        if not cursor:
+            break
+    return unresolved, ""
+
+
 def evaluate_policy(*, repo, pr_num, event_name, token, policy=None, policy_path=None,
                     default_branch="main", bot_login="", review_login="",
                     review_commit_id="", gh=None):
@@ -215,38 +261,11 @@ def evaluate_policy(*, repo, pr_num, event_name, token, policy=None, policy_path
 
     # Unresolved threads blocked by the pinned review bot are ignored once that
     # bot has approved the current HEAD commit; unresolved human/other threads block.
-    owner, name = repo.split("/", 1)
-    bot_slug = bot_login[:-len("[bot]")] if bot_login.endswith("[bot]") else bot_login
-    bot_logins = {x for x in (bot_login, bot_slug) if x}
-    cursor = None
-    unresolved = 0
-    while True:
-        gql = client.request(
-            GRAPHQL_URL,
-            data={
-                "query": _REVIEW_THREADS_QUERY,
-                "variables": {"owner": owner, "name": name, "pr": pr_num, "cursor": cursor},
-            },
-        )
-        if gql.get("errors"):
-            return fail(f"GraphQL reviewThreads query error: {gql['errors'][0].get('message', 'unknown')}")
-        rt = (((gql.get("data") or {}).get("repository") or {}).get("pullRequest") or {}).get("reviewThreads")
-        if not rt:
-            return fail("failed to read PR reviewThreads from GraphQL")
-        for node in rt.get("nodes") or []:
-            if node.get("isResolved"):
-                continue
-            c_nodes = (node.get("comments") or {}).get("nodes") or []
-            root_author = ((c_nodes[0].get("author") or {}).get("login") or "") if c_nodes else ""
-            if bot_approved_head and root_author and root_author in bot_logins:
-                continue
-            unresolved += 1
-        page_info = rt.get("pageInfo") or {}
-        if not page_info.get("hasNextPage"):
-            break
-        cursor = page_info.get("endCursor")
-        if not cursor:
-            break
+    unresolved, threads_error = count_unresolved_blocking_threads(
+        client, repo, pr_num, bot_login, bot_approved_head
+    )
+    if threads_error:
+        return fail(threads_error)
 
     if unresolved > 0:
         return fail(f"PR has {unresolved} unresolved blocking review thread(s)")

@@ -518,6 +518,32 @@ class TestAutomergeMerge(unittest.TestCase):
         result = automerge_merge.verify_merge(**self.base_kwargs(gh))
         self.assertFalse(result["ok"])
 
+    def test_fail_on_unresolved_human_thread(self):
+        reviews = [{"state": "APPROVED", "commit_id": HEAD_SHA,
+                    "user": {"login": "maintainer"}, "author_association": "MEMBER"}]
+        gh = FakeGh(make_pr(), reviews=reviews,
+                    thread_pages=[threads_page([thread("human-user")])])
+        result = automerge_merge.verify_merge(**self.base_kwargs(gh))
+        self.assertFalse(result["ok"])
+        self.assertIn("unresolved blocking review thread", result["reason"])
+
+    def test_allow_unresolved_bot_thread_when_bot_approved(self):
+        reviews = [{"state": "APPROVED", "commit_id": HEAD_SHA,
+                    "user": {"login": "review-bot[bot]"}, "author_association": "NONE"}]
+        gh = FakeGh(make_pr(), reviews=reviews,
+                    thread_pages=[threads_page([thread("review-bot")])])
+        result = automerge_merge.verify_merge(**self.base_kwargs(gh))
+        self.assertTrue(result["ok"])
+
+    def test_fail_closed_on_graphql_error(self):
+        reviews = [{"state": "APPROVED", "commit_id": HEAD_SHA,
+                    "user": {"login": "maintainer"}, "author_association": "MEMBER"}]
+        gh = FakeGh(make_pr(), reviews=reviews,
+                    thread_pages=[{"errors": [{"message": "boom"}]}])
+        result = automerge_merge.verify_merge(**self.base_kwargs(gh))
+        self.assertFalse(result["ok"])
+        self.assertIn("GraphQL reviewThreads query error", result["reason"])
+
     def test_already_approved_detection(self):
         reviews = [
             {"state": "APPROVED", "commit_id": HEAD_SHA,
