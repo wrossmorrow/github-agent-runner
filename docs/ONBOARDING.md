@@ -65,9 +65,9 @@ Create three App registrations for the loop. The ARC registration App (`arc-gith
   ```
 - [ ] Verify all three CRDs are present:
   ```sh
-  kubectl get crd agenticrunnerdeployments.agentic.example.io \
-    agenticrunnertoolchains.agentic.example.io \
-    agenticrunnermcpservers.agentic.example.io
+  kubectl get crd agenticrunnerdeployments.agentrunner.wrossmorrow.org \
+    agenticrunnertoolchains.agentrunner.wrossmorrow.org \
+    agenticrunnermcpservers.agentrunner.wrossmorrow.org
   ```
 - [ ] Fork-only: run `just sync-chart-crds` (`config/crd/` ⇄ `charts/agentrunner-controller/crds/` stay byte-identical)
 

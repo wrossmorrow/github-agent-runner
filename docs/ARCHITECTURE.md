@@ -60,7 +60,7 @@ Isolation properties:
 
 ## CRD schema summaries
 
-All three CRDs live in group `agentic.example.io/v1alpha1` (storage version
+All three CRDs live in group `agentrunner.wrossmorrow.org/v1alpha1` (storage version
 `v1alpha1`) and are declared in [`config/crd/`](../config/crd/). The bundled
 chart CRDs ([`charts/agentrunner-controller/crds/`](../charts/agentrunner-controller/crds/))
 are kept byte-identical to `config/crd/` via `scripts/sync-chart-crds.sh`
