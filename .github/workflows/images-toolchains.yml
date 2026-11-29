@@ -53,9 +53,12 @@ jobs:
     name: Select toolchains
     runs-on: ubuntu-latest
     outputs:
+      owner_lc: ${{ steps.set.outputs.owner_lc }}
       build_agent: ${{ steps.set.outputs.build_agent }}
-      push_agent: ${{ steps.set.outputs.push_agent }}
-      matrix: ${{ steps.set.outputs.matrix }}
+      push_images: ${{ steps.set.outputs.push_images }}
+      arch_matrix: ${{ steps.set.outputs.arch_matrix }}
+      toolchain_build_matrix: ${{ steps.set.outputs.toolchain_build_matrix }}
+      toolchain_merge_matrix: ${{ steps.set.outputs.toolchain_merge_matrix }}
     steps:
       - uses: actions/checkout@v7
 
@@ -64,53 +67,158 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           TARGET: ${{ inputs.toolchain }}
           PUSH_INPUT: ${{ inputs.push }}
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
-          build_agent=true
-          push_images=false
-          if [ "$EVENT_NAME" = "push" ] || [ "$EVENT_NAME" = "schedule" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$PUSH_INPUT" = "true" ]; }; then
-            push_images=true
-          fi
+          python3 - <<'PY_EOF'
+          import json
+          import os
 
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            matrix="$(jq -c '[.[] | select(.is_default == true)]' images/toolchains/matrix.json)"
-          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$TARGET" ] && [ "$TARGET" != "all" ]; then
-            if [ "$TARGET" = "agent" ]; then
-              matrix='[]'
-            else
-              build_agent=false
-              # shellcheck disable=SC2016
-              matrix="$(jq -c --arg name "$TARGET" '[.[] | select(.name == $name)]' images/toolchains/matrix.json)"
-            fi
-          else
-            matrix="$(jq -c '.' images/toolchains/matrix.json)"
-          fi
+          event_name = os.environ["EVENT_NAME"]
+          target = os.environ.get("TARGET", "").strip()
+          push_input = os.environ.get("PUSH_INPUT", "").strip()
+          owner_lc = os.environ["REPO_OWNER"].strip().lower()
 
-          push_agent=false
-          if [ "$build_agent" = "true" ] && [ "$push_images" = "true" ]; then
-            push_agent=true
-          fi
+          with open("images/toolchains/matrix.json", "r", encoding="utf-8") as fh:
+              all_toolchains = json.load(fh)
 
-          {
-            echo "build_agent=${build_agent}"
-            echo "push_agent=${push_agent}"
-            echo "matrix=${matrix}"
-          } >> "$GITHUB_OUTPUT"
+          build_agent = True
+          push_images = (
+              event_name in ("push", "schedule")
+              or (event_name == "workflow_dispatch" and push_input == "true")
+          )
 
-  agent:
-    name: Base agent image
+          if event_name == "pull_request":
+              toolchains = [t for t in all_toolchains if t.get("is_default") is True]
+          elif event_name == "workflow_dispatch" and target and target != "all":
+              if target == "agent":
+                  toolchains = []
+              else:
+                  build_agent = False
+                  toolchains = [t for t in all_toolchains if t.get("name") == target]
+          else:
+              toolchains = all_toolchains
+
+          arches = [
+              {"arch": "amd64", "platform": "linux/amd64", "runner": "ubuntu-latest"},
+          ]
+          if push_images:
+              arches.append(
+                  {"arch": "arm64", "platform": "linux/arm64", "runner": "ubuntu-24.04-arm"}
+              )
+
+          toolchain_build = []
+          for t in toolchains:
+              for a in arches:
+                  entry = dict(t)
+                  entry.update(a)
+                  toolchain_build.append(entry)
+
+          outputs = {
+              "owner_lc": owner_lc,
+              "build_agent": "true" if build_agent else "false",
+              "push_images": "true" if push_images else "false",
+              "arch_matrix": json.dumps(arches, separators=(",", ":")),
+              "toolchain_build_matrix": json.dumps(toolchain_build, separators=(",", ":")),
+              "toolchain_merge_matrix": json.dumps(toolchains, separators=(",", ":")),
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              for k, v in outputs.items():
+                  fh.write(f"{k}={v}\n")
+          PY_EOF
+
+  agent-build:
+    name: Base agent (${{ matrix.arch }})
     needs: plan
     if: needs.plan.outputs.build_agent == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.arch_matrix) }}
     steps:
       - uses: actions/checkout@v7
-
-      - uses: docker/setup-qemu-action@v4
-        if: needs.plan.outputs.push_agent == 'true'
 
       - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
-        if: needs.plan.outputs.push_agent == 'true'
+        if: needs.plan.outputs.push_images == 'true'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        if: needs.plan.outputs.push_images == 'true'
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-agent
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build agent (${{ matrix.arch }})
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: images/toolchains/Dockerfile
+          target: agent
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-agent:smoke-${{ matrix.arch }}
+          cache-from: type=gha,scope=toolchain-agent-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=toolchain-agent-${{ matrix.arch }}
+
+      - name: Smoke test agent (${{ matrix.arch }})
+        run: |
+          docker run --rm --entrypoint /bin/bash \
+            "${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-agent:smoke-${{ matrix.arch }}" \
+            -c 'test -x /usr/local/bin/agentrunnerd && pi --version && gh --version && shellcheck --version && yq --version'
+
+      - id: push
+        name: Push agent digest (${{ matrix.arch }})
+        if: needs.plan.outputs.push_images == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: images/toolchains/Dockerfile
+          target: agent
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-agent,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=toolchain-agent-${{ matrix.arch }}
+
+      - if: needs.plan.outputs.push_images == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p /tmp/digests
+          printf '%s' "$DIGEST" > "/tmp/digests/agent-${ARCH}.txt"
+
+      - if: needs.plan.outputs.push_images == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-agent-${{ matrix.arch }}
+          path: /tmp/digests/agent-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  agent-merge:
+    name: Publish multi-arch agent
+    needs: [plan, agent-build]
+    if: ${{ !cancelled() && needs.plan.outputs.build_agent == 'true' && needs.plan.outputs.push_images == 'true' && needs.agent-build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-agent-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -119,7 +227,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/agentrunner-agent
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-agent
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
@@ -127,57 +235,131 @@ jobs:
             type=sha
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and smoke-test agent (amd64)
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: images/toolchains/Dockerfile
-          target: agent
-          platforms: linux/amd64
-          load: true
-          tags: ${{ env.REGISTRY }}/${{ github.repository_owner }}/agentrunner-agent:smoke
-          cache-from: type=gha,scope=toolchain-agent
-          cache-to: type=gha,mode=max,scope=toolchain-agent
-
-      - name: Smoke test agent
+      - name: Create multi-arch manifest
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-agent
+          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          docker run --rm --entrypoint /bin/bash \
-            "${{ env.REGISTRY }}/${{ github.repository_owner }}/agentrunner-agent:smoke" \
-            -c 'test -x /usr/local/bin/agentrunnerd && pi --version && gh --version && shellcheck --version && yq --version'
+          set -euo pipefail
+          amd64_digest="$(cat /tmp/digests/agent-amd64.txt)"
+          arm64_digest="$(cat /tmp/digests/agent-arm64.txt)"
+          tag_args=()
+          while IFS= read -r t; do
+            [ -n "$t" ] && tag_args+=(-t "$t")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${tag_args[@]}" \
+            "${IMAGE}@${amd64_digest}" \
+            "${IMAGE}@${arm64_digest}"
 
-      - name: Push multi-arch agent image
-        if: needs.plan.outputs.push_agent == 'true'
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: images/toolchains/Dockerfile
-          target: agent
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=toolchain-agent
-          cache-to: type=gha,mode=max,scope=toolchain-agent
-
-  toolchains:
-    name: Toolchain (${{ matrix.name }}-${{ matrix.minor }})
-    needs: [plan, agent]
-    if: ${{ !cancelled() && needs.plan.outputs.matrix != '[]' && (needs.agent.result == 'success' || needs.agent.result == 'skipped') }}
-    runs-on: ubuntu-latest
+  toolchain-build:
+    name: Toolchain (${{ matrix.name }}-${{ matrix.minor }} / ${{ matrix.arch }})
+    needs: [plan, agent-build]
+    if: ${{ !cancelled() && needs.plan.outputs.toolchain_build_matrix != '[]' && (needs.agent-build.result == 'success' || needs.agent-build.result == 'skipped') }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+        include: ${{ fromJSON(needs.plan.outputs.toolchain_build_matrix) }}
     steps:
       - uses: actions/checkout@v7
-
-      - uses: docker/setup-qemu-action@v4
-        if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.push)
 
       - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
-        if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.push)
+        if: needs.plan.outputs.push_images == 'true'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        if: needs.plan.outputs.push_images == 'true'
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-${{ matrix.name }}
+          flavor: |
+            prefix=${{ matrix.minor }}-
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build toolchain (${{ matrix.arch }})
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: images/toolchains/Dockerfile
+          target: ${{ matrix.target }}
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-${{ matrix.name }}:${{ matrix.minor }}-smoke-${{ matrix.arch }}
+          build-args: ${{ join(matrix.build_args, '\n') }}
+          cache-from: |
+            type=gha,scope=toolchain-${{ matrix.name }}-${{ matrix.minor }}-${{ matrix.arch }}
+            type=gha,scope=toolchain-agent-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=toolchain-${{ matrix.name }}-${{ matrix.minor }}-${{ matrix.arch }}
+
+      - name: Smoke test toolchain (${{ matrix.arch }})
+        env:
+          SMOKE_CMD: ${{ matrix.smoke_cmd }}
+        run: |
+          docker run --rm --entrypoint /bin/bash \
+            "${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-${{ matrix.name }}:${{ matrix.minor }}-smoke-${{ matrix.arch }}" \
+            -c "test -x /usr/local/bin/agentrunnerd && pi --version && ${SMOKE_CMD}"
+
+      - id: push
+        name: Push toolchain digest (${{ matrix.arch }})
+        if: needs.plan.outputs.push_images == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: images/toolchains/Dockerfile
+          target: ${{ matrix.target }}
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ join(matrix.build_args, '\n') }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-${{ matrix.name }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: |
+            type=gha,scope=toolchain-${{ matrix.name }}-${{ matrix.minor }}-${{ matrix.arch }}
+            type=gha,scope=toolchain-agent-${{ matrix.arch }}
+
+      - if: needs.plan.outputs.push_images == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TC_NAME: ${{ matrix.name }}
+          TC_MINOR: ${{ matrix.minor }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p /tmp/digests
+          printf '%s' "$DIGEST" > "/tmp/digests/tc-${TC_NAME}-${TC_MINOR}-${ARCH}.txt"
+
+      - if: needs.plan.outputs.push_images == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-tc-${{ matrix.name }}-${{ matrix.minor }}-${{ matrix.arch }}
+          path: /tmp/digests/tc-${{ matrix.name }}-${{ matrix.minor }}-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  toolchain-merge:
+    name: Publish multi-arch (${{ matrix.name }}-${{ matrix.minor }})
+    needs: [plan, toolchain-build]
+    if: ${{ !cancelled() && needs.plan.outputs.push_images == 'true' && needs.plan.outputs.toolchain_merge_matrix != '[]' && needs.toolchain-build.result == 'success' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.toolchain_merge_matrix) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-tc-${{ matrix.name }}-${{ matrix.minor }}-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -186,7 +368,7 @@ jobs:
       - id: meta_prefixed
         uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/agentrunner-${{ matrix.name }}
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-${{ matrix.name }}
           flavor: |
             prefix=${{ matrix.minor }}-
           tags: |
@@ -199,7 +381,7 @@ jobs:
       - id: meta_minor
         uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/agentrunner-${{ matrix.name }}
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-${{ matrix.name }}
           tags: |
             type=raw,value=${{ matrix.minor }},enable=${{ !startsWith(github.ref, 'refs/pull/') }}
 
@@ -207,7 +389,7 @@ jobs:
         if: matrix.is_default
         uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/agentrunner-${{ matrix.name }}
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-${{ matrix.name }}
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
@@ -215,58 +397,22 @@ jobs:
             type=sha
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - id: tags
+      - name: Create multi-arch manifest
         env:
+          IMAGE: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-${{ matrix.name }}
+          TC_NAME: ${{ matrix.name }}
+          TC_MINOR: ${{ matrix.minor }}
           PREFIXED_TAGS: ${{ steps.meta_prefixed.outputs.tags }}
           MINOR_TAGS: ${{ steps.meta_minor.outputs.tags }}
           DEFAULT_TAGS: ${{ steps.meta_default.outputs.tags }}
         run: |
-          {
-            printf '%s\n' "$PREFIXED_TAGS"
-            printf '%s\n' "$MINOR_TAGS"
-            printf '%s\n' "$DEFAULT_TAGS"
-          } | awk 'NF' | {
-            echo 'tags<<EOF'
-            cat
-            echo 'EOF'
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build and smoke-test toolchain (amd64)
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: images/toolchains/Dockerfile
-          target: ${{ matrix.target }}
-          platforms: linux/amd64
-          load: true
-          tags: ${{ env.REGISTRY }}/${{ github.repository_owner }}/agentrunner-${{ matrix.name }}:${{ matrix.minor }}-smoke
-          build-args: ${{ join(matrix.build_args, '\n') }}
-          cache-from: |
-            type=gha,scope=toolchain-${{ matrix.name }}-${{ matrix.minor }}
-            type=gha,scope=toolchain-agent
-          cache-to: type=gha,mode=max,scope=toolchain-${{ matrix.name }}-${{ matrix.minor }}
-
-      - name: Smoke test toolchain
-        env:
-          SMOKE_CMD: ${{ matrix.smoke_cmd }}
-        run: |
-          docker run --rm --entrypoint /bin/bash \
-            "${{ env.REGISTRY }}/${{ github.repository_owner }}/agentrunner-${{ matrix.name }}:${{ matrix.minor }}-smoke" \
-            -c "test -x /usr/local/bin/agentrunnerd && pi --version && ${SMOKE_CMD}"
-
-      - name: Push multi-arch toolchain image
-        if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.push)
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: images/toolchains/Dockerfile
-          target: ${{ matrix.target }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.tags.outputs.tags }}
-          labels: ${{ steps.meta_prefixed.outputs.labels }}
-          build-args: ${{ join(matrix.build_args, '\n') }}
-          cache-from: |
-            type=gha,scope=toolchain-${{ matrix.name }}-${{ matrix.minor }}
-            type=gha,scope=toolchain-agent
-          cache-to: type=gha,mode=max,scope=toolchain-${{ matrix.name }}-${{ matrix.minor }}
+          set -euo pipefail
+          amd64_digest="$(cat "/tmp/digests/tc-${TC_NAME}-${TC_MINOR}-amd64.txt")"
+          arm64_digest="$(cat "/tmp/digests/tc-${TC_NAME}-${TC_MINOR}-arm64.txt")"
+          tag_args=()
+          while IFS= read -r t; do
+            [ -n "$t" ] && tag_args+=(-t "$t")
+          done < <({ printf '%s\n' "$PREFIXED_TAGS"; printf '%s\n' "$MINOR_TAGS"; printf '%s\n' "$DEFAULT_TAGS"; } | awk 'NF')
+          docker buildx imagetools create "${tag_args[@]}" \
+            "${IMAGE}@${amd64_digest}" \
+            "${IMAGE}@${arm64_digest}"

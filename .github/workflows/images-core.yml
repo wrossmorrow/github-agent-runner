@@ -37,8 +37,38 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
+  plan:
+    name: Plan architectures
+    runs-on: ubuntu-latest
+    outputs:
+      owner_lc: ${{ steps.set.outputs.owner_lc }}
+      push_images: ${{ steps.set.outputs.push_images }}
+      arch_matrix: ${{ steps.set.outputs.arch_matrix }}
+    steps:
+      - id: set
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_INPUT: ${{ inputs.push }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          push_images=false
+          if [ "$EVENT_NAME" = "push" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$PUSH_INPUT" = "true" ]; }; then
+            push_images=true
+          fi
+          owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          arch_matrix='[{"arch":"amd64","platform":"linux/amd64","runner":"ubuntu-latest"}]'
+          if [ "$push_images" = "true" ]; then
+            arch_matrix='[{"arch":"amd64","platform":"linux/amd64","runner":"ubuntu-latest"},{"arch":"arm64","platform":"linux/arm64","runner":"ubuntu-24.04-arm"}]'
+          fi
+          {
+            echo "owner_lc=${owner_lc}"
+            echo "push_images=${push_images}"
+            echo "arch_matrix=${arch_matrix}"
+          } >> "$GITHUB_OUTPUT"
+
   controller:
     name: Controller image
+    needs: plan
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -46,7 +76,7 @@ jobs:
       - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
-        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)
+        if: needs.plan.outputs.push_images == 'true'
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -55,7 +85,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/agentrunner-controller
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-controller
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
@@ -67,35 +97,38 @@ jobs:
         with:
           context: .
           file: images/controller/Dockerfile
-          platforms: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)) && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-          push: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push) }}
+          platforms: ${{ needs.plan.outputs.push_images == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          push: ${{ needs.plan.outputs.push_images == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=controller
           cache-to: type=gha,mode=max,scope=controller
 
-  github-auth:
-    name: GitHub Auth image
-    runs-on: ubuntu-latest
+  github-auth-build:
+    name: GitHub Auth (${{ matrix.arch }})
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.arch_matrix) }}
     steps:
       - uses: actions/checkout@v7
-
-      - uses: docker/setup-qemu-action@v4
-        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)
 
       - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
-        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)
+        if: needs.plan.outputs.push_images == 'true'
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
+        if: needs.plan.outputs.push_images == 'true'
         uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/agentrunner-github-auth
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-github-auth
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
@@ -103,30 +136,47 @@ jobs:
             type=sha
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - uses: docker/build-push-action@v7
+      - id: build
+        name: Build GitHub Auth (${{ matrix.arch }})
+        uses: docker/build-push-action@v7
         with:
           context: images/github-auth
           file: images/github-auth/Dockerfile
-          platforms: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)) && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-          push: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push) }}
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=github-auth
-          cache-to: type=gha,mode=max,scope=github-auth
+          outputs: ${{ needs.plan.outputs.push_images == 'true' && format('type=image,name={0}/{1}/agentrunner-github-auth,push-by-digest=true,name-canonical=true,push=true', env.REGISTRY, needs.plan.outputs.owner_lc) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=github-auth-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=github-auth-${{ matrix.arch }}
 
-  usage-sink:
-    name: Usage Sink add-on image
+      - if: needs.plan.outputs.push_images == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p /tmp/digests
+          printf '%s' "$DIGEST" > "/tmp/digests/github-auth-${ARCH}.txt"
+
+      - if: needs.plan.outputs.push_images == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-github-auth-${{ matrix.arch }}
+          path: /tmp/digests/github-auth-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  github-auth-merge:
+    name: Publish multi-arch GitHub Auth
+    needs: [plan, github-auth-build]
+    if: ${{ !cancelled() && needs.plan.outputs.push_images == 'true' && needs.github-auth-build.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: docker/setup-qemu-action@v4
-        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)
-
-      - uses: docker/setup-buildx-action@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-github-auth-*
+          path: /tmp/digests
+          merge-multiple: true
 
       - uses: docker/login-action@v4
-        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -135,7 +185,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/agentrunner-usage-sink
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-github-auth
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
@@ -143,13 +193,123 @@ jobs:
             type=sha
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - uses: docker/build-push-action@v7
+      - name: Create multi-arch manifest
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-github-auth
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          amd64_digest="$(cat /tmp/digests/github-auth-amd64.txt)"
+          arm64_digest="$(cat /tmp/digests/github-auth-arm64.txt)"
+          tag_args=()
+          while IFS= read -r t; do
+            [ -n "$t" ] && tag_args+=(-t "$t")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${tag_args[@]}" \
+            "${IMAGE}@${amd64_digest}" \
+            "${IMAGE}@${arm64_digest}"
+
+  usage-sink-build:
+    name: Usage Sink (${{ matrix.arch }})
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.arch_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: needs.plan.outputs.push_images == 'true'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        if: needs.plan.outputs.push_images == 'true'
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-usage-sink
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - id: build
+        name: Build Usage Sink (${{ matrix.arch }})
+        uses: docker/build-push-action@v7
         with:
           context: addons/usage-sink
           file: addons/usage-sink/Dockerfile
-          platforms: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)) && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-          push: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push) }}
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=usage-sink
-          cache-to: type=gha,mode=max,scope=usage-sink
+          outputs: ${{ needs.plan.outputs.push_images == 'true' && format('type=image,name={0}/{1}/agentrunner-usage-sink,push-by-digest=true,name-canonical=true,push=true', env.REGISTRY, needs.plan.outputs.owner_lc) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=usage-sink-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=usage-sink-${{ matrix.arch }}
+
+      - if: needs.plan.outputs.push_images == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p /tmp/digests
+          printf '%s' "$DIGEST" > "/tmp/digests/usage-sink-${ARCH}.txt"
+
+      - if: needs.plan.outputs.push_images == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-usage-sink-${{ matrix.arch }}
+          path: /tmp/digests/usage-sink-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  usage-sink-merge:
+    name: Publish multi-arch Usage Sink
+    needs: [plan, usage-sink-build]
+    if: ${{ !cancelled() && needs.plan.outputs.push_images == 'true' && needs.usage-sink-build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-usage-sink-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-usage-sink
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Create multi-arch manifest
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-usage-sink
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          amd64_digest="$(cat /tmp/digests/usage-sink-amd64.txt)"
+          arm64_digest="$(cat /tmp/digests/usage-sink-arm64.txt)"
+          tag_args=()
+          while IFS= read -r t; do
+            [ -n "$t" ] && tag_args+=(-t "$t")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${tag_args[@]}" \
+            "${IMAGE}@${amd64_digest}" \
+            "${IMAGE}@${arm64_digest}"
