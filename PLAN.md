@@ -35,7 +35,7 @@ Defining `agentsMd` on the CRD (in addition to or instead of image-baked files) 
 - **Image portability**: Works cleanly even when referencing base images that do not bake `/opt/agents/10-toolchain.md`.
 
 ```yaml
-apiVersion: agentic.example.io/v1alpha1
+apiVersion: agentrunner.wrossmorrow.org/v1alpha1
 kind: AgenticRunnerToolchain
 metadata:
   name: go-1.23
@@ -60,7 +60,7 @@ spec:
 Composes an ARC v2 `AutoscalingRunnerSet` (single-label `runs-on: <runnerScaleSetName>`, scale-to-zero, standard `spec.template.spec` PodSpec) and renders the read-only `pi` configuration mounted into the `agent` sidecar.
 
 ```yaml
-apiVersion: agentic.example.io/v1alpha1
+apiVersion: agentrunner.wrossmorrow.org/v1alpha1
 kind: AgenticRunnerDeployment
 metadata:
   name: go-reviewer

@@ -155,13 +155,13 @@ jobs:
 			},
 			"kubectl get agenticrunnerdeployments -A -o json":                               {stdout: depsJSON},
 			"kubectl get autoscalingrunnersets -n actions-runners -o json":                  {stdout: arsJSON},
-			"kubectl get agenticrunnertoolchain go-toolchain -o name":                       {stdout: "agenticrunnertoolchain.agentic.example.io/go-toolchain\n"},
+			"kubectl get agenticrunnertoolchain go-toolchain -o name":                       {stdout: "agenticrunnertoolchain.agentrunner.wrossmorrow.org/go-toolchain\n"},
 			"kubectl get secret gateway-auth -n actions-runners -o name":                    {stdout: "secret/gateway-auth\n"},
 			"kubectl get secret review-app-pem -n actions-runners -o name":                  {stdout: "secret/review-app-pem\n"},
 			"kubectl get secret author-app-pem -n actions-runners -o name":                  {stdout: "secret/author-app-pem\n"},
 			"kubectl get secret arc-app-secret -n actions-runners -o name":                  {stdout: "secret/arc-app-secret\n"},
 			"kubectl get secret sink-auth -n actions-runners -o name":                       {stdout: "secret/sink-auth\n"},
-			"kubectl get agenticrunnermcpserver session-history -n actions-runners -o name": {stdout: "agenticrunnermcpserver.agentic.example.io/session-history\n"},
+			"kubectl get agenticrunnermcpserver session-history -n actions-runners -o name": {stdout: "agenticrunnermcpserver.agentrunner.wrossmorrow.org/session-history\n"},
 		},
 	}
 }
