@@ -110,7 +110,7 @@ def count_unresolved_blocking_threads(client, repo, pr_num, bot_login, bot_appro
             GRAPHQL_URL,
             data={
                 "query": _REVIEW_THREADS_QUERY,
-                "variables": {"owner": owner, "name": name, "pr": pr_num, "cursor": cursor},
+                "variables": {"owner": owner, "name": name, "pr": int(pr_num), "cursor": cursor},
             },
         )
         if gql.get("errors"):
@@ -131,7 +131,7 @@ def count_unresolved_blocking_threads(client, repo, pr_num, bot_login, bot_appro
             break
         cursor = page_info.get("endCursor")
         if not cursor:
-            break
+            return 0, "failed to read PR reviewThreads: next page cursor missing"
     return unresolved, ""
 
 

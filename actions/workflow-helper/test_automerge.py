@@ -75,10 +75,12 @@ class FakeGh:
         self.reviews = list(reviews or [])
         self.files = list(files or [])
         self.thread_pages = list(thread_pages or [threads_page([])])
+        self.graphql_requests = []
         self._page = 0
 
     def request(self, url, data=None):
         if "graphql" in url:
+            self.graphql_requests.append(data)
             page = self.thread_pages[min(self._page, len(self.thread_pages) - 1)]
             self._page += 1
             return page
@@ -580,6 +582,60 @@ class TestAutomergeMerge(unittest.TestCase):
         result = automerge_merge.verify_merge(**self.base_kwargs(gh))
         self.assertTrue(result["ok"])
         self.assertFalse(result["already_approved"])
+
+
+class TestCountUnresolvedBlockingThreads(unittest.TestCase):
+    def test_coerces_string_pr_num_for_graphql_variables(self):
+        gh = FakeGh(make_pr())
+        unresolved, err = automerge_policy.count_unresolved_blocking_threads(
+            gh, REPO, "7", "review-bot[bot]", False
+        )
+        self.assertEqual(err, "")
+        self.assertEqual(unresolved, 0)
+        self.assertEqual(gh.graphql_requests[0]["variables"]["pr"], 7)
+        self.assertIsInstance(gh.graphql_requests[0]["variables"]["pr"], int)
+
+    def test_fails_closed_when_next_page_cursor_missing(self):
+        gh = FakeGh(
+            make_pr(),
+            thread_pages=[threads_page([thread("human-user")], has_next=True, end_cursor=None)],
+        )
+        unresolved, err = automerge_policy.count_unresolved_blocking_threads(
+            gh, REPO, 7, "review-bot[bot]", False
+        )
+        self.assertEqual(unresolved, 0)
+        self.assertIn("next page cursor missing", err)
+
+    def test_paginates_across_pages(self):
+        pages = [
+            threads_page([thread("user-a")], has_next=True, end_cursor="cursor-1"),
+            threads_page([thread("user-b")], has_next=False, end_cursor=None),
+        ]
+        gh = FakeGh(make_pr(), thread_pages=pages)
+        unresolved, err = automerge_policy.count_unresolved_blocking_threads(
+            gh, REPO, 7, "review-bot[bot]", False
+        )
+        self.assertEqual(err, "")
+        self.assertEqual(unresolved, 2)
+        self.assertEqual(gh.graphql_requests[1]["variables"]["cursor"], "cursor-1")
+
+    def test_verify_merge_accepts_string_pr_num(self):
+        reviews = [{"state": "APPROVED", "commit_id": HEAD_SHA,
+                    "user": {"login": "maintainer"}, "author_association": "MEMBER"}]
+        gh = FakeGh(make_pr(), reviews=reviews)
+        result = automerge_merge.verify_merge(
+            repo=REPO,
+            pr_num="7",
+            expected_sha=HEAD_SHA,
+            expected_base="main",
+            block_labels={"needs-human"},
+            require_opt_in="",
+            bot_login="review-bot[bot]",
+            token="tok",
+            gh=gh,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(gh.graphql_requests[0]["variables"]["pr"], 7)
 
 
 class TestCheckAlreadyMerged(unittest.TestCase):

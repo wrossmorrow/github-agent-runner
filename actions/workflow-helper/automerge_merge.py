@@ -7,6 +7,7 @@ into a reusable, unit-tested Python 3 stdlib module.
 
 import argparse
 import os
+import re
 import sys
 
 from gh_api import GhClient, write_github_output
@@ -121,7 +122,11 @@ def main(argv=None):
 
     repo = os.environ.get("REPO", "")
     token = os.environ.get("GH_TOKEN", "")
-    pr_num = os.environ.get("PR_NUMBER", "").strip()
+    pr_num_raw = os.environ.get("PR_NUMBER", "").strip()
+    if not re.fullmatch(r"[0-9]+", pr_num_raw):
+        print(f"::error::pr_number must be numeric, got: {pr_num_raw!r}")
+        return 1
+    pr_num = int(pr_num_raw)
     expected_sha = os.environ.get("EXPECTED_SHA", "").strip()
     expected_base = os.environ.get("DEFAULT_BRANCH", "").strip()
     block_labels = {x for x in os.environ.get("BLOCK_LABELS", "").split(",") if x}
