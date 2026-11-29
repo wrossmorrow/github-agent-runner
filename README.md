@@ -151,6 +151,7 @@ jobs:
 | `branch` | `""` | Target branch for `branch-commit` / `revert-pr` output (defaults to PR head/current branch for `branch-commit` — required in detached-HEAD non-PR runs — or `bot/revert-<short-sha>` for `revert-pr`; rejects malformed refs and `spec.agent.protectedBranches`, defaulting to `main`, `master`, `HEAD`, set `[]` on CRD to defer to GitHub Rulesets) |
 | `open-pr` | `"false"` | Open a pull request after pushing for `branch-commit` output (`true` \| `false`; `revert-pr` always opens a PR regardless of `open-pr`) |
 | `tag` | `""` | Git tag name for `release-draft` output (defaults to `GITHUB_REF_NAME` on tag pushes) |
+| `pr-number` | `""` | Optional pull request number to target for non-PR event triggers (e.g. `workflow_dispatch`); must be a positive integer when set (validated fail-fast with `::error::`) and passed as integer `prNumber` to `agentrunnerd`. When empty, `prNumber` is omitted and hydrated from `GITHUB_EVENT_PATH` |
 | `endpoint` | `http://127.0.0.1:8788/run` | Local `agentrunnerd` sidecar HTTP endpoint (`POST /run` and backwards-compatible alias `POST /review`) |
 
 ### Action Outputs
