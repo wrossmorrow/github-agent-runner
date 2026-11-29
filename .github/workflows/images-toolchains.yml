@@ -213,6 +213,8 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.build_agent == 'true' && needs.plan.outputs.push_images == 'true' && needs.agent-build.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v4
         with:
           pattern: digest-agent-*
@@ -355,6 +357,8 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.toolchain_merge_matrix) }}
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v4
         with:
           pattern: digest-tc-${{ matrix.name }}-${{ matrix.minor }}-*
