@@ -20,7 +20,7 @@ inputs:
     description: Git tag name for release-draft output (defaults to GITHUB_REF_NAME on tag pushes)
     default: ""
   pr-number:
-    description: Pull request number to target for non-PR event triggers (e.g. workflow_dispatch); validated as a positive integer, otherwise validation fails fast with a clear error. When empty, prNumber is omitted so the backend hydrates it from GITHUB_EVENT_PATH
+    description: Pull request number to target for non-PR event triggers (e.g. workflow_dispatch); validated as a positive integer (max 9007199254740991, 2^53-1), otherwise validation fails fast with a clear error. When empty, prNumber is omitted so the backend hydrates it from GITHUB_EVENT_PATH
     default: ""
   endpoint:
     description: Local agentrunnerd HTTP endpoint
@@ -66,12 +66,13 @@ runs:
 
         # Validate pr-number (when provided) before doing any work so a malformed
         # input fails fast with a clear ::error:: message instead of a confusing
-        # backend or sidecar failure.
+        # backend or sidecar failure. Bound the accepted range so the value
+        # survives bash arithmetic, jq/JSON, and --argjson payload time.
         pr_number_in="$AGENT_PR_NUMBER"
         pr_number_json=""
         if [ -n "$pr_number_in" ]; then
-          if ! [[ "$pr_number_in" =~ ^[0-9]+$ ]] || (( 10#$pr_number_in < 1 )); then
-            echo "::error::pr-number must be a positive integer (e.g. 123), got: '$pr_number_in'"
+          if ! [[ "$pr_number_in" =~ ^[0-9]{1,16}$ ]] || (( 10#$pr_number_in < 1 )) || (( 10#$pr_number_in > 9007199254740991 )); then
+            echo "::error::pr-number must be a positive integer (e.g. 123), got: '$(tr -d '\r\n' <<< "$pr_number_in")'"
             exit 1
           fi
           # Normalize (e.g. "007" -> "7") so --argjson receives valid JSON.

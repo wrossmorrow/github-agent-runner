@@ -21,7 +21,7 @@ func extractRunScript(t *testing.T) string {
 	cmd := exec.Command("yq", ".runs.steps[0].run", target)
 	out, err := cmd.Output()
 	if err != nil {
-		t.Skipf("yq unavailable or failed to extract run script: %v", err)
+		t.Fatalf("yq unavailable or failed to extract run script: %v (install mikefarah/yq or ensure it is on PATH)", err)
 	}
 	return string(out)
 }
@@ -134,6 +134,7 @@ func TestActionPrNumberValidInteger(t *testing.T) {
 		{"plain integer", "42", 42},
 		{"leading zeros", "007", 7},
 		{"multi-digit", "123456", 123456},
+		{"2^53-1", "9007199254740991", 9007199254740991},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			payload, _, code := runAction(t, script, tc.input)
@@ -188,5 +189,53 @@ func TestActionPrNumberInvalidFailsFast(t *testing.T) {
 				t.Fatalf("expected payload to be omitted on validation failure, got %v", payload)
 			}
 		})
+	}
+}
+
+func TestActionPrNumberLargeValuesRejected(t *testing.T) {
+	script := extractRunScript(t)
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{"2^53", "9007199254740992"},
+		{"16-digit above bound", "9999999999999999"},
+		{"17-digit", "10000000000000000"},
+		{"int64 max", "9223372036854775807"},
+		{"overflow beyond int64", "99999999999999999999"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, stdout, code := runAction(t, script, tc.input)
+			if code == 0 {
+				t.Fatalf("expected non-zero exit for pr-number %q, got 0", tc.input)
+			}
+			if !strings.Contains(stdout, "::error::") {
+				t.Fatalf("expected ::error:: annotation in output, got:\n%s", stdout)
+			}
+			if payload != nil {
+				t.Fatalf("expected payload to be omitted on validation failure, got %v", payload)
+			}
+		})
+	}
+}
+
+func TestActionPrNumberNewlineNotInjected(t *testing.T) {
+	script := extractRunScript(t)
+	input := "1\n::warning::fake-annotation\r\n::debug::fake-command"
+	payload, stdout, code := runAction(t, script, input)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for newline-containing pr-number, got 0")
+	}
+	if !strings.Contains(stdout, "::error::") {
+		t.Fatalf("expected ::error:: annotation in output, got:\n%s", stdout)
+	}
+	for _, line := range strings.Split(stdout, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "::warning::") || strings.HasPrefix(trimmed, "::debug::") {
+			t.Fatalf("newline in pr-number injected a separate ::-command:\n%s", stdout)
+		}
+	}
+	if payload != nil {
+		t.Fatalf("expected payload to be omitted on validation failure, got %v", payload)
 	}
 }
