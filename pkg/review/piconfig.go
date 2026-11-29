@@ -3,6 +3,7 @@ package review
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -55,7 +56,9 @@ func attributionHeaderName(cfg Config, key, fallback string) string {
 
 // writePiConfigDir creates a per-run $PI_CODING_AGENT_DIR containing the
 // assembled AGENTS.md and a models.json routing pi through gatewayEndpoint.
-func writePiConfigDir(cfg Config, req Request, agentsMD, gatewayToken, sessionID, sessionKind, sessionName string) (string, error) {
+// logOut (if non-nil) receives warnings for fail-open configuration gaps,
+// such as an MCP server AuthTokenEnv whose runtime value is empty.
+func writePiConfigDir(cfg Config, req Request, agentsMD, gatewayToken, sessionID, sessionKind, sessionName string, logOut io.Writer) (string, error) {
 	dir, err := os.MkdirTemp("", "agentrunner-pi-*")
 	if err != nil {
 		return "", fmt.Errorf("creating pi config dir: %w", err)
@@ -152,6 +155,8 @@ func writePiConfigDir(cfg Config, req Request, agentsMD, gatewayToken, sessionID
 				if envName := strings.TrimSpace(srv.AuthTokenEnv); envName != "" {
 					if tok := strings.TrimSpace(os.Getenv(envName)); tok != "" {
 						hdrs["Authorization"] = "Bearer " + tok
+					} else if logOut != nil {
+						_, _ = fmt.Fprintf(logOut, "agentrunner: warning: MCP server %q has AuthTokenEnv %q but the environment variable is unset or empty; omitting Authorization header\n", name, envName)
 					}
 				}
 				if len(hdrs) > 0 {
