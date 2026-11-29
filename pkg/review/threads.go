@@ -49,6 +49,7 @@ func fetchUnresolvedBotThreads(ctx context.Context, ghBin, token, repo string, p
           comments(first: 1) {
             nodes {
               author {
+                __typename
                 login
               }
               body
@@ -87,7 +88,8 @@ func fetchUnresolvedBotThreads(ctx context.Context, ghBin, token, repo string, p
 							Comments   struct {
 								Nodes []struct {
 									Author struct {
-										Login string `json:"login"`
+										Typename string `json:"__typename"`
+										Login    string `json:"login"`
 									} `json:"author"`
 									Body string `json:"body"`
 								} `json:"nodes"`
@@ -122,7 +124,11 @@ func fetchUnresolvedBotThreads(ctx context.Context, ghBin, token, repo string, p
 			continue
 		}
 		root := node.Comments.Nodes[0]
-		if strings.ToLower(strings.TrimSpace(root.Author.Login)) != viewer {
+		authorLogin := strings.TrimSpace(root.Author.Login)
+		if strings.EqualFold(root.Author.Typename, "Bot") && authorLogin != "" && !strings.HasSuffix(authorLogin, "[bot]") {
+			authorLogin += "[bot]"
+		}
+		if strings.ToLower(authorLogin) != viewer {
 			continue
 		}
 		line := 0
