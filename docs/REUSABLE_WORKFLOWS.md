@@ -197,17 +197,44 @@ prefix/opt-in-label, current-HEAD approval (bot or trusted maintainer, never the
 PR author), file/line budgets, no blocked paths, and no unresolved blocking
 review threads (threads from the pinning bot's approval are ignored).
 
-## Pinning & sub-action `@main` (deliberate)
+## Pinning & releases
 
-Each reusable workflow calls `wrossmorrow/github-agent-runner/action@main` and
-`wrossmorrow/github-agent-runner/actions/workflow-helper@main` — the
-**executable code always tracks `main` on this repository**, regardless of the ref
-you pin the workflow definition to. This is deliberate: the wrappers are thin
-(the executable code is the action + helper), so keeping wrapper and code on one
-ref avoids version skew between the wrapper's `inputs:` and what the action
-actually accepts, and lets fixes roll out to every consumer immediately.
+Each `reusable-*.yml` workflow on `main` calls
+`wrossmorrow/github-agent-runner/action@main` and
+`wrossmorrow/github-agent-runner/actions/workflow-helper@main`, so adopters can
+choose the stability/immutability level they want:
 
-Consequence: pinning `.../reusable-*.yml@<ref>` freezes only the wrapper — never
-the action, helper, checkout, or token code. If you need a byte-for-byte
-immutable stack, vendor the workflow files into your own repository (or fork) and
-pin that.
+- **`@main`**: callers track `main` on both the workflow wrapper and the
+  executable action + helper (fast fixes for repos you control, no isolation
+  from `main`).
+- **`@v0` (floating major tag)**: callers stay insulated from day-to-day churn on
+  `main`; `just release vX.Y.Z --push` updates the major tag only on explicit
+  semver releases, pointing to a detached commit whose internal `action` and
+  `workflow-helper` refs are pinned to `@vX.Y.Z`.
+- **`@vX.Y.Z` (or its 40-char commit SHA)**: releases cut via
+  `just release vX.Y.Z --push` ([`scripts/release.sh`](../scripts/release.sh))
+  create a detached release commit off `main` that rewrites all `action@main`
+  and `actions/workflow-helper@main` refs in `reusable-*.yml` to `@vX.Y.Z`,
+  giving both the caller wrapper and the underlying executable code an
+  immutable pin without adding release-bump commits to `main`.
+
+## Preflight verification
+
+Run `agentrunner-doctor` against an onboarded repository (and optionally its
+Kubernetes/ARC runners) to verify repo settings, rulesets, workflows,
+`.github/automerge-policy.json`, Actions variables/secrets, and separation of
+powers:
+
+```bash
+go run github.com/wrossmorrow/github-agent-runner/cmd/agentrunner-doctor@main --repo owner/name
+```
+
+Useful flags:
+
+- `--branch <name>`: inspect workflows/rulesets for a specific branch (policy JSON is still read from `default_branch`).
+- `--namespace <ns>` / `--kube-context <ctx>`: scope Kubernetes checks to a namespace or context.
+- `--skip-k8s`: run GitHub-only checks without `kubectl`.
+- `--json`: emit machine-readable JSON output.
+- `--strict`: treat `WARN` checks as failures.
+
+Exit codes: `0` when no failures occur (and no warnings under `--strict`), `1` when checks fail (or warn under `--strict`), and `2` on usage or fatal API/command errors.

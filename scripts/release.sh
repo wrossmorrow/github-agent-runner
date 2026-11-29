@@ -216,7 +216,11 @@ RELEASE_SHA=$(git -C "$WORKTREE_DIR" rev-parse HEAD)
 
 echo "==> Creating and pushing ${VERSION} (${RELEASE_SHA:0:12})..."
 git tag -a "$VERSION" "$RELEASE_SHA" -m "Release ${VERSION}"
-git push "$REMOTE" "refs/tags/${VERSION}"
+if ! git push "$REMOTE" "refs/tags/${VERSION}"; then
+  git tag -d "$VERSION" >/dev/null 2>&1 || true
+  echo "error: failed to push ${VERSION}; removed local tag ${VERSION} so you can retry cleanly" >&2
+  exit 1
+fi
 
 if [ "$UPDATE_MAJOR" = "true" ]; then
   echo "==> Updating floating major tag ${MAJOR} -> ${VERSION}..."
