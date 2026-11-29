@@ -97,7 +97,7 @@ if ! git diff --quiet || ! git diff --cached --quiet; then
 fi
 
 echo "==> Fetching tags and main from ${REMOTE}..."
-git fetch --tags "$REMOTE" main
+git fetch --tags --force "$REMOTE" main
 
 BASE_SHA=$(git rev-parse --verify "$BASE")
 HEAD_SHA=$(git rev-parse HEAD)
@@ -226,8 +226,10 @@ if [ "$UPDATE_MAJOR" = "true" ]; then
   echo "==> Updating floating major tag ${MAJOR} -> ${VERSION}..."
   git tag -f -a "$MAJOR" "$RELEASE_SHA" -m "Floating major tag ${MAJOR} -> ${VERSION}"
   if ! git push -f "$REMOTE" "refs/tags/${MAJOR}"; then
-    echo "error: ${VERSION} is already pushed to ${REMOTE}, but updating floating major tag ${MAJOR} failed." >&2
+    git tag -d "$MAJOR" >/dev/null 2>&1 || true
+    echo "error: ${VERSION} is already pushed to ${REMOTE}, but updating floating major tag ${MAJOR} failed (removed stale local tag ${MAJOR})." >&2
     echo "hint: do NOT re-run 'just release ${VERSION} --push'; retry updating ${MAJOR} manually with:" >&2
+    echo "  git tag -f -a \"${MAJOR}\" \"${RELEASE_SHA}\" -m \"Floating major tag ${MAJOR} -> ${VERSION}\"" >&2
     echo "  git push -f \"${REMOTE}\" \"refs/tags/${MAJOR}\"" >&2
     exit 1
   fi

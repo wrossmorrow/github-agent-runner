@@ -216,8 +216,12 @@ choose the stability/immutability level they want:
   `just release vX.Y.Z --push` ([`scripts/release.sh`](../scripts/release.sh))
   create a detached release commit off `main` that rewrites all `action@main`
   and `actions/workflow-helper@main` refs in `reusable-*.yml` to `@vX.Y.Z`,
-  giving both the caller wrapper and the underlying executable code an
-  immutable pin without adding release-bump commits to `main`.
+  giving all first-party code (the caller wrapper, `action`, and
+  `actions/workflow-helper`) an immutable pin without adding release-bump
+  commits to `main`. Note that third-party actions invoked inside the wrappers
+  (such as `actions/checkout@v7` and `actions/create-github-app-token@v2`) still
+  reference major tags; byte-for-byte immutability across third-party steps
+  requires vendoring the workflows in your own repository.
 
 ## Preflight verification
 
