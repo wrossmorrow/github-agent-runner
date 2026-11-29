@@ -129,7 +129,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	startedAt := time.Now().UTC()
 
 	gatewayToken := strings.TrimSpace(os.Getenv("AGENT_GATEWAY_TOKEN"))
-	piDir, err := writePiConfigDir(r.Config, req, agentsMD, gatewayToken, sessionID, sessionKind, sessionName)
+	piDir, err := writePiConfigDir(r.Config, req, agentsMD, gatewayToken, sessionID, sessionKind, sessionName, logOut)
 	if err != nil {
 		return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber}, err
 	}

@@ -351,7 +351,7 @@ func TestWritePiConfigDir(t *testing.T) {
 		Repo:     "my-org/my-repo",
 		RunID:    "999",
 		PRNumber: 17,
-	}, "base instructions", "secret-tok\n", "sess-uuid-42", "suggest", "my-org/my-repo#17")
+	}, "base instructions", "secret-tok\n", "sess-uuid-42", "suggest", "my-org/my-repo#17", nil)
 	if err != nil {
 		t.Fatalf("writePiConfigDir: %v", err)
 	}
@@ -820,7 +820,7 @@ func TestWritePiConfigDirWritesMCPJSON(t *testing.T) {
 				Args:    []string{"--stdio"},
 			},
 		},
-	}, Request{}, "", "", "", "", "")
+	}, Request{}, "", "", "", "", "", nil)
 	if err != nil {
 		t.Fatalf("writePiConfigDir: %v", err)
 	}
@@ -849,6 +849,79 @@ func TestWritePiConfigDirWritesMCPJSON(t *testing.T) {
 	local, ok := parsed.MCPServers["local-tool"]
 	if !ok || local.Command != "/usr/local/bin/local-tool" || len(local.Args) != 1 || local.Args[0] != "--stdio" {
 		t.Fatalf("unexpected stdio mcp.json entry: %+v", local)
+	}
+}
+
+func TestWritePiConfigDirWarnsOnEmptyMCPAuthTokenEnv(t *testing.T) {
+	t.Setenv("AGENTRUNNER_MCP_TOKEN_EMPTY", "")
+	const unsetEnv = "AGENTRUNNER_MCP_TOKEN_DEFINITELY_UNSET"
+	if v, ok := os.LookupEnv(unsetEnv); ok && strings.TrimSpace(v) != "" {
+		t.Skip("environment unexpectedly sets " + unsetEnv)
+	}
+
+	var buf bytes.Buffer
+	dir, err := writePiConfigDir(Config{
+		MCPServers: []MCPServerConfig{
+			{
+				Name:         "empty-token",
+				URL:          "http://empty-mcp.platform.svc.cluster.local:8080/mcp",
+				AuthTokenEnv: "AGENTRUNNER_MCP_TOKEN_EMPTY",
+			},
+			{
+				Name:         "unset-token",
+				URL:          "http://unset-mcp.platform.svc.cluster.local:8080/mcp",
+				AuthTokenEnv: unsetEnv,
+			},
+		},
+	}, Request{}, "", "", "", "", "", &buf)
+	if err != nil {
+		t.Fatalf("writePiConfigDir: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+
+	out := buf.String()
+	for _, want := range []string{
+		`MCP server "empty-token"`, `AuthTokenEnv "AGENTRUNNER_MCP_TOKEN_EMPTY"`,
+		`MCP server "unset-token"`, `AuthTokenEnv "` + unsetEnv + `"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected warning containing %q, got %q", want, out)
+		}
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, "mcp.json"))
+	if err != nil {
+		t.Fatalf("reading mcp.json: %v", err)
+	}
+	if strings.Contains(string(raw), "Authorization") {
+		t.Fatalf("expected mcp.json without Authorization headers, got %s", raw)
+	}
+
+	// Token present: no warning and the header is written.
+	t.Setenv("AGENTRUNNER_MCP_TOKEN_PRESENT", "real-tok")
+	buf.Reset()
+	dir2, err := writePiConfigDir(Config{
+		MCPServers: []MCPServerConfig{
+			{
+				Name:         "present-token",
+				URL:          "http://present-mcp.platform.svc.cluster.local:8080/mcp",
+				AuthTokenEnv: "AGENTRUNNER_MCP_TOKEN_PRESENT",
+			},
+		},
+	}, Request{}, "", "", "", "", "", &buf)
+	if err != nil {
+		t.Fatalf("writePiConfigDir: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(dir2) }()
+	if buf.Len() != 0 {
+		t.Fatalf("expected no warning when token is present, got %q", buf.String())
+	}
+	raw2, err := os.ReadFile(filepath.Join(dir2, "mcp.json"))
+	if err != nil {
+		t.Fatalf("reading mcp.json: %v", err)
+	}
+	if !strings.Contains(string(raw2), "Bearer real-tok") {
+		t.Fatalf("expected Authorization header with token, got %s", raw2)
 	}
 }
 
