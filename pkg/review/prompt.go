@@ -17,10 +17,13 @@ Verdict criteria (apply exactly):
 - REQUEST_CHANGES: at least one error finding (or a concrete blocking issue).
 - COMMENT: warning-only findings or non-blocking review feedback.
 
+Prior bot threads: if the review request lists prior unresolved bot review threads, verify each one against the current diff before finalizing. If a thread's concern is fixed by the current changes (or the finding it tracked no longer exists), include its exact id in "resolvedThreadIds". Never invent thread ids, and only list ids from the provided list. Omit "resolvedThreadIds" entirely if no prior thread is confirmed resolved.
+
 End your final response with a single JSON object matching:
 {
   "verdict": "APPROVE" | "COMMENT" | "REQUEST_CHANGES",
   "summary": "concise summary",
+  "resolvedThreadIds": ["exact id of each prior bot thread confirmed resolved by the current changes"],
   "comments": [
     {"path": "relative/path", "line": 1, "severity": "info"|"warning"|"error", "body": "comment"}
   ]
@@ -39,10 +42,13 @@ Verdict criteria (apply exactly):
 - REQUEST_CHANGES: at least one error finding (or a concrete blocking issue).
 - COMMENT: warning-only findings or non-blocking review feedback.
 
+Prior bot threads: if the review request lists prior unresolved bot review threads, verify each one against the current diff before finalizing. If a thread's concern is fixed by the current changes (or the finding it tracked no longer exists), include its exact id in "resolvedThreadIds". Never invent thread ids, and only list ids from the provided list. Omit "resolvedThreadIds" entirely if no prior thread is confirmed resolved.
+
 End your final response with a single JSON object matching:
 {
   "verdict": "APPROVE" | "COMMENT" | "REQUEST_CHANGES",
   "summary": "concise summary",
+  "resolvedThreadIds": ["exact id of each prior bot thread confirmed resolved by the current changes"],
   "comments": [
     {"path": "relative/path", "startLine": 10, "line": 12, "severity": "info"|"warning"|"error", "body": "comment", "suggestion": "optional exact replacement code rendered verbatim (never prose; omit if not a verbatim code edit)"}
   ]
@@ -161,7 +167,9 @@ func AssembleSystemPrompt(dirs []string, mode, output string) (string, error) {
 
 // BuildUserPrompt constructs the initial review prompt using git diff --stat
 // and metadata rather than stuffing large diffs into the context window.
-func BuildUserPrompt(req Request, diffStat string, hasRepoAgentsMD bool) string {
+// priorThreads, when non-empty, lists the unresolved bot review threads on the
+// PR that must be verified against the current diff.
+func BuildUserPrompt(req Request, diffStat string, hasRepoAgentsMD bool, priorThreads []ReviewThread) string {
 	var b strings.Builder
 	b.WriteString("## Review Request\n")
 	if req.EventName != "" {
@@ -207,6 +215,22 @@ func BuildUserPrompt(req Request, diffStat string, hasRepoAgentsMD bool) string 
 		b.WriteString(strings.TrimSpace(diffStat))
 		b.WriteString("\n```\n")
 		b.WriteString("Use `git diff` / `read` tools to inspect relevant hunks on demand.\n")
+	}
+
+	if len(priorThreads) > 0 {
+		b.WriteString("\n## Prior Unresolved Bot Threads\n")
+		b.WriteString("The following unresolved review threads on this PR were authored by the current bot in earlier review rounds. Verify each one against the current diff before finalizing. If a thread's concern is fixed by the current changes (or the finding it tracked no longer exists), include its exact id in the JSON \"resolvedThreadIds\" array. Never invent thread ids; only list ids from this list. Omit \"resolvedThreadIds\" entirely if no prior thread is confirmed resolved.\n\n")
+		for _, t := range priorThreads {
+			loc := t.Path
+			if t.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", t.Path, t.Line)
+			}
+			if strings.TrimSpace(t.Body) == "" {
+				b.WriteString(fmt.Sprintf("- `%s` — `%s`\n", t.ID, loc))
+				continue
+			}
+			b.WriteString(fmt.Sprintf("- `%s` — `%s` — %s\n", t.ID, loc, strings.Join(strings.Fields(t.Body), " ")))
+		}
 	}
 
 	return b.String()
