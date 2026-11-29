@@ -84,3 +84,7 @@ sync-chart-crds:
     cp config/crd/agenticrunnerdeployments.yaml charts/agentrunner-controller/crds/agenticrunnerdeployments.yaml
     cp config/crd/agenticrunnertoolchains.yaml charts/agentrunner-controller/crds/agenticrunnertoolchains.yaml
     cp config/crd/agenticrunnermcpservers.yaml charts/agentrunner-controller/crds/agenticrunnermcpservers.yaml
+
+# cut a tagged release off main with pinned reusable-workflow refs (dry-run by default; pass --push to tag and push)
+release version *args="":
+    ./scripts/release.sh "{{ version }}" {{ args }}
