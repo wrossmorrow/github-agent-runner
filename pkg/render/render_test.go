@@ -389,6 +389,43 @@ func TestRenderProtectedBranches(t *testing.T) {
 	})
 }
 
+func TestRenderAllowedModels(t *testing.T) {
+	t.Run("omitted stays nil in config.json", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		var rtCfg AgentRuntimeConfig
+		if err := json.Unmarshal([]byte(bundle.AgentConfigMap["data"].(map[string]string)["config.json"]), &rtCfg); err != nil {
+			t.Fatalf("unmarshal config.json: %v", err)
+		}
+		if rtCfg.AllowedModels != nil {
+			t.Fatalf("expected omitted allowedModels to stay nil, got %v", rtCfg.AllowedModels)
+		}
+	})
+
+	t.Run("configured list is propagated to config.json", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.AllowedModels = []string{"claude-haiku-4-5", "flint"}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		cfgJSON := bundle.AgentConfigMap["data"].(map[string]string)["config.json"]
+		if !strings.Contains(cfgJSON, `"allowedModels"`) || !strings.Contains(cfgJSON, `"claude-haiku-4-5"`) || !strings.Contains(cfgJSON, `"flint"`) {
+			t.Fatalf("expected allowedModels in config.json, got:\n%s", cfgJSON)
+		}
+		var rtCfg AgentRuntimeConfig
+		if err := json.Unmarshal([]byte(cfgJSON), &rtCfg); err != nil {
+			t.Fatalf("unmarshal config.json: %v", err)
+		}
+		if len(rtCfg.AllowedModels) != 2 || rtCfg.AllowedModels[0] != "claude-haiku-4-5" || rtCfg.AllowedModels[1] != "flint" {
+			t.Fatalf("expected allowedModels [claude-haiku-4-5 flint], got %+v", rtCfg.AllowedModels)
+		}
+	})
+}
+
 func TestRenderSessionSink(t *testing.T) {
 	dep, tc := sampleInputs()
 	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{

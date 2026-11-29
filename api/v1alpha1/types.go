@@ -93,6 +93,7 @@ type AgentSpec struct {
 	Harness               string                `json:"harness,omitempty"`
 	Mode                  string                `json:"mode,omitempty"`
 	Model                 string                `json:"model"`
+	AllowedModels         []string              `json:"allowedModels,omitempty"`
 	Provider              string                `json:"provider,omitempty"`
 	Gateway               GatewaySpec           `json:"gateway"`
 	Limits                LimitsSpec            `json:"limits,omitempty"`
@@ -289,6 +290,11 @@ func (d *AgenticRunnerDeployment) Validate() error {
 	}
 	if strings.TrimSpace(d.Spec.Agent.Model) == "" {
 		errs = append(errs, errors.New("spec.agent.model is required"))
+	}
+	for _, m := range d.Spec.Agent.AllowedModels {
+		if strings.TrimSpace(m) == "" || strings.HasPrefix(m, "-") || strings.ContainsAny(m, " \t\n\r") {
+			errs = append(errs, fmt.Errorf("invalid spec.agent.allowedModels entry %q: must be non-blank, not start with a hyphen, and not contain whitespace", m))
+		}
 	}
 	if err := validateURL(d.Spec.Agent.Gateway.Endpoint, "spec.agent.gateway.endpoint"); err != nil {
 		errs = append(errs, err)

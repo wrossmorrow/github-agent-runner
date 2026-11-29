@@ -118,6 +118,12 @@ func TestDeploymentValidate(t *testing.T) {
 		t.Fatalf("expected empty protectedBranches slice to be valid, got %v", err)
 	}
 
+	withAllowedModels := validDeployment()
+	withAllowedModels.Spec.Agent.AllowedModels = []string{"claude-haiku-4-5", "flint"}
+	if err := withAllowedModels.Validate(); err != nil {
+		t.Fatalf("expected valid allowedModels to pass validation, got %v", err)
+	}
+
 	withSessionSink := validDeployment()
 	withSessionSink.Spec.Agent.SessionSink = &SessionSinkSpec{
 		Endpoint:      "http://session-hub.session-system.svc.cluster.local:8080/v1/sessions",
@@ -302,6 +308,27 @@ func TestDeploymentValidate(t *testing.T) {
 				}
 			},
 			wantErr: "token-env normalization",
+		},
+		{
+			name: "blank allowedModels entry",
+			mutate: func(d *AgenticRunnerDeployment) {
+				d.Spec.Agent.AllowedModels = []string{"flint", "   "}
+			},
+			wantErr: "allowedModels",
+		},
+		{
+			name: "allowedModels entry with whitespace",
+			mutate: func(d *AgenticRunnerDeployment) {
+				d.Spec.Agent.AllowedModels = []string{"bad model"}
+			},
+			wantErr: "allowedModels",
+		},
+		{
+			name: "allowedModels entry leading hyphen",
+			mutate: func(d *AgenticRunnerDeployment) {
+				d.Spec.Agent.AllowedModels = []string{"-flint"}
+			},
+			wantErr: "allowedModels",
 		},
 		{
 			name: "normalized collision across mcpServerRefs and inline mcpServers",

@@ -47,6 +47,7 @@ type Config struct {
 	Mode                string              `json:"mode,omitempty"`
 	Provider            string              `json:"provider,omitempty"`
 	Model               string              `json:"model"`
+	AllowedModels       []string            `json:"allowedModels,omitempty"`
 	GatewayEndpoint     string              `json:"gatewayEndpoint"`
 	SessionSinkEndpoint string              `json:"sessionSinkEndpoint,omitempty"`
 	Limits              v1alpha1.LimitsSpec `json:"limits,omitempty"`
@@ -82,6 +83,9 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	}
 	if strings.TrimSpace(req.Instructions) == "" {
 		return nil, fmt.Errorf("instructions are required")
+	}
+	if err := ValidateModelOverride(r.Config, req); err != nil {
+		return nil, err
 	}
 
 	req = HydrateFromEvent(req)
@@ -140,8 +144,9 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	defer func() { _ = os.RemoveAll(piDir) }()
 	sessionFile := filepath.Join(piDir, sessionID+".jsonl")
 
+	effectiveModel := effectiveModel(r.Config, req)
 	_, _ = fmt.Fprintf(logOut, "agentrunner: session=%s provider=%s model=%s gateway=%s hasGatewayToken=%v (len=%d)\n",
-		sessionID, providerName(r.Config), r.Config.Model, r.Config.GatewayEndpoint, gatewayToken != "", len(gatewayToken))
+		sessionID, providerName(r.Config), effectiveModel, r.Config.GatewayEndpoint, gatewayToken != "", len(gatewayToken))
 
 	bin := r.Config.PiBin
 	if bin == "" {
@@ -150,8 +155,8 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	args := r.Config.PiArgs
 	if len(args) == 0 {
 		args = []string{"--mode", "rpc", "--session", sessionFile}
-		if r.Config.GatewayEndpoint != "" && r.Config.Model != "" {
-			args = append(args, "--provider", providerName(r.Config), "--model", r.Config.Model)
+		if r.Config.GatewayEndpoint != "" && effectiveModel != "" {
+			args = append(args, "--provider", providerName(r.Config), "--model", effectiveModel)
 		}
 	}
 
@@ -199,7 +204,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 				BaseRef:     req.BaseRef,
 				Tag:         req.Tag,
 				Provider:    providerName(r.Config),
-				Model:       r.Config.Model,
+				Model:       effectiveModel,
 				Mode:        r.Config.Mode,
 				Output:      req.Output,
 				Turns:       turns,
@@ -688,7 +693,7 @@ func buildChildEnv(cfg Config, req Request, piDir string) []string {
 	}
 	add("PI_CODING_AGENT_DIR", piDir)
 	add("PI_SKIP_VERSION_CHECK", "1")
-	add("PI_MODEL", cfg.Model)
+	add("PI_MODEL", effectiveModel(cfg, req))
 	add("PI_PROVIDER", cfg.Provider)
 	add("AGENT_GATEWAY_ENDPOINT", cfg.GatewayEndpoint)
 	add("AGENT_GITHUB_REPO", req.Repo)
@@ -697,4 +702,29 @@ func buildChildEnv(cfg Config, req Request, piDir string) []string {
 		add("AGENT_GITHUB_PR", fmt.Sprintf("%d", req.PRNumber))
 	}
 	return env
+}
+
+// effectiveModel returns the model to use for a run: the request's override when
+// set, otherwise the deployment's configured model.
+func effectiveModel(cfg Config, req Request) string {
+	if m := strings.TrimSpace(req.Model); m != "" {
+		return m
+	}
+	return cfg.Model
+}
+
+// ValidateModelOverride enforces the fail-closed allowlist: a request override is
+// rejected unless it is an exact match in cfg.AllowedModels (or equals the
+// configured model). An empty override is always allowed.
+func ValidateModelOverride(cfg Config, req Request) error {
+	m := strings.TrimSpace(req.Model)
+	if m == "" || m == cfg.Model {
+		return nil
+	}
+	for _, allowed := range cfg.AllowedModels {
+		if allowed == m {
+			return nil
+		}
+	}
+	return fmt.Errorf("model override %q is not allowed (not configured or not in allowedModels)", req.Model)
 }

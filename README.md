@@ -33,6 +33,7 @@ An `AgenticRunnerDeployment` compiles into an ARC v2 `AutoscalingRunnerSet` whos
 - **Per-pod Egress Control**: `egress-proxy` (Squid) + a generated `NetworkPolicy` restrict outbound traffic to GitHub, the configured model gateway, and `AgenticRunnerToolchain.spec.egressAllowlist`.
 - **Gateway Separation of Concerns**: `pi` configuration (`models.json`, limits, CI attribution headers, and layered `AGENTS.md`) is rendered per deployment/run and assumes an external Model Gateway / Agent Router owns upstream LLM credentials and usage accounting.
 - **Fail-Open Transcript Archival (`spec.agent.sessionSink`)**: Optional HTTP archival endpoint (`endpoint` + `authSecretRef`) wired into Squid `allowed_domains` and `NetworkPolicy` (with `NO_PROXY` scoped to internal/in-cluster endpoints only, so external endpoints route through Squid); `agentrunnerd` posts `metadata.json` + gzipped `transcript.jsonl.gz` on completion, error, or timeout without failing the run or adding cloud IAM to runner pods.
+- **Allowlisted Per-Run Model Overrides (`spec.agent.allowedModels`)**: An optional list of additional model IDs this deployment is allowed to run on. Requests carrying a per-run `model` override (via the Action input) are validated fail-closed against this list — an override that is not an exact match is rejected with HTTP `403`; a blank entry, a leading `-`, or whitespace inside an entry is rejected at render/validation time. An empty or omitted `allowedModels` disables overrides completely and every run uses the deployment's fixed `spec.agent.model`.
 
 ---
 
@@ -146,6 +147,7 @@ jobs:
 | Input | Default | Description |
 | :--- | :--- | :--- |
 | `instructions` | *(required)* | Task prompt passed to the agent (e.g. review criteria, check rules) |
+| `model` | `""` | Optional per-run model override; when non-empty and different from the deployment's `spec.agent.model`, it must be an exact string match in `spec.agent.allowedModels` (request is rejected with HTTP `403` otherwise). Omitted/empty means use the configured model |
 | `fail-on` | `error` | Fail the check when any finding meets severity (`none` \| `warning` \| `error`) |
 | `output` | `pr-review` | Where to publish results (`pr-review` \| `suggest` \| `comment` \| `issue-comment` \| `release-draft` \| `branch-commit` \| `revert-pr` \| `stdout`); `issue-comment` requires `Issues: R/W`, `release-draft` requires `Contents: R/W`, and `branch-commit`/`revert-pr` require `spec.agent.mode: write-branch` + a separate App (`Contents: R/W`, `Pull requests: R/W`, no `Workflows`) |
 | `branch` | `""` | Target branch for `branch-commit` / `revert-pr` output (defaults to PR head/current branch for `branch-commit` — required in detached-HEAD non-PR runs — or `bot/revert-<short-sha>` for `revert-pr`; rejects malformed refs and `spec.agent.protectedBranches`, defaulting to `main`, `master`, `HEAD`, set `[]` on CRD to defer to GitHub Rulesets) |

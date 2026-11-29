@@ -20,10 +20,12 @@ type stubExecutor struct {
 	called  bool
 	outcome *review.Outcome
 	err     error
+	lastReq review.Request
 }
 
-func (s *stubExecutor) Run(_ context.Context, _ review.Request, logOut io.Writer) (*review.Outcome, error) {
+func (s *stubExecutor) Run(_ context.Context, req review.Request, logOut io.Writer) (*review.Outcome, error) {
 	s.called = true
+	s.lastReq = req
 	_, _ = fmt.Fprintln(logOut, "::group::Tool: read")
 	_, _ = fmt.Fprintln(logOut, "::endgroup::")
 	return s.outcome, s.err
@@ -44,7 +46,7 @@ func TestHealthAndReviewStreaming(t *testing.T) {
 				},
 			},
 		},
-	}, v1alpha1.AgentModeReadOnly)
+	}, review.Config{Mode: v1alpha1.AgentModeReadOnly})
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
@@ -86,7 +88,7 @@ func TestHealthAndReviewStreaming(t *testing.T) {
 		mux := newMux(&stubExecutor{
 			outcome: &review.Outcome{SessionID: "sess-err-999", Turns: 2},
 			err:     fmt.Errorf("model timed out"),
-		}, v1alpha1.AgentModeReadOnly)
+		}, review.Config{Mode: v1alpha1.AgentModeReadOnly})
 
 		body := strings.NewReader(`{"workspace":"/home/runner/_work/repo","instructions":"check tests"}`)
 		req := httptest.NewRequest(http.MethodPost, "/run", body)
@@ -108,7 +110,7 @@ func TestHealthAndReviewStreaming(t *testing.T) {
 		mux := newMux(&stubExecutor{
 			outcome: &review.Outcome{SessionID: "sess-err-pr", Turns: 1},
 			err:     fmt.Errorf("gateway unreachable"),
-		}, v1alpha1.AgentModeReadOnly)
+		}, review.Config{Mode: v1alpha1.AgentModeReadOnly})
 
 		body := strings.NewReader(`{"workspace":"/home/runner/_work/repo","instructions":"check tests","prNumber":77}`)
 		req := httptest.NewRequest(http.MethodPost, "/run", body)
@@ -136,7 +138,7 @@ func TestUnsupportedModesReturn501(t *testing.T) {
 				Result:   &review.Result{Verdict: "APPROVE", Summary: "Looks good"},
 			},
 		}
-		mux := newMux(exec, v1alpha1.AgentModeSuggest)
+		mux := newMux(exec, review.Config{Mode: v1alpha1.AgentModeSuggest})
 		body := strings.NewReader(`{"workspace":"/home/runner/_work/repo","instructions":"suggest fixes","output":"suggest"}`)
 		req := httptest.NewRequest(http.MethodPost, "/run", body)
 		rec := httptest.NewRecorder()
@@ -158,7 +160,7 @@ func TestUnsupportedModesReturn501(t *testing.T) {
 				Result:   &review.Result{Verdict: "APPROVE", Summary: "Committed fix"},
 			},
 		}
-		mux := newMux(exec, v1alpha1.AgentModeWriteBranch)
+		mux := newMux(exec, review.Config{Mode: v1alpha1.AgentModeWriteBranch})
 		body := strings.NewReader(`{"workspace":"/home/runner/_work/repo","instructions":"fix tests","output":"branch-commit"}`)
 		req := httptest.NewRequest(http.MethodPost, "/run", body)
 		rec := httptest.NewRecorder()
@@ -181,7 +183,7 @@ func TestUnsupportedModesReturn501(t *testing.T) {
 	} {
 		t.Run("write output forbidden in "+tc.mode, func(t *testing.T) {
 			exec := &stubExecutor{}
-			mux := newMux(exec, tc.mode)
+			mux := newMux(exec, review.Config{Mode: tc.mode})
 			body := strings.NewReader(fmt.Sprintf(`{"workspace":"/home/runner/_work/repo","instructions":"mutate","output":%q}`, tc.output))
 			req := httptest.NewRequest(http.MethodPost, "/run", body)
 			rec := httptest.NewRecorder()
@@ -198,7 +200,7 @@ func TestUnsupportedModesReturn501(t *testing.T) {
 
 	t.Run("unknown mode returns 501", func(t *testing.T) {
 		exec := &stubExecutor{}
-		mux := newMux(exec, "unknown-mode")
+		mux := newMux(exec, review.Config{Mode: "unknown-mode"})
 
 		body := strings.NewReader(`{"workspace":"/home/runner/_work/repo","instructions":"check tests"}`)
 		req := httptest.NewRequest(http.MethodPost, "/review", body)
@@ -226,7 +228,7 @@ func TestOutputValidationOnRun(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.output, func(t *testing.T) {
 			exec := &stubExecutor{}
-			mux := newMux(exec, v1alpha1.AgentModeReadOnly)
+			mux := newMux(exec, review.Config{Mode: v1alpha1.AgentModeReadOnly})
 
 			body := strings.NewReader(fmt.Sprintf(`{"workspace":"/home/runner/_work/repo","instructions":"run task","output":%q}`, tc.output))
 			req := httptest.NewRequest(http.MethodPost, "/run", body)
@@ -324,6 +326,87 @@ func TestLoadConfigProtectedBranchesEnv(t *testing.T) {
 		}
 		if cfg.ProtectedBranches == nil || len(*cfg.ProtectedBranches) != 2 || (*cfg.ProtectedBranches)[0] != "main" || (*cfg.ProtectedBranches)[1] != "release" {
 			t.Fatalf("unexpected ProtectedBranches: %+v", cfg.ProtectedBranches)
+		}
+	})
+}
+
+func TestModelOverrideEnforced(t *testing.T) {
+	outcome := &review.Outcome{
+		SessionID: "sess-override",
+		ExitCode:  0,
+		Turns:     1,
+		Result:    &review.Result{Verdict: "APPROVE", Summary: "ok"},
+	}
+	newMuxFor := func() (*stubExecutor, http.Handler) {
+		exec := &stubExecutor{outcome: outcome}
+		cfg := review.Config{
+			Mode:          v1alpha1.AgentModeReadOnly,
+			Model:         "claude-sonnet-4-5",
+			AllowedModels: []string{"flint"},
+		}
+		return exec, newMux(exec, cfg)
+	}
+	post := func(h http.Handler, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/run", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("empty override passes", func(t *testing.T) {
+		exec, mux := newMuxFor()
+		rec := post(mux, `{"workspace":"/w","instructions":"check tests"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		if !exec.called || exec.lastReq.Model != "" {
+			t.Fatalf("expected executor called with empty model, got called=%v model=%q", exec.called, exec.lastReq.Model)
+		}
+	})
+
+	t.Run("override equal to configured model passes", func(t *testing.T) {
+		exec, mux := newMuxFor()
+		rec := post(mux, `{"workspace":"/w","instructions":"check tests","model":"claude-sonnet-4-5"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		if !exec.called || exec.lastReq.Model != "claude-sonnet-4-5" {
+			t.Fatalf("expected executor called with model claude-sonnet-4-5, got called=%v model=%q", exec.called, exec.lastReq.Model)
+		}
+	})
+
+	t.Run("override in allowedModels passes", func(t *testing.T) {
+		exec, mux := newMuxFor()
+		rec := post(mux, `{"workspace":"/w","instructions":"check tests","model":"flint"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		if !exec.called || exec.lastReq.Model != "flint" {
+			t.Fatalf("expected executor called with model flint, got called=%v model=%q", exec.called, exec.lastReq.Model)
+		}
+	})
+
+	t.Run("override not in allowedModels rejected with 403", func(t *testing.T) {
+		exec, mux := newMuxFor()
+		rec := post(mux, `{"workspace":"/w","instructions":"check tests","model":"gpt-4o"}`)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403: %s", rec.Code, rec.Body.String())
+		}
+		if exec.called {
+			t.Fatal("executor must not be called for rejected model override")
+		}
+	})
+
+	t.Run("override rejected when allowedModels unconfigured", func(t *testing.T) {
+		exec := &stubExecutor{outcome: outcome}
+		cfg := review.Config{Mode: v1alpha1.AgentModeReadOnly, Model: "claude-sonnet-4-5"}
+		mux := newMux(exec, cfg)
+		rec := post(mux, `{"workspace":"/w","instructions":"check tests","model":"flint"}`)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403: %s", rec.Code, rec.Body.String())
+		}
+		if exec.called {
+			t.Fatal("executor must not be called when allowedModels is empty")
 		}
 	})
 }

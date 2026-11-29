@@ -127,6 +127,7 @@ type AgentRuntimeConfig struct {
 	Mode                string              `json:"mode,omitempty"`
 	Provider            string              `json:"provider,omitempty"`
 	Model               string              `json:"model"`
+	AllowedModels       []string            `json:"allowedModels,omitempty"`
 	GatewayEndpoint     string              `json:"gatewayEndpoint"`
 	SessionSinkEndpoint string              `json:"sessionSinkEndpoint,omitempty"`
 	Limits              v1alpha1.LimitsSpec `json:"limits,omitempty"`
@@ -300,6 +301,7 @@ func buildAgentConfigMap(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.Age
 		Mode:                effectiveMode(dep),
 		Provider:            dep.Spec.Agent.Provider,
 		Model:               dep.Spec.Agent.Model,
+		AllowedModels:       dep.Spec.Agent.AllowedModels,
 		GatewayEndpoint:     dep.Spec.Agent.Gateway.Endpoint,
 		SessionSinkEndpoint: sessionSinkEndpoint,
 		Limits:              dep.Spec.Agent.Limits,

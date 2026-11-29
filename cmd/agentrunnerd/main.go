@@ -52,7 +52,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           newMux(runner, cfg.Mode),
+		Handler:           newMux(runner, cfg),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -116,13 +116,13 @@ func applyConfigEnvOverrides(cfg *review.Config) {
 	}
 }
 
-func newMux(exec reviewExecutor, mode string) http.Handler {
+func newMux(exec reviewExecutor, cfg review.Config) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "ok\n")
 	})
-	handler := handleRun(exec, mode)
+	handler := handleRun(exec, cfg)
 	mux.HandleFunc("POST /run", handler)
 	mux.HandleFunc("POST /review", handler)
 	return mux
@@ -139,8 +139,8 @@ type resultTrailer struct {
 	Error     string `json:"error,omitempty"`
 }
 
-func handleRun(exec reviewExecutor, mode string) http.HandlerFunc {
-	effectiveMode := mode
+func handleRun(exec reviewExecutor, cfg review.Config) http.HandlerFunc {
+	effectiveMode := cfg.Mode
 	if effectiveMode == "" {
 		effectiveMode = v1alpha1.AgentModeReadOnly
 	}
@@ -158,6 +158,10 @@ func handleRun(exec reviewExecutor, mode string) http.HandlerFunc {
 		}
 		if req.Workspace == "" || req.Instructions == "" {
 			http.Error(w, "workspace and instructions are required", http.StatusBadRequest)
+			return
+		}
+		if err := review.ValidateModelOverride(cfg, req); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
 		if err := review.CheckOutputSupport(req.Output); err != nil {

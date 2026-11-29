@@ -27,7 +27,11 @@ type Request struct {
 	Tag            string `json:"tag,omitempty"`
 	Environment    string `json:"environment,omitempty"`
 	EnvironmentURL string `json:"environmentUrl,omitempty"`
-	SessionID      string `json:"sessionId,omitempty"`
+	// Model is an optional per-run model override. When set and different from
+	// the deployment's configured model, the runner must reject it unless it is
+	// an exact match in the configured allowedModels allowlist.
+	Model     string `json:"model,omitempty"`
+	SessionID string `json:"sessionId,omitempty"`
 	// PriorBotThreads carries the pre-fetched unresolved bot review threads for
 	// this run. It is populated by the runner before the prompt is built and is
 	// never deserialized from the wire body.
