@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""PR-fix hydration helper.
+
+Ports the PR-fix hydration/loop-guard logic from .github/workflows/agent-fix-pr.yml
+into a standalone, unit-tested Python 3 stdlib module (reusing ``gh_api``).
+
+Validates numeric ``pr_number`` and ``max_iterations``, parses ``/fix`` comment
+triggers (skipping cleanly with ``skip=true`` on comments that do not start with
+``/fix``, e.g. ``/fixthing``), fetches PR metadata, skips closed PRs and fork PRs
+(``head.repo.full_name != repo``), and rejects invalid or protected ``head.ref``.
+On ``pull_request_review`` events it paginates PR commits via
+``gh_api.gh_paginate`` (up to 3 pages / 300 commits), counts follow-up commits by
+``agentrunner-bot@users.noreply.github.com`` (subtracting 1 when the first commit is
+by the bot) and emits ``skip=true`` once ``fix_rounds >= max_iterations``.
+
+The triggering or latest review body plus up to 16 KB of inline review comments
+(``path:line`` + body) are hydrated into the prompt; on ``commented`` reviews the
+helper emits ``skip=true`` unless ``[ERROR]`` or ``[WARNING]`` appears in the
+combined feedback. The formatted prompt is emitted to ``$GITHUB_OUTPUT`` together
+with ``skip``, ``head_ref`` and ``base_ref``.
+"""
+
+import argparse
+import os
+import re
+import sys
+
+from gh_api import GhClient, write_github_output
+
+DEFAULT_VERIFY_COMMAND = "just check"
+PROTECTED_BRANCHES = frozenset({"main", "master", "head"})
+_UNSAFE_REF_RE = re.compile(r"^(-.*|/.*|.*/|.*\.|.*\.\..*|.*//.*)$")
+_SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+BOT_EMAIL = "agentrunner-bot@users.noreply.github.com"
+MAX_COMMITS_PAGES = 3
+MAX_INLINE_COMMENT_BYTES = 16000
+_REVIEW_COMMENT_MARKER_RE = re.compile(r"\[(?:ERROR|WARNING)\]", re.IGNORECASE)
+_REVIEW_STATE_RE = re.compile(r"^(changes_requested|commented)$", re.IGNORECASE)
+
+
+def validate_ref(ref):
+    """Validate a ref name (branch or head ref). Raises ``ValueError`` on any violation."""
+    if _UNSAFE_REF_RE.match(ref):
+        raise ValueError(f"invalid PR head ref: {ref}")
+    if not _SAFE_REF_RE.match(ref):
+        raise ValueError(f"invalid PR head ref characters: {ref}")
+    if ref.lower() in PROTECTED_BRANCHES:
+        raise ValueError(f"refusing protected PR head branch: {ref}")
+    return ref
+
+
+def parse_trigger(comment_body, command):
+    """Extract extra guidance from a ``/<command>`` trigger comment.
+
+    Returns the guidance text after stripping the trigger prefix, or ``None`` when
+    the comment does not start with ``/<command>`` followed by a space, tab, newline
+    or end of body (skip cleanly). The trigger must appear at the very start of the body,
+    mirroring the workflow-level \`startsWith\` gate, so a trigger later in the body
+    is not hydrated. Guidance can still carry a multi-line remainder.
+    """
+    body = comment_body or ""
+    pattern = re.compile(rf"^/{command}(?=[ \t\r\n]|$)")
+    m = pattern.match(body)
+    if m is None:
+        return None
+    lines = body.split("\n")
+    lines[0] = re.sub(rf"^/{command}[ \t]*", "", lines[0])
+    return "\n".join(lines).strip()
+
+
+def fetch_pr(client, repo, pr_number):
+    api_base = f"https://api.github.com/repos/{repo}"
+    return client.request(f"{api_base}/pulls/{pr_number}")
+
+
+def fetch_commits(client, repo, pr_number):
+    """Paginate PR commits (up to 3 pages / 300 commits)."""
+    api_base = f"https://api.github.com/repos/{repo}"
+    return client.paginate(f"{api_base}/pulls/{pr_number}/commits", page_size=100, max_pages=MAX_COMMITS_PAGES)
+
+
+def commit_email(commit):
+    commit_obj = commit.get("commit") if isinstance(commit, dict) else None
+    author = (commit_obj or {}).get("author") if isinstance(commit_obj, dict) else None
+    return (author or {}).get("email", "") if isinstance(author, dict) else ""
+
+
+def fetch_latest_review(client, repo, pr_number):
+    """Return the latest CHANGES_REQUESTED or COMMENTED review as a dict (or ``{}``).
+
+    Deliberately fetches a single 100-item page (same as the original shell logic);
+    PRs with more than 100 reviews hydrate only the first page.
+    """
+    api_base = f"https://api.github.com/repos/{repo}"
+    reviews = client.request(f"{api_base}/pulls/{pr_number}/reviews?per_page=100")
+    matches = [
+        r for r in (reviews or [])
+        if isinstance(r, dict) and _REVIEW_STATE_RE.match(str(r.get("state") or ""))
+    ]
+    return matches[-1] if matches else {}
+
+
+def fetch_review_comments(client, repo, pr_number, review_id):
+    """Fetch the review's inline comments.
+
+    Deliberately fetches a single 100-item page (same as the original shell logic);
+    reviews with more than 100 inline comments hydrate only the first page.
+    """
+    api_base = f"https://api.github.com/repos/{repo}"
+    comments = client.request(f"{api_base}/pulls/{pr_number}/reviews/{review_id}/comments?per_page=100")
+    return comments if isinstance(comments, list) else []
+
+
+def format_review_comments(comments, max_bytes=MAX_INLINE_COMMENT_BYTES):
+    """Format inline review comments (``path:line`` + body), capped at ``max_bytes``."""
+    out = []
+    for c in comments or []:
+        if not isinstance(c, dict):
+            continue
+        path = c.get("path") or "unknown"
+        line = c.get("line")
+        if line is None or line is False:
+            line = c.get("original_line")
+        if line is None or line is False:
+            line = 0
+        body = c.get("body") or ""
+        out.append(f"- {path}:{line}\n{body}\n")
+    md = "".join(out)
+    data = md.encode("utf-8")
+    if len(data) > max_bytes:
+        md = data[:max_bytes].decode("utf-8", errors="ignore")
+    return md
+
+
+def build_prompt(*, pr_number, pr_url, pr_title, head_ref, base_ref, review_user, review_state,
+                 review_body, review_comments_md, extra, verify_command):
+    """Build the formatted PR-fix prompt for the agent."""
+    parts = [
+        f"Address the review feedback on Pull Request #{pr_number} ({pr_url}).\n\n",
+        f"Title: {pr_title}\n",
+        f"Target branch: {head_ref} (base: {base_ref})\n\n",
+    ]
+    if review_user or review_state:
+        parts.append(f"Latest review ({review_state or 'unknown'} by {review_user or 'unknown'}):\n")
+    if review_body:
+        parts.append(f"{review_body}\n\n")
+    if review_comments_md:
+        parts.append(f"Inline review comments:\n{review_comments_md}\n")
+    if extra:
+        parts.append(f"Additional maintainer guidance:\n{extra}\n\n")
+    parts.append(
+        "Requirements:\n"
+        "- If the `session-history` MCP server is available, call `list_sessions` and `get_session_summary` "
+        "for this repo/PR so you have context on earlier attempts before making edits.\n"
+        "- Make minimal, clean, well-tested changes scoped strictly to the review findings and PR scope.\n"
+        "- Add or update unit tests covering any behavioral fixes.\n"
+        f"- Run `{verify_command}` (and any other relevant local verification) before finishing.\n"
+        "- Do not commit, push, or open a PR manually; `agentrunnerd` handles committing and pushing to the existing PR branch.\n"
+    )
+    return "".join(parts)
+
+
+def hydrate_pr_fix(*, repo, pr_number, max_iterations=3, event_name="workflow_dispatch",
+                   comment_body="", extra_instructions="", review_id="", review_state="",
+                   review_user="", review_body="", verify_command=DEFAULT_VERIFY_COMMAND,
+                   token="", gh=None):
+    """Hydrate the PR-fix context for the agent.
+
+    Returns the outputs dict (``skip``, ``head_ref``, ``base_ref``, ``instructions``,
+    plus an optional ``notice``) — ``skip`` is always "true"/"false". Raises
+    ``ValueError`` for non-numeric ``pr_number``/``max_iterations`` or an invalid
+    head ref. ``notice`` is a printed-ready GitHub annotation line.
+    """
+    pr_raw = str(pr_number or "").strip()
+    if not re.fullmatch(r"[0-9]+", pr_raw):
+        raise ValueError(f"pr_number must be numeric, got: {pr_raw!r}")
+    max_raw = str(max_iterations or "").strip()
+    if not re.fullmatch(r"[0-9]+", max_raw):
+        raise ValueError(f"max_iterations must be numeric, got: {max_raw!r}")
+    max_iter = int(max_raw)
+
+    extra = (extra_instructions or "").strip()
+    if event_name == "issue_comment":
+        parsed = parse_trigger(comment_body, "fix")
+        if parsed is None:
+            return {
+                "skip": "true",
+                "head_ref": "",
+                "base_ref": "",
+                "instructions": "",
+                "notice": "::notice::Skipping comment that does not start with /fix.",
+            }
+        extra = parsed
+
+    client = gh or GhClient(token)
+    pr = fetch_pr(client, repo, pr_raw)
+
+    state = pr.get("state")
+    if state != "open":
+        return {
+            "skip": "true",
+            "head_ref": "",
+            "base_ref": "",
+            "instructions": "",
+            "notice": f"::notice::Skipping PR #{pr_raw} because state is {state}.",
+        }
+
+    head = pr.get("head") or {}
+    head_repo = (head.get("repo") or {}).get("full_name", "")
+    if head_repo != repo:
+        return {
+            "skip": "true",
+            "head_ref": "",
+            "base_ref": "",
+            "instructions": "",
+            "notice": f"::warning::Refusing to push to fork PR head repository: {head_repo}",
+        }
+
+    head_ref = head.get("ref", "")
+    base_ref = (pr.get("base") or {}).get("ref") or "main"
+    pr_title = pr.get("title", "")
+    pr_url = pr.get("html_url", "")
+
+    validate_ref(head_ref)
+
+    if event_name == "pull_request_review":
+        commits = fetch_commits(client, repo, pr_raw)
+        bot_count = 0
+        first_email = ""
+        if commits:
+            first_email = commit_email(commits[0])
+        for c in commits:
+            if commit_email(c) == BOT_EMAIL:
+                bot_count += 1
+        fix_rounds = bot_count
+        if first_email == BOT_EMAIL and bot_count > 0:
+            fix_rounds = bot_count - 1
+        if fix_rounds >= max_iter:
+            return {
+                "skip": "true",
+                "head_ref": "",
+                "base_ref": "",
+                "instructions": "",
+                "notice": f"::warning::PR #{pr_raw} reached autonomous fix cap "
+                          f"({fix_rounds}/{max_raw}); add /fix manually or assign needs-human.",
+            }
+
+    review_id = (review_id or "").strip()
+    review_state = (review_state or "").strip()
+    review_user = (review_user or "").strip()
+    review_body = review_body or ""
+    if not review_id:
+        latest = fetch_latest_review(client, repo, pr_raw)
+        review_id = str(latest.get("id", "") or "")
+        if not review_state:
+            review_state = latest.get("state", "") or ""
+        if not review_user:
+            review_user = ((latest.get("user") or {}).get("login", "")) or ""
+        if not review_body:
+            review_body = latest.get("body", "") or ""
+
+    review_comments_md = ""
+    if review_id:
+        comments = fetch_review_comments(client, repo, pr_raw, review_id)
+        review_comments_md = format_review_comments(comments)
+
+    if event_name == "pull_request_review" and (review_state or "").lower() == "commented":
+        combined_feedback = f"{review_body}\n{review_comments_md}"
+        if not _REVIEW_COMMENT_MARKER_RE.search(combined_feedback):
+            return {
+                "skip": "true",
+                "head_ref": "",
+                "base_ref": "",
+                "instructions": "",
+                "notice": "::notice::Skipping commented review without [ERROR] or [WARNING] findings.",
+            }
+
+    prompt = build_prompt(
+        pr_number=pr_raw,
+        pr_url=pr_url,
+        pr_title=pr_title,
+        head_ref=head_ref,
+        base_ref=base_ref,
+        review_user=review_user,
+        review_state=review_state,
+        review_body=review_body,
+        review_comments_md=review_comments_md,
+        extra=extra,
+        verify_command=(verify_command or DEFAULT_VERIFY_COMMAND).strip() or DEFAULT_VERIFY_COMMAND,
+    )
+    return {"skip": "false", "head_ref": head_ref, "base_ref": base_ref, "instructions": prompt}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Hydrate the PR-fix context for the agent.")
+    parser.parse_args(argv)
+
+    repo = os.environ.get("REPO", "")
+    token = os.environ.get("GH_TOKEN", "")
+    event_name = os.environ.get("EVENT_NAME", "").strip() or "workflow_dispatch"
+    pr_number = os.environ.get("PR_NUMBER", "").strip()
+    max_iterations = os.environ.get("MAX_ITERATIONS", "3").strip() or "3"
+    comment_body = os.environ.get("COMMENT_BODY", "")
+    extra_instructions = os.environ.get("EXTRA_INSTRUCTIONS", "")
+    review_id = os.environ.get("REVIEW_ID", "").strip()
+    review_state = os.environ.get("REVIEW_STATE", "").strip()
+    review_user = os.environ.get("REVIEW_USER", "").strip()
+    review_body = os.environ.get("REVIEW_BODY", "")
+    verify_command = os.environ.get("VERIFY_COMMAND", "").strip() or DEFAULT_VERIFY_COMMAND
+
+    try:
+        vals = hydrate_pr_fix(
+            repo=repo,
+            pr_number=pr_number,
+            max_iterations=max_iterations,
+            event_name=event_name,
+            comment_body=comment_body,
+            extra_instructions=extra_instructions,
+            review_id=review_id,
+            review_state=review_state,
+            review_user=review_user,
+            review_body=review_body,
+            verify_command=verify_command,
+            token=token,
+        )
+    except ValueError as exc:
+        print(f"::error::{exc}")
+        return 1
+
+    notice = vals.pop("notice", "")
+    if notice:
+        print(notice)
+    write_github_output(vals)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

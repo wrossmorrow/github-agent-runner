@@ -1,0 +1,198 @@
+name: Workflow Helper
+description: >-
+  Composite helper dispatching to the Python 3 stdlib scripts under
+  actions/workflow-helper: hydrate-issue (issue hydration), hydrate-pr-fix
+  (PR-fix hydration / loop guard), automerge-policy (policy gate) and
+  automerge-merge (merge-time re-verification).
+
+inputs:
+  mode:
+    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge"
+    required: true
+  repo:
+    description: "GitHub repository (owner/name). Defaults to the repository running the workflow."
+    required: false
+    default: ""
+  token:
+    description: "GitHub token used for API access. Defaults to github.token."
+    required: false
+    default: ""
+  event-name:
+    description: "Event name driving the helper (issue_comment | pull_request_review | workflow_dispatch)."
+    required: false
+    default: ""
+  issue-number:
+    description: "Hydrate-issue: GitHub issue number to implement and open a PR for."
+    required: false
+    default: ""
+  pr-number:
+    description: "Hydrate-pr-fix / automerge modes: pull request number to target."
+    required: false
+    default: ""
+  max-iterations:
+    description: "Hydrate-pr-fix: maximum autonomous fix rounds on this PR (default: 3)."
+    required: false
+    default: "3"
+  target-branch:
+    description: "Hydrate-issue: target branch name (defaults to bot/issue-<issue_number>)."
+    required: false
+    default: ""
+  extra-instructions:
+    description: "Optional extra guidance appended to the agent prompt."
+    required: false
+    default: ""
+  comment-body:
+    description: "Hydrate modes: the triggering comment body (used to parse /solve or /fix)."
+    required: false
+    default: ""
+  review-id:
+    description: "Hydrate-pr-fix: the triggering review id (enables direct review hydration)."
+    required: false
+    default: ""
+  review-state:
+    description: "Hydrate-pr-fix: the triggering review state."
+    required: false
+    default: ""
+  review-user:
+    description: "Hydrate-pr-fix: the triggering review user login."
+    required: false
+    default: ""
+  review-body:
+    description: "Hydrate-pr-fix: the triggering review body."
+    required: false
+    default: ""
+  verify-command:
+    description: "Hydrate modes: command the agent should run to verify changes (default: just check)."
+    required: false
+    default: "just check"
+  bot-login:
+    description: "Automerge modes: pinned agent bot login (e.g. review-bot[bot])."
+    required: false
+    default: ""
+  review-login:
+    description: "Automerge-policy: login of the triggering review."
+    required: false
+    default: ""
+  review-commit-id:
+    description: "Automerge-policy: commit id of the triggering review."
+    required: false
+    default: ""
+  default-branch:
+    description: "Automerge modes: default branch to enforce (default: main)."
+    required: false
+    default: ""
+  expected-sha:
+    description: "Automerge-merge: expected head sha of the PR to merge."
+    required: false
+    default: ""
+  block-labels:
+    description: "Automerge-merge: comma-separated blocking labels."
+    required: false
+    default: ""
+  require-opt-in-label:
+    description: "Automerge-merge: opt-in label required to merge (empty string disables)."
+    required: false
+    default: ""
+  policy-path:
+    description: "Automerge-policy: path to the automerge policy JSON file."
+    required: false
+    default: ".github/automerge-policy.json"
+
+outputs:
+  skip:
+    description: "true when the helper declined to hydrate (non-matching trigger, closed/fork PR, fix cap reached, or info-only commented review)"
+    value: ${{ steps.helper.outputs.skip }}
+  branch:
+    description: "Target branch (hydrate-issue)"
+    value: ${{ steps.helper.outputs.branch }}
+  head_ref:
+    description: "PR head ref (hydrate-pr-fix, automerge-policy)"
+    value: ${{ steps.helper.outputs.head_ref }}
+  base_ref:
+    description: "PR base ref (hydrate-pr-fix, automerge-policy)"
+    value: ${{ steps.helper.outputs.base_ref }}
+  instructions:
+    description: "Formatted agent prompt (hydrate-issue, hydrate-pr-fix)"
+    value: ${{ steps.helper.outputs.instructions }}
+  eligible:
+    description: "true when the PR passed the policy gate (automerge-policy)"
+    value: ${{ steps.helper.outputs.eligible }}
+  dry_run:
+    description: "true when the automerge policy runs in dry-run mode (automerge-policy)"
+    value: ${{ steps.helper.outputs.dry_run }}
+  require_agent_audit:
+    description: "true when the agent audit is required before merge (automerge-policy)"
+    value: ${{ steps.helper.outputs.require_agent_audit }}
+  pr_number:
+    description: "Pull request number (automerge-policy)"
+    value: ${{ steps.helper.outputs.pr_number }}
+  head_sha:
+    description: "PR head sha (automerge-policy)"
+    value: ${{ steps.helper.outputs.head_sha }}
+  linked_issue:
+    description: "Linked issue number extracted from the PR body (automerge-policy)"
+    value: ${{ steps.helper.outputs.linked_issue }}
+  block_labels:
+    description: "Comma-separated blocking labels recorded in the policy gate (automerge-policy)"
+    value: ${{ steps.helper.outputs.block_labels }}
+  require_opt_in_label:
+    description: "Opt-in label required to automerge, when the branch prefix does not match (automerge-policy)"
+    value: ${{ steps.helper.outputs.require_opt_in_label }}
+  reason:
+    description: "Human-readable eligibility reason (automerge-policy)"
+    value: ${{ steps.helper.outputs.reason }}
+  already_approved:
+    description: "true when the merge-bot approval already exists for this sha (automerge-merge)"
+    value: ${{ steps.helper.outputs.already_approved }}
+
+runs:
+  using: composite
+  steps:
+    - id: helper
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        ACTION_PATH: ${{ github.action_path }}
+        REPO: ${{ inputs.repo || github.repository }}
+        GH_TOKEN: ${{ inputs.token || github.token }}
+        EVENT_NAME: ${{ inputs['event-name'] }}
+        ISSUE_NUMBER: ${{ inputs['issue-number'] }}
+        PR_NUMBER: ${{ inputs['pr-number'] }}
+        MAX_ITERATIONS: ${{ inputs['max-iterations'] }}
+        TARGET_BRANCH: ${{ inputs['target-branch'] }}
+        EXTRA_INSTRUCTIONS: ${{ inputs['extra-instructions'] }}
+        COMMENT_BODY: ${{ inputs['comment-body'] }}
+        REVIEW_ID: ${{ inputs['review-id'] }}
+        REVIEW_STATE: ${{ inputs['review-state'] }}
+        REVIEW_USER: ${{ inputs['review-user'] }}
+        REVIEW_BODY: ${{ inputs['review-body'] }}
+        VERIFY_COMMAND: ${{ inputs['verify-command'] }}
+        BOT_LOGIN: ${{ inputs['bot-login'] }}
+        REVIEW_LOGIN: ${{ inputs['review-login'] }}
+        REVIEW_COMMIT_ID: ${{ inputs['review-commit-id'] }}
+        DEFAULT_BRANCH: ${{ inputs['default-branch'] }}
+        EXPECTED_SHA: ${{ inputs['expected-sha'] }}
+        BLOCK_LABELS: ${{ inputs['block-labels'] }}
+        REQUIRE_OPT_IN_LABEL: ${{ inputs['require-opt-in-label'] }}
+        POLICY_PATH: ${{ inputs['policy-path'] }}
+      run: |
+        set -euo pipefail
+        case "$MODE" in
+          hydrate-issue)
+            python3 "$ACTION_PATH/hydrate_issue.py"
+            ;;
+          hydrate-pr-fix)
+            python3 "$ACTION_PATH/hydrate_pr_fix.py"
+            ;;
+          automerge-policy)
+            policy_path="${POLICY_PATH:-.github/automerge-policy.json}"
+            python3 "$ACTION_PATH/automerge_policy.py" --policy "$policy_path"
+            ;;
+          automerge-merge)
+            python3 "$ACTION_PATH/automerge_merge.py"
+            ;;
+          *)
+            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge)"
+            exit 1
+            ;;
+        esac
