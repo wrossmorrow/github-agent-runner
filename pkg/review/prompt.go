@@ -63,7 +63,7 @@ Edit the repository workspace to complete the requested change or revert, and ru
 Do NOT modify workflow files (.github/workflows/**) or CODEOWNERS, and do NOT run git commit or git push directly (agentrunnerd validates, commits, and pushes your changes).
 End your final response with a single JSON object matching:
 {
-  "verdict": "APPROVE" | "COMMENT" | "REQUEST_CHANGES",
+  "verdict": "APPROVE",
   "title": "concise commit or PR title",
   "summary": "concise summary of edits and checks run",
   "comments": []
@@ -171,7 +171,14 @@ func AssembleSystemPrompt(dirs []string, mode, output string) (string, error) {
 // PR that must be verified against the current diff.
 func BuildUserPrompt(req Request, diffStat string, hasRepoAgentsMD bool, priorThreads []ReviewThread) string {
 	var b strings.Builder
-	b.WriteString("## Review Request\n")
+	switch {
+	case IsWriteOutput(req.Output):
+		b.WriteString("## Task Request\n")
+	case req.Output == OutputReleaseDraft:
+		b.WriteString("## Release Notes Request\n")
+	default:
+		b.WriteString("## Review Request\n")
+	}
 	if req.EventName != "" {
 		fmt.Fprintf(&b, "- Event: `%s`\n", req.EventName)
 	}

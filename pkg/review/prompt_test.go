@@ -283,3 +283,26 @@ func TestSystemPromptsMentionResolvedThreadIds(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildUserPromptHeadingByOutput(t *testing.T) {
+	cases := []struct {
+		output string
+		want   string
+	}{
+		{OutputBranchCommit, "## Task Request\n"},
+		{OutputRevertPR, "## Task Request\n"},
+		{OutputReleaseDraft, "## Release Notes Request\n"},
+		{OutputPRReview, "## Review Request\n"},
+		{OutputSuggest, "## Review Request\n"},
+		{"", "## Review Request\n"},
+	}
+	for _, tc := range cases {
+		got := BuildUserPrompt(Request{
+			Output:       tc.output,
+			Instructions: "Do work.",
+		}, "", false, nil)
+		if !strings.HasPrefix(got, tc.want) {
+			t.Errorf("BuildUserPrompt(output=%q) started with %q, want prefix %q", tc.output, got, tc.want)
+		}
+	}
+}
