@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
@@ -37,6 +39,9 @@ Respond with ONLY a single valid JSON object matching:
 	formatWriteBranchNudgePrompt = `Your previous response did not contain the required final JSON summary object.
 Do not run any more tools. Respond with ONLY a single valid JSON object matching:
 {"verdict":"APPROVE","title":"concise commit/PR title","summary":"concise summary of changes made and checks run","comments":[]}`
+
+	defaultSessionSinkFlushInterval = 5 * time.Second
+	sessionSinkActiveTimeout        = 5 * time.Second
 
 	formatWriteBranchContinuePrompt = `You have not made any workspace edits yet.
 Use your file and bash tools to implement the requested changes in the workspace, run the repository's validation/test commands, and then end your final response with a single valid JSON object matching:
@@ -77,6 +82,9 @@ type Runner struct {
 	Poster            Poster
 	RetryBackoff      time.Duration
 	SessionSinkClient *http.Client
+	// SessionSinkFlushInterval overrides the default 5s interval between
+	// incremental status="active" transcript flushes. Zero keeps the default.
+	SessionSinkFlushInterval time.Duration
 }
 
 // Run spawns `pi`, executes the review prompt, streams GitHub Actions log
@@ -149,6 +157,74 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	sessionFile := filepath.Join(piDir, sessionID+".jsonl")
 
 	effectiveModel := effectiveModel(r.Config, req)
+
+	sinkEndpoint := strings.TrimSpace(r.Config.SessionSinkEndpoint)
+	sinkToken := os.Getenv("SESSION_SINK_TOKEN")
+	var turns atomic.Int64
+	var sinkWg sync.WaitGroup
+	var sinkCancel context.CancelFunc
+	baseMeta := SessionArchiveMetadata{
+		Status:      "active",
+		SessionID:   sessionID,
+		SessionKind: sessionKind,
+		SessionName: sessionName,
+		Repo:        req.Repo,
+		PRNumber:    req.PRNumber,
+		IssueNumber: req.IssueNumber,
+		RunID:       req.RunID,
+		HeadSHA:     req.HeadSHA,
+		BaseRef:     req.BaseRef,
+		Tag:         req.Tag,
+		Provider:    providerName(r.Config),
+		Model:       effectiveModel,
+		Mode:        r.Config.Mode,
+		Output:      req.Output,
+		StartedAt:   startedAt,
+	}
+	postActive := func() {
+		if sinkEndpoint == "" {
+			return
+		}
+		meta := baseMeta
+		meta.Turns = int(turns.Load())
+		activeCtx, activeCancel := context.WithTimeout(context.Background(), sessionSinkActiveTimeout)
+		defer activeCancel()
+		if uerr := uploadSessionArchive(activeCtx, r.SessionSinkClient, sinkEndpoint, sinkToken, meta, sessionFile); uerr != nil {
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: session archive upload failed: %v\n", uerr)
+		}
+	}
+	if sinkEndpoint != "" {
+		postActive()
+
+		interval := r.SessionSinkFlushInterval
+		if interval <= 0 {
+			interval = defaultSessionSinkFlushInterval
+		}
+		sinkCtx, cancel := context.WithCancel(context.Background())
+		sinkCancel = cancel
+		sinkWg.Add(1)
+		go func() {
+			defer sinkWg.Done()
+			defer sinkCancel()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			lastSize := fileSizeOrZero(sessionFile)
+			for {
+				select {
+				case <-sinkCtx.Done():
+					return
+				case <-ticker.C:
+					size := fileSizeOrZero(sessionFile)
+					if size <= lastSize {
+						continue
+					}
+					lastSize = size
+					postActive()
+				}
+			}
+		}()
+	}
+
 	_, _ = fmt.Fprintf(logOut, "agentrunner: session=%s provider=%s model=%s gateway=%s hasGatewayToken=%v (len=%d)\n",
 		sessionID, providerName(r.Config), effectiveModel, r.Config.GatewayEndpoint, gatewayToken != "", len(gatewayToken))
 
@@ -165,6 +241,12 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	}
 
 	env := buildChildEnv(r.Config, req, piDir)
+	if sessionFile != "" {
+		// Test helpers (and pi itself) need to know where the transcript lives.
+		// The real pi child gets the path via --session; this mirrors it for the
+		// test helper, which only sees the environment.
+		env = append(env, "AGENTRUNNER_SESSION_FILE="+sessionFile)
+	}
 	client := pirpc.NewClient(bin, args, req.Workspace, env)
 	client.Stderr = logOut
 	if err := client.Start(); err != nil {
@@ -172,10 +254,12 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	}
 
 	var outcome *Outcome
-	turns := 0
 	defer func() {
+		if sinkCancel != nil {
+			sinkCancel()
+			sinkWg.Wait()
+		}
 		var stats map[string]any
-		sinkEndpoint := strings.TrimSpace(r.Config.SessionSinkEndpoint)
 		if sinkEndpoint != "" {
 			statsCtx, statsCancel := context.WithTimeout(context.Background(), 2*time.Second)
 			stats, _ = client.Stats(statsCtx)
@@ -211,7 +295,8 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 				Model:       effectiveModel,
 				Mode:        r.Config.Mode,
 				Output:      req.Output,
-				Turns:       turns,
+				Status:      "closed",
+				Turns:       int(turns.Load()),
 				EndReason:   endReason,
 				StartedAt:   startedAt,
 				EndedAt:     time.Now().UTC(),
@@ -248,7 +333,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 		ctx, client, events, userPrompt, transientRetryPrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
 	)
 	if err != nil {
-		return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: turns}, err
+		return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, err
 	}
 
 	var reviewRes *Result
@@ -256,27 +341,27 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 		reviewRes, err = ExtractReleaseResult(finalText, req.Tag)
 	} else {
 		reviewRes, err = ExtractReviewResult(finalText)
-		if err != nil && IsWriteOutput(req.Output) && ctx.Err() == nil && (r.Config.Limits.MaxTurns <= 0 || turns < r.Config.Limits.MaxTurns) {
+		if err != nil && IsWriteOutput(req.Output) && ctx.Err() == nil && (r.Config.Limits.MaxTurns <= 0 || int(turns.Load()) < r.Config.Limits.MaxTurns) {
 			if changed, statusErr := listChangedPaths(ctx, req.Workspace); statusErr == nil && len(changed) == 0 {
 				_, _ = fmt.Fprintln(logOut, "agentrunner: write-branch output missing final JSON and workspace has no edits; nudging to implement changes...")
 				contText, contErr := sendPromptWithTransportRetries(
 					ctx, client, events, formatWriteBranchContinuePrompt, formatWriteBranchContinuePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
 				)
 				if contErr != nil {
-					return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: turns}, contErr
+					return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, contErr
 				}
 				finalText = contText
 				reviewRes, err = ExtractReviewResult(finalText)
 			}
 		}
-		if err != nil && ctx.Err() == nil && (r.Config.Limits.MaxTurns <= 0 || turns < r.Config.Limits.MaxTurns) {
+		if err != nil && ctx.Err() == nil && (r.Config.Limits.MaxTurns <= 0 || int(turns.Load()) < r.Config.Limits.MaxTurns) {
 			nudgePrompt := selectFormatNudgePrompt(r.Config.Mode, req.Output)
 			_, _ = fmt.Fprintln(logOut, "agentrunner: assistant output missing valid final JSON; nudging once in-session...")
 			nudgeText, nudgeErr := sendPromptWithTransportRetries(
 				ctx, client, events, nudgePrompt, nudgePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
 			)
 			if nudgeErr != nil {
-				return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: turns}, nudgeErr
+				return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, nudgeErr
 			}
 			finalText = nudgeText
 			reviewRes, err = ExtractReviewResult(finalText)
@@ -290,7 +375,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 			preview = preview[:400] + "..."
 		}
 		_, _ = fmt.Fprintf(logOut, "pi final assistant text: %s\n", preview)
-		return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: turns}, err
+		return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, err
 	}
 
 	if r.Poster != nil {
@@ -299,7 +384,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 		// GitHub Actions job log instead of the ephemeral agent container log.
 		req.LogOut = logOut
 		if err := r.Poster.PostReview(ctx, req, reviewRes); err != nil {
-			return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: turns}, fmt.Errorf("posting review: %w", err)
+			return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, fmt.Errorf("posting review: %w", err)
 		}
 	}
 
@@ -318,7 +403,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 		PRNumber:  prNumber,
 		Result:    reviewRes,
 		ExitCode:  exitCode,
-		Turns:     turns,
+		Turns:     int(turns.Load()),
 	}
 	return outcome, nil
 }
@@ -399,7 +484,7 @@ func sendPromptWithTransportRetries(
 	maxRetries int,
 	backoff time.Duration,
 	maxTurns int,
-	turns *int,
+	turns *atomic.Int64,
 	logOut io.Writer,
 ) (string, error) {
 	skipSend := false
@@ -435,14 +520,14 @@ func sendPromptWithTransportRetries(
 
 		remainingTurns := 0
 		if maxTurns > 0 {
-			remainingTurns = maxTurns - *turns
+			remainingTurns = maxTurns - int(turns.Load())
 			if remainingTurns <= 0 {
 				remainingTurns = 1
 			}
 		}
 
 		attemptText, attemptTurns, err := streamUntilEnd(ctx, events, remainingTurns, client, logOut)
-		*turns += attemptTurns
+		turns.Add(int64(attemptTurns))
 		if err == nil {
 			return attemptText, nil
 		}
@@ -450,7 +535,7 @@ func sendPromptWithTransportRetries(
 		canRetry := attempt < maxRetries &&
 			ctx.Err() == nil &&
 			isTransientTransportError(err) &&
-			(maxTurns <= 0 || *turns < maxTurns)
+			(maxTurns <= 0 || int(turns.Load()) < maxTurns)
 		if !canRetry {
 			return "", err
 		}
@@ -469,7 +554,7 @@ func waitForBackoffOrActiveTurn(
 	ctx context.Context,
 	events <-chan pirpc.Event,
 	delay time.Duration,
-	turns *int,
+	turns *atomic.Int64,
 	logOut io.Writer,
 ) (bool, error) {
 	timer := time.NewTimer(delay)
@@ -491,7 +576,7 @@ func waitForBackoffOrActiveTurn(
 				_, _ = fmt.Fprintf(logOut, "agentrunner: pi became active during backoff (%s); awaiting active turn...\n", evType)
 				return true, nil
 			case "turn_start":
-				*turns++
+				turns.Add(1)
 				_, _ = fmt.Fprintln(logOut, "agentrunner: pi started next turn during backoff; awaiting active turn...")
 				return true, nil
 			case "session_closed":
@@ -719,6 +804,15 @@ func buildChildEnv(cfg Config, req Request, piDir string) []string {
 		add("AGENT_GITHUB_PR", fmt.Sprintf("%d", req.PRNumber))
 	}
 	return env
+}
+
+// fileSizeOrZero returns the current size of path, or zero when it does not exist.
+func fileSizeOrZero(path string) int64 {
+	st, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return st.Size()
 }
 
 // effectiveModel returns the model to use for a run: the request's override when

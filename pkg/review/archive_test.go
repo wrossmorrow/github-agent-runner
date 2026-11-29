@@ -138,7 +138,9 @@ func TestRunnerSessionArchiveFailOpen(t *testing.T) {
 			}
 			mu.Lock()
 			hits++
-			gotStats = meta.Stats
+			if meta.Status == "closed" {
+				gotStats = meta.Stats
+			}
 			mu.Unlock()
 			http.Error(w, "sink unavailable", http.StatusInternalServerError)
 		})},
@@ -168,8 +170,8 @@ func TestRunnerSessionArchiveFailOpen(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if hits != 1 {
-		t.Fatalf("expected 1 upload attempt to sessionSink, got %d", hits)
+	if hits < 2 {
+		t.Fatalf("expected at least 2 upload attempts to sessionSink (initial active + final closed), got %d", hits)
 	}
 	if gotStats == nil || gotStats["totalTokens"] != float64(42) {
 		t.Fatalf("expected session stats from pi in archive metadata, got %+v", gotStats)
