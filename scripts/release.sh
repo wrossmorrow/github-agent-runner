@@ -137,7 +137,7 @@ import sys
 
 worktree_dir, version = sys.argv[1], sys.argv[2]
 pattern = re.compile(
-    r"(wrossmorrow/github-agent-runner/(?:action|actions/workflow-helper))@main\b"
+    r"""(wrossmorrow/github-agent-runner/(?:action|actions/workflow-helper))@main(?=$|[\s"'#])"""
 )
 
 files = sorted(glob.glob(os.path.join(worktree_dir, ".github/workflows/reusable-*.yml")))
@@ -225,7 +225,12 @@ fi
 if [ "$UPDATE_MAJOR" = "true" ]; then
   echo "==> Updating floating major tag ${MAJOR} -> ${VERSION}..."
   git tag -f -a "$MAJOR" "$RELEASE_SHA" -m "Floating major tag ${MAJOR} -> ${VERSION}"
-  git push -f "$REMOTE" "refs/tags/${MAJOR}"
+  if ! git push -f "$REMOTE" "refs/tags/${MAJOR}"; then
+    echo "error: ${VERSION} is already pushed to ${REMOTE}, but updating floating major tag ${MAJOR} failed." >&2
+    echo "hint: do NOT re-run 'just release ${VERSION} --push'; retry updating ${MAJOR} manually with:" >&2
+    echo "  git push -f \"${REMOTE}\" \"refs/tags/${MAJOR}\"" >&2
+    exit 1
+  fi
 fi
 
 echo

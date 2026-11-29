@@ -30,9 +30,10 @@ jobs:
 ```
 
 - Always use the full path (`<owner>/<repo>/.github/workflows/<file>@<ref>`).
-- `<ref>` selects the **workflow definition**; it is `@main` by default and can
-  be a tagged release or full commit SHA. It does **not** pin the executable
-  action/helper code (see the pinning note below).
+- `<ref>` can be `@main` (tracks `main`), `@v0` (floating major release), or an
+  immutable `@vX.Y.Z` tag / full commit SHA cut via `just release` (which also
+  pins the underlying action and workflow-helper refs to `@vX.Y.Z`; see
+  [Pinning & releases](#pinning--releases) below).
 - The caller must grant at least the permissions the reusable workflow requests
   (GitHub intersects the two). Secrets are passed explicitly, not inherited.
 
