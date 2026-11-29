@@ -22,6 +22,7 @@ jobs:
       lint: ${{ steps.filter.outputs.lint }}
       action_smoke: ${{ steps.filter.outputs.action_smoke }}
       usage_sink: ${{ steps.filter.outputs.usage_sink }}
+      workflow_helper: ${{ steps.filter.outputs.workflow_helper }}
     steps:
       - uses: actions/checkout@v7
         if: github.event_name == 'pull_request'
@@ -38,18 +39,20 @@ jobs:
           lint=false
           action_smoke=false
           usage_sink=false
+          workflow_helper=false
 
           if [ "$EVENT_NAME" != "pull_request" ]; then
             go=true
             lint=true
             action_smoke=true
             usage_sink=true
+            workflow_helper=true
           else
             changed="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
             if printf '%s\n' "$changed" | grep -Eq '^(api|cmd|pkg)/|^go\.(mod|sum)$|^justfile$|^\.github/workflows/ci\.yml$'; then
               go=true
             fi
-            if printf '%s\n' "$changed" | grep -Eq '^(\.github|action|config|charts|examples)/'; then
+            if printf '%s\n' "$changed" | grep -Eq '^(\.github|action|actions|config|charts|examples)/'; then
               lint=true
             fi
             if printf '%s\n' "$changed" | grep -Eq '^action/|^cmd/agentrunnerd/|^pkg/(review|pirpc)/|^api/|^go\.(mod|sum)$|^\.github/workflows/ci\.yml$'; then
@@ -58,6 +61,9 @@ jobs:
             if printf '%s\n' "$changed" | grep -Eq '^addons/usage-sink/|^justfile$|^\.github/workflows/ci\.yml$'; then
               usage_sink=true
             fi
+            if printf '%s\n' "$changed" | grep -Eq '^actions/workflow-helper/|^\.github/workflows/ci\.yml$'; then
+              workflow_helper=true
+            fi
           fi
 
           {
@@ -65,6 +71,7 @@ jobs:
             echo "lint=${lint}"
             echo "action_smoke=${action_smoke}"
             echo "usage_sink=${usage_sink}"
+            echo "workflow_helper=${workflow_helper}"
           } >> "$GITHUB_OUTPUT"
 
   go:
@@ -116,6 +123,7 @@ jobs:
           paths = sorted(
               glob.glob(".github/workflows/*.yml")
               + glob.glob("action/*.yml")
+              + glob.glob("actions/*/*.yml")
               + glob.glob("config/crd/*.yaml")
               + glob.glob("config/controller/*.yaml")
               + glob.glob("charts/agentrunner-controller/crds/*.yaml")
@@ -228,3 +236,17 @@ jobs:
 
       - name: Run usage-sink validation suite
         run: just check-usage-sink
+
+  workflow-helper:
+    name: Workflow helper tests
+    needs: changes
+    if: needs.changes.outputs.workflow_helper == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run workflow-helper Python tests
+        run: python3 -m unittest discover -s actions/workflow-helper -v
+
+      - name: Syntax-check workflow-helper action script
+        run: yq '.runs.steps[0].run' actions/workflow-helper/action.yml | bash -n

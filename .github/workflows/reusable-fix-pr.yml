@@ -1,0 +1,113 @@
+name: Reusable Agent Fix PR
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: ARC author runner scale-set label (e.g. github-agent-runner-author)
+        required: true
+        type: string
+      pr-number:
+        description: Pull request number to update in response to review feedback
+        required: true
+        type: string
+      event-name:
+        description: Triggering GitHub event name (pull_request_review | issue_comment | workflow_dispatch)
+        required: true
+        type: string
+      review-id:
+        description: Triggering review ID (optional)
+        required: false
+        type: string
+        default: ""
+      review-state:
+        description: Triggering review state (optional)
+        required: false
+        type: string
+        default: ""
+      review-user:
+        description: Triggering review author login (optional)
+        required: false
+        type: string
+        default: ""
+      review-body:
+        description: Triggering review body (optional)
+        required: false
+        type: string
+        default: ""
+      comment-body:
+        description: Triggering comment body when event-name is issue_comment
+        required: false
+        type: string
+        default: ""
+      extra-instructions:
+        description: Optional extra guidance appended to the agent prompt
+        required: false
+        type: string
+        default: ""
+      max-iterations:
+        description: Maximum autonomous fix rounds on this PR (applies to auto-triggered reviews)
+        required: false
+        type: string
+        default: "3"
+      verify-command:
+        description: Validation command the agent should run before finishing
+        required: false
+        type: string
+        default: "just check"
+      model:
+        description: Optional per-run model override (must match spec.agent.allowedModels)
+        required: false
+        type: string
+        default: ""
+      timeout-minutes:
+        description: Job timeout in minutes
+        required: false
+        type: number
+        default: 20
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+jobs:
+  fix:
+    name: "Fix PR #${{ inputs.pr-number }}"
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - id: hydrate
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: hydrate-pr-fix
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          event-name: ${{ inputs.event-name }}
+          pr-number: ${{ inputs.pr-number }}
+          max-iterations: ${{ inputs.max-iterations }}
+          extra-instructions: ${{ inputs.extra-instructions }}
+          comment-body: ${{ inputs.comment-body }}
+          review-id: ${{ inputs.review-id }}
+          review-state: ${{ inputs.review-state }}
+          review-user: ${{ inputs.review-user }}
+          review-body: ${{ inputs.review-body }}
+          verify-command: ${{ inputs.verify-command }}
+
+      - if: steps.hydrate.outputs.skip != 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.hydrate.outputs.head_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - if: steps.hydrate.outputs.skip != 'true'
+        uses: wrossmorrow/github-agent-runner/action@main
+        with:
+          instructions: ${{ steps.hydrate.outputs.instructions }}
+          model: ${{ inputs.model }}
+          fail-on: none
+          output: branch-commit
+          branch: ${{ steps.hydrate.outputs.head_ref }}
+          pr-number: ${{ inputs.pr-number }}
+          open-pr: "false"

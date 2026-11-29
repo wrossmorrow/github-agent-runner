@@ -1,0 +1,86 @@
+name: Reusable Agent Solve Issue
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: ARC author runner scale-set label (e.g. github-agent-runner-author)
+        required: true
+        type: string
+      issue-number:
+        description: GitHub issue number to implement and open a PR for
+        required: true
+        type: string
+      event-name:
+        description: Triggering GitHub event name (workflow_dispatch | issue_comment)
+        required: true
+        type: string
+      target-branch:
+        description: Optional target branch override (defaults to bot/issue-<issue_number>)
+        required: false
+        type: string
+        default: ""
+      extra-instructions:
+        description: Optional extra guidance appended to the agent prompt
+        required: false
+        type: string
+        default: ""
+      comment-body:
+        description: Triggering comment body when event-name is issue_comment
+        required: false
+        type: string
+        default: ""
+      verify-command:
+        description: Validation command the agent should run before finishing
+        required: false
+        type: string
+        default: "just check"
+      model:
+        description: Optional per-run model override (must match spec.agent.allowedModels)
+        required: false
+        type: string
+        default: ""
+      timeout-minutes:
+        description: Job timeout in minutes
+        required: false
+        type: number
+        default: 20
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  solve:
+    name: "Solve Issue #${{ inputs.issue-number }}"
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - id: hydrate
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: hydrate-issue
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          event-name: ${{ inputs.event-name }}
+          issue-number: ${{ inputs.issue-number }}
+          target-branch: ${{ inputs.target-branch }}
+          extra-instructions: ${{ inputs.extra-instructions }}
+          comment-body: ${{ inputs.comment-body }}
+          verify-command: ${{ inputs.verify-command }}
+
+      - if: steps.hydrate.outputs.skip != 'true'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - if: steps.hydrate.outputs.skip != 'true'
+        uses: wrossmorrow/github-agent-runner/action@main
+        with:
+          instructions: ${{ steps.hydrate.outputs.instructions }}
+          model: ${{ inputs.model }}
+          fail-on: none
+          output: branch-commit
+          branch: ${{ steps.hydrate.outputs.branch }}
+          open-pr: "true"

@@ -9,6 +9,7 @@
   "blockedPaths": [
     ".github/**",
     "action/**",
+    "actions/**",
     "**/CODEOWNERS",
     "config/crd/**",
     "charts/**/crds/**",

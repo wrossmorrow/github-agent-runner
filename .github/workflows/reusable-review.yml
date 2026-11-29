@@ -1,0 +1,66 @@
+name: Reusable Agent Review
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: ARC runner scale-set label (e.g. github-agent-runner-review)
+        required: true
+        type: string
+      instructions:
+        description: Review instructions passed to agentrunner
+        required: true
+        type: string
+      output:
+        description: Agentrunner output mode (suggest | pr-review | comment | stdout)
+        required: false
+        type: string
+        default: suggest
+      fail-on:
+        description: Severity threshold that fails the step (none | warning | error)
+        required: false
+        type: string
+        default: error
+      model:
+        description: Optional per-run model override (must match spec.agent.allowedModels)
+        required: false
+        type: string
+        default: ""
+      timeout-minutes:
+        description: Job timeout in minutes
+        required: false
+        type: number
+        default: 15
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    name: Review PR
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: gate
+        shell: bash
+        run: |
+          commit_msg="$(git log -1 --pretty=%B HEAD^2 2>/dev/null || git log -1 --pretty=%B HEAD)"
+          if printf '%s\n' "$commit_msg" | grep -qiE '\[skip (agent-)?review\]'; then
+            echo "::notice::Skipping agent review due to commit opt-out marker."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.gate.outputs.skip != 'true'
+        uses: wrossmorrow/github-agent-runner/action@main
+        with:
+          instructions: ${{ inputs.instructions }}
+          model: ${{ inputs.model }}
+          fail-on: ${{ inputs.fail-on }}
+          output: ${{ inputs.output }}
