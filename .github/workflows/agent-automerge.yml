@@ -51,6 +51,7 @@ jobs:
       head_ref: ${{ steps.eval.outputs.head_ref }}
       base_ref: ${{ steps.eval.outputs.base_ref }}
       linked_issue: ${{ steps.eval.outputs.linked_issue }}
+      block_labels: ${{ steps.eval.outputs.block_labels }}
       reason: ${{ steps.eval.outputs.reason }}
     steps:
       - uses: actions/checkout@v7
@@ -182,6 +183,8 @@ jobs:
           if m:
               linked_issue = m.group(1)
 
+          block_labels_csv = ",".join(sorted(block_labels))
+
           def fail_gate(reason):
               write_outputs({
                   "eligible": "false",
@@ -192,6 +195,7 @@ jobs:
                   "head_ref": head_ref,
                   "base_ref": base_ref,
                   "linked_issue": linked_issue,
+                  "block_labels": block_labels_csv,
                   "reason": reason,
               })
               print(f"Policy gate declined automerge: {reason}")
@@ -340,10 +344,14 @@ jobs:
               "head_ref": head_ref,
               "base_ref": base_ref,
               "linked_issue": linked_issue,
+              "block_labels": block_labels_csv,
               "reason": f"passed all policy gates ({changed_files} files, {changed_lines} lines, 0 unresolved blocking threads)",
           })
           PY_EOF
 
+  # Note: the deterministic `policy` job above is the authoritative security boundary.
+  # Because linked issue titles/bodies from PR authors are untrusted text, this read-only
+  # `audit` verdict is an advisory defense-in-depth check (`stdout` only, no write token).
   audit:
     name: "Audit Rules PR #${{ needs.policy.outputs.pr_number }}"
     needs: policy
@@ -431,21 +439,47 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.policy.outputs.pr_number }}
           EXPECTED_SHA: ${{ needs.policy.outputs.head_sha }}
+          BLOCK_LABELS: ${{ needs.policy.outputs.block_labels }}
           DRY_RUN: ${{ needs.policy.outputs.dry_run }}
           AUDIT_REQUIRED: ${{ needs.policy.outputs.require_agent_audit }}
           AUDIT_VERDICT: ${{ needs.audit.outputs.verdict }}
         run: |
           set -euo pipefail
-          current_sha="$(curl -fsSL \
+          pr_json="$(curl -fsSL \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${REPO}/pulls/${PR_NUMBER}" \
-            | jq -r '.head.sha // ""')"
+            "https://api.github.com/repos/${REPO}/pulls/${PR_NUMBER}")"
 
+          current_sha="$(printf '%s' "$pr_json" | jq -r '.head.sha // ""')"
           if [ "$current_sha" != "$EXPECTED_SHA" ]; then
             echo "::error::PR #${PR_NUMBER} HEAD changed from ${EXPECTED_SHA} to ${current_sha}; aborting merge."
             exit 1
+          fi
+
+          pr_state="$(printf '%s' "$pr_json" | jq -r '.state // ""')"
+          if [ "$pr_state" != "open" ]; then
+            echo "::error::PR #${PR_NUMBER} state is ${pr_state} (expected open); aborting merge."
+            exit 1
+          fi
+
+          pr_draft="$(printf '%s' "$pr_json" | jq -r 'if .draft == true then "true" else "false" end')"
+          if [ "$pr_draft" != "false" ]; then
+            echo "::error::PR #${PR_NUMBER} is marked as draft; aborting merge."
+            exit 1
+          fi
+
+          if [ -n "$BLOCK_LABELS" ]; then
+            pr_labels="$(printf '%s' "$pr_json" | jq -r '.labels[]?.name // empty')"
+            old_ifs="$IFS"
+            IFS=','
+            for blk in $BLOCK_LABELS; do
+              if [ -n "$blk" ] && printf '%s\n' "$pr_labels" | grep -Fxq -- "$blk"; then
+                echo "::error::PR #${PR_NUMBER} carries blocking label ${blk}; aborting merge."
+                exit 1
+              fi
+            done
+            IFS="$old_ifs"
           fi
 
           if [ "$DRY_RUN" = "true" ]; then
