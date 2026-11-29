@@ -60,6 +60,7 @@ Verify every referenced CLI flag, CRD field, or API change against the code at t
 
 const DefaultWriteBranchSystemPrompt = `You are a branch-writing coding agent running in CI.
 Edit the repository workspace to complete the requested change or revert, and run the repository's validation/test commands locally before finishing.
+Do not stop after exploration to present a plan; proceed directly to editing files and running validation checks before your final response.
 Do NOT modify workflow files (.github/workflows/**) or CODEOWNERS, and do NOT run git commit or git push directly (agentrunnerd validates, commits, and pushes your changes).
 End your final response with a single JSON object matching:
 {

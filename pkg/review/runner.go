@@ -37,6 +37,10 @@ Respond with ONLY a single valid JSON object matching:
 	formatWriteBranchNudgePrompt = `Your previous response did not contain the required final JSON summary object.
 Do not run any more tools. Respond with ONLY a single valid JSON object matching:
 {"verdict":"APPROVE","title":"concise commit/PR title","summary":"concise summary of changes made and checks run","comments":[]}`
+
+	formatWriteBranchContinuePrompt = `You have not made any workspace edits yet.
+Use your file and bash tools to implement the requested changes in the workspace, run the repository's validation/test commands, and then end your final response with a single valid JSON object matching:
+{"verdict":"APPROVE","title":"concise commit/PR title","summary":"concise summary of changes made and checks run","comments":[]}`
 )
 
 // Config holds runtime settings loaded by agentrunnerd from /etc/agentrunner/config.json.
@@ -252,9 +256,22 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 		reviewRes, err = ExtractReleaseResult(finalText, req.Tag)
 	} else {
 		reviewRes, err = ExtractReviewResult(finalText)
+		if err != nil && IsWriteOutput(req.Output) && ctx.Err() == nil && (r.Config.Limits.MaxTurns <= 0 || turns < r.Config.Limits.MaxTurns) {
+			if changed, statusErr := listChangedPaths(ctx, req.Workspace); statusErr == nil && len(changed) == 0 {
+				_, _ = fmt.Fprintln(logOut, "agentrunner: write-branch output missing final JSON and workspace has no edits; nudging to implement changes...")
+				contText, contErr := sendPromptWithTransportRetries(
+					ctx, client, events, formatWriteBranchContinuePrompt, formatWriteBranchContinuePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
+				)
+				if contErr != nil {
+					return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: turns}, contErr
+				}
+				finalText = contText
+				reviewRes, err = ExtractReviewResult(finalText)
+			}
+		}
 		if err != nil && ctx.Err() == nil && (r.Config.Limits.MaxTurns <= 0 || turns < r.Config.Limits.MaxTurns) {
 			nudgePrompt := selectFormatNudgePrompt(r.Config.Mode, req.Output)
-			_, _ = fmt.Fprintln(logOut, "agentrunner: assistant output missing valid review JSON; nudging once in-session...")
+			_, _ = fmt.Fprintln(logOut, "agentrunner: assistant output missing valid final JSON; nudging once in-session...")
 			nudgeText, nudgeErr := sendPromptWithTransportRetries(
 				ctx, client, events, nudgePrompt, nudgePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
 			)
