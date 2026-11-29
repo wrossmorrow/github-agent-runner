@@ -195,6 +195,38 @@ just containerize-controller  # build the controller image
 just sync-chart-crds          # copy config/crd/*.yaml into charts/agentrunner-controller/crds/
 ```
 
+### `agentrunner-render` CLI
+`agentrunner-render` compiles a toolchain + deployment into ARC v2 manifests locally (no cluster required).
+
+```bash
+# render the built-in Go reviewer example as JSON (or wrap the output in a v1 List)
+go run ./cmd/agentrunner-render --example
+go run ./cmd/agentrunner-render --example -list -repo-url https://github.com/<owner>/<repo> -gateway https://<gateway>/v1
+
+# render from your own JSON inputs
+go run ./cmd/agentrunner-render -toolchain examples-toolchain.json -deployment examples-deployment.json -list
+
+# print a compact per-object summary instead of full JSON (including resolved MCP server names)
+go run ./cmd/agentrunner-render --example -summary
+
+# load AgenticRunnerMCPServer YAML manifests and reference them from the deployment
+go run ./cmd/agentrunner-render -toolchain tc.json -deployment dep.json \
+  -mcp mcp/jira.yaml -mcp mcp/github.yaml -summary
+```
+
+**Flags of note**
+
+| Flag | Description |
+| :--- | :--- |
+| `-mcp <path>` | Path to an `AgenticRunnerMCPServer` YAML manifest. Repeatable or comma-separated; manifests are validated (unreadable file, invalid YAML, unexpected `kind`, invalid spec, duplicate names) before rendering. |
+| `-summary` | Print a one-line-per-object summary (including resolved MCP server names, if any) instead of full JSON output. |
+| `-example` | Render the built-in Go reviewer example. |
+| `-list` | Wrap output in a Kubernetes v1 `List` (for `kubectl apply -f -`). Ignored by `-summary`. |
+| `-toolchain` / `-deployment` | Paths to `AgenticRunnerToolchain` / `AgenticRunnerDeployment` JSON (used when not `--example`). |
+| `-repo-url`, `-gateway`, `-model`, `-image`, `-github-auth-image`, `-github-app-id`, `-github-install-id`, `-namespace`, `-arc-version`, `-arc-controller-namespace`, `-arc-controller-sa` | Override the rendered manifests. |
+
+The deployments' `spec.agent.mcpServerRefs` (or inline `spec.agent.mcpServers`) control which loaded `AgenticRunnerMCPServer` manifests are resolved into the rendered config.
+
 ### Repository Layout
 - `api/v1alpha1/`: `AgenticRunnerToolchain` and `AgenticRunnerDeployment` Go types and validation.
 - `pkg/render/`: Pure-Go renderer compiling CRDs into ARC v2 `AutoscalingRunnerSet`, `ConfigMap`, `Role`/`RoleBinding`, and `NetworkPolicy` manifests.

@@ -1,10 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
+	"github.com/wrossmorrow/github-agent-runner/pkg/render"
 )
 
 func TestExampleAgentsMDMentionsGolangciLint(t *testing.T) {
@@ -55,5 +61,233 @@ func TestGolangMatrixSmokeCmdsVerifyGolangciLint(t *testing.T) {
 	}
 	if count == 0 {
 		t.Fatal("matrix.json has no golang entries")
+	}
+}
+
+func writeTempFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "mcp.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("writing temp file: %v", err)
+	}
+	return path
+}
+
+func validMCPManifest(name, url string) string {
+	return fmt.Sprintf(`apiVersion: agentic.example.io/v1alpha1
+kind: AgenticRunnerMCPServer
+metadata:
+  name: %s
+spec:
+  url: %s
+  egressAllowlist:
+    - %s
+`, name, url, strings.TrimSpace(strings.Split(url, "/")[2]))
+}
+
+func TestMultiStringFlag(t *testing.T) {
+	var f multiStringFlag
+	if err := f.Set("a.yaml, b.yaml"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if err := f.Set(""); err != nil {
+		t.Fatalf("Set empty: %v", err)
+	}
+	if err := f.Set("c.yaml"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	want := []string{"a.yaml", "b.yaml", "c.yaml"}
+	if len(f) != len(want) {
+		t.Fatalf("got %v, want %v", f, want)
+	}
+	for i, w := range want {
+		if f[i] != w {
+			t.Fatalf("got %v, want %v", f, want)
+		}
+	}
+}
+
+func TestLoadMCPServersValid(t *testing.T) {
+	path := writeTempFile(t, validMCPManifest("jira", "https://jira.internal/mcp"))
+	servers, err := loadMCPServers([]string{path})
+	if err != nil {
+		t.Fatalf("loadMCPServers: %v", err)
+	}
+	if len(servers) != 1 {
+		t.Fatalf("expected 1 server, got %d", len(servers))
+	}
+	if servers[0].Metadata.Name != "jira" {
+		t.Fatalf("unexpected name %q", servers[0].Metadata.Name)
+	}
+	if servers[0].Spec.URL != "https://jira.internal/mcp" {
+		t.Fatalf("unexpected url %q", servers[0].Spec.URL)
+	}
+}
+
+func TestLoadMCPServersErrors(t *testing.T) {
+	t.Run("missing file", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "does-not-exist.yaml")
+		if _, err := loadMCPServers([]string{missing}); err == nil {
+			t.Fatal("expected error for missing file")
+		} else if !strings.Contains(err.Error(), missing) {
+			t.Fatalf("error should contain the path %q, got %v", missing, err)
+		}
+	})
+	t.Run("invalid YAML", func(t *testing.T) {
+		path := writeTempFile(t, "apiVersion: [unclosed\n  kind: AgenticRunnerMCPServer\n")
+		err := func() error { _, err := loadMCPServers([]string{path}); return err }()
+		if err == nil {
+			t.Fatal("expected error for invalid YAML")
+		}
+		if !strings.Contains(err.Error(), path) {
+			t.Fatalf("error should contain the path %q, got %v", path, err)
+		}
+	})
+	t.Run("unexpected kind", func(t *testing.T) {
+		path := writeTempFile(t, `apiVersion: agentic.example.io/v1alpha1
+kind: AgenticRunnerToolchain
+metadata:
+  name: go-1.26
+spec:
+  image: ghcr.io/example/toolchain
+`)
+		err := func() error { _, err := loadMCPServers([]string{path}); return err }()
+		if err == nil {
+			t.Fatal("expected error for unexpected kind")
+		}
+		if !strings.Contains(err.Error(), "AgenticRunnerToolchain") {
+			t.Fatalf("error should name the unexpected kind, got %v", err)
+		}
+	})
+	t.Run("multi-document file", func(t *testing.T) {
+		path := writeTempFile(t, validMCPManifest("jira", "https://jira.internal/mcp")+"\n---\n"+validMCPManifest("other", "https://other.internal/mcp"))
+		err := func() error { _, err := loadMCPServers([]string{path}); return err }()
+		if err == nil {
+			t.Fatal("expected error for multi-document file")
+		}
+		if !strings.Contains(err.Error(), "multiple YAML documents") {
+			t.Fatalf("error should reject the multi-document file, got %v", err)
+		}
+		if !strings.Contains(err.Error(), path) {
+			t.Fatalf("error should contain the path %q, got %v", path, err)
+		}
+	})
+	t.Run("invalid spec", func(t *testing.T) {
+		path := writeTempFile(t, `apiVersion: agentic.example.io/v1alpha1
+kind: AgenticRunnerMCPServer
+metadata:
+  name: broken
+spec:
+  url: https://jira.internal/mcp
+  command: mcp-server
+`)
+		err := func() error { _, err := loadMCPServers([]string{path}); return err }()
+		if err == nil {
+			t.Fatal("expected error for spec with both url and command")
+		}
+		if !strings.Contains(err.Error(), "both") && !strings.Contains(err.Error(), "exactly one") {
+			t.Fatalf("error should describe the spec problem, got %v", err)
+		}
+	})
+	t.Run("duplicate names", func(t *testing.T) {
+		pathA := writeTempFile(t, validMCPManifest("jira", "https://jira.internal/mcp"))
+		pathB := writeTempFile(t, validMCPManifest("jira", "https://jira.internal/mcp"))
+		err := func() error { _, err := loadMCPServers([]string{pathA, pathB}); return err }()
+		if err == nil {
+			t.Fatal("expected error for duplicate MCP manifest")
+		}
+		if !strings.Contains(err.Error(), "jira") {
+			t.Fatalf("error should name the duplicate server, got %v", err)
+		}
+	})
+}
+
+func TestLoadMCPServersBlockScalarSeparatorIsNotADocBreak(t *testing.T) {
+	// A line that is exactly "---" inside a block scalar is content, not a
+	// document separator: such a manifest must load successfully.
+	path := writeTempFile(t, `apiVersion: agentic.example.io/v1alpha1
+kind: AgenticRunnerMCPServer
+metadata:
+  name: jira
+spec:
+  url: https://jira.internal/mcp
+  egressAllowlist:
+    - jira.internal
+  agentsMd: |
+    ---
+    a literal separator line stays inside the block scalar
+`)
+	servers, err := loadMCPServers([]string{path})
+	if err != nil {
+		t.Fatalf("loadMCPServers: %v", err)
+	}
+	if len(servers) != 1 {
+		t.Fatalf("expected 1 server, got %d", len(servers))
+	}
+	if servers[0].Spec.AgentsMD != "---\na literal separator line stays inside the block scalar\n" {
+		t.Fatalf("unexpected agentsMd %q", servers[0].Spec.AgentsMD)
+	}
+}
+
+func TestLoadMCPServersTrailingEndMarkerIsSingleDocument(t *testing.T) {
+	// A trailing "..." document-end marker on a single document is valid.
+	path := writeTempFile(t, validMCPManifest("jira", "https://jira.internal/mcp")+"\n...\n")
+	servers, err := loadMCPServers([]string{path})
+	if err != nil {
+		t.Fatalf("loadMCPServers: %v", err)
+	}
+	if len(servers) != 1 {
+		t.Fatalf("expected 1 server, got %d", len(servers))
+	}
+}
+
+func TestPrintSummary(t *testing.T) {
+	dep, tc := exampleObjects()
+	mcpPath := writeTempFile(t, validMCPManifest("jira", "https://jira.internal/mcp"))
+	servers, err := loadMCPServers([]string{mcpPath})
+	if err != nil {
+		t.Fatalf("loadMCPServers: %v", err)
+	}
+	dep.Spec.Agent.MCPServerRefs = []v1alpha1.LocalRef{{Name: "jira"}}
+
+	bundle, err := render.Render(dep, tc, render.Options{MCPServers: servers})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+
+	var buf bytes.Buffer
+	if err := printSummary(&buf, bundle); err != nil {
+		t.Fatalf("printSummary: %v", err)
+	}
+	out := buf.String()
+
+	for _, want := range []string{
+		"ConfigMap/go-reviewer-agent-config",
+		"ConfigMap/go-reviewer-egress-config",
+		"NetworkPolicy/go-reviewer-egress",
+		"Role/agentic-go-review-arc-manager",
+		"RoleBinding/agentic-go-review-arc-manager",
+		"AutoscalingRunnerSet/agentic-go-review",
+		"MCP servers: jira",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("summary missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestPrintSummaryOmitsMCPLineWhenNone(t *testing.T) {
+	dep, tc := exampleObjects()
+	bundle, err := render.Render(dep, tc, render.Options{})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+
+	var buf bytes.Buffer
+	if err := printSummary(&buf, bundle); err != nil {
+		t.Fatalf("printSummary: %v", err)
+	}
+	if strings.Contains(buf.String(), "MCP servers:") {
+		t.Fatalf("summary should omit MCP servers line when none resolved:\n%s", buf.String())
 	}
 }

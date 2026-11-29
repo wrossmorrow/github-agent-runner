@@ -3,20 +3,43 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
 	"github.com/wrossmorrow/github-agent-runner/pkg/render"
+	yamlv2 "go.yaml.in/yaml/v2"
+	"sigs.k8s.io/yaml"
 )
+
+type multiStringFlag []string
+
+func (f *multiStringFlag) String() string { return strings.Join(*f, ",") }
+
+func (f *multiStringFlag) Set(s string) error {
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			*f = append(*f, part)
+		}
+	}
+	return nil
+}
 
 func main() {
 	example := flag.Bool("example", false, "render a built-in Go reviewer example")
 	asList := flag.Bool("list", false, "wrap output in a Kubernetes v1 List (for kubectl apply -f -)")
+	summary := flag.Bool("summary", false, "print a one-line-per-object summary (including resolved MCP server names) instead of full JSON output")
 	toolchainPath := flag.String("toolchain", "", "path to AgenticRunnerToolchain JSON")
 	deploymentPath := flag.String("deployment", "", "path to AgenticRunnerDeployment JSON")
+	var mcpPaths multiStringFlag
+	flag.Var(&mcpPaths, "mcp", "path to an AgenticRunnerMCPServer YAML manifest (repeatable or comma-separated)")
 
 	repoURL := flag.String("repo-url", "", "override spec.runner.githubConfigUrl")
 	gateway := flag.String("gateway", "", "override spec.agent.gateway.endpoint")
@@ -54,6 +77,15 @@ func main() {
 		}
 	}
 
+	var mcpServers []*v1alpha1.AgenticRunnerMCPServer
+	if len(mcpPaths) > 0 {
+		mcpServers, err = loadMCPServers(mcpPaths)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loading MCP manifest: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
 	if *repoURL != "" {
 		dep.Spec.Runner.GitHubConfigURL = *repoURL
 	}
@@ -81,12 +113,21 @@ func main() {
 		ARCVersion:                  *arcVersion,
 		ARCControllerNamespace:      *arcControllerNS,
 		ARCControllerServiceAccount: *arcControllerSA,
+		MCPServers:                  mcpServers,
 	}
 
 	bundle, err := render.Render(dep, tc, opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "render failed: %v\n", err)
 		os.Exit(1)
+	}
+
+	if *summary {
+		if err := printSummary(os.Stdout, bundle); err != nil {
+			fmt.Fprintf(os.Stderr, "writing summary: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	var out any = bundle.Objects()
@@ -100,6 +141,93 @@ func main() {
 		fmt.Fprintf(os.Stderr, "encoding output: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// requireSingleDocument rejects multi-document YAML files. The YAML
+// unmarshal calls below only read the first document of a stream, so without
+// this guard a kubectl-style multi-document manifest would render as if the
+// trailing documents did not exist. Streaming the document stream is used
+// instead of a line-scan for "---"/"..." markers, which would false-positive
+// on a line that is exactly "---" inside a block scalar.
+func requireSingleDocument(raw []byte, path string) error {
+	dec := yamlv2.NewDecoder(bytes.NewReader(raw))
+	documents := 0
+	for {
+		var doc any
+		err := dec.Decode(&doc)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("parsing %s: %w", path, err)
+		}
+		documents++
+	}
+	if documents > 1 {
+		return fmt.Errorf("multiple YAML documents in %s (expected a single AgenticRunnerMCPServer manifest, got %d)", path, documents)
+	}
+	return nil
+}
+
+// loadMCPServers reads, parses, and validates AgenticRunnerMCPServer YAML
+// manifests. Each failure is wrapped with the offending path for a clear CLI error.
+func loadMCPServers(paths []string) ([]*v1alpha1.AgenticRunnerMCPServer, error) {
+	var servers []*v1alpha1.AgenticRunnerMCPServer
+	seen := map[string]bool{}
+	for _, path := range paths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("reading %s: %w", path, err)
+		}
+		if err := requireSingleDocument(raw, path); err != nil {
+			return nil, err
+		}
+		var header struct {
+			Kind string `json:"kind"`
+		}
+		if err := yaml.Unmarshal(raw, &header); err != nil {
+			return nil, fmt.Errorf("parsing %s: %w", path, err)
+		}
+		if header.Kind != "AgenticRunnerMCPServer" {
+			return nil, fmt.Errorf("unexpected kind %q in %s (expected \"AgenticRunnerMCPServer\")", header.Kind, path)
+		}
+		var m v1alpha1.AgenticRunnerMCPServer
+		if err := yaml.UnmarshalStrict(raw, &m); err != nil {
+			return nil, fmt.Errorf("parsing %s: %w", path, err)
+		}
+		if err := m.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid manifest %s: %w", path, err)
+		}
+		if seen[m.Metadata.Name] {
+			return nil, fmt.Errorf("duplicate MCP manifest for server %q (%s)", m.Metadata.Name, path)
+		}
+		seen[m.Metadata.Name] = true
+		servers = append(servers, &m)
+	}
+	return servers, nil
+}
+
+// printSummary writes a compact kind/name list (plus resolved MCP server
+// names, when any) for the rendered bundle.
+func printSummary(w io.Writer, bundle *render.Bundle) error {
+	for _, obj := range bundle.Objects() {
+		name := ""
+		if meta, ok := obj["metadata"].(map[string]any); ok {
+			if n, ok := meta["name"].(string); ok {
+				name = n
+			}
+		}
+		kind, _ := obj["kind"].(string)
+		if _, err := fmt.Fprintf(w, "%s/%s\n", kind, name); err != nil {
+			return err
+		}
+	}
+	if len(bundle.MCPServerNames) > 0 {
+		if _, err := fmt.Fprintf(w, "MCP servers: %s\n", strings.Join(bundle.MCPServerNames, ", ")); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func readJSON[T any](path string) (*T, error) {

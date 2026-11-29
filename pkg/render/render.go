@@ -94,6 +94,9 @@ type Bundle struct {
 	ARCControllerRoleBinding K8sObject
 	AutoscalingRunnerSet     K8sObject
 	NetworkPolicy            K8sObject
+	// MCPServerNames lists the names of the MCP servers resolved into the bundle
+	// (referenced AgenticRunnerMCPServer manifests plus inline spec.agent.mcpServers).
+	MCPServerNames []string
 }
 
 // Objects returns the bundle resources in recommended apply order.
@@ -263,6 +266,11 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	runnerSet := buildAutoscalingRunnerSet(dep, tc, mcps, ns, agentCMName, egressCMName, opts)
 	netPol := buildNetworkPolicy(dep, ns, endpointPorts)
 
+	mcpNames := make([]string, 0, len(mcps))
+	for _, m := range mcps {
+		mcpNames = append(mcpNames, m.runtime.Name)
+	}
+
 	return &Bundle{
 		AgentConfigMap:           agentCM,
 		EgressConfigMap:          egressCM,
@@ -270,6 +278,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 		ARCControllerRoleBinding: arcRoleBinding,
 		AutoscalingRunnerSet:     runnerSet,
 		NetworkPolicy:            netPol,
+		MCPServerNames:           mcpNames,
 	}, nil
 }
 
