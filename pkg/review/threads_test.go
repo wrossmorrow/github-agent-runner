@@ -1,6 +1,7 @@
 package review
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -197,18 +198,14 @@ esac
 
 	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
 
-	// Capture stderr to assert the fail-open warning is logged.
-	old := os.Stderr
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stderr = w
-	err = poster.PostReview(context.Background(), Request{
+	// Capture log output to assert the fail-open warning is logged.
+	var logBuf bytes.Buffer
+	err := poster.PostReview(context.Background(), Request{
 		Repo:      "org/repo",
 		PRNumber:  7,
 		Output:    OutputPRReview,
 		SessionID: "sess-1",
+		LogOut:    &logBuf,
 		PriorBotThreads: []ReviewThread{
 			{ID: "resolve-me", Path: "pkg/a.go", Line: 1, Body: "body"},
 			{ID: "fail-resolve", Path: "pkg/b.go", Line: 2, Body: "body"},
@@ -220,13 +217,10 @@ esac
 			"resolve-me", "fail-resolve", "unknown-id", "resolve-me", "", "  ",
 		},
 	})
-	_ = w.Close()
-	os.Stderr = old
 	if err != nil {
 		t.Fatalf("PostReview should be fail-open for resolve failures, got %v", err)
 	}
-	stderr, _ := io.ReadAll(r)
-	stderrStr := string(stderr)
+	logStr := logBuf.String()
 
 	raw, err := os.ReadFile(captureFile)
 	if err != nil {
@@ -251,8 +245,64 @@ esac
 	if strings.Count(calls, "id=fail-resolve") != 1 {
 		t.Fatalf("expected exactly one resolve call for fail-resolve:\n%s", calls)
 	}
-	if !strings.Contains(stderrStr, "could not resolve") {
-		t.Fatalf("expected fail-open warning on stderr, got %q", stderrStr)
+	if !strings.Contains(logStr, "could not resolve") {
+		t.Fatalf("expected fail-open warning in log output, got %q", logStr)
+	}
+	if !strings.Contains(logStr, "fail-resolve") {
+		t.Fatalf("expected warning to name the failing thread, got %q", logStr)
+	}
+}
+
+func TestPostReviewResolveFailureFallsBackToStderr(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte("ghs_test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+case "$*" in
+  *resolveReviewThread*)
+    echo "gh: could not resolve thread" >&2
+    exit 1
+    ;;
+  *)
+    cat >/dev/null
+    echo '{"id":1,"state":"submitted"}'
+    ;;
+esac
+`
+	ghScript := writeFakeGHScript(t, dir, "fake-gh.sh", script)
+
+	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
+
+	// Capture stderr: with a nil LogOut the warning falls back to os.Stderr.
+	old := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	err = poster.PostReview(context.Background(), Request{
+		Repo:      "org/repo",
+		PRNumber:  7,
+		Output:    OutputPRReview,
+		SessionID: "sess-1",
+		PriorBotThreads: []ReviewThread{
+			{ID: "thread-1", Path: "pkg/a.go", Line: 1, Body: "body"},
+		},
+	}, &Result{
+		Verdict:           "APPROVE",
+		Summary:           "Clean",
+		ResolvedThreadIds: []string{"thread-1"},
+	})
+	_ = w.Close()
+	os.Stderr = old
+	if err != nil {
+		t.Fatalf("PostReview should be fail-open for resolve failures, got %v", err)
+	}
+	stderr, _ := io.ReadAll(r)
+	if !strings.Contains(string(stderr), "could not resolve") {
+		t.Fatalf("expected fail-open warning on stderr, got %q", string(stderr))
 	}
 }
 

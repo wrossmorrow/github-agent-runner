@@ -1,7 +1,10 @@
 // Package review implements headless PR review orchestration on top of `pi --mode rpc`.
 package review
 
-import "strings"
+import (
+	"io"
+	"strings"
+)
 
 // Request defines the inputs passed from the GitHub Action step to agentrunnerd.
 type Request struct {
@@ -29,6 +32,10 @@ type Request struct {
 	// this run. It is populated by the runner before the prompt is built and is
 	// never deserialized from the wire body.
 	PriorBotThreads []ReviewThread `json:"-"`
+	// LogOut is the run's streamed log writer, populated by the runner before
+	// PostReview is called. It receives fail-open warnings (e.g. thread
+	// resolution failures) and is never deserialized from the wire body.
+	LogOut io.Writer `json:"-"`
 }
 
 // Comment represents an inline review finding returned by pi.

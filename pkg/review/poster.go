@@ -172,6 +172,10 @@ func (p *GhPoster) resolvePriorThreads(ctx context.Context, ghBin, token string,
 		}
 	}
 	seen := make(map[string]bool, len(res.ResolvedThreadIds))
+	logOut := req.LogOut
+	if logOut == nil {
+		logOut = os.Stderr
+	}
 	for _, rawID := range res.ResolvedThreadIds {
 		id := strings.TrimSpace(rawID)
 		if id == "" || !allow[id] || seen[id] {
@@ -179,7 +183,7 @@ func (p *GhPoster) resolvePriorThreads(ctx context.Context, ghBin, token string,
 		}
 		seen[id] = true
 		if err := resolveReviewThread(ctx, ghBin, token, id); err != nil {
-			fmt.Fprintf(os.Stderr, "agentrunner: warning: could not resolve review thread %s: %v\n", id, err)
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not resolve review thread %s: %v\n", id, err)
 		}
 	}
 }
