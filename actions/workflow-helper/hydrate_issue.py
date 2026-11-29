@@ -5,7 +5,7 @@ Ports the issue-hydration logic from .github/workflows/agent-solve-issue.yml int
 standalone, unit-tested Python 3 stdlib module (reusing ``gh_api``).
 
 Validates the numeric ``issue_number``, parses ``/solve`` comment triggers (skipping
-cleanly when the comment does not match ``^/solve([[:space:]]|$)``), validates the
+cleanly when the comment does not start with ``/solve``), validates the
 target branch name (default ``bot/issue-<N>``; rejects protected ``main``/``master``/
 ``head`` and unsafe ref characters), fetches issue metadata, and builds the formatted
 hydration prompt. Emits ``skip``, ``branch`` and ``instructions`` to ``$GITHUB_OUTPUT``.
@@ -39,18 +39,18 @@ def parse_trigger(comment_body, command):
     """Extract extra guidance from a ``/<command>`` trigger comment.
 
     Returns the guidance text after stripping the trigger prefix, or ``None`` when
-    the comment does not match ``^/<command>([[:space:]]|$)`` at line start (skip
-    cleanly). The trigger is matched on any line, so the guidance can start on the
-    same line or carry a multi-line remainder.
+    the comment does not start with ``/<command>`` followed by a space, tab, newline
+    or end of body (skip cleanly). The trigger must appear at the very start of the body,
+    mirroring the workflow-level \`startsWith\` gate, so a trigger later in the body
+    is not hydrated. Guidance can still carry a multi-line remainder.
     """
     body = comment_body or ""
-    pattern = re.compile(rf"^/{command}(?=[ \t]|$)", re.MULTILINE)
-    m = pattern.search(body)
+    pattern = re.compile(rf"^/{command}(?=[ \t\r\n]|$)")
+    m = pattern.match(body)
     if m is None:
         return None
     lines = body.split("\n")
-    idx = body[:m.start()].count("\n")
-    lines[idx] = re.sub(rf"^/{command}[ \t]*", "", lines[idx])
+    lines[0] = re.sub(rf"^/{command}[ \t]*", "", lines[0])
     return "\n".join(lines).strip()
 
 

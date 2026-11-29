@@ -64,7 +64,13 @@ def make_review(**overrides):
 
 
 class FakeGh:
-    """Test double exposing request/paginate (same interface as GhClient)."""
+    """Test double exposing request/paginate (same interface as GhClient).
+
+    Note: ``paginate`` intentionally re-implements the pagination loop instead of
+    delegating to the real ``gh_api.gh_paginate``, so the real loop's ``max_pages``
+    and early-break behavior is exercised by ``TestRealGhPaginateMaxPages`` rather
+    than through these tests. Keep that test in sync if the loop semantics change.
+    """
 
     def __init__(self, issue=None, pr=None, commits=None, reviews=None, review_comments=None):
         self.issue = issue if issue is not None else make_issue()
@@ -193,6 +199,17 @@ class TestSolveTrigger(unittest.TestCase):
         self.assertEqual(vals["skip"], "false")
         self.assertIn("tab-separated guidance", vals["instructions"])
 
+    def test_preamble_then_trigger_skips_cleanly(self):
+        # A /solve trigger later in the body (after a preamble) must not hydrate;
+        # the comment must start with /solve for the trigger to register.
+        vals, notice = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="some preamble\n/solve fix this", gh=make_fake(),
+        ))
+        self.assertEqual(vals["skip"], "true")
+        self.assertEqual(vals["instructions"], "")
+        self.assertIn("/solve", notice)
+
     def test_multi_line_comment(self):
         vals, _ = strip_notice(hydrate_issue.hydrate_issue(
             repo=REPO, issue_number="12", event_name="issue_comment",
@@ -270,6 +287,16 @@ class TestPrFixTrigger(unittest.TestCase):
         self.assertEqual(vals["skip"], "true")
         self.assertEqual(vals["head_ref"], "")
         self.assertEqual(vals["base_ref"], "")
+        self.assertEqual(vals["instructions"], "")
+        self.assertIn("/fix", notice)
+
+    def test_preamble_then_trigger_skips_cleanly(self):
+        # A /fix trigger later in the body (after a preamble) must not hydrate.
+        vals, notice = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", event_name="issue_comment",
+            comment_body="some preamble\n/fix tighten the thing", gh=make_fake(),
+        ))
+        self.assertEqual(vals["skip"], "true")
         self.assertEqual(vals["instructions"], "")
         self.assertIn("/fix", notice)
 

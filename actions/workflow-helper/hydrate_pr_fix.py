@@ -5,8 +5,8 @@ Ports the PR-fix hydration/loop-guard logic from .github/workflows/agent-fix-pr.
 into a standalone, unit-tested Python 3 stdlib module (reusing ``gh_api``).
 
 Validates numeric ``pr_number`` and ``max_iterations``, parses ``/fix`` comment
-triggers (skipping cleanly with ``skip=true`` on non-``/fix`` comments like
-``/fixthing``), fetches PR metadata, skips closed PRs and fork PRs
+triggers (skipping cleanly with ``skip=true`` on comments that do not start with
+``/fix``, e.g. ``/fixthing``), fetches PR metadata, skips closed PRs and fork PRs
 (``head.repo.full_name != repo``), and rejects invalid or protected ``head.ref``.
 On ``pull_request_review`` events it paginates PR commits via
 ``gh_api.gh_paginate`` (up to 3 pages / 300 commits), counts follow-up commits by
@@ -53,16 +53,18 @@ def parse_trigger(comment_body, command):
     """Extract extra guidance from a ``/<command>`` trigger comment.
 
     Returns the guidance text after stripping the trigger prefix, or ``None`` when
-    the comment does not match ``^/<command>([[:space:]]|$)`` (skip cleanly).
+    the comment does not start with ``/<command>`` followed by a space, tab, newline
+    or end of body (skip cleanly). The trigger must appear at the very start of the body,
+    mirroring the workflow-level \`startsWith\` gate, so a trigger later in the body
+    is not hydrated. Guidance can still carry a multi-line remainder.
     """
     body = comment_body or ""
-    pattern = re.compile(rf"^/{command}(?=[ \t]|$)", re.MULTILINE)
-    m = pattern.search(body)
+    pattern = re.compile(rf"^/{command}(?=[ \t\r\n]|$)")
+    m = pattern.match(body)
     if m is None:
         return None
     lines = body.split("\n")
-    idx = body[:m.start()].count("\n")
-    lines[idx] = re.sub(rf"^/{command}[ \t]*", "", lines[idx])
+    lines[0] = re.sub(rf"^/{command}[ \t]*", "", lines[0])
     return "\n".join(lines).strip()
 
 
@@ -84,7 +86,11 @@ def commit_email(commit):
 
 
 def fetch_latest_review(client, repo, pr_number):
-    """Return the latest CHANGES_REQUESTED or COMMENTED review as a dict (or ``{}``)."""
+    """Return the latest CHANGES_REQUESTED or COMMENTED review as a dict (or ``{}``).
+
+    Deliberately fetches a single 100-item page (same as the original shell logic);
+    PRs with more than 100 reviews hydrate only the first page.
+    """
     api_base = f"https://api.github.com/repos/{repo}"
     reviews = client.request(f"{api_base}/pulls/{pr_number}/reviews?per_page=100")
     matches = [
@@ -95,6 +101,11 @@ def fetch_latest_review(client, repo, pr_number):
 
 
 def fetch_review_comments(client, repo, pr_number, review_id):
+    """Fetch the review's inline comments.
+
+    Deliberately fetches a single 100-item page (same as the original shell logic);
+    reviews with more than 100 inline comments hydrate only the first page.
+    """
     api_base = f"https://api.github.com/repos/{repo}"
     comments = client.request(f"{api_base}/pulls/{pr_number}/reviews/{review_id}/comments?per_page=100")
     return comments if isinstance(comments, list) else []
