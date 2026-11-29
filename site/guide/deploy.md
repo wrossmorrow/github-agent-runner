@@ -49,10 +49,10 @@ kubectl -n actions-runners create secret generic arc-github-auth \
   --from-file=github_app_private_key=./arc-app.pem
 
 kubectl -n actions-runners create secret generic review-app-pem \
-  --from-file=private-key=./review-app.pem
+  --from-file=private-key.pem=./review-app.pem
 
 kubectl -n actions-runners create secret generic author-app-pem \
-  --from-file=private-key=./author-app.pem
+  --from-file=private-key.pem=./author-app.pem
 
 kubectl -n actions-runners create secret generic gateway-auth \
   --from-literal=token="<MODEL_GATEWAY_TOKEN>"
