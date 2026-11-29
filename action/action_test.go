@@ -1,0 +1,241 @@
+package action
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// extractRunScript extracts the composite action's run script from action.yml
+// (the same yq invocation used when verifying the action) and returns it as
+// text.
+func extractRunScript(t *testing.T) string {
+	t.Helper()
+	target, err := filepath.Abs("action.yml")
+	if err != nil {
+		t.Fatalf("resolve action.yml: %v", err)
+	}
+	cmd := exec.Command("yq", ".runs.steps[0].run", target)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("yq unavailable or failed to extract run script: %v (install mikefarah/yq or ensure it is on PATH)", err)
+	}
+	return string(out)
+}
+
+// stubCurl writes a fake curl executable into dir that captures stdin (the
+// JSON request payload) into capturePath and prints a canned result trailer.
+func stubCurl(t *testing.T, dir, capturePath string) {
+	t.Helper()
+	script := `#!/bin/bash
+cat > "$FAKE_CURL_CAPTURE"
+cat <<'OUT'
+AGENTRUNNER_RESULT={"verdict":"APPROVE","summary":"ok","findings":0,"turns":1,"exitCode":0,"sessionId":"sess-test"}
+OUT
+`
+	bin := filepath.Join(dir, "curl")
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write stub curl: %v", err)
+	}
+}
+
+func runAction(t *testing.T, script, prNumberIn string) (payload map[string]any, stdout string, exitCode int) {
+	t.Helper()
+	bin := t.TempDir()
+	wrap := t.TempDir()
+	capture := filepath.Join(wrap, "payload.json")
+	stubCurl(t, bin, capture)
+
+	workspace := filepath.Join(wrap, "workspace")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatalf("mkdir workspace: %v", err)
+	}
+	outFile := filepath.Join(wrap, "gh_output")
+	summaryFile := filepath.Join(wrap, "gh_summary")
+	for _, f := range []string{outFile, summaryFile} {
+		if err := os.WriteFile(f, []byte{}, 0o644); err != nil {
+			t.Fatalf("write file %s: %v", f, err)
+		}
+	}
+
+	// PATH: prefer stub bin dir so `curl` resolves to the stub.
+	path := bin + ":" + os.Getenv("PATH")
+
+	env := []string{
+		"AGENT_INSTRUCTIONS=test instruction",
+		"AGENT_FAIL_ON=error",
+		"AGENT_OUTPUT=stdout",
+		"AGENT_BRANCH=",
+		"AGENT_OPEN_PR=false",
+		"AGENT_TAG=",
+		"AGENT_PR_NUMBER=" + prNumberIn,
+		"AGENT_ENDPOINT=http://127.0.0.1:8788/run",
+		"GITHUB_WORKSPACE=" + workspace,
+		"GITHUB_EVENT_PATH=" + filepath.Join(wrap, "event.json"),
+		"GITHUB_EVENT_NAME=workflow_dispatch",
+		"GITHUB_REPOSITORY=octo/repo",
+		"GITHUB_RUN_ID=123",
+		"GITHUB_REF_TYPE=",
+		"GITHUB_OUTPUT=" + outFile,
+		"GITHUB_STEP_SUMMARY=" + summaryFile,
+		"FAKE_CURL_CAPTURE=" + capture,
+		"PATH=" + path,
+	}
+
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Env = env
+	var out strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	if err == nil {
+		exitCode = 0
+	} else {
+		if ee, ok := err.(*exec.ExitError); ok {
+			exitCode = ee.ExitCode()
+		} else {
+			t.Fatalf("run script: %v", err)
+		}
+	}
+
+	raw, _ := os.ReadFile(capture) // may not exist when validation fails fast
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("payload is not valid JSON: %v\n%s", err, raw)
+		}
+	}
+	return payload, out.String(), exitCode
+}
+
+func TestActionPrNumberEmptyOmitsPayload(t *testing.T) {
+	script := extractRunScript(t)
+	payload, _, code := runAction(t, script, "")
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d", code)
+	}
+	if payload == nil {
+		t.Fatal("expected payload to be captured")
+	}
+	if _, ok := payload["prNumber"]; ok {
+		t.Fatalf("expected prNumber to be omitted when pr-number input is empty, got %v", payload["prNumber"])
+	}
+}
+
+func TestActionPrNumberValidInteger(t *testing.T) {
+	script := extractRunScript(t)
+	for _, tc := range []struct {
+		name   string
+		input  string
+		stored float64
+	}{
+		{"plain integer", "42", 42},
+		{"leading zeros", "007", 7},
+		{"multi-digit", "123456", 123456},
+		{"2^53-1", "9007199254740991", 9007199254740991},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, _, code := runAction(t, script, tc.input)
+			if code != 0 {
+				t.Fatalf("expected exit 0, got %d", code)
+			}
+			if payload == nil {
+				t.Fatal("expected payload to be captured")
+			}
+			got, ok := payload["prNumber"]
+			if !ok {
+				t.Fatal("expected integer prNumber in payload")
+			}
+			num, ok := got.(float64)
+			if !ok {
+				t.Fatalf("prNumber must be an integer, got %T (%v)", got, got)
+			}
+			if num != tc.stored {
+				t.Fatalf("prNumber: want %v, got %v", tc.stored, num)
+			}
+		})
+	}
+}
+
+func TestActionPrNumberInvalidFailsFast(t *testing.T) {
+	script := extractRunScript(t)
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{"zero", "0"},
+		{"negative", "-1"},
+		{"leading sign space", " 42"},
+		{"trailing space", "42 "},
+		{"not a number", "abc"},
+		{"float", "1.5"},
+		{"plus sign", "+42"},
+		{"non-numeric junk", "12ab"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, stdout, code := runAction(t, script, tc.input)
+			if code == 0 {
+				t.Fatalf("expected non-zero exit for pr-number %q, got 0", tc.input)
+			}
+			if !strings.Contains(stdout, "::error::") {
+				t.Fatalf("expected ::error:: annotation in output, got:\n%s", stdout)
+			}
+			if !strings.Contains(stdout, "pr-number") {
+				t.Fatalf("expected pr-number in error message, got:\n%s", stdout)
+			}
+			if payload != nil {
+				t.Fatalf("expected payload to be omitted on validation failure, got %v", payload)
+			}
+		})
+	}
+}
+
+func TestActionPrNumberLargeValuesRejected(t *testing.T) {
+	script := extractRunScript(t)
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{"2^53", "9007199254740992"},
+		{"16-digit above bound", "9999999999999999"},
+		{"17-digit", "10000000000000000"},
+		{"int64 max", "9223372036854775807"},
+		{"overflow beyond int64", "99999999999999999999"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, stdout, code := runAction(t, script, tc.input)
+			if code == 0 {
+				t.Fatalf("expected non-zero exit for pr-number %q, got 0", tc.input)
+			}
+			if !strings.Contains(stdout, "::error::") {
+				t.Fatalf("expected ::error:: annotation in output, got:\n%s", stdout)
+			}
+			if payload != nil {
+				t.Fatalf("expected payload to be omitted on validation failure, got %v", payload)
+			}
+		})
+	}
+}
+
+func TestActionPrNumberNewlineNotInjected(t *testing.T) {
+	script := extractRunScript(t)
+	input := "1\n::warning::fake-annotation\r\n::debug::fake-command"
+	payload, stdout, code := runAction(t, script, input)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for newline-containing pr-number, got 0")
+	}
+	if !strings.Contains(stdout, "::error::") {
+		t.Fatalf("expected ::error:: annotation in output, got:\n%s", stdout)
+	}
+	for _, line := range strings.Split(stdout, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "::warning::") || strings.HasPrefix(trimmed, "::debug::") {
+			t.Fatalf("newline in pr-number injected a separate ::-command:\n%s", stdout)
+		}
+	}
+	if payload != nil {
+		t.Fatalf("expected payload to be omitted on validation failure, got %v", payload)
+	}
+}
