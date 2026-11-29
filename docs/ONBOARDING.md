@@ -105,8 +105,8 @@ with the full-path upstream references (`@v0` tracks the latest published major)
 | Caller workflow | Trigger | Calls |
 |---|---|---|
 | `.github/workflows/agent-review.yml` | `pull_request` (paths-ignore non-code changes) | `reusable-review.yml@v0` |
-| `.github/workflows/agent-solve-issue.yml` | `issues: [opened]` + `issue_comment` (`/solve`) | `reusable-solve-issue.yml@v0` |
-| `.github/workflows/agent-fix-pr.yml` | `pull_request_review` (`changes_requested` / `open`) + `issue_comment` (`/fix`) + `workflow_dispatch` | `reusable-fix-pr.yml@v0` |
+| `.github/workflows/agent-solve-issue.yml` | `workflow_dispatch` + `issue_comment` (`/solve`) | `reusable-solve-issue.yml@v0` |
+| `.github/workflows/agent-fix-pr.yml` | `pull_request_review` (`changes_requested` / `commented`) + `issue_comment` (`/fix`) + `workflow_dispatch` | `reusable-fix-pr.yml@v0` |
 | `.github/workflows/agent-automerge.yml` | `pull_request_review` (`submitted`) + `workflow_dispatch` | `reusable-automerge.yml@v0` |
 
 Example (adapted) `agent-review.yml`:
@@ -120,7 +120,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
 
 jobs:
   review:
@@ -134,7 +133,7 @@ jobs:
 
 - [ ] Copy the four caller workflow files into `.github/workflows/`, swap in the reusable-workflow refs (`@v0`), and set `runner:` to your own scale-set name (e.g. `<repo>-review`)
 - [ ] Copy `.github/automerge-policy.json` as-is for now (see ramp-up in §8)
-- [ ] Confirm `inputs.verify-command` / `inputs.timeout-minutes` are appropriate for your repo (defaults: `just check`, 15 min)
+- [ ] Confirm `inputs.verify-command` / `inputs.timeout-minutes` are appropriate for your repo (defaults: `just check`; timeout-minutes defaults to 15 min review / 20 min solve-issue & fix-pr)
 - [ ] Round-trip: run each caller by hand (workflow_dispatch) before trusting auto-triggers
 
 ## 6. Kubernetes deployments
@@ -189,7 +188,7 @@ warnings under `--strict`; exit 2 = usage/fatal errors):
 - **GitHub — workflows** — `agent-review/solve-issue/fix-pr/automerge` present
 - **GitHub — vars & secrets** — `AGENT_REVIEW_BOT_LOGIN`, `MERGE_BOT_APP_ID`/`MERGE_BOT_PRIVATE_KEY`
 - **GitHub — automerge policy** — `.github/automerge-policy.json` parses; `dryRun`, `requireAgentAudit`, `optInLabel`, `maxChangedFiles`, `maxChangedLines` sane
-- **Kubernetes — refs** — toolchain, secrets, configmaps, MCP refs resolve; `ard` status `Ready`
+- **Kubernetes — refs** — toolchain, secrets, configmaps, MCP refs resolve; ARC runnersets present and mode-matched to their callers
 
 Optional flags: `--branch` (default repo default branch), `--namespace` (default all), `--kube-context`, `--timeout` (default 60s), `--json`, `--strict`.
 

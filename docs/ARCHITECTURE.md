@@ -46,13 +46,13 @@ proxy that allowlists only the configured domains.
 | `runner` (stock) | trusted-ish (runs thin `uses: ./action`) | Never holds agent credentials; `work` volume only; no mounted token files. |
 | `agent` sidecar | less trusted (holds model + GitHub token) | Reads `/etc/agentrunner/config.json` (RO), token from tmpfs `/tokens` (RO), repo checkout from `work`; `NO_PROXY` scoped to in-cluster hosts only. |
 | `github-auth` sidecar | trusted (holds App key) | Runs only in the pod; mints short-lived repo-scoped tokens via `images/github-auth/github-token.sh`; never writes key material into the repo checkout or the stock runner. |
-| `egress-proxy` sidecar | trusted (holds allowlist) | Holds only the sorted/deduped domain list; the stock runner talks to it only via the proxy env vars, never directly. |
+| `egress-proxy` sidecar | trusted (holds allowlist) | Holds only the sorted/deduped domain list; only the agent sidecar is proxied (HTTP_PROXY env) — the stock runner has no proxy configuration and never talks to it. |
 
 Isolation properties:
 
 - `gh-token` tmpfs is a `Memory` `emptyDir` mounted read-only into the `agent` sidecar; `agent` never mounts the stock runner's filesystem.
 - The stock runner container never opens a connection to the model gateway or the session sink — only the `agent` sidecar does (via the proxy).
-- `mcp.json` written into `$PI_CODING_AGENT_DIR` (0600) contains the MCP server URLs and references the per-server token env var — it is writable only by the process that owns the agent sidecar.
+- `mcp.json` written into `$PI_CODING_AGENT_DIR` (0600) contains the MCP server URLs and the resolved `Authorization: Bearer <token>` headers (not just the per-server token env-var name) — it is writable only by the process that owns the agent sidecar.
 - The in-namespace `*-arc-manager` Role (rendered by the renderer for the ARC controller's service account) grants: pods create/delete/get, pods/status get, secrets create/delete/get/list/patch/update, serviceaccounts create/delete/get/patch/update, roles/rolebindings create/delete/get/list/patch/update/watch in the runner namespace.
 - The `agentrunner-controller` chart's ClusterRole grants the agentrunner controller: read on the three CRDs, status update, RW on configmaps/networkpolicies/roles/rolebindings, pods, secrets, serviceaccounts, `autoscalingrunnersets` (create/delete/get/list/patch/update/watch), and read-only on Deployments.
 

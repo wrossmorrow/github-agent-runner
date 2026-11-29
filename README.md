@@ -140,7 +140,7 @@ With no `00-*.md` fragment present and no fragments at all, the built-in default
 
 > **Building the full autonomous loop?** See [docs/REUSABLE_WORKFLOWS.md](docs/REUSABLE_WORKFLOWS.md) for adoption docs covering the four reusable workflows (`reusable-review` / `reusable-solve-issue` / `reusable-fix-pr` / `reusable-automerge`), their inputs/secrets/permissions, the required repository variables, and the `.github/automerge-policy.json` policy schema.
 >
-> The canonical thin callers are `.github/workflows/agent-*.yml`, which use the reusable workflows via `wrossmorrow/github-agent-runner/.github/workflows/reusable-*.yml@v0` (floating major tag). Runner labels (`runs-on:`) are your own `spec.runner.runnerScaleSetName` values.
+> The canonical thin callers are `.github/workflows/agent-*.yml` (this repo uses the local `./.github/workflows/reusable-*.yml`; consumers use upstream `wrossmorrow/github-agent-runner/.github/workflows/reusable-*.yml@v0`, the floating major tag). Runner labels (`runs-on:`) are your own `spec.runner.runnerScaleSetName` values.
 
 Add a workflow to your target repository referencing the scale-set name (`spec.runner.runnerScaleSetName`) and [`action/`](action/action.yml) (pin a release tag or, for production, a full commit SHA):
 
