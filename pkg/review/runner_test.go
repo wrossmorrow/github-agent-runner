@@ -3,13 +3,18 @@ package review
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,6 +47,32 @@ func TestHelperPiReview(t *testing.T) {
 			continue
 		}
 		promptCount++
+		if mode == "write_transcript" {
+			// Simulate a live run: grow the pi JSONL transcript while the
+			// assistant is still working so incremental flushers observe growth.
+			if sf := os.Getenv("AGENTRUNNER_SESSION_FILE"); sf != "" {
+				if f, err := os.OpenFile(sf, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+					for i := 0; i < 4; i++ {
+						_, _ = fmt.Fprintf(f, `{"type":"event","n":%d}`+"\n", i+1)
+						_ = f.Sync()
+						time.Sleep(40 * time.Millisecond)
+					}
+					_ = f.Close()
+				}
+			}
+			_ = enc.Encode(map[string]any{"type": "response", "id": cmd["id"], "success": true})
+			_ = enc.Encode(map[string]any{"type": "turn_start"})
+			_ = enc.Encode(map[string]any{
+				"type": "agent_end",
+				"messages": []any{
+					map[string]any{
+						"role":    "assistant",
+						"content": `{"verdict":"APPROVE","summary":"Ran with live transcript","comments":[]}`,
+					},
+				},
+			})
+			continue
+		}
 		if mode == "pi_auto_retry_during_backoff" && promptCount > 1 {
 			_ = enc.Encode(map[string]any{"type": "response", "id": cmd["id"], "success": false, "error": "unexpected duplicate prompt"})
 			continue
@@ -999,7 +1030,7 @@ func TestRunnerBackfillsOpenedPRNumberInOutcomeAndArchive(t *testing.T) {
 	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
 	t.Setenv("HELPER_MODE", "")
 
-	metaCh := make(chan SessionArchiveMetadata, 1)
+	metaCh := make(chan SessionArchiveMetadata, 64)
 	sinkClient := &http.Client{
 		Transport: handlerRoundTripper{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var meta SessionArchiveMetadata
@@ -1014,10 +1045,7 @@ func TestRunnerBackfillsOpenedPRNumberInOutcomeAndArchive(t *testing.T) {
 					}
 				}
 			}
-			select {
-			case metaCh <- meta:
-			default:
-			}
+			metaCh <- meta
 			w.WriteHeader(http.StatusAccepted)
 		})},
 	}
@@ -1050,7 +1078,7 @@ func TestRunnerBackfillsOpenedPRNumberInOutcomeAndArchive(t *testing.T) {
 		t.Fatalf("outcome.PRNumber = %d, want 43", outcome.PRNumber)
 	}
 
-	meta := <-metaCh
+	meta := waitForClosedMeta(t, metaCh)
 	if meta.PRNumber != 43 || meta.IssueNumber != 12 {
 		t.Fatalf("unexpected uploaded archive metadata: pr=%d issue=%d", meta.PRNumber, meta.IssueNumber)
 	}
@@ -1157,7 +1185,7 @@ func TestRunnerArchiveMetadataModelOverride(t *testing.T) {
 	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
 	t.Setenv("HELPER_MODE", "ok")
 
-	metaCh := make(chan SessionArchiveMetadata, 1)
+	metaCh := make(chan SessionArchiveMetadata, 64)
 	sinkClient := &http.Client{
 		Transport: handlerRoundTripper{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var meta SessionArchiveMetadata
@@ -1172,10 +1200,7 @@ func TestRunnerArchiveMetadataModelOverride(t *testing.T) {
 					}
 				}
 			}
-			select {
-			case metaCh <- meta:
-			default:
-			}
+			metaCh <- meta
 			w.WriteHeader(http.StatusAccepted)
 		})},
 	}
@@ -1202,13 +1227,26 @@ func TestRunnerArchiveMetadataModelOverride(t *testing.T) {
 		t.Fatalf("Runner.Run failed: %v", err)
 	}
 
-	select {
-	case meta := <-metaCh:
-		if meta.Model != "flint" {
-			t.Fatalf("archive metadata model = %q, want %q", meta.Model, "flint")
+	meta := waitForClosedMeta(t, metaCh)
+	if meta.Model != "flint" {
+		t.Fatalf("archive metadata model = %q, want %q", meta.Model, "flint")
+	}
+}
+
+// waitForClosedMeta reads uploaded metadata until the final status="closed"
+// snapshot arrives, failing the test on timeout.
+func waitForClosedMeta(t *testing.T, metaCh <-chan SessionArchiveMetadata) SessionArchiveMetadata {
+	t.Helper()
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case meta := <-metaCh:
+			if meta.Status == "closed" {
+				return meta
+			}
+		case <-timeout:
+			t.Fatal(`expected a session archive metadata upload with status="closed"`)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("expected session archive metadata to be uploaded")
 	}
 }
 
@@ -1254,5 +1292,266 @@ func TestRunnerWriteBranchZeroEditsNudge(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(repo, "implemented.txt")); statErr != nil {
 		t.Fatalf("expected implemented.txt in workspace after continuation: %v", statErr)
+	}
+}
+
+func TestRunnerStreamsIncrementalActiveUploads(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_transcript")
+
+	type receivedMeta struct {
+		meta          SessionArchiveMetadata
+		rawMeta       []byte
+		transcript    string
+		hasTranscript bool
+	}
+	var mu sync.Mutex
+	var activeMetas []receivedMeta
+	var closedMetas []receivedMeta
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var meta SessionArchiveMetadata
+		var rawMeta []byte
+		var transcript string
+		hasTranscript := false
+		if mr, err := r.MultipartReader(); err == nil {
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				switch part.FormName() {
+				case "metadata":
+					rawMeta, _ = io.ReadAll(part)
+					_ = json.Unmarshal(rawMeta, &meta)
+				case "transcript":
+					hasTranscript = true
+					raw, err := io.ReadAll(part)
+					if err != nil {
+						continue
+					}
+					gz, err := gzip.NewReader(bytes.NewReader(raw))
+					if err != nil {
+						continue
+					}
+					content, err := io.ReadAll(gz)
+					_ = gz.Close()
+					if err != nil {
+						continue
+					}
+					transcript = string(content)
+				}
+			}
+		}
+		rec := receivedMeta{meta: meta, rawMeta: rawMeta, transcript: transcript, hasTranscript: hasTranscript}
+		mu.Lock()
+		if meta.Status == "active" {
+			activeMetas = append(activeMetas, rec)
+		} else if meta.Status == "closed" {
+			closedMetas = append(closedMetas, rec)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               exe,
+			PiArgs:              []string{"-test.run=TestHelperPiReview"},
+			SessionSinkEndpoint: server.URL,
+		},
+		SessionSinkFlushInterval: 25 * time.Millisecond,
+	}
+
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+		SessionID:    "test-session-stream",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Runner.Run failed: %v", err)
+	}
+	if outcome == nil || outcome.SessionID != "test-session-stream" {
+		t.Fatalf("unexpected outcome: %+v", outcome)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(activeMetas) == 0 {
+		t.Fatalf("expected at least one status=\"active\" upload, got %d", len(activeMetas))
+	}
+	foundActiveWithTranscript := false
+	for _, am := range activeMetas {
+		if am.hasTranscript && strings.Contains(am.transcript, `"type":"event"`) {
+			foundActiveWithTranscript = true
+			break
+		}
+	}
+	if !foundActiveWithTranscript {
+		t.Fatalf("expected an incremental status=\"active\" upload with a gzipped transcript, got %+v", activeMetas)
+	}
+	if len(closedMetas) == 0 {
+		t.Fatal("expected a final status=\"closed\" upload")
+	}
+	closed := closedMetas[len(closedMetas)-1]
+	if !strings.Contains(string(closed.rawMeta), `"status":"closed"`) {
+		t.Fatalf("closed wire metadata must carry status=closed, got %s", closed.rawMeta)
+	}
+	if closed.meta.EndReason == "" {
+		t.Fatalf("expected closed upload to carry an endReason, got %+v", closed.meta)
+	}
+	if closed.hasTranscript || strings.Contains(closed.transcript, `"type":"event"`) {
+		// The final closed upload re-read the transcript after the run finished;
+		// it is allowed to carry the transcript, but must never crash.
+		t.Logf("closed upload transcript present (allowed): %d bytes", len(closed.transcript))
+	}
+	for _, am := range activeMetas {
+		if !strings.Contains(string(am.rawMeta), `"status":"active"`) {
+			t.Fatalf("active wire metadata must carry status, got %s", am.rawMeta)
+		}
+		if strings.Contains(string(am.rawMeta), "ended_at") {
+			t.Fatalf("active wire metadata must omit ended_at, got %s", am.rawMeta)
+		}
+		if strings.Contains(string(am.rawMeta), "end_reason") {
+			t.Fatalf("active wire metadata must omit end_reason, got %s", am.rawMeta)
+		}
+		if am.meta.Status != "active" {
+			t.Fatalf("active meta has wrong status %q", am.meta.Status)
+		}
+		if am.meta.EndReason != "" {
+			t.Fatalf("active meta must omit empty end_reason, got %+v", am.meta)
+		}
+		if !am.meta.EndedAt.IsZero() {
+			t.Fatalf("active meta must omit zero ended_at, got %+v", am.meta)
+		}
+		if am.meta.StartedAt.IsZero() {
+			t.Fatalf("active meta must carry started_at, got %+v", am.meta)
+		}
+	}
+}
+
+func TestRunnerSinkErrorsNeverFailRun(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_transcript")
+
+	var mu sync.Mutex
+	var hits int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		http.Error(w, "sink unavailable", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               exe,
+			PiArgs:              []string{"-test.run=TestHelperPiReview"},
+			SessionSinkEndpoint: server.URL,
+		},
+		SessionSinkFlushInterval: 20 * time.Millisecond,
+	}
+
+	var logs safeBuffer
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+	}, &logs)
+	if err != nil {
+		t.Fatalf("expected fail-open sink errors not to fail the run, got %v", err)
+	}
+	if outcome == nil {
+		t.Fatal("expected outcome")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if hits < 2 {
+		t.Fatalf("expected at least 2 sink upload attempts (initial + final), got %d", hits)
+	}
+	if !strings.Contains(logs.String(), "session archive upload failed") {
+		t.Fatalf("expected archive failure warnings in logs, got:\n%s", logs.String())
+	}
+}
+
+func TestRunnerSinkClosesActiveSnapshotOnStartFailure(t *testing.T) {
+	var mu sync.Mutex
+	var metas []SessionArchiveMetadata
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var meta SessionArchiveMetadata
+		if mr, err := r.MultipartReader(); err == nil {
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				if part.FormName() == "metadata" {
+					_ = json.NewDecoder(part).Decode(&meta)
+				}
+			}
+		}
+		mu.Lock()
+		metas = append(metas, meta)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               filepath.Join(t.TempDir(), "nonexistent-pi"),
+			SessionSinkEndpoint: server.URL,
+		},
+		SessionSinkFlushInterval: 5 * time.Millisecond,
+	}
+
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+		SessionID:    "test-start-fail",
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "starting pi rpc") {
+		t.Fatalf("expected starting pi rpc error, got %v", err)
+	}
+	if outcome == nil || outcome.SessionID != "test-start-fail" {
+		t.Fatalf("expected outcome with session ID, got %+v", outcome)
+	}
+
+	// Run returned, so the deferred cleanup (cancel+Wait on the ticker
+	// goroutine, closed upload) has already completed.
+	mu.Lock()
+	defer mu.Unlock()
+	var active, closed bool
+	for _, m := range metas {
+		switch m.Status {
+		case "active":
+			active = true
+		case "closed":
+			closed = true
+			if m.EndReason != "error" {
+				t.Fatalf("expected closed snapshot with end_reason=error, got %+v", m)
+			}
+			if m.SessionID != "test-start-fail" {
+				t.Fatalf("closed snapshot session_id = %q, want test-start-fail", m.SessionID)
+			}
+		}
+	}
+	if !active {
+		t.Fatalf("expected the initial status=\"active\" upload, got %+v", metas)
+	}
+	if !closed {
+		t.Fatalf("expected a status=\"closed\" snapshot after Start failure, got %+v", metas)
 	}
 }

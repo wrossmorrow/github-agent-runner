@@ -33,6 +33,7 @@ func resolveSessionID(raw string) (string, error) {
 // SessionArchiveMetadata captures generic run metadata sent alongside a compressed
 // transcript to an optional HTTP sessionSink endpoint.
 type SessionArchiveMetadata struct {
+	Status      string         `json:"status,omitempty"`
 	SessionID   string         `json:"session_id"`
 	SessionKind string         `json:"session_kind"`
 	SessionName string         `json:"session_name"`
@@ -50,9 +51,9 @@ type SessionArchiveMetadata struct {
 	Verdict     string         `json:"verdict,omitempty"`
 	Findings    int            `json:"findings"`
 	Turns       int            `json:"turns"`
-	EndReason   string         `json:"end_reason"`
+	EndReason   string         `json:"end_reason,omitempty"`
 	StartedAt   time.Time      `json:"started_at"`
-	EndedAt     time.Time      `json:"ended_at"`
+	EndedAt     time.Time      `json:"ended_at,omitzero"`
 	Stats       map[string]any `json:"stats,omitempty"`
 }
 
