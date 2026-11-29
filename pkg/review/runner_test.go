@@ -1484,3 +1484,74 @@ func TestRunnerSinkErrorsNeverFailRun(t *testing.T) {
 		t.Fatalf("expected archive failure warnings in logs, got:\n%s", logs.String())
 	}
 }
+
+func TestRunnerSinkClosesActiveSnapshotOnStartFailure(t *testing.T) {
+	var mu sync.Mutex
+	var metas []SessionArchiveMetadata
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var meta SessionArchiveMetadata
+		if mr, err := r.MultipartReader(); err == nil {
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				if part.FormName() == "metadata" {
+					_ = json.NewDecoder(part).Decode(&meta)
+				}
+			}
+		}
+		mu.Lock()
+		metas = append(metas, meta)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               filepath.Join(t.TempDir(), "nonexistent-pi"),
+			SessionSinkEndpoint: server.URL,
+		},
+		SessionSinkFlushInterval: 5 * time.Millisecond,
+	}
+
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+		SessionID:    "test-start-fail",
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "starting pi rpc") {
+		t.Fatalf("expected starting pi rpc error, got %v", err)
+	}
+	if outcome == nil || outcome.SessionID != "test-start-fail" {
+		t.Fatalf("expected outcome with session ID, got %+v", outcome)
+	}
+
+	// Run returned, so the deferred cleanup (cancel+Wait on the ticker
+	// goroutine, closed upload) has already completed.
+	mu.Lock()
+	defer mu.Unlock()
+	var active, closed bool
+	for _, m := range metas {
+		switch m.Status {
+		case "active":
+			active = true
+		case "closed":
+			closed = true
+			if m.EndReason != "error" {
+				t.Fatalf("expected closed snapshot with end_reason=error, got %+v", m)
+			}
+			if m.SessionID != "test-start-fail" {
+				t.Fatalf("closed snapshot session_id = %q, want test-start-fail", m.SessionID)
+			}
+		}
+	}
+	if !active {
+		t.Fatalf("expected the initial status=\"active\" upload, got %+v", metas)
+	}
+	if !closed {
+		t.Fatalf("expected a status=\"closed\" snapshot after Start failure, got %+v", metas)
+	}
+}

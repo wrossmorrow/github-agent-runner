@@ -249,10 +249,12 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	}
 	client := pirpc.NewClient(bin, args, req.Workspace, env)
 	client.Stderr = logOut
-	if err := client.Start(); err != nil {
-		return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber}, fmt.Errorf("starting pi rpc: %w", err)
-	}
 
+	// Register cleanup before Start so the incremental-flush goroutine is always
+	// cancelled/waited and a matching status="closed" snapshot is posted even
+	// when client.Start() fails: the initial status="active" snapshot is already
+	// posted by then, so returning without a closed one would leave session-hub
+	// with an open run.
 	var outcome *Outcome
 	defer func() {
 		if sinkCancel != nil {
@@ -313,6 +315,10 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 			uploadCancel()
 		}
 	}()
+
+	if err := client.Start(); err != nil {
+		return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber}, fmt.Errorf("starting pi rpc: %w", err)
+	}
 
 	events, unsub := client.Subscribe()
 	defer unsub()
