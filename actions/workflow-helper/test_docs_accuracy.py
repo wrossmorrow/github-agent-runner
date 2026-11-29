@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Docs-accuracy tests for README.md, docs/ONBOARDING.md, docs/ARCHITECTURE.md.
+
+The new onboarding/architecture docs reference CRD fields, CLI flags, workflow
+inputs, repo paths and Markdown links. These tests keep the docs honest:
+every referenced path must exist, every flag/field/input must exist in the
+repo, and every internal Markdown link must resolve.
+"""
+
+import os
+import re
+import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+README = os.path.join(REPO_ROOT, "README.md")
+ONBOARDING = os.path.join(REPO_ROOT, "docs", "ONBOARDING.md")
+ARCHITECTURE = os.path.join(REPO_ROOT, "docs", "ARCHITECTURE.md")
+DOCS = [README, ONBOARDING, ARCHITECTURE]
+
+CRD_FILES = {
+    "AgenticRunnerToolchain": os.path.join(REPO_ROOT, "config", "crd", "agenticrunnertoolchains.yaml"),
+    "AgenticRunnerDeployment": os.path.join(REPO_ROOT, "config", "crd", "agenticrunnerdeployments.yaml"),
+    "AgenticRunnerMCPServer": os.path.join(REPO_ROOT, "config", "crd", "agenticrunnermcpservers.yaml"),
+}
+
+# CRD paths referenced by the docs, mapped to their CRD manifest.
+CRD_FIELDS = {
+    "agenticrunnertoolchains.yaml": [
+        "image", "resources", "egressAllowlist", "agentsMd",
+    ],
+    "agenticrunnerdeployments.yaml": [
+        "githubConfigUrl", "githubConfigSecret", "runnerScaleSetName",
+        "minRunners", "maxRunners", "runnerImage", "serviceAccountName",
+        "toolchainRef", "harness", "mode", "provider", "model", "allowedModels",
+        "gateway", "limits", "maxTurns", "maxDuration", "maxCostUsd", "maxTokens",
+        "contextWindow", "protectedBranches", "mcpServerRefs", "mcpServers",
+        "sessionSink", "systemPromptRef", "githubAppSecretRef",
+        "githubAppConfigMapRef", "githubAppId", "githubAppInstallationId",
+        "egressAllowlist", "agentsMd", "authSecretRef",
+        "url", "command", "args", "headers",
+    ],
+    "agenticrunnermcpservers.yaml": [
+        "url", "command", "args", "headers", "authSecretRef",
+        "egressAllowlist", "agentsMd",
+    ],
+}
+
+# CLI flags the onboarding doc tells operators to use (must exist in cmd/agentrunner-doctor/main.go).
+DOCTOR_FLAGS = [
+    "--repo", "--branch", "--namespace", "--kube-context",
+    "--skip-k8s", "--json", "--strict", "--timeout",
+]
+
+# Reusable-workflow inputs the onboarding doc mentions (must exist in the workflows).
+WORKFLOW_INPUTS = [
+    "verify-command", "timeout-minutes", "max-iterations", "policy-path",
+    "audit-model", "merge-bot-app-id", "output", "instructions", "runner",
+]
+
+# File paths referenced by the docs that must exist in the repo.
+REFERENCED_PATHS = [
+    "docs/KIND_TESTING.md",
+    "docs/REUSABLE_WORKFLOWS.md",
+    "docs/ONBOARDING.md",
+    "docs/ARCHITECTURE.md",
+    ".github/automerge-policy.json",
+    "examples/toolchain-go.yaml",
+    "examples/deployment-go-reviewer.yaml",
+    "examples/FUTURE.md",
+    "scripts/release.sh",
+    "justfile",
+    "addons/usage-sink/README.md",
+    "charts/agentrunner-controller/crds",
+    "config/crd",
+    ".github/workflows/reusable-review.yml",
+    ".github/workflows/reusable-solve-issue.yml",
+    ".github/workflows/reusable-fix-pr.yml",
+    ".github/workflows/reusable-automerge.yml",
+    "cmd/agentrunner-doctor/main.go",
+    "README.md",
+]
+
+# Policy keys used by the onboarding/architecture docs (must be in the real policy file).
+POLICY_KEYS = [
+    "dryRun", "requireAgentAudit", "optInLabel", "blockLabels",
+    "maxChangedFiles", "maxChangedLines", "blockedPaths",
+]
+
+
+def doc_text():
+    out = {}
+    for path in DOCS:
+        with open(path, encoding="utf-8") as fh:
+            out[path] = fh.read()
+    return out
+
+
+def doc_refs(path):
+    """All file references used inside docs (relative to repo root)."""
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    refs = []
+    for m in re.finditer(r'\]\(([^)]+)\)', text):
+        target = m.group(1).strip().split("#")[0]
+        if target and not target.startswith(("http", "mailto")):
+            p = os.path.normpath(os.path.join(os.path.dirname(path), target))
+            refs.append(p)
+    return refs
+
+
+class DocsAccuracyTest(unittest.TestCase):
+    def test_docs_exist(self):
+        for path in DOCS:
+            self.assertTrue(os.path.exists(path), path)
+
+    def test_internal_markdown_links_resolve(self):
+        for path in DOCS:
+            for ref in doc_refs(path):
+                self.assertTrue(
+                    os.path.exists(os.path.join(REPO_ROOT, ref)),
+                    f"{os.path.relpath(path, REPO_ROOT)} links to missing {ref}",
+                )
+
+    def test_readme_links_new_docs(self):
+        with open(README, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("docs/ONBOARDING.md", text)
+        self.assertIn("docs/ARCHITECTURE.md", text)
+
+    def test_referenced_paths_exist(self):
+        for rel in REFERENCED_PATHS:
+            self.assertTrue(os.path.exists(os.path.join(REPO_ROOT, rel)), rel)
+
+    def test_crd_fields_exist(self):
+        for fname, fields in CRD_FIELDS.items():
+            with open(os.path.join(REPO_ROOT, "config", "crd", fname), encoding="utf-8") as fh:
+                text = fh.read()
+            for field in fields:
+                self.assertRegex(
+                    text,
+                    r'(^|\s)' + re.escape(f"{field}:"),
+                    f"{fname} missing field {field}",
+                )
+
+    def test_doctor_flags_exist(self):
+        with open(os.path.join(REPO_ROOT, "cmd", "agentrunner-doctor", "main.go"), encoding="utf-8") as fh:
+            text = fh.read()
+        for flag in DOCTOR_FLAGS:
+            name = flag.lstrip("-")
+            self.assertIn(f'"{name}"', text, f"agentrunner-doctor missing flag {flag}")
+
+    def test_workflow_inputs_exist(self):
+        workflow_dir = os.path.join(REPO_ROOT, ".github", "workflows")
+        combined = ""
+        for wf in ("reusable-review.yml", "reusable-solve-issue.yml", "reusable-fix-pr.yml", "reusable-automerge.yml"):
+            with open(os.path.join(workflow_dir, wf), encoding="utf-8") as fh:
+                combined += fh.read()
+        for name in WORKFLOW_INPUTS:
+            pattern = re.compile(r'^      ' + re.escape(name) + r':', re.MULTILINE)
+            self.assertTrue(pattern.search(combined), f"reusable workflows missing input {name}")
+
+    def test_policy_keys_exist(self):
+        with open(os.path.join(REPO_ROOT, ".github", "automerge-policy.json"), encoding="utf-8") as fh:
+            text = fh.read()
+        for key in POLICY_KEYS:
+            self.assertIn(f'"{key}"', text, f".github/automerge-policy.json missing key {key}")
+
+    def test_docs_mention_platform_pieces(self):
+        docs = doc_text()
+        readme = docs[README]
+        onboarding = docs[ONBOARDING]
+        architecture = docs[ARCHITECTURE]
+        # the platform additions from the issue
+        for item in ("AgenticRunnerMCPServer", "session-hub", "usage-sink", "agentrunner-doctor", "just release"):
+            self.assertIn(item, readme, f"README missing {item}")
+        # both new docs name the security boundary and CRD schemas
+        self.assertIn("isolation", architecture.lower())
+        self.assertIn("AgenticRunnerToolchain", architecture)
+        self.assertIn("AgenticRunnerDeployment", architecture)
+        self.assertIn("AgenticRunnerMCPServer", architecture)
+        # onboarding covers the four caller workflows + policy file
+        for wf in ("agent-review", "agent-solve-issue", "agent-fix-pr", "agent-automerge"):
+            self.assertIn(wf, onboarding)
+        self.assertIn(".github/automerge-policy.json", onboarding)
+
+    def test_onboarding_covers_sized_requirements(self):
+        with open(ONBOARDING, encoding="utf-8") as fh:
+            text = fh.read()
+        # sizing notes from the issue
+        self.assertIn("ephemeral-storage", text)
+        self.assertIn("8Gi", text)
+        self.assertIn("4Gi", text)
+        self.assertIn("maxTokens", text)
+        self.assertIn("32768", text)
+        self.assertIn("maxDuration", text)
+        self.assertIn("15m", text)
+        # egress quirks from the issue
+        self.assertIn("storage.googleapis.com", text)
+        self.assertIn("proxy.golang.org", text)
+        self.assertIn("Squid", text)
+        self.assertIn("dstdomain", text)
+        # automerge ramp-up from the issue
+        self.assertIn("dryRun: true", text)
+        self.assertIn("dryRun: false", text)
+        self.assertIn("Allow auto-merge", text)
+        # 3 GitHub Apps + the optional 4th
+        for app in ("arc-github-auth", "review-bot", "author-bot", "merge-bot"):
+            self.assertIn(app, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

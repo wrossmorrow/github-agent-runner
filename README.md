@@ -2,10 +2,32 @@
 
 Self-hosted **"agentic" GitHub Actions runners** on Kubernetes using **Actions Runner Controller (ARC) v2** and the [`pi`](https://pi.dev/) coding-agent harness.
 
-Platform admins declare toolchains (`AgenticRunnerToolchain`) and runner profiles (`AgenticRunnerDeployment`) via Kubernetes CRDs—specifying the container image, model, external gateway endpoint, egress allowlists, and base instructions. Repository maintainers target those runners like any standard ARC v2 scale set (`runs-on: <runnerScaleSetName>`) and invoke agentic tasks (such as PR code reviews or test-coverage checks) with a thin composite GitHub Action.
+Platform admins declare toolchains (`AgenticRunnerToolchain`) and runner profiles (`AgenticRunnerDeployment`) via Kubernetes CRDs—specifying the container image, model, external gateway endpoint, egress allowlists, and base instructions. Repository maintainers target those runners like any standard ARC v2 scale set (`runs-on: <runnerScaleSetName>`) and invoke agentic tasks through reusable workflows and a thin composite GitHub Action.
 
 - **ARC v2**: <https://github.com/actions/actions-runner-controller>
 - **pi harness**: <https://pi.dev/>
+
+**Start here**: [ONBOARDING.md](docs/ONBOARDING.md) (step-by-step wiring checklist) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) (security boundary, CRD schemas, migration) · [REUSABLE_WORKFLOWS.md](docs/REUSABLE_WORKFLOWS.md) (inputs/secrets/permissions).
+
+## The autonomous loop (5 stages)
+
+A repository wired through the reusable workflows gets a five-stage loop:
+
+1. **Solve** — `agent-solve-issue.yml` → `reusable-solve-issue.yml@v0` hydrates an issue, runs the author runner, pushes `bot/issue-<n>`, and opens a PR (or re-opens the original PR on `/fix`).
+2. **Review** — `agent-review.yml` → `reusable-review.yml@v0` runs a read-only reviewer, posting a verdict as a PR review or comment, and skipping drafts/dependabot where appropriate.
+3. **Fix** — `agent-fix-pr.yml` → `reusable-fix-pr.yml@v0` runs a bounded repair loop (`max-iterations`, default 3) against `/fix` or `changes_requested` feedback.
+4. **Automerge gate** — `agent-automerge.yml` → `reusable-automerge.yml@v0` enforces a deterministic policy (`.github/automerge-policy.json`) plus a read-only agent compliance audit before merge.
+5. **Merge** — the reusable-automerge merge job approves via the merge-bot App (when configured) and enables native auto-merge (squash, delete-branch, match-head-commit).
+
+The reusable workflows and their published refs are pinned to the `@v0` floating major tag (see [REUSABLE_WORKFLOWS.md](docs/REUSABLE_WORKFLOWS.md)), with immutable `@vX.Y.Z` pins cut by `just release`.
+
+**Platform additions**:
+
+- **`AgenticRunnerMCPServer`** (`armcp`) — scoped, namespaced MCP-server declarations referenced from a deployment (`mcpServerRefs`) or inlined (`mcpServers[]`); resolved into `config.json` + `mcp.json`.
+- **session-hub** — fail-open session transcript archival via `spec.agent.sessionSink` (`endpoint` + `authSecretRef`): `agentrunnerd` posts `metadata.json` and a gzipped `transcript.jsonl.gz` on success/failure/timeout.
+- **`usage-sink`** — `addons/usage-sink/` (Envoy ALS consumer, MotherDuck flush) is the optional telemetry/sink component.
+- **`agentrunner-doctor`** — operator check: GitHub settings (ruleset, allow-auto-merge, workflows, vars/secrets, automerge policy) and Kubernetes refs (toolchain, secrets, configmaps, MCP refs). `agentrunner-doctor --repo <org>/<repo> [--skip-k8s] [--json] [--strict]`.
+- **`just release vX.Y.Z [--push]`** — repeatable release: pins `action@main`/`workflow-helper@main` refs to `@vX.Y.Z` in a detached worktree, validates and (with `--push`) tags and pushes `vX.Y.Z`.
 
 ---
 
@@ -43,9 +65,10 @@ An `AgenticRunnerDeployment` compiles into an ARC v2 `AutoscalingRunnerSet` whos
 
 - **Kubernetes v1.29+**: Required for native sidecars (`initContainers` with `restartPolicy: Always`). Production clusters should also use a CNI that enforces `NetworkPolicy` (e.g. Cilium, Calico, AWS VPC CNI, GKE Dataplane V2).
 - **ARC v2 (`gha-runner-scale-set-controller`)**: Installed in the cluster (default namespace `arc-systems`); `agentrunner` composes ARC v2 `AutoscalingRunnerSet`s rather than replacing ARC.
-- **GitHub Apps (two distinct permission roles)**:
+- **GitHub Apps (two/three distinct permission roles)**:
   1. **Runner registration (`arc-github-auth`)**: An ARC GitHub App with `Administration: Read & write` (repo-scoped) or `Self-hosted runners: Read & write` (org-scoped)—or a PAT for quick local testing.
-  2. **Review bot (`review-bot-app-key`)**: A dedicated GitHub App with **`Contents: Read-only`** and **`Pull requests: Read & write`** so the agent pod cannot push commits even if prompt-injected.
+  2. **Review bot (`review-bot-app-key`)**: A dedicated GitHub App with **`Contents: Read-only`** and **`Pull requests: Read & write`** so the review agent pod cannot push commits even if prompt-injected.
+  3. **Author bot (`author-bot-app-key` — only for `write-branch` author deployments)**: A separate GitHub App with **`Contents: Read & write`** and **`Pull requests: Read & write`** and **no `Workflows` permission** so author pods cannot touch workflow files.
 - **Model Gateway / Endpoint**: An OpenAI-compatible (`/v1/chat/completions`) endpoint or AI gateway serving a tool-calling model capable of code review (e.g., an org agent gateway, LiteLLM, or a local server like `flint` for testing).
 - **Container Images**: Cluster pull access (or preloaded `kind` images) for stock `ghcr.io/actions/actions-runner:latest`, `ubuntu/squid:latest`, and the `agentrunner-*` images.
 
@@ -116,6 +139,8 @@ With no `00-*.md` fragment present and no fragments at all, the built-in default
 ## Use in a GitHub Actions Workflow
 
 > **Building the full autonomous loop?** See [docs/REUSABLE_WORKFLOWS.md](docs/REUSABLE_WORKFLOWS.md) for adoption docs covering the four reusable workflows (`reusable-review` / `reusable-solve-issue` / `reusable-fix-pr` / `reusable-automerge`), their inputs/secrets/permissions, the required repository variables, and the `.github/automerge-policy.json` policy schema.
+>
+> The canonical thin callers are `.github/workflows/agent-*.yml`, which use the reusable workflows via `wrossmorrow/github-agent-runner/.github/workflows/reusable-*.yml@v0` (floating major tag). Runner labels (`runs-on:`) are your own `spec.runner.runnerScaleSetName` values.
 
 Add a workflow to your target repository referencing the scale-set name (`spec.runner.runnerScaleSetName`) and [`action/`](action/action.yml) (pin a release tag or, for production, a full commit SHA):
 
@@ -198,7 +223,17 @@ just containerize golang 1.26 # build a toolchain image (agent|python|golang|rus
 just containerize-github-auth # build the github-auth sidecar image
 just containerize-controller  # build the controller image
 just sync-chart-crds          # copy config/crd/*.yaml into charts/agentrunner-controller/crds/
+just release vX.Y.Z [--push] # cut a release (pins action@main/workflow-helper@main to vX.Y.Z)
 ```
+
+### `agentrunner-doctor`
+Operator diagnostics for a repo: GitHub settings (ruleset, allow-auto-merge, workflows present, vars/secrets, automerge-policy sanity, k8s refs) with a human or `--json` summary, and `--strict` to fail on warnings.
+```bash
+agentrunner-doctor --repo <org>/<repo>                  # full check (GitHub + k8s)
+agentrunner-doctor --repo <org>/<repo> --skip-k8s       # GitHub only
+agentrunner-doctor --repo <org>/<repo> --json --strict  # CI-friendly, fail on warnings
+```
+Optional flags: `--branch`, `--namespace`, `--kube-context`, `--timeout` (default 60s).
 
 ### `agentrunner-render` CLI
 `agentrunner-render` compiles a toolchain + deployment into ARC v2 manifests locally (no cluster required).
@@ -240,6 +275,10 @@ The deployments' `spec.agent.mcpServerRefs` (or inline `spec.agent.mcpServers`) 
 - `cmd/agentrunner-controller/`, `cmd/agentrunnerd/`, `cmd/agentrunner-render/`: Controller manager, sidecar HTTP daemon, and manifest CLI.
 - `images/`: Dockerfiles for `controller`, `github-auth`, and multi-stage `toolchains`.
 - `charts/agentrunner-controller/`, `config/crd/`, `config/controller/`, `examples/`, `action/`: Helm chart (with `values.schema.json`), CRDs, examples, and composite GitHub Action.
+- `docs/` (`ONBOARDING.md`, `ARCHITECTURE.md`, `KIND_TESTING.md`, `REUSABLE_WORKFLOWS.md`): onboarding checklist, security boundary + CRD schemas + migration, kind walkthrough, and reusable-workflow adoption docs.
+- `addons/usage-sink/`: optional Envoy ALS telemetry sink (MotherDuck flush).
+- `scripts/release.sh`: repeatable release cutting (`just release`).
+- `cmd/agentrunner-doctor/`: operator diagnostics (`agentrunner-doctor`).
 
 ---
 

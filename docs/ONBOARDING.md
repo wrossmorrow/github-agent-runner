@@ -1,0 +1,227 @@
+# Onboarding a New Repository
+
+Step-by-step checklist for wiring a new repository into the 5-stage autonomous
+loop (solve → review → fix PR → automerge gate → merge). See
+[README.md](../README.md) for the platform overview and [ARCHITECTURE.md](ARCHITECTURE.md)
+for the isolation boundary and CRD schema.
+
+**Scope**: this checklist assumes you have an existing ARC v2 setup (or can
+create one — see [KIND_TESTING.md](KIND_TESTING.md) for the two mandatory GitHub
+Apps) and that the runner namespace exists (default: `actions-runners`).
+
+## Prerequisites
+
+- [ ] Cluster with ARC v2 installed (`arc-systems` namespace)
+- [ ] `kubectl`, `helm`, `gh`, and `just` available locally
+- [ ] Repository admin access (for Actions vars/secrets and branch protection)
+- [ ] Repo convention: default branch `main` (protected)
+- [ ] Cluster sized for the workloads (see "Resource sizing" below)
+
+## 1. GitHub Apps (least-privilege)
+
+Create three App registrations for the loop. The ARC registration App is the
+only App the cluster installs into; the agent App(s) are mounted read-only into
+the agent sidecar.
+
+### 1a. `arc-github-auth` (ARC registration)
+
+- [ ] App name: `arc-github-auth` (or similar)
+- [ ] Permissions: **Administration: Read & write** (Repository) **OR** **Self-hosted runners: Read & write** (Enterprise/Org)
+- [ ] Store the private key as Secret `arc-github-auth` in the runner namespace (keys: `github_app_id`, `github_app_installation_id`, `github_app_private_key`; or a PAT as `github_token` for local testing)
+- [ ] Confirm the cluster can read the secret (`kubectl get secret arc-github-auth`)
+
+### 1b. `review-bot` (PR review, read-only)
+
+- [ ] App name: `review-bot` (or similar)
+- [ ] Permissions: **Contents: Read-only**, **Pull requests: Read & write**, **Metadata: Read-only** (auto)
+- [ ] Install the App on the repo or org (the reviewer posts reviews + inline comments)
+- [ ] Store the private key as a Secret (e.g. `review-bot-app-key`) and wire it into the deployment via `spec.agent.githubAppSecretRef` + repo name (the App id/installation are read from the same secret or configMap)
+
+### 1c. `author-bot` (write-branch author)
+
+- [ ] App name: `author-bot` (or similar)
+- [ ] Permissions: **Contents: Read & write**, **Pull requests: Read & write** — **deliberately no Workflows permission** (the author must not touch workflows)
+- [ ] Install the App on the repo
+- [ ] Store the private key as a Secret (e.g. `author-bot-app-key`) and wire it into the write-branch deployment via `spec.agent.githubAppSecretRef`
+
+### 1d. (Optional) `merge-bot` (automerge approval)
+
+- [ ] App name: `merge-bot`
+- [ ] Permissions: **Contents: Read & write**, **Pull requests: Read & write**
+- [ ] Store the private key as Actions secret `MERGE_BOT_PRIVATE_KEY` and the App id as Actions var `MERGE_BOT_APP_ID`
+- [ ] Mark this App as the one that approves via the API in `reusable-automerge.yml`'s merge job
+
+> Note — do **not** create a fourth App for read-only MCP/session access. Read-only
+> MCP servers authenticate with a repo-scoped RO token via the Secret they
+> reference, not a GitHub App.
+
+## 2. Deploy the CRDs
+
+- [ ] Install the chart (bundled CRDs install at release-creation time; re-apply explicitly to upgrade schemas):
+  ```sh
+  kubectl apply -f charts/agentrunner-controller/crds/
+  helm upgrade --install agentrunner-controller \
+    oci://ghcr.io/wrossmorrow/charts/agentrunner-controller \
+    --namespace agentrunner-system --create-namespace \
+    --version 0.1.0
+  ```
+- [ ] Verify all three CRDs are present:
+  ```sh
+  kubectl get crd agenticrunnerdeployments.agentic.example.io \
+    agenticrunnertoolchains.agentic.example.io \
+    agenticrunnermcpservers.agentic.example.io
+  ```
+- [ ] Fork-only: run `just sync-chart-crds` (`config/crd/` ⇄ `charts/agentrunner-controller/crds/` stay byte-identical)
+
+## 3. Repo settings & ruleset
+
+- [ ] Set the default branch (`main`)
+- [ ] Branch protection on `main`:
+  - [ ] Require a pull request before merging
+  - [ ] Require at least one approving review
+  - [ ] Require status checks (CI) to pass
+  - [ ] Dismiss stale approvals on push
+- [ ] Enable GitHub "Allow auto-merge" (repo settings → General → Allow auto-merge) — `reusable-automerge.yml` enables native auto-merge on the PR
+- [ ] Add the `automerge` opt-in label and the `needs-human` / `do-not-merge` / `skip-automerge` block labels (defaults in `.github/automerge-policy.json`)
+- [ ] Disable stale branches via GitHub auto-delete / repository settings (optional hygiene)
+
+## 4. Actions vars & secrets
+
+Set these on the repo (Settings → Secrets and variables → Actions → Variables/Secrets):
+
+| Name | Kind | Purpose |
+|---|---|---|
+| `AGENT_REVIEW_BOT_LOGIN` | Variable | Review-bot login (e.g. `review-bot`); used by the policy gate. Fall back (`""`) if the repo has no review bot — the doctor will warn. |
+| `MERGE_BOT_APP_ID` | Variable | App id of the merge bot (enabled only when `MERGE_BOT_PRIVATE_KEY` is set). |
+| `MERGE_BOT_PRIVATE_KEY` | Secret | PEM key for the merge-bot App; consumed by the reusable-automerge merge job. |
+| (gateway/session-sink/MCP secrets) | Secrets | `agent-gateway-token`, `session-hub-token` (or your sink token), per-MCP-server tokens — created in the runner namespace, not in Actions. |
+
+## 5. Caller workflows + automerge policy
+
+Drop in the four caller workflows (thin wrappers around the reusable
+workflows) and a policy file. In your repo, replace `./.github/workflows/reusable-*.yml`
+with the full-path upstream references (`@v0` tracks the latest published major):
+
+| Caller workflow | Trigger | Calls |
+|---|---|---|
+| `.github/workflows/agent-review.yml` | `pull_request` (paths-ignore non-code changes) | `reusable-review.yml@v0` |
+| `.github/workflows/agent-solve-issue.yml` | `issues: [opened]` + `issue_comment` (`/solve`) | `reusable-solve-issue.yml@v0` |
+| `.github/workflows/agent-fix-pr.yml` | `pull_request_review` (`changes_requested` / `open`) + `issue_comment` (`/fix`) + `workflow_dispatch` | `reusable-fix-pr.yml@v0` |
+| `.github/workflows/agent-automerge.yml` | `pull_request_review` (`submitted`) + `workflow_dispatch` | `reusable-automerge.yml@v0` |
+
+Example (adapted) `agent-review.yml`:
+
+```yaml
+name: Agent Review
+
+on:
+  pull_request:
+    paths-ignore: ["**/*.md", "LICENSE", ".gitignore", "docs/**"]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  review:
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-review.yml@v0
+    with:
+      runner: <your-review-runner-scale-set-name>
+      instructions: |
+        Review this PR against the repo conventions in AGENTS.md.
+      output: suggest
+```
+
+- [ ] Copy the four caller workflow files into `.github/workflows/`, swap in the reusable-workflow refs (`@v0`), and set `runner:` to your own scale-set name (e.g. `<repo>-review`)
+- [ ] Copy `.github/automerge-policy.json` as-is for now (see ramp-up in §8)
+- [ ] Confirm `inputs.verify-command` / `inputs.timeout-minutes` are appropriate for your repo (defaults: `just check`, 15 min)
+- [ ] Round-trip: run each caller by hand (workflow_dispatch) before trusting auto-triggers
+
+## 6. Kubernetes deployments
+
+Create the toolchain and deployment manifests (namespaced):
+
+- [ ] Toolchain (example `examples/toolchain-go.yaml`):
+  - `spec.image`: `ghcr.io/wrossmorrow/agentrunner-golang:1.26` (or your language image)
+  - `spec.resources.requests`: `cpu: 2`, `memory: 4Gi`, `ephemeral-storage: 8Gi` (see sizing below)
+  - `spec.resources.limits`: `cpu: 4`, `memory: 8Gi`
+  - `spec.egressAllowlist`: `[proxy.golang.org, sum.golang.org, storage.googleapis.com]`
+  - `spec.agentsMd`: short guidance block
+- [ ] Deployments (example `examples/deployment-go-reviewer.yaml`):
+  - `spec.runner.githubConfigSecret`: `arc-github-auth`
+  - `spec.runner.runnerScaleSetName`: `<your-scale-set>` (e.g. `github-agent-runner-review`)
+  - `spec.runner.minRunners: 0`, `maxRunners`: 5
+  - `spec.toolchainRef.name`: `go-1.26` (or your toolchain)
+  - `spec.agent.harness: pi`, `provider: <your-gateway-provider>`, `model: <model-id>`
+  - `spec.agent.gateway.endpoint`: `https://<your-gateway>/v1` + `authSecretRef`
+  - `spec.agent.limits.maxTurns: 25`, `maxDuration: 10m` (review) or 15m (write-branch), `maxTokens: 32768` (author), `maxCostUsd: 2.00`
+  - `spec.agent.protectedBranches: [main, master, HEAD]` (default)
+  - `spec.agent.githubAppSecretRef.name: review-bot-app-key` (review) or `author-bot-app-key` (write-branch)
+- [ ] Apply: `kubectl -n actions-runners apply -f <your-yaml>.yaml`
+- [ ] Deployments:
+  - [ ] **Read-only reviewer** (this checklist's default) — `mode: read-only` (suggest)
+  - [ ] **Write-branch author** — `mode: write-branch`, `model: <reasoning-model>`, `limits.maxTokens: 32768`, `limits.maxDuration: 15m`
+  - [ ] (Optional) **MCP-bot** — `spec.agent.mcpServerRefs: [name-of-armcp]`
+  - [ ] (Optional) **Session-sink** — `spec.agent.sessionSink: {endpoint, authSecretRef}`
+
+## 7. Verify with agentrunner-doctor
+
+Run after the Apps are wired and the CRDs are applied:
+
+```sh
+# full check (k8s included) — default timeout 60s
+agentrunner-doctor --repo <org>/<repo>
+
+# GitHub-side only (e.g. before the cluster is up)
+agentrunner-doctor --repo <org>/<repo> --skip-k8s
+
+# JSON output for CI / scripting
+agentrunner-doctor --repo <org>/<repo> --json
+
+# strict (fail on warnings)
+agentrunner-doctor --repo <org>/<repo> --strict
+```
+
+Expected output groups (exit code 0 = no failures; exit 1 = failures or
+warnings under `--strict`; exit 2 = usage/fatal errors):
+
+- **GitHub — repo settings** — branch ruleset with ≥1 approving review; allow auto-merge
+- **GitHub — workflows** — `agent-review/solve-issue/fix-pr/automerge` present
+- **GitHub — vars & secrets** — `AGENT_REVIEW_BOT_LOGIN`, `MERGE_BOT_APP_ID`/`MERGE_BOT_PRIVATE_KEY`
+- **GitHub — automerge policy** — `.github/automerge-policy.json` parses; `dryRun`, `requireAgentAudit`, `optInLabel`, `maxChangedFiles`, `maxChangedLines` sane
+- **Kubernetes — refs** — toolchain, secrets, configmaps, MCP refs resolve; `ard` status `Ready`
+
+Optional flags: `--branch` (default repo default branch), `--namespace` (default all), `--kube-context`, `--timeout` (default 60s), `--json`, `--strict`.
+
+> Tune `agentrunner-doctor`'s expected-workflow list in the binary if your repo adds a fifth caller — today it checks the four `agent-*.yml` callers.
+
+## 8. Automerge ramp-up (staging, then prod)
+
+The checked-in `.github/automerge-policy.json` defaults to `dryRun: false`.
+Follow the ramp-up before relying on auto-merge:
+
+- [ ] **Phase 1 — dry run**: set `dryRun: true` in `.github/automerge-policy.json`, commit, verify the policy gate and audit summaries on the first real PRs (`agent-automerge.yml` run logs show `would-merge` / audit result)
+- [ ] **Phase 2 — 1–2 real PRs**: after a few PRs complete with `dryRun: true`, verify the policy decision matches the human gut-feel call (allow/decline) and that the audit summary mentions any gaps
+- [ ] **Phase 3 — auto-merge on**: confirm GitHub Settings → General → Allow auto-merge (on); confirm the branch ruleset requires at least one approving review and that the review bot + merge bot are in the required-checks list (if your policy requires `review-bot-login`)
+- [ ] **Phase 4 — flip the switch**: set `dryRun: false`, observe the next 1–2 PRs merge via native auto-merge (squash, delete-branch, match head commit)
+
+## Resource & timeout sizing (GKE Autopilot)
+
+- **Compiled toolchains (Go/Rust/Java)**: budget `memory: 4Gi` at the request level and more than the default 1 GiB ephemeral-storage; raise to `memory: 4Gi`–`8Gi` and `ephemeral-storage: 8Gi+` in the toolchain's `resources.requests/limits`. On GKE Autopilot, a default ~1 GiB ephemeral-storage reservation (the platform default pod budget) can evict compiled-toolchain pods mid-build; raise ephemeral-storage and memory before running repo-wide lints or full builds.
+- **Reasoning models on write-branch author deployments**: set `spec.agent.limits.maxTokens: 32768` and `spec.agent.limits.maxDuration: 15m`. Reasoning-heavy models can consume most of the budget before the workspace-write stage; the doctor warns when `maxTokens < 16384` (default 32768 is well above that floor).
+- **Reviewer agents**: `maxDuration: 10m` (the worked example) with `maxTurns: 25` and `maxTokens` left at the default is usually sufficient for read-only reviews.
+
+## Egress allowlist quirks
+
+- **`proxy.golang.org` redirects** — Go module proxy traffic redirects to `storage.googleapis.com` (e.g. for the actual `.zip` payload). The allowlist must include `storage.googleapis.com` in addition to `proxy.golang.org`, otherwise the agent gets a Squid 403 partway through `go mod download`. (`sum.golang.org` is only consulted for the checksum verification step; keep it.)
+- **Squid 5.x rejects overlapping apex + wildcard dstdomain entries** — do not list both `example.com` and `*.example.com` (or the Squid ACL `.example.com`) for the same hostname; the proxy refuses to start. Use one entry per host — either the apex or the wildcard (`*.example.com`), not both.
+- **Session-sink / MCP hosts** — these are added to the proxy allowlist automatically when `spec.agent.sessionSink.endpoint` / `mcpServers[].url` point at external hosts; for in-cluster hosts they go into `NO_PROXY` instead (and never hit Squid).
+- **Pin the expected hosts** — the platform only enforces what the allowlist says; add every host the agent needs (plus the redirect target) rather than loosening the proxy.
+
+## Related docs
+
+- [REUSABLE_WORKFLOWS.md](REUSABLE_WORKFLOWS.md) — reusable workflow inputs/outputs, `@v0` vs `@vX.Y.Z` pinning
+- [KIND_TESTING.md](KIND_TESTING.md) — local kind testing (two required GitHub Apps)
+- [ARCHITECTURE.md](ARCHITECTURE.md) — isolation boundary, CRD schemas, migration, token separation
+- [README.md](../README.md) — platform overview
+- [FUTURE.md](../examples/FUTURE.md) — roadmap (schema-verification checks, usage-sink query API, deploy-verify sidecar, audit history)
