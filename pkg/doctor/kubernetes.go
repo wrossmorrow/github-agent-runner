@@ -1,0 +1,497 @@
+package doctor
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"sort"
+	"strings"
+
+	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
+)
+
+const minRecommendedAuthorMaxTokens = 16384
+
+type deploymentList struct {
+	Items []v1alpha1.AgenticRunnerDeployment `json:"items"`
+}
+
+type k8sNameList struct {
+	Items []struct {
+		Metadata struct {
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+		} `json:"metadata"`
+	} `json:"items"`
+}
+
+type k8sChecker struct {
+	ctx        context.Context
+	runner     CmdRunner
+	kubeCtx    string
+	arsCache   map[string]map[string]bool
+	arsErr     map[string]string
+	objCache   map[string]bool
+	toolchainC map[string]bool
+}
+
+func newK8sChecker(ctx context.Context, runner CmdRunner, kubeCtx string) *k8sChecker {
+	return &k8sChecker{
+		ctx:        ctx,
+		runner:     runner,
+		kubeCtx:    kubeCtx,
+		arsCache:   make(map[string]map[string]bool),
+		arsErr:     make(map[string]string),
+		objCache:   make(map[string]bool),
+		toolchainC: make(map[string]bool),
+	}
+}
+
+func (k *k8sChecker) kubectl(args ...string) ([]byte, []byte, error) {
+	if strings.TrimSpace(k.kubeCtx) != "" {
+		args = append([]string{"--context", k.kubeCtx}, args...)
+	}
+	return k.runner.Run(k.ctx, "kubectl", args...)
+}
+
+func (k *k8sChecker) hasAutoscalingRunnerSet(ns, name string) (bool, string) {
+	names, cached := k.arsCache[ns]
+	if !cached {
+		if errMsg, failed := k.arsErr[ns]; failed {
+			return false, errMsg
+		}
+		out, stderr, err := k.kubectl("get", "autoscalingrunnersets", "-n", ns, "-o", "json")
+		if err != nil {
+			msg := strings.TrimSpace(string(stderr))
+			if msg == "" {
+				msg = err.Error()
+			}
+			k.arsErr[ns] = msg
+			return false, msg
+		}
+		var list k8sNameList
+		if err := json.Unmarshal(out, &list); err != nil {
+			k.arsErr[ns] = err.Error()
+			return false, err.Error()
+		}
+		names = make(map[string]bool, len(list.Items))
+		for _, item := range list.Items {
+			names[item.Metadata.Name] = true
+		}
+		k.arsCache[ns] = names
+	}
+	return names[name], ""
+}
+
+func (k *k8sChecker) namespacedExists(kind, ns, name string) bool {
+	key := kind + "|" + ns + "|" + name
+	if exists, ok := k.objCache[key]; ok {
+		return exists
+	}
+	_, _, err := k.kubectl("get", kind, name, "-n", ns, "-o", "name")
+	exists := err == nil
+	k.objCache[key] = exists
+	return exists
+}
+
+func (k *k8sChecker) toolchainExists(name string) bool {
+	if exists, ok := k.toolchainC[name]; ok {
+		return exists
+	}
+	_, _, err := k.kubectl("get", "agenticrunnertoolchain", name, "-o", "name")
+	exists := err == nil
+	k.toolchainC[name] = exists
+	return exists
+}
+
+func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerRepo string, wfInfo workflowInfo, report *Report) {
+	if opts.SkipK8s {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.skipped",
+			Status:   StatusSkip,
+			Message:  "Kubernetes/ARC checks skipped (--skip-k8s)",
+		})
+		return
+	}
+
+	kc := newK8sChecker(ctx, runner, opts.KubeContext)
+	args := []string{"get", "agenticrunnerdeployments"}
+	if strings.TrimSpace(opts.Namespace) != "" {
+		args = append(args, "-n", opts.Namespace)
+	} else {
+		args = append(args, "-A")
+	}
+	args = append(args, "-o", "json")
+
+	stdout, stderr, err := kc.kubectl(args...)
+	if err != nil {
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			msg = err.Error()
+		}
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.cluster_access",
+			Status:   StatusWarn,
+			Message:  fmt.Sprintf("unable to query AgenticRunnerDeployments via kubectl: %s", msg),
+			Hint:     "Check kubeconfig / context permissions, or re-run with --skip-k8s for GitHub-only checks.",
+		})
+		return
+	}
+
+	var list deploymentList
+	if err := json.Unmarshal(stdout, &list); err != nil {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.cluster_access",
+			Status:   StatusWarn,
+			Message:  fmt.Sprintf("failed to parse AgenticRunnerDeployment list JSON: %v", err),
+		})
+		return
+	}
+
+	var matching []v1alpha1.AgenticRunnerDeployment
+	for _, dep := range list.Items {
+		if githubConfigMatchesRepo(dep.Spec.Runner.GitHubConfigURL, ownerRepo) {
+			if strings.TrimSpace(dep.Metadata.Namespace) == "" {
+				dep.Metadata.Namespace = "default"
+			}
+			matching = append(matching, dep)
+		}
+	}
+
+	sort.Slice(matching, func(i, j int) bool {
+		if matching[i].Metadata.Namespace != matching[j].Metadata.Namespace {
+			return matching[i].Metadata.Namespace < matching[j].Metadata.Namespace
+		}
+		return matching[i].Metadata.Name < matching[j].Metadata.Name
+	})
+
+	if len(matching) == 0 {
+		status := StatusWarn
+		if len(wfInfo.runners) > 0 {
+			status = StatusFail
+		}
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.deployments_found",
+			Status:   status,
+			Message:  fmt.Sprintf("no AgenticRunnerDeployment targets %s", ownerRepo),
+			Hint:     "Deploy AgenticRunnerDeployment resources whose spec.runner.githubConfigUrl matches the repository or its owner.",
+		})
+		return
+	}
+
+	var depNames []string
+	byScaleSet := make(map[string]v1alpha1.AgenticRunnerDeployment, len(matching))
+	for _, dep := range matching {
+		depNames = append(depNames, fmt.Sprintf("%s/%s", dep.Metadata.Namespace, dep.Metadata.Name))
+		byScaleSet[dep.Spec.Runner.RunnerScaleSetName] = dep
+	}
+	report.Add(Check{
+		Category: CategoryKubernetes,
+		ID:       "k8s.deployments_found",
+		Status:   StatusPass,
+		Message:  fmt.Sprintf("found %d AgenticRunnerDeployment(s): %s", len(matching), strings.Join(depNames, ", ")),
+	})
+
+	for _, ref := range wfInfo.runners {
+		dep, ok := byScaleSet[ref.Name]
+		if !ok {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       "k8s.runner." + ref.Name,
+				Status:   StatusFail,
+				Message:  fmt.Sprintf("workflow %s references runner %q (%s), but no matching AgenticRunnerDeployment exists", ref.From, ref.Name, ref.Role),
+				Hint:     fmt.Sprintf("Create an AgenticRunnerDeployment with spec.runner.runnerScaleSetName=%q targeting %s.", ref.Name, ownerRepo),
+			})
+			continue
+		}
+
+		mode := effectiveMode(dep.Spec.Agent.Mode)
+		modeMismatch := ""
+		switch ref.Role {
+		case "review":
+			if mode == v1alpha1.AgentModeWriteBranch {
+				modeMismatch = fmt.Sprintf("workflow %s expects a non-write review runner, but %s/%s has spec.agent.mode=%q",
+					ref.From, dep.Metadata.Namespace, dep.Metadata.Name, mode)
+			}
+		case "author":
+			if mode != v1alpha1.AgentModeWriteBranch {
+				modeMismatch = fmt.Sprintf("workflow %s expects an author runner (mode=%q), but %s/%s has spec.agent.mode=%q",
+					ref.From, v1alpha1.AgentModeWriteBranch, dep.Metadata.Namespace, dep.Metadata.Name, mode)
+			}
+		}
+
+		if modeMismatch != "" {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       "k8s.runner." + ref.Name,
+				Status:   StatusFail,
+				Message:  modeMismatch,
+				Hint:     "Use read-only/suggest mode for review runners and write-branch mode for author runners.",
+			})
+			continue
+		}
+
+		arsFound, arsErr := kc.hasAutoscalingRunnerSet(dep.Metadata.Namespace, dep.Spec.Runner.RunnerScaleSetName)
+		if arsErr != "" {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       "k8s.runner." + ref.Name,
+				Status:   StatusWarn,
+				Message:  fmt.Sprintf("deployment %s/%s matches mode=%s, but AutoscalingRunnerSet check failed: %s", dep.Metadata.Namespace, dep.Metadata.Name, mode, arsErr),
+				Hint:     "Verify ARC AutoscalingRunnerSet is reconciled and ready in namespace " + dep.Metadata.Namespace,
+			})
+			continue
+		}
+		if !arsFound {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       "k8s.runner." + ref.Name,
+				Status:   StatusWarn,
+				Message:  fmt.Sprintf("deployment %s/%s matches mode=%s, but AutoscalingRunnerSet/%s was not found in %s", dep.Metadata.Namespace, dep.Metadata.Name, mode, dep.Spec.Runner.RunnerScaleSetName, dep.Metadata.Namespace),
+				Hint:     "Check agentrunner-controller logs and Deployment conditions to confirm reconciliation succeeded.",
+			})
+			continue
+		}
+
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.runner." + ref.Name,
+			Status:   StatusPass,
+			Message:  fmt.Sprintf("runner %q mapped to %s/%s (mode=%s, AutoscalingRunnerSet present)", ref.Name, dep.Metadata.Namespace, dep.Metadata.Name, mode),
+		})
+	}
+
+	checkSeparationOfPowers(matching, report)
+	for _, dep := range matching {
+		checkDeploymentRefs(kc, dep, report)
+		checkDeploymentGuardrails(dep, report)
+	}
+}
+
+func checkSeparationOfPowers(deps []v1alpha1.AgenticRunnerDeployment, report *Report) {
+	var reviewDeps []v1alpha1.AgenticRunnerDeployment
+	var authorDeps []v1alpha1.AgenticRunnerDeployment
+	for _, dep := range deps {
+		if effectiveMode(dep.Spec.Agent.Mode) == v1alpha1.AgentModeWriteBranch {
+			authorDeps = append(authorDeps, dep)
+		} else {
+			reviewDeps = append(reviewDeps, dep)
+		}
+	}
+
+	if len(reviewDeps) == 0 || len(authorDeps) == 0 {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.separation_of_powers",
+			Status:   StatusSkip,
+			Message:  fmt.Sprintf("both review and write-branch deployments needed to compare App identities (review=%d, write-branch=%d)", len(reviewDeps), len(authorDeps)),
+		})
+		return
+	}
+
+	var unset []string
+	var collisions []string
+	for _, rDep := range reviewDeps {
+		rID := deploymentAppIdentity(rDep)
+		if rID == "" {
+			unset = append(unset, rDep.Metadata.Name)
+			continue
+		}
+		for _, aDep := range authorDeps {
+			aID := deploymentAppIdentity(aDep)
+			if aID == "" {
+				unset = append(unset, aDep.Metadata.Name)
+				continue
+			}
+			if rID == aID {
+				collisions = append(collisions, fmt.Sprintf("%s and %s share %s", rDep.Metadata.Name, aDep.Metadata.Name, rID))
+			}
+		}
+	}
+
+	if len(collisions) > 0 {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.separation_of_powers",
+			Status:   StatusFail,
+			Message:  fmt.Sprintf("review and write-branch deployments share the same GitHub App identity: %s", strings.Join(collisions, "; ")),
+			Hint:     "Configure distinct GitHub Apps (githubAppId / githubAppSecretRef) for review vs author runners.",
+		})
+		return
+	}
+	if len(unset) > 0 {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.separation_of_powers",
+			Status:   StatusWarn,
+			Message:  fmt.Sprintf("could not verify GitHub App separation for deployment(s) with unset identity: %s", strings.Join(unset, ", ")),
+			Hint:     "Set spec.agent.githubAppId or githubAppSecretRef on each deployment so identities can be compared.",
+		})
+		return
+	}
+
+	report.Add(Check{
+		Category: CategoryKubernetes,
+		ID:       "k8s.separation_of_powers",
+		Status:   StatusPass,
+		Message:  "review and write-branch deployments use distinct GitHub App identities",
+	})
+}
+
+func deploymentAppIdentity(dep v1alpha1.AgenticRunnerDeployment) string {
+	if id := strings.TrimSpace(dep.Spec.Agent.GitHubAppID); id != "" {
+		return "appId:" + id
+	}
+	if dep.Spec.Agent.GitHubAppSecretRef != nil && strings.TrimSpace(dep.Spec.Agent.GitHubAppSecretRef.Name) != "" {
+		return "secret:" + dep.Metadata.Namespace + "/" + dep.Spec.Agent.GitHubAppSecretRef.Name
+	}
+	if dep.Spec.Agent.GitHubAppConfigMapRef != nil && strings.TrimSpace(dep.Spec.Agent.GitHubAppConfigMapRef.ConfigMapName) != "" {
+		return "configmap:" + dep.Metadata.Namespace + "/" + dep.Spec.Agent.GitHubAppConfigMapRef.ConfigMapName
+	}
+	return ""
+}
+
+func checkDeploymentRefs(kc *k8sChecker, dep v1alpha1.AgenticRunnerDeployment, report *Report) {
+	ns := dep.Metadata.Namespace
+	var missing []string
+
+	if name := strings.TrimSpace(dep.Spec.ToolchainRef.Name); name != "" {
+		if !kc.toolchainExists(name) {
+			missing = append(missing, "AgenticRunnerToolchain/"+name)
+		}
+	}
+
+	secretRefs := []struct {
+		label string
+		name  string
+	}{
+		{"gateway.authSecretRef", secretName(dep.Spec.Agent.Gateway.AuthSecretRef)},
+		{"githubAppSecretRef", secretName(dep.Spec.Agent.GitHubAppSecretRef)},
+		{"runner.githubConfigSecret", strings.TrimSpace(dep.Spec.Runner.GitHubConfigSecret)},
+	}
+	if dep.Spec.Agent.SessionSink != nil {
+		secretRefs = append(secretRefs, struct {
+			label string
+			name  string
+		}{"sessionSink.authSecretRef", secretName(dep.Spec.Agent.SessionSink.AuthSecretRef)})
+	}
+	for _, s := range secretRefs {
+		if s.name == "" {
+			continue
+		}
+		if !kc.namespacedExists("secret", ns, s.name) {
+			missing = append(missing, fmt.Sprintf("Secret/%s (%s)", s.name, s.label))
+		}
+	}
+
+	if dep.Spec.Agent.GitHubAppConfigMapRef != nil {
+		if cm := strings.TrimSpace(dep.Spec.Agent.GitHubAppConfigMapRef.ConfigMapName); cm != "" {
+			if !kc.namespacedExists("configmap", ns, cm) {
+				missing = append(missing, "ConfigMap/"+cm+" (githubAppConfigMapRef)")
+			}
+		}
+	}
+	if dep.Spec.Agent.SystemPromptRef != nil {
+		if cm := strings.TrimSpace(dep.Spec.Agent.SystemPromptRef.ConfigMapName); cm != "" {
+			if !kc.namespacedExists("configmap", ns, cm) {
+				missing = append(missing, "ConfigMap/"+cm+" (systemPromptRef)")
+			}
+		}
+	}
+
+	for _, ref := range dep.Spec.Agent.MCPServerRefs {
+		name := strings.TrimSpace(ref.Name)
+		if name == "" {
+			continue
+		}
+		if !kc.namespacedExists("agenticrunnermcpserver", ns, name) {
+			missing = append(missing, "AgenticRunnerMCPServer/"+name)
+		}
+	}
+
+	if len(missing) > 0 {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.refs." + dep.Metadata.Name,
+			Status:   StatusFail,
+			Message:  fmt.Sprintf("%s/%s is missing referenced object(s): %s", ns, dep.Metadata.Name, strings.Join(missing, ", ")),
+			Hint:     fmt.Sprintf("Create the missing Kubernetes resources in namespace %s (or cluster-scoped toolchain).", ns),
+		})
+		return
+	}
+
+	report.Add(Check{
+		Category: CategoryKubernetes,
+		ID:       "k8s.refs." + dep.Metadata.Name,
+		Status:   StatusPass,
+		Message:  fmt.Sprintf("%s/%s toolchain, secrets, configmaps, and MCP refs all exist", ns, dep.Metadata.Name),
+	})
+}
+
+func secretName(ref *v1alpha1.SecretRef) string {
+	if ref == nil {
+		return ""
+	}
+	return strings.TrimSpace(ref.Name)
+}
+
+func checkDeploymentGuardrails(dep v1alpha1.AgenticRunnerDeployment, report *Report) {
+	if effectiveMode(dep.Spec.Agent.Mode) != v1alpha1.AgentModeWriteBranch {
+		return
+	}
+
+	var issues []string
+	if dep.Spec.Agent.Limits.MaxTokens > 0 && dep.Spec.Agent.Limits.MaxTokens < minRecommendedAuthorMaxTokens {
+		issues = append(issues, fmt.Sprintf("limits.maxTokens=%d (< %d risks reasoning-model truncation before tool calls)",
+			dep.Spec.Agent.Limits.MaxTokens, minRecommendedAuthorMaxTokens))
+	}
+	if dep.Spec.Agent.ProtectedBranches != nil && len(*dep.Spec.Agent.ProtectedBranches) == 0 {
+		issues = append(issues, "spec.agent.protectedBranches is explicitly empty")
+	}
+
+	if len(issues) > 0 {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.guardrails." + dep.Metadata.Name,
+			Status:   StatusWarn,
+			Message:  fmt.Sprintf("%s/%s guardrail warning: %s", dep.Metadata.Namespace, dep.Metadata.Name, strings.Join(issues, "; ")),
+			Hint:     "Ensure maxTokens >= 16384 for reasoning models and keep default protectedBranches active.",
+		})
+		return
+	}
+
+	report.Add(Check{
+		Category: CategoryKubernetes,
+		ID:       "k8s.guardrails." + dep.Metadata.Name,
+		Status:   StatusPass,
+		Message:  fmt.Sprintf("%s/%s write-branch guardrails look healthy", dep.Metadata.Namespace, dep.Metadata.Name),
+	})
+}
+
+func effectiveMode(mode string) string {
+	trimmed := strings.TrimSpace(mode)
+	if trimmed == "" {
+		return v1alpha1.AgentModeSuggest
+	}
+	return trimmed
+}
+
+func githubConfigMatchesRepo(configURL, ownerRepo string) bool {
+	u, err := url.Parse(strings.TrimSpace(configURL))
+	if err != nil {
+		return false
+	}
+	path := strings.Trim(u.Path, "/")
+	path = strings.TrimSuffix(path, ".git")
+	if path == "" {
+		return false
+	}
+	parts := strings.SplitN(ownerRepo, "/", 2)
+	owner := parts[0]
+	return strings.EqualFold(path, ownerRepo) || strings.EqualFold(path, owner)
+}
