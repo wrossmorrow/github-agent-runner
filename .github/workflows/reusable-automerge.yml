@@ -84,7 +84,7 @@ jobs:
           persist-credentials: false
 
       - id: eval
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.1.0
         with:
           mode: automerge-policy
           repo: ${{ github.repository }}
@@ -159,7 +159,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - id: audit
-        uses: wrossmorrow/github-agent-runner/action@main
+        uses: wrossmorrow/github-agent-runner/action@v0.1.0
         with:
           instructions: ${{ steps.prompt.outputs.instructions }}
           model: ${{ inputs.audit-model }}
@@ -196,7 +196,7 @@ jobs:
           permission-pull-requests: write
 
       - id: merge_check
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.1.0
         with:
           mode: automerge-merge
           repo: ${{ github.repository }}
