@@ -115,6 +115,8 @@ With no `00-*.md` fragment present and no fragments at all, the built-in default
 
 ## Use in a GitHub Actions Workflow
 
+> **Building the full autonomous loop?** See [docs/REUSABLE_WORKFLOWS.md](docs/REUSABLE_WORKFLOWS.md) for adoption docs covering the four reusable workflows (`reusable-review` / `reusable-solve-issue` / `reusable-fix-pr` / `reusable-automerge`), their inputs/secrets/permissions, the required repository variables, and the `.github/automerge-policy.json` policy schema.
+
 Add a workflow to your target repository referencing the scale-set name (`spec.runner.runnerScaleSetName`) and [`action/`](action/action.yml) (pin a release tag or, for production, a full commit SHA):
 
 ```yaml

@@ -1,0 +1,213 @@
+# Reusable Agent Workflows
+
+The autonomous loop is composed from four reusable workflows in
+[`.github/workflows/`](../.github/workflows/) — no inline scripts are copied into
+caller repositories:
+
+| Workflow | Purpose |
+| :--- | :--- |
+| [`reusable-review.yml`](../.github/workflows/reusable-review.yml) | Read-only PR review on an ARC review runner |
+| [`reusable-solve-issue.yml`](../.github/workflows/reusable-solve-issue.yml) | Implement an issue, push a branch, open a PR |
+| [`reusable-fix-pr.yml`](../.github/workflows/reusable-fix-pr.yml) | Update a PR in response to review feedback |
+| [`reusable-automerge.yml`](../.github/workflows/reusable-automerge.yml) | Policy-gated, agent-audited automerge |
+
+Callers own trigger gating (a `/solve` comment, an approved review, etc.); the
+reusable workflows own hydration, checkout, the agent run, and publishing. The
+canonical callers are [`agent-review.yml`](../.github/workflows/agent-review.yml),
+[`agent-solve-issue.yml`](../.github/workflows/agent-solve-issue.yml),
+[`agent-fix-pr.yml`](../.github/workflows/agent-fix-pr.yml), and
+[`agent-automerge.yml`](../.github/workflows/agent-automerge.yml).
+
+## Calling a reusable workflow
+
+```yaml
+jobs:
+  review:
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-review.yml@main
+    with:
+      runner: github-agent-runner-review
+      instructions: Review the PR diff against ${{ github.base_ref }}.
+```
+
+- Always use the full path (`<owner>/<repo>/.github/workflows/<file>@<ref>`).
+- `<ref>` selects the **workflow definition**; it is `@main` by default and can
+  be a tagged release or full commit SHA. It does **not** pin the executable
+  action/helper code (see the pinning note below).
+- The caller must grant at least the permissions the reusable workflow requests
+  (GitHub intersects the two). Secrets are passed explicitly, not inherited.
+
+## Required repository variables & secrets
+
+| Name | Kind | Required | Used by | Purpose |
+| :--- | :--- | :---: | :--- | :--- |
+| `AGENT_REVIEW_BOT_LOGIN` | variable | Optional | fix-pr / automerge callers | Pinned review-bot login (e.g. `review-bot[bot]`). When set, only reviews by that bot trigger the loop; empty disables bot-only gating. |
+| `MERGE_BOT_APP_ID` | variable | Optional | automerge caller | GitHub App ID of the merge bot. Set it together with the secret below. |
+| `MERGE_BOT_PRIVATE_KEY` | secret | Only when `MERGE_BOT_APP_ID` is set | automerge caller | PEM private key of the merge-bot GitHub App, used by `actions/create-github-app-token` inside the workflow. |
+
+The repo's `agent-*` callers read these as `${{ vars.AGENT_REVIEW_BOT_LOGIN }}`,
+`${{ vars.MERGE_BOT_APP_ID }}` and `${{ secrets.MERGE_BOT_PRIVATE_KEY }}` and pass
+them through to the reusable workflows.
+
+## 1. Reusable Agent Review (`reusable-review.yml`)
+
+Read-only PR review; skips the agent run when the commit message contains
+`[skip (agent-)?review]`.
+
+| Input | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `runner` / `instructions` | yes | — | ARC review scale-set label / review instructions |
+| `output` | no | `suggest` | `suggest` \| `pr-review` \| `comment` \| `stdout` |
+| `fail-on` | no | `error` | `none` \| `warning` \| `error` |
+| `model` | no | `""` | Per-run model override (must match `spec.agent.allowedModels`) |
+| `timeout-minutes` | no | `15` | Job timeout in minutes |
+
+Secrets: none. Permissions: `contents: read`.
+
+```yaml
+jobs:
+  review:
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-review.yml@main
+    with:
+      runner: github-agent-runner-review
+      instructions: Review the diff against ${{ github.base_ref }}.
+```
+
+## 2. Reusable Agent Solve Issue (`reusable-solve-issue.yml`)
+
+Implements an issue on the author runner, pushes a branch (`bot/issue-<number>`
+or `target-branch`), and opens a PR via the composite action. Trigger gating is
+the caller's responsibility (e.g. `/solve` comment from a trusted author).
+
+| Input | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `runner` / `issue-number` / `event-name` | yes | — | Author scale-set label / issue number / `workflow_dispatch` \| `issue_comment` |
+| `target-branch` | no | `""` | Branch override (defaults to `bot/issue-<issue-number>`) |
+| `extra-instructions` / `comment-body` | no | `""` | Extra guidance / triggering comment body |
+| `verify-command` | no | `just check` | Validation command the agent runs before finishing |
+| `model` | no | `""` | Per-run model override |
+| `timeout-minutes` | no | `20` | Job timeout in minutes |
+
+Secrets: none. Permissions: `contents: read`, `issues: read`.
+
+```yaml
+jobs:
+  solve:
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-solve-issue.yml@main
+    with:
+      runner: github-agent-runner-author
+      issue-number: ${{ inputs.issue_number || github.event.issue.number }}
+      event-name: ${{ github.event_name }}
+      comment-body: ${{ github.event.comment.body }}
+```
+
+## 3. Reusable Agent Fix PR (`reusable-fix-pr.yml`)
+
+Updates an existing PR in response to feedback (changes requested / comments).
+Hydrates the prompt, caps autonomous fix rounds per PR, skips non-matching or
+closed/fork PRs; checkout runs against the PR head ref.
+
+| Input | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `runner` / `pr-number` / `event-name` | yes | — | Author scale-set label / PR number / `pull_request_review` \| `issue_comment` \| `workflow_dispatch` |
+| `review-id` / `review-state` / `review-user` / `review-body` | no | `""` | Triggering review details |
+| `comment-body` | no | `""` | Triggering comment body (`issue_comment`) |
+| `extra-instructions` | no | `""` | Extra guidance |
+| `max-iterations` | no | `"3"` | Max fix rounds on this PR |
+| `verify-command` | no | `just check` | Validation command |
+| `model` | no | `""` | Per-run model override |
+| `timeout-minutes` | no | `20` | Job timeout in minutes |
+
+Secrets: none. Permissions: `contents: read`, `pull-requests: read`, `issues: read`.
+
+```yaml
+jobs:
+  fix:
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-fix-pr.yml@main
+    with:
+      runner: github-agent-runner-author
+      pr-number: ${{ github.event.pull_request.number }}
+      event-name: ${{ github.event_name }}
+      review-state: ${{ github.event.review.state }}
+      review-user: ${{ github.event.review.user.login }}
+      review-body: ${{ github.event.review.body }}
+```
+
+## 4. Reusable Agent Automerge (`reusable-automerge.yml`)
+
+Policy-gated automerge in three jobs:
+
+1. `policy` (`ubuntu-latest`) evaluates the trusted `.github/automerge-policy.json`
+   from the default branch — the authoritative gate (open/non-draft PR, head repo
+   and base branch match, not dirty, block labels, branch-prefix + opt-in label,
+   size budgets, blocked paths, unresolved review threads, current-HEAD approval).
+2. `audit` (`review-runner`, conditional) is a read-only final compliance audit
+   over the linked issue's untrusted text — a blocking veto, never a weakening.
+3. `merge` (`ubuntu-latest`) approves via the merge bot (when configured) and
+   enables native auto-merge (`--squash --auto --delete-branch --match-head-commit`).
+   With `dryRun: true`, it only writes a dry-run summary.
+
+| Input | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `review-runner` / `pr-number` / `event-name` | yes | — | Reviewer scale-set label / PR number / `pull_request_review` \| `workflow_dispatch` |
+| `review-bot-login` / `review-login` / `review-commit-id` | no | `""` | Review bot login / triggering review login & SHA |
+| `merge-bot-app-id` | no | `""` | Merge bot App ID (needs `MERGE_BOT_PRIVATE_KEY`) |
+| `policy-path` | no | `.github/automerge-policy.json` | Policy JSON path on the default branch |
+| `audit-model` | no | `""` | Per-run model override for the audit step |
+
+- Secrets: `MERGE_BOT_PRIVATE_KEY` (optional; required with `merge-bot-app-id`)
+- Permissions: `contents: write`, `pull-requests: write`, `issues: read`
+  (job ceilings: `policy` reads; `merge` writes only)
+
+```yaml
+jobs:
+  automerge:
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-automerge.yml@main
+    with:
+      review-runner: github-agent-runner-review
+      pr-number: ${{ github.event.pull_request.number }}
+      event-name: ${{ github.event_name }}
+      review-bot-login: ${{ vars.AGENT_REVIEW_BOT_LOGIN }}
+      review-login: ${{ github.event.review.user.login }}
+      review-commit-id: ${{ github.event.review.commit_id }}
+      merge-bot-app-id: ${{ vars.MERGE_BOT_APP_ID }}
+    secrets:
+      MERGE_BOT_PRIVATE_KEY: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+```
+
+## `.github/automerge-policy.json` schema
+
+The trusted policy file read from the default branch by the `policy` job (see
+[the repo's own](../.github/automerge-policy.json)). The gate merges the file
+over these defaults and ignores any unknown keys:
+
+| Key | Type | Default | Meaning |
+| :--- | :--- | :--- | :--- |
+| `dryRun` | boolean | `true` | Write a dry-run summary instead of approving/merging |
+| `requireAgentAudit` | boolean | `true` | Require the read-only audit job to approve before merge |
+| `allowedBranchPrefixes` | list[string] | `["bot/"]` | Head-branch prefixes eligible for merge |
+| `optInLabel` | string | `"automerge"` | Label required when the head branch does not match |
+| `blockLabels` | list[string] | `[]` | Labels that always block |
+| `maxChangedFiles` | integer | `10` | Maximum changed files |
+| `maxChangedLines` | integer | `500` | Maximum additions + deletions |
+| `blockedPaths` | list[string] | `[]` | Globs (`**`, `**/`, `*`, `?`) whose files never merge |
+
+The gate also enforces independently of the file: open non-draft PR, head repo
+match, base is the default branch, not conflicted, no block labels, branch
+prefix/opt-in-label, current-HEAD approval (bot or trusted maintainer, never the
+PR author), file/line budgets, no blocked paths, and no unresolved blocking
+review threads (threads from the pinning bot's approval are ignored).
+
+## Pinning & sub-action `@main` (deliberate)
+
+Each reusable workflow calls `wrossmorrow/github-agent-runner/action@main` and
+`wrossmorrow/github-agent-runner/actions/workflow-helper@main` — the
+**executable code always tracks `main` on this repository**, regardless of the ref
+you pin the workflow definition to. This is deliberate: the wrappers are thin
+(the executable code is the action + helper), so keeping wrapper and code on one
+ref avoids version skew between the wrapper's `inputs:` and what the action
+actually accepts, and lets fixes roll out to every consumer immediately.
+
+Consequence: pinning `.../reusable-*.yml@<ref>` freezes only the wrapper — never
+the action, helper, checkout, or token code. If you need a byte-for-byte
+immutable stack, vendor the workflow files into your own repository (or fork) and
+pin that.
