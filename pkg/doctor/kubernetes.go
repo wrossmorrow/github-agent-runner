@@ -486,7 +486,7 @@ func checkDeploymentGuardrails(dep v1alpha1.AgenticRunnerDeployment, report *Rep
 func effectiveMode(mode string) string {
 	trimmed := strings.TrimSpace(mode)
 	if trimmed == "" {
-		return v1alpha1.AgentModeSuggest
+		return v1alpha1.AgentModeReadOnly
 	}
 	return trimmed
 }

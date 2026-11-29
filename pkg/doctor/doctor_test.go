@@ -8,6 +8,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
 )
 
 type mockResp struct {
@@ -224,7 +226,7 @@ func TestRunBrokenGitHubConfig(t *testing.T) {
 		"repo.ruleset_pr_protection":           StatusWarn,
 		"policy.branch_prefixes":               StatusFail,
 		"policy.blocked_paths":                 StatusWarn,
-		"actions.var.agent_review_bot_login":   StatusFail,
+		"actions.var.agent_review_bot_login":   StatusWarn,
 		"actions.secret.merge_bot_private_key": StatusFail,
 		"k8s.skipped":                          StatusSkip,
 	}
@@ -551,5 +553,61 @@ func TestRunMissingInlineMCPAuthSecret(t *testing.T) {
 	}
 	if !strings.Contains(got.Message, "Secret/inline-mcp-secret (mcpServers[inline-mcp].authSecretRef)") {
 		t.Fatalf("expected missing inline MCP auth secret in message, got %q", got.Message)
+	}
+}
+
+func TestRunOptionalActionsVarsWithoutMergeBot(t *testing.T) {
+	m := healthyMockRunner()
+	m.responses["gh api repos/acme/demo/actions/variables?per_page=100"] = mockResp{
+		stdout: `{"variables":[]}`,
+	}
+	m.responses["gh api repos/acme/demo/actions/secrets?per_page=100"] = mockResp{
+		stdout: `{"secrets":[]}`,
+	}
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo", SkipK8s: true})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	for _, id := range []string{
+		"actions.var.agent_review_bot_login",
+		"actions.var.merge_bot_app_id",
+		"actions.secret.merge_bot_private_key",
+	} {
+		if got := findCheck(t, report, id); got.Status != StatusWarn {
+			t.Errorf("%s: got %s, want WARN (%s)", id, got.Status, got.Message)
+		}
+	}
+	if report.HasFailures(false) {
+		t.Fatal("expected HasFailures(strict=false) to be false when optional Actions vars/secret are unset")
+	}
+	if got := effectiveMode(""); got != v1alpha1.AgentModeReadOnly {
+		t.Fatalf("effectiveMode(\"\") = %q, want %q", got, v1alpha1.AgentModeReadOnly)
+	}
+}
+
+func TestRunMalformedActionsJSON(t *testing.T) {
+	m := healthyMockRunner()
+	m.responses["gh api repos/acme/demo/actions/variables?per_page=100"] = mockResp{
+		stdout: `{not valid json`,
+	}
+	m.responses["gh api repos/acme/demo/actions/secrets?per_page=100"] = mockResp{
+		stdout: `{not valid json`,
+	}
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo", SkipK8s: true})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	if got := findCheck(t, report, "actions.variables_access"); got.Status != StatusWarn {
+		t.Errorf("actions.variables_access: got %s, want WARN (%s)", got.Status, got.Message)
+	}
+	if got := findCheck(t, report, "actions.secrets_access"); got.Status != StatusWarn {
+		t.Errorf("actions.secrets_access: got %s, want WARN (%s)", got.Status, got.Message)
+	}
+	if report.HasFailures(false) {
+		t.Fatalf("expected no FAILs when Actions JSON decode fails, got fail=%d", report.Summary.Fail)
 	}
 }

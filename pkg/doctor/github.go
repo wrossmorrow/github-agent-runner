@@ -709,14 +709,24 @@ func checkGitHubActionsConfig(ctx context.Context, runner CmdRunner, ownerRepo s
 		})
 	} else {
 		var resp actionsVarsResp
-		if err := json.Unmarshal(vOut, &resp); err == nil {
+		if err := json.Unmarshal(vOut, &resp); err != nil {
+			report.Add(Check{
+				Category: CategoryGitHubActions,
+				ID:       "actions.variables_access",
+				Status:   StatusWarn,
+				Message:  fmt.Sprintf("failed to parse Actions variables response: %v", err),
+				Hint:     "Verify gh api output for /actions/variables manually.",
+			})
+		} else {
 			for _, v := range resp.Variables {
 				vars[v.Name] = v.Value
 			}
+			checkReviewBotVar(vars, report)
+			checkMergeBotAppVar(vars, wfInfo, report)
 		}
-		checkReviewBotVar(vars, wfInfo, report)
-		checkMergeBotAppVar(vars, wfInfo, report)
 	}
+
+	mergeBotAppIDSet := strings.TrimSpace(vars["MERGE_BOT_APP_ID"]) != ""
 
 	secrets := make(map[string]bool)
 	sOut, sErr, err := ghAPI(ctx, runner, fmt.Sprintf("repos/%s/actions/secrets?per_page=100", ownerRepo))
@@ -730,28 +740,32 @@ func checkGitHubActionsConfig(ctx context.Context, runner CmdRunner, ownerRepo s
 		})
 	} else {
 		var resp actionsSecretsResp
-		if err := json.Unmarshal(sOut, &resp); err == nil {
+		if err := json.Unmarshal(sOut, &resp); err != nil {
+			report.Add(Check{
+				Category: CategoryGitHubActions,
+				ID:       "actions.secrets_access",
+				Status:   StatusWarn,
+				Message:  fmt.Sprintf("failed to parse Actions secrets response: %v", err),
+				Hint:     "Verify gh api output for /actions/secrets manually.",
+			})
+		} else {
 			for _, s := range resp.Secrets {
 				secrets[s.Name] = true
 			}
+			checkMergeBotSecret(secrets, wfInfo, mergeBotAppIDSet, report)
 		}
-		checkMergeBotSecret(secrets, wfInfo, report)
 	}
 }
 
-func checkReviewBotVar(vars map[string]string, wfInfo workflowInfo, report *Report) {
+func checkReviewBotVar(vars map[string]string, report *Report) {
 	val, ok := vars["AGENT_REVIEW_BOT_LOGIN"]
 	if !ok || strings.TrimSpace(val) == "" {
-		status := StatusWarn
-		if wfInfo.hasFix || wfInfo.hasAutomerge {
-			status = StatusFail
-		}
 		report.Add(Check{
 			Category: CategoryGitHubActions,
 			ID:       "actions.var.agent_review_bot_login",
-			Status:   status,
-			Message:  "Actions variable AGENT_REVIEW_BOT_LOGIN is not set",
-			Hint:     "Set repository Actions variable AGENT_REVIEW_BOT_LOGIN to your review GitHub App login (e.g. my-review-app[bot]).",
+			Status:   StatusWarn,
+			Message:  "Actions variable AGENT_REVIEW_BOT_LOGIN is not set (workflows fall back to trusted-maintainer review gating)",
+			Hint:     "Set repository Actions variable AGENT_REVIEW_BOT_LOGIN to your review GitHub App login (e.g. my-review-app[bot]) to enable bot review auto-triggering.",
 		})
 		return
 	}
@@ -788,9 +802,9 @@ func checkMergeBotAppVar(vars map[string]string, wfInfo workflowInfo, report *Re
 		report.Add(Check{
 			Category: CategoryGitHubActions,
 			ID:       "actions.var.merge_bot_app_id",
-			Status:   StatusFail,
-			Message:  "Actions variable MERGE_BOT_APP_ID is not set while agent-automerge.yml is present",
-			Hint:     "Set repository Actions variable MERGE_BOT_APP_ID to your merge-bot GitHub App ID.",
+			Status:   StatusWarn,
+			Message:  "Actions variable MERGE_BOT_APP_ID is not set (reusable-automerge falls back to github.token)",
+			Hint:     "Set repository Actions variable MERGE_BOT_APP_ID (with MERGE_BOT_PRIVATE_KEY) to use a dedicated merge-bot App for approvals/merges.",
 		})
 		return
 	}
@@ -802,7 +816,7 @@ func checkMergeBotAppVar(vars map[string]string, wfInfo workflowInfo, report *Re
 	})
 }
 
-func checkMergeBotSecret(secrets map[string]bool, wfInfo workflowInfo, report *Report) {
+func checkMergeBotSecret(secrets map[string]bool, wfInfo workflowInfo, mergeBotAppIDSet bool, report *Report) {
 	if secrets["MERGE_BOT_PRIVATE_KEY"] {
 		report.Add(Check{
 			Category: CategoryGitHubActions,
@@ -813,12 +827,22 @@ func checkMergeBotSecret(secrets map[string]bool, wfInfo workflowInfo, report *R
 		return
 	}
 	if wfInfo.hasAutomerge {
+		if mergeBotAppIDSet {
+			report.Add(Check{
+				Category: CategoryGitHubActions,
+				ID:       "actions.secret.merge_bot_private_key",
+				Status:   StatusFail,
+				Message:  "Actions secret MERGE_BOT_PRIVATE_KEY is missing while MERGE_BOT_APP_ID is configured",
+				Hint:     "Add the merge-bot GitHub App private key PEM as repository Actions secret MERGE_BOT_PRIVATE_KEY.",
+			})
+			return
+		}
 		report.Add(Check{
 			Category: CategoryGitHubActions,
 			ID:       "actions.secret.merge_bot_private_key",
-			Status:   StatusFail,
-			Message:  "Actions secret MERGE_BOT_PRIVATE_KEY is missing while agent-automerge.yml is present",
-			Hint:     "Add the merge-bot GitHub App private key PEM as repository Actions secret MERGE_BOT_PRIVATE_KEY.",
+			Status:   StatusWarn,
+			Message:  "Actions secret MERGE_BOT_PRIVATE_KEY is not set (optional while MERGE_BOT_APP_ID is unset; automerge falls back to github.token)",
+			Hint:     "Add MERGE_BOT_PRIVATE_KEY alongside MERGE_BOT_APP_ID if using a dedicated merge-bot GitHub App.",
 		})
 		return
 	}
