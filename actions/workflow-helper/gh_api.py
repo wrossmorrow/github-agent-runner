@@ -33,16 +33,17 @@ def gh_request(url, token, data=None):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def gh_paginate(url, token, page_size=100):
+def gh_paginate(url, token, page_size=100, max_pages=None):
     """Paginate a REST list endpoint and return the combined items.
 
     Fetches pages of ``page_size`` (default 100) until a page returns fewer than
-    ``page_size`` items. ``url`` must not already carry ``page``/``per_page`` query
-    parameters; an existing query string is preserved as a prefix.
+    ``page_size`` items or ``max_pages`` pages have been fetched (when provided).
+    ``url`` must not already carry ``page``/``per_page`` query parameters; an
+    existing query string is preserved as a prefix.
     """
     results = []
     page = 1
-    while True:
+    while max_pages is None or page <= max_pages:
         sep = "&" if "?" in url else "?"
         chunk = gh_request(f"{url}{sep}per_page={page_size}&page={page}", token)
         if not isinstance(chunk, list):
@@ -100,5 +101,5 @@ class GhClient:
     def request(self, url, data=None):
         return gh_request(url, self.token, data=data)
 
-    def paginate(self, url, page_size=100):
-        return gh_paginate(url, self.token, page_size=page_size)
+    def paginate(self, url, page_size=100, max_pages=None):
+        return gh_paginate(url, self.token, page_size=page_size, max_pages=max_pages)

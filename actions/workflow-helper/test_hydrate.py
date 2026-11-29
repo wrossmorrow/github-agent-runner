@@ -1,0 +1,615 @@
+#!/usr/bin/env python3
+"""Unit tests for the workflow-helper issue/PR-fix hydration modules."""
+
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+import urllib.parse
+from contextlib import redirect_stdout
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import gh_api
+import hydrate_issue
+import hydrate_pr_fix
+
+REPO = "owner/repo"
+BOT_EMAIL = "agentrunner-bot@users.noreply.github.com"
+HUMAN_EMAIL = "human@example.com"
+
+
+def make_issue(**overrides):
+    issue = {
+        "number": 12,
+        "title": "Fix the login flow",
+        "body": "The login flow is broken when the token expires.",
+        "html_url": "https://github.com/owner/repo/issues/12",
+    }
+    issue.update(overrides)
+    return issue
+
+
+def make_pr(**overrides):
+    pr = {
+        "state": "open",
+        "title": "Fix the flaky test",
+        "html_url": "https://github.com/owner/repo/pull/7",
+        "user": {"login": "author1"},
+        "head": {"ref": "bot/fix-flaky-test", "repo": {"full_name": REPO}},
+        "base": {"ref": "main"},
+        "labels": [],
+    }
+    pr.update(overrides)
+    return pr
+
+
+def make_commit(email, sha="abc123"):
+    return {"sha": sha, "commit": {"author": {"email": email}}}
+
+
+def make_review(**overrides):
+    review = {
+        "id": 101,
+        "state": "CHANGES_REQUESTED",
+        "user": {"login": "reviewer1"},
+        "body": "Please fix the error handling.",
+    }
+    review.update(overrides)
+    return review
+
+
+class FakeGh:
+    """Test double exposing request/paginate (same interface as GhClient)."""
+
+    def __init__(self, issue=None, pr=None, commits=None, reviews=None, review_comments=None):
+        self.issue = issue if issue is not None else make_issue()
+        self.pr = pr if pr is not None else make_pr()
+        self.commits = list(commits or [])
+        self.reviews = list(reviews or [])
+        self.review_comments = dict(review_comments or {})
+
+    def request(self, url, data=None):
+        if "/issues/" in url:
+            return self.issue
+        if "/comments" in url:
+            m = re.search(r"/reviews/(\d+)/comments", url)
+            rid = m.group(1) if m else ""
+            return list(self.review_comments.get(rid, []))
+        if "/reviews?" in url:
+            return list(self.reviews)
+        if "/commits" in url:
+            per_page, page = self._parse_page(url)
+            start = (page - 1) * per_page
+            return list(self.commits[start:start + per_page])
+        return self.pr
+
+    def paginate(self, url, page_size=100, max_pages=None):
+        results = []
+        page = 1
+        while max_pages is None or page <= max_pages:
+            sep = "&" if "?" in url else "?"
+            chunk = self.request(f"{url}{sep}per_page={page_size}&page={page}")
+            if not isinstance(chunk, list):
+                raise TypeError(f"expected a JSON list from {url}, got {type(chunk).__name__}")
+            results.extend(chunk)
+            if len(chunk) < page_size:
+                break
+            page += 1
+        return results
+
+    @staticmethod
+    def _parse_page(url):
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
+        return int(q.get("per_page", 100)), int(q.get("page", 1))
+
+
+def make_fake(**kwargs):
+    return FakeGh(**kwargs)
+
+
+def strip_notice(vals):
+    out = dict(vals)
+    notice = out.pop("notice", "")
+    return out, notice
+
+
+class TestValidateBranch(unittest.TestCase):
+    def test_valid_branches(self):
+        for branch in (
+            "bot/issue-12",
+            "feature/my-branch",
+            "bot/issue_123-test",
+            "bot/issue/deep-1",
+            "a",
+            "fix-123",
+            ".hidden-branch",
+        ):
+            self.assertEqual(hydrate_issue.validate_branch(branch), branch)
+            self.assertEqual(hydrate_pr_fix.validate_ref(branch), branch)
+
+    def test_protected_branches_rejected(self):
+        for branch in ("main", "master", "head", "Main", "MASTER", "Head"):
+            with self.assertRaises(ValueError):
+                hydrate_issue.validate_branch(branch)
+            with self.assertRaises(ValueError):
+                hydrate_pr_fix.validate_ref(branch)
+
+    def test_unsafe_ref_characters_rejected(self):
+        for branch in ("-foo", "/leading", "trailing/", "ends.", "has..dots", "has//slashes"):
+            with self.assertRaises(ValueError):
+                hydrate_issue.validate_branch(branch)
+            with self.assertRaises(ValueError):
+                hydrate_pr_fix.validate_ref(branch)
+
+    def test_bad_charset_rejected(self):
+        for branch in ("with space", "bad!char", "", "café"):
+            with self.assertRaises(ValueError):
+                hydrate_issue.validate_branch(branch)
+            with self.assertRaises(ValueError):
+                hydrate_pr_fix.validate_ref(branch)
+
+
+class TestSolveTrigger(unittest.TestCase):
+    def test_matching_trigger_parses_guidance(self):
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="/solve fix the login bug", verify_command="make test",
+            gh=make_fake(),
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(vals["branch"], "bot/issue-12")
+        self.assertIn("fix the login bug", vals["instructions"])
+        self.assertIn("Run `make test`", vals["instructions"])
+
+    def test_non_matching_trigger_skips_cleanly(self):
+        vals, notice = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="/solvething do not fix this",
+            gh=make_fake(),
+        ))
+        self.assertEqual(vals["skip"], "true")
+        self.assertEqual(vals["branch"], "")
+        self.assertEqual(vals["instructions"], "")
+        self.assertIn("/solve", notice)
+
+    def test_bare_trigger_accepted_with_empty_guidance(self):
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="/solve", gh=make_fake(),
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertNotIn("Additional guidance:", vals["instructions"])
+
+    def test_whitespace_trigger(self):
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="/solve\t\ttab-separated guidance", gh=make_fake(),
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertIn("tab-separated guidance", vals["instructions"])
+
+    def test_multi_line_comment(self):
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="/solve please fix\nthe second line", gh=make_fake(),
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertIn("please fix\nthe second line", vals["instructions"])
+
+    def test_numeric_issue_number_validated(self):
+        with self.assertRaises(ValueError):
+            hydrate_issue.hydrate_issue(repo=REPO, issue_number="nope", gh=make_fake())
+        with self.assertRaises(ValueError):
+            hydrate_issue.hydrate_issue(repo=REPO, issue_number="", gh=make_fake())
+
+    def test_target_branch_default_and_override(self):
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", target_branch="", gh=make_fake(),
+        ))
+        self.assertEqual(vals["branch"], "bot/issue-12")
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", target_branch="custom/branch", gh=make_fake(),
+        ))
+        self.assertEqual(vals["branch"], "custom/branch")
+
+    def test_protected_default_rejected(self):
+        # Even a valid-looking override is rejected once it matches a protected branch.
+        with self.assertRaises(ValueError):
+            hydrate_issue.hydrate_issue(
+                repo=REPO, issue_number="12", target_branch="main", gh=make_fake(),
+            )
+
+
+class TestIssuePromptFormatting(unittest.TestCase):
+    def test_prompt_contains_issue_metadata_and_guidance(self):
+        fake = make_fake(issue=make_issue(title="Fix the login flow",
+                                          body="Steps to reproduce...",
+                                          html_url="https://github.com/owner/repo/issues/12"))
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12",
+            extra_instructions="Do X carefully.", gh=fake,
+        ))
+        instructions = vals["instructions"]
+        self.assertIn("GitHub Issue #12", instructions)
+        self.assertIn("https://github.com/owner/repo/issues/12", instructions)
+        self.assertIn("Title: Fix the login flow", instructions)
+        self.assertIn("Issue description:\nSteps to reproduce...", instructions)
+        self.assertIn("Additional guidance:\nDo X carefully.", instructions)
+        self.assertIn("Requirements:", instructions)
+        self.assertIn("Run `just check`", instructions)
+        self.assertIn("Include Closes #12 in your summary.", instructions)
+        self.assertEqual(instructions.count("Additional guidance:"), 1)
+
+    def test_empty_body_and_extra_omitted(self):
+        fake = make_fake(issue=make_issue(body=""))
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", extra_instructions="", gh=fake,
+        ))
+        self.assertNotIn("Issue description:", vals["instructions"])
+        self.assertNotIn("Additional guidance:", vals["instructions"])
+
+    def test_custom_verify_command(self):
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", verify_command="make test", gh=make_fake(),
+        ))
+        self.assertIn("Run `make test`", vals["instructions"])
+
+
+class TestPrFixTrigger(unittest.TestCase):
+    def test_non_fix_comment_skips_cleanly(self):
+        # e.g. /fixthing must NOT count as a /fix trigger.
+        vals, notice = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", event_name="issue_comment",
+            comment_body="/fixthing please do this", gh=make_fake(),
+        ))
+        self.assertEqual(vals["skip"], "true")
+        self.assertEqual(vals["head_ref"], "")
+        self.assertEqual(vals["base_ref"], "")
+        self.assertEqual(vals["instructions"], "")
+        self.assertIn("/fix", notice)
+
+    def test_bare_fix_trigger_and_guidance(self):
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", event_name="issue_comment",
+            comment_body="/fix tighten the error handling", gh=make_fake(),
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertIn("tighten the error handling", vals["instructions"])
+
+    def test_numeric_pr_number_and_max_iterations_validated(self):
+        with self.assertRaises(ValueError):
+            hydrate_pr_fix.hydrate_pr_fix(repo=REPO, pr_number="7a", gh=make_fake())
+        with self.assertRaises(ValueError):
+            hydrate_pr_fix.hydrate_pr_fix(repo=REPO, pr_number="7", max_iterations="three",
+                                          gh=make_fake())
+
+
+class TestPrFixPrStateGates(unittest.TestCase):
+    def test_closed_pr_skips(self):
+        vals, notice = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", gh=make_fake(pr=make_pr(state="closed")),
+        ))
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("state", notice)
+
+    def test_fork_pr_skips(self):
+        pr = make_pr()
+        pr["head"]["repo"]["full_name"] = "someone/fork"
+        vals, notice = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", gh=make_fake(pr=pr),
+        ))
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("fork", notice)
+
+    def test_invalid_head_ref_rejected(self):
+        pr = make_pr()
+        pr["head"]["ref"] = "main"
+        with self.assertRaises(ValueError):
+            hydrate_pr_fix.hydrate_pr_fix(repo=REPO, pr_number="7", gh=make_fake(pr=pr))
+        pr = make_pr()
+        pr["head"]["ref"] = "has..dots"
+        with self.assertRaises(ValueError):
+            hydrate_pr_fix.hydrate_pr_fix(repo=REPO, pr_number="7", gh=make_fake(pr=pr))
+
+    def test_non_open_state_skips_before_ref_validation(self):
+        # A closed PR skips even with an invalid head ref.
+        pr = make_pr(state="closed")
+        pr["head"]["ref"] = "has..dots"
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", gh=make_fake(pr=pr),
+        ))
+        self.assertEqual(vals["skip"], "true")
+
+
+class TestFixRoundsCap(unittest.TestCase):
+    def test_two_rounds_under_cap_proceeds(self):
+        # 3 total bot commits, first by bot -> fix_rounds = 2 < 3 -> proceeds.
+        commits = [make_commit(BOT_EMAIL, f"s{i}") for i in range(3)]
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", max_iterations="3",
+            event_name="pull_request_review", review_id="101", review_state="commented",
+            review_user="reviewer1", review_body="[ERROR] fix the thing",
+            gh=make_fake(commits=commits),
+        ))
+        self.assertEqual(vals["skip"], "false")
+
+    def test_three_rounds_at_cap_skips(self):
+        # 4 total bot commits, first by bot -> fix_rounds = 3 >= 3 -> skip.
+        commits = [make_commit(BOT_EMAIL, f"s{i}") for i in range(4)]
+        vals, notice = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", max_iterations="3",
+            event_name="pull_request_review", review_id="101", review_state="commented",
+            review_user="reviewer1", review_body="[ERROR] fix the thing",
+            gh=make_fake(commits=commits),
+        ))
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("fix cap", notice)
+
+    def test_first_commit_by_human_counts_fully(self):
+        commits = [make_commit(HUMAN_EMAIL, "h")] + [make_commit(BOT_EMAIL, f"b{i}")
+                                                     for i in range(3)]
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", max_iterations="3",
+            event_name="pull_request_review", review_id="101", review_state="commented",
+            review_user="reviewer1", review_body="[ERROR] fix the thing",
+            gh=make_fake(commits=commits),
+        ))
+        self.assertEqual(vals["skip"], "true")
+
+    def test_first_commit_by_bot_subtracts_one(self):
+        commits = [make_commit(BOT_EMAIL, "b0")] + [make_commit(BOT_EMAIL, f"b{i}")
+                                                    for i in range(1, 4)]
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", max_iterations="4",
+            event_name="pull_request_review", review_id="101", review_state="commented",
+            review_user="reviewer1", review_body="[ERROR] fix the thing",
+            gh=make_fake(commits=commits),
+        ))
+        # 4 bot commits -> fix_rounds = 3 < 4 -> proceeds.
+        self.assertEqual(vals["skip"], "false")
+
+    def test_pagination_across_pages(self):
+        commits = [make_commit(BOT_EMAIL, f"s{i}") for i in range(150)]
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", max_iterations="50",
+            event_name="pull_request_review", review_id="101", review_state="commented",
+            review_user="reviewer1", review_body="[ERROR] fix the thing",
+            gh=make_fake(commits=commits),
+        ))
+        # 150 commits (all bot, first bot) -> fix_rounds = 149 >= 50 -> skip
+        self.assertEqual(vals["skip"], "true")
+
+    def test_pagination_capped_at_three_pages(self):
+        commits = [make_commit(BOT_EMAIL, f"s{i}") for i in range(500)]
+        fake = make_fake(commits=commits)
+        fetched = hydrate_pr_fix.fetch_commits(fake, REPO, 7)
+        self.assertEqual(len(fetched), 300)
+
+    def test_local_repo_commit_counts_do_not_require_bot_email(self):
+        # A single bot commit (first) should be treated as the original agent commit.
+        commits = [make_commit(BOT_EMAIL, "b0")]
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", max_iterations="3",
+            event_name="pull_request_review", review_id="101", review_state="commented",
+            review_user="reviewer1", review_body="[ERROR] fix the thing",
+            gh=make_fake(commits=commits),
+        ))
+        self.assertEqual(vals["skip"], "false")
+
+
+class TestCommentedReviewGate(unittest.TestCase):
+    def _hydrate(self, fake, body, state="commented"):
+        return strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", max_iterations="3",
+            event_name="pull_request_review", review_id="101", review_state=state,
+            review_user="reviewer1", review_body=body, gh=fake,
+        ))
+
+    def test_error_marker_proceeds(self):
+        vals, _ = self._hydrate(make_fake(), "[ERROR] something is broken")
+        self.assertEqual(vals["skip"], "false")
+
+    def test_warning_marker_proceeds(self):
+        vals, _ = self._hydrate(make_fake(), "[WARNING] be careful")
+        self.assertEqual(vals["skip"], "false")
+
+    def test_warning_marker_case_insensitive(self):
+        vals, _ = self._hydrate(make_fake(), "[warning] lower case marker")
+        self.assertEqual(vals["skip"], "false")
+
+    def test_info_only_commented_review_skips(self):
+        vals, notice = self._hydrate(make_fake(), "just an info note, no findings")
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("ERROR", notice)
+
+    def test_inline_comments_carrying_marker_proceed(self):
+        fake = make_fake(review_comments={"101": [{"path": "pkg/x.py", "line": 42,
+                                                   "body": "[ERROR] broken here"}]})
+        vals, _ = self._hydrate(fake, "")
+        self.assertEqual(vals["skip"], "false")
+
+    def test_inline_comments_info_only_skip(self):
+        fake = make_fake(review_comments={"101": [{"path": "pkg/x.py", "line": 42,
+                                                   "body": "just a note"}]})
+        vals, _ = self._hydrate(fake, "")
+        self.assertEqual(vals["skip"], "true")
+
+    def test_changes_requested_info_only_proceeds(self):
+        fake = make_fake(review_comments={"101": [{"path": "pkg/x.py", "line": 42,
+                                                   "body": "info note"}]})
+        vals, _ = self._hydrate(fake, "Please take a look", state="changes_requested")
+        self.assertEqual(vals["skip"], "false")
+
+
+class TestPrFixPromptFormatting(unittest.TestCase):
+    def test_prompt_contains_pr_context_review_and_comments(self):
+        fake = make_fake(
+            pr=make_pr(title="Fix the flaky test",
+                       html_url="https://github.com/owner/repo/pull/7"),
+            review_comments={"101": [{"path": "pkg/x.py", "line": 42,
+                                     "body": "[ERROR] broken here"}]},
+        )
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7",
+            event_name="pull_request_review", review_id="101", review_state="commented",
+            review_user="reviewer1", review_body="Please fix the thing",
+            verify_command="make test", gh=fake,
+        ))
+        instructions = vals["instructions"]
+        self.assertIn("Pull Request #7", instructions)
+        self.assertIn("https://github.com/owner/repo/pull/7", instructions)
+        self.assertIn("Title: Fix the flaky test", instructions)
+        self.assertIn("Target branch: bot/fix-flaky-test (base: main)", instructions)
+        self.assertIn("Latest review (commented by reviewer1):", instructions)
+        self.assertIn("Please fix the thing", instructions)
+        self.assertIn("Inline review comments:", instructions)
+        self.assertIn("- pkg/x.py:42\n[ERROR] broken here", instructions)
+        self.assertIn("Run `make test`", instructions)
+        self.assertIn("session-history", instructions)
+
+    def test_inline_comments_capped_at_16k_bytes(self):
+        comments = [{"path": f"pkg/{i}.py", "line": 1, "body": "x" * 1000}
+                    for i in range(50)]
+        md = hydrate_pr_fix.format_review_comments(comments)
+        self.assertLessEqual(len(md.encode("utf-8")), 16000)
+        # Truncation preserves the first comment's marker.
+        self.assertTrue(md.startswith("- pkg/0.py:1"))
+
+    def test_extra_instructions_appended(self):
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7",
+            event_name="workflow_dispatch", extra_instructions="Do it carefully.",
+            gh=make_fake(),
+        ))
+        self.assertIn("Additional maintainer guidance:\nDo it carefully.", vals["instructions"])
+
+
+class TestLatestReviewHydration(unittest.TestCase):
+    def test_triggering_review_state_used_directly(self):
+        fake = make_fake(reviews=[make_review(id=999, state="COMMENTED",
+                                               body="WHY THIS?", user={"login": "someone"})])
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", event_name="pull_request_review",
+            review_id="101", review_state="commented", review_user="reviewer1",
+            review_body="[ERROR] from event", gh=fake,
+        ))
+        self.assertIn("[ERROR] from event", vals["instructions"])
+        self.assertNotIn("WHY THIS?", vals["instructions"])
+
+    def test_latest_review_fetched_when_unspecified(self):
+        fake = make_fake(reviews=[make_review(id=555, state="CHANGES_REQUESTED",
+                                              body="Please fix this",
+                                              user={"login": "reviewer1"})])
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", gh=fake,
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertIn("Please fix this", vals["instructions"])
+        self.assertIn("reviewer1", vals["instructions"])
+        self.assertIn("CHANGES_REQUESTED", vals["instructions"])
+
+    def test_latest_review_comments_hydrated_by_id(self):
+        fake = make_fake(
+            reviews=[make_review(id=555, state="COMMENTED", body="Please fix this",
+                                 user={"login": "reviewer1"})],
+            review_comments={"555": [{"path": "pkg/y.py", "line": 7, "body": "body here"}]},
+        )
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", gh=fake,
+        ))
+        self.assertIn("- pkg/y.py:7", vals["instructions"])
+        self.assertIn("body here", vals["instructions"])
+
+
+class TestRealGhPaginateMaxPages(unittest.TestCase):
+    def test_max_pages_truncates_result_set(self):
+        page_data = {"1": ["a", "b"], "2": ["c", "d"], "3": ["e", "f"]}
+
+        def fake_request(url, token, data=None):
+            page = int(re.search(r"[?&]page=(\d+)", url).group(1))
+            return list(page_data.get(str(page), []))
+
+        with patch.object(gh_api, "gh_request", side_effect=fake_request):
+            result = gh_api.gh_paginate("https://api.github.com/repos/o/r/pulls/1/commits",
+                                        "tok", page_size=2, max_pages=2)
+        self.assertEqual(result, ["a", "b", "c", "d"])
+
+
+class TestCliMain(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.output = os.path.join(self.tmp.name, "gh_output.txt")
+        self.env = {
+            "REPO": REPO,
+            "GH_TOKEN": "token",
+            "GITHUB_OUTPUT": self.output,
+            "EXTRA_INSTRUCTIONS": "",
+            "COMMENT_BODY": "",
+            "TARGET_BRANCH": "",
+            "EVENT_NAME": "workflow_dispatch",
+            "VERIFY_COMMAND": "",
+        }
+        self._saved = {}
+        for k, v in self.env.items():
+            self._saved[k] = os.environ.get(k)
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def _capture(self, module, argv=None):
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = module.main(list(argv or []))
+        return code, stdout.getvalue()
+
+    def test_issue_comment_non_matching_skips_cleanly(self):
+        os.environ["EVENT_NAME"] = "issue_comment"
+        os.environ["ISSUE_NUMBER"] = "12"
+        os.environ["COMMENT_BODY"] = "/solvething not a trigger"
+        with patch.object(hydrate_issue, "GhClient") as fake_client_cls:
+            fake_client_cls.side_effect = lambda token: FakeGh()
+            code, out = self._capture(hydrate_issue)
+        self.assertEqual(code, 0)
+        with open(self.output, encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertIn("skip=true", content)
+        self.assertIn("/solve", out)
+
+    def test_issue_invalid_number_errors(self):
+        os.environ["ISSUE_NUMBER"] = "not-a-number"
+        with patch.object(hydrate_issue, "GhClient") as fake_client_cls:
+            fake_client_cls.side_effect = lambda token: FakeGh()
+            code, out = self._capture(hydrate_issue)
+        self.assertEqual(code, 1)
+        self.assertIn("must be numeric", out)
+
+    def test_pr_fix_fixthing_skips_cleanly(self):
+        os.environ["EVENT_NAME"] = "issue_comment"
+        os.environ["PR_NUMBER"] = "7"
+        os.environ["COMMENT_BODY"] = "/fixthing please"
+        with patch.object(hydrate_pr_fix, "GhClient") as fake_client_cls:
+            fake_client_cls.side_effect = lambda token: FakeGh()
+            code, out = self._capture(hydrate_pr_fix)
+        self.assertEqual(code, 0)
+        with open(self.output, encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertIn("skip=true", content)
+        self.assertIn("/fix", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
