@@ -989,3 +989,159 @@ func TestRunnerBackfillsOpenedPRNumberInOutcomeAndArchive(t *testing.T) {
 		t.Fatalf("unexpected uploaded archive metadata: pr=%d issue=%d", meta.PRNumber, meta.IssueNumber)
 	}
 }
+
+func TestWritePiConfigDirModelOverride(t *testing.T) {
+	dir, err := writePiConfigDir(Config{
+		Model:           "claude-sonnet-4-5",
+		GatewayEndpoint: "https://gateway.internal/v1",
+	}, Request{
+		Model: "flint",
+	}, "base instructions", "secret-tok", "sess-override-1", "review", "org/repo#1", nil)
+	if err != nil {
+		t.Fatalf("writePiConfigDir: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+
+	modelsRaw, err := os.ReadFile(filepath.Join(dir, "models.json"))
+	if err != nil {
+		t.Fatalf("reading models.json: %v", err)
+	}
+	var parsed piModelsFile
+	if err := json.Unmarshal(modelsRaw, &parsed); err != nil {
+		t.Fatalf("unmarshaling models.json: %v", err)
+	}
+	gw, ok := parsed.Providers["gateway"]
+	if !ok {
+		t.Fatalf("expected gateway provider, got %+v", parsed.Providers)
+	}
+	if len(gw.Models) != 1 || gw.Models[0].ID != "flint" || gw.Models[0].Name != "flint" {
+		t.Fatalf("expected models.json to use overridden model flint, got %+v", gw.Models)
+	}
+}
+
+func TestRunnerRejectsModelOverrideNotAllowed(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "ok")
+
+	for _, tc := range []struct {
+		name          string
+		cfg           Config
+		req           Request
+		wantErrSubstr string
+	}{
+		{
+			name:          "no allowedModels configured",
+			cfg:           Config{PiBin: exe, PiArgs: []string{"-test.run=TestHelperPiReview"}, Model: "claude-sonnet-4-5"},
+			req:           Request{Workspace: t.TempDir(), Instructions: "check tests", Model: "flint"},
+			wantErrSubstr: "flint",
+		},
+		{
+			name:          "override not in allowedModels",
+			cfg:           Config{PiBin: exe, PiArgs: []string{"-test.run=TestHelperPiReview"}, Model: "claude-sonnet-4-5", AllowedModels: []string{"gpt-4o"}},
+			req:           Request{Workspace: t.TempDir(), Instructions: "check tests", Model: "flint"},
+			wantErrSubstr: "flint",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &Runner{Config: tc.cfg}
+			_, err := runner.Run(context.Background(), tc.req, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("expected model override rejection error containing %q, got %v", tc.wantErrSubstr, err)
+			}
+		})
+	}
+}
+
+func TestBuildChildEnvModelOverride(t *testing.T) {
+	// Isolate from inherited env (e.g. the harness's own PI_MODEL/PI_PROVIDER).
+	t.Setenv("PI_MODEL", "")
+	t.Setenv("PI_PROVIDER", "")
+	cfg := Config{Model: "claude-sonnet-4-5", AllowedModels: []string{"flint"}}
+	env := buildChildEnv(cfg, Request{Repo: "org/repo", Model: "flint"}, "/tmp/pi-dir")
+	var modelEnv string
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "PI_MODEL=") {
+			modelEnv = strings.TrimPrefix(entry, "PI_MODEL=")
+		}
+	}
+	if modelEnv != "flint" {
+		t.Fatalf("PI_MODEL = %q, want %q", modelEnv, "flint")
+	}
+	// no override: configured model is used
+	env = buildChildEnv(cfg, Request{Repo: "org/repo"}, "/tmp/pi-dir")
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "PI_MODEL=") {
+			modelEnv = strings.TrimPrefix(entry, "PI_MODEL=")
+		}
+	}
+	if modelEnv != "claude-sonnet-4-5" {
+		t.Fatalf("PI_MODEL = %q, want %q", modelEnv, "claude-sonnet-4-5")
+	}
+}
+
+func TestRunnerArchiveMetadataModelOverride(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "ok")
+
+	metaCh := make(chan SessionArchiveMetadata, 1)
+	sinkClient := &http.Client{
+		Transport: handlerRoundTripper{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var meta SessionArchiveMetadata
+			if mr, err := r.MultipartReader(); err == nil {
+				for {
+					part, err := mr.NextPart()
+					if err != nil {
+						break
+					}
+					if part.FormName() == "metadata" {
+						_ = json.NewDecoder(part).Decode(&meta)
+					}
+				}
+			}
+			select {
+			case metaCh <- meta:
+			default:
+			}
+			w.WriteHeader(http.StatusAccepted)
+		})},
+	}
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               exe,
+			PiArgs:              []string{"-test.run=TestHelperPiReview"},
+			Model:               "claude-sonnet-4-5",
+			AllowedModels:       []string{"flint"},
+			GatewayEndpoint:     "https://gateway.internal/v1",
+			SessionSinkEndpoint: "http://session-hub.local/v1/sessions",
+		},
+		SessionSinkClient: sinkClient,
+	}
+
+	_, err = runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check everything",
+		Model:        "flint",
+		Repo:         "org/repo",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Runner.Run failed: %v", err)
+	}
+
+	select {
+	case meta := <-metaCh:
+		if meta.Model != "flint" {
+			t.Fatalf("archive metadata model = %q, want %q", meta.Model, "flint")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected session archive metadata to be uploaded")
+	}
+}

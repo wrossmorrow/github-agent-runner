@@ -82,6 +82,11 @@ spec:
                       default: read-only
                     model:
                       type: string
+                    allowedModels:
+                      description: Optional allowlist of additional model IDs users may select via a per-run model override (the action's model input). Overrides must match an entry exactly; empty/blank entries, a leading hyphen, or whitespace are rejected. An empty or omitted list disables per-run model overrides entirely.
+                      type: array
+                      items:
+                        type: string
                     provider:
                       type: string
                     gateway:

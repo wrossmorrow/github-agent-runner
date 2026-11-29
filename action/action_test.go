@@ -42,7 +42,11 @@ OUT
 	}
 }
 
-func runAction(t *testing.T, script, prNumberIn string) (payload map[string]any, stdout string, exitCode int) {
+func runAction(t *testing.T, script, prNumberIn string, modelIn ...string) (payload map[string]any, stdout string, exitCode int) {
+	modelInVal := ""
+	if len(modelIn) > 0 {
+		modelInVal = modelIn[0]
+	}
 	t.Helper()
 	bin := t.TempDir()
 	wrap := t.TempDir()
@@ -72,6 +76,7 @@ func runAction(t *testing.T, script, prNumberIn string) (payload map[string]any,
 		"AGENT_OPEN_PR=false",
 		"AGENT_TAG=",
 		"AGENT_PR_NUMBER=" + prNumberIn,
+		"AGENT_MODEL=" + modelInVal,
 		"AGENT_ENDPOINT=http://127.0.0.1:8788/run",
 		"GITHUB_WORKSPACE=" + workspace,
 		"GITHUB_EVENT_PATH=" + filepath.Join(wrap, "event.json"),
@@ -237,5 +242,33 @@ func TestActionPrNumberNewlineNotInjected(t *testing.T) {
 	}
 	if payload != nil {
 		t.Fatalf("expected payload to be omitted on validation failure, got %v", payload)
+	}
+}
+
+func TestActionModelOmittedWhenEmpty(t *testing.T) {
+	script := extractRunScript(t)
+	payload, _, code := runAction(t, script, "")
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d", code)
+	}
+	if payload == nil {
+		t.Fatal("expected payload to be captured")
+	}
+	if _, ok := payload["model"]; ok {
+		t.Fatalf("expected model to be omitted when model input is empty, got %v", payload["model"])
+	}
+}
+
+func TestActionModelForwardedWhenSet(t *testing.T) {
+	script := extractRunScript(t)
+	payload, _, code := runAction(t, script, "", "claude-opus-4-5")
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d", code)
+	}
+	if payload == nil {
+		t.Fatal("expected payload to be captured")
+	}
+	if payload["model"] != "claude-opus-4-5" {
+		t.Fatalf("expected model=claude-opus-4-5 in payload, got %v", payload["model"])
 	}
 }

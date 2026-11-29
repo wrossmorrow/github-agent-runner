@@ -71,7 +71,8 @@ func writePiConfigDir(cfg Config, req Request, agentsMD, gatewayToken, sessionID
 		}
 	}
 
-	if cfg.GatewayEndpoint != "" && cfg.Model != "" {
+	model := effectiveModel(cfg, req)
+	if cfg.GatewayEndpoint != "" && model != "" {
 		gatewayToken = strings.TrimSpace(gatewayToken)
 		apiKey := "local"
 		authHeader := false
@@ -111,8 +112,8 @@ func writePiConfigDir(cfg Config, req Request, agentsMD, gatewayToken, sessionID
 					Headers:    headers,
 					Models: []piModelConfig{
 						{
-							ID:            cfg.Model,
-							Name:          cfg.Model,
+							ID:            model,
+							Name:          model,
 							ContextWindow: cfg.Limits.ContextWindow,
 							MaxTokens:     cfg.Limits.MaxTokens,
 							Compat: piModelCompat{
