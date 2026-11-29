@@ -39,7 +39,7 @@ proxy that allowlists only the configured domains.
 |    /etc/agentrunner (RO ConfigMap: config.json + prompt fragments) │ │
 |    repo checkout in $HOME (from work volume)                        │ │
 +----------------------------------------------------------------------+
-  node network: NetworkPolicy allows port 53 (DNS) + ports 443/80 and the
+  node network: NetworkPolicy allows port 53 (DNS) + port 443 and the
   configured endpoint ports; the runner pod never receives the GitHub App key.
 ```
 
@@ -89,7 +89,7 @@ ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
 | `spec.runner.githubConfigUrl` | yes | — | GitHub repo URL (e.g. `https://github.com/<org>/<repo>`). |
 | `spec.runner.githubConfigSecret` | no | — | Secret name holding ARC registration auth (`github_token` PAT or `github_app_*` keys). |
 | `spec.runner.runnerScaleSetName` | yes | — | ARC runner scale-set name; the caller workflow uses it as `runs-on:`. |
-| `spec.runner.minRunners` / `maxRunners` | no | 0 / 1 | Autoscaling bounds. |
+| `spec.runner.minRunners` / `maxRunners` | no | 0 / 0 (no schema defaults; unset renders as 0) | Autoscaling bounds. |
 | `spec.runner.runnerImage` | no | stock `actions-runner` | Override for the stock container; usually left empty. |
 | `spec.runner.serviceAccountName` | no | — | Dedicated SA for the pod. |
 | `spec.toolchainRef.name` | yes | — | Name of an `AgenticRunnerToolchain`. |
@@ -99,7 +99,7 @@ ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
 | `spec.agent.model` | yes | — | Model id (e.g. `claude-sonnet-4-5`). |
 | `spec.agent.allowedModels` | no | `[]` | Overrideable model allowlist passed to the harness (supports per-run overrides). |
 | `spec.agent.gateway.endpoint` | yes | — | Model gateway endpoint (OpenAI-compatible). |
-| `spec.agent.gateway.authSecretRef.name` | yes | — | Secret carrying the gateway bearer token. |
+| `spec.agent.gateway.authSecretRef.name` | no | — | Secret carrying the gateway bearer token (required only for gateways that require auth). |
 | `spec.agent.limits` | no | — | `maxTurns`, `maxDuration` (e.g. `15m`), `maxCostUsd`, `contextWindow`, `maxTokens`, `maxTransportRetries`. |
 | `spec.agent.protectedBranches` | no | `[main, master, HEAD]` | Branches the agent must never push to in `write-branch` mode. |
 | `spec.agent.mcpServerRefs` | no | `[]` | Names of `AgenticRunnerMCPServer` resources (resolved by controller). |

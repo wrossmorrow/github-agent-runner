@@ -19,9 +19,7 @@ Apps) and that the runner namespace exists (default: `actions-runners`).
 
 ## 1. GitHub Apps (least-privilege)
 
-Create three App registrations for the loop. The ARC registration App is the
-only App the cluster installs into; the agent App(s) are mounted read-only into
-the agent sidecar.
+Create three App registrations for the loop. The ARC registration App (`arc-github-auth`) is read only by the ARC controller via the deployment's `githubConfigSecret` and is never mounted in a pod. The agent App(s)' keys are mounted read-only into the `github-auth` sidecar (`/run/secrets/gh-app/private-key.pem`), which mints a short-lived, repo-scoped token into tmpfs `/tokens` that the agent sidecar reads read-only.
 
 ### 1a. `arc-github-auth` (ARC registration)
 
