@@ -271,6 +271,10 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	}
 
 	if r.Poster != nil {
+		// Route the poster's fail-open warnings (e.g. review-thread resolution
+		// failures) to the run's streamed log writer so they surface in the
+		// GitHub Actions job log instead of the ephemeral agent container log.
+		req.LogOut = logOut
 		if err := r.Poster.PostReview(ctx, req, reviewRes); err != nil {
 			return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: turns}, fmt.Errorf("posting review: %w", err)
 		}
