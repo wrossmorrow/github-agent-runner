@@ -67,7 +67,6 @@ jobs:
           PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
           REVIEW_COMMIT_ID: ${{ github.event.review.commit_id }}
           REVIEW_LOGIN: ${{ github.event.review.user.login }}
-          REVIEW_ASSOC: ${{ github.event.review.author_association }}
           BOT_LOGIN: ${{ vars.AGENT_REVIEW_BOT_LOGIN }}
           REPO: ${{ github.repository }}
         run: |
@@ -85,6 +84,7 @@ jobs:
           pr_num_raw = os.environ["PR_NUMBER"].strip()
           event_name = os.environ["EVENT_NAME"]
           bot_login = os.environ.get("BOT_LOGIN", "").strip()
+          review_login = os.environ.get("REVIEW_LOGIN", "").strip()
           review_commit_id = os.environ.get("REVIEW_COMMIT_ID", "").strip()
 
           def gh_request(url, data=None):
@@ -216,9 +216,11 @@ jobs:
                   f"head ref {head_ref!r} does not match allowedBranchPrefixes {allowed_prefixes} and lacks {opt_in_label!r} label"
               )
 
+          bot_approved_head = False
           if event_name == "pull_request_review":
               if review_commit_id != head_sha:
                   fail_gate(f"approval commit {review_commit_id} does not match current HEAD {head_sha}")
+              bot_approved_head = bool(bot_login and review_login == bot_login)
           else:
               reviews = []
               page = 1
@@ -241,6 +243,9 @@ jobs:
               ]
               if not current_approvals:
                   fail_gate(f"no current-HEAD approval on {head_sha} from {bot_login or 'trusted maintainer'}")
+              bot_approved_head = bool(
+                  bot_login and any(((r.get("user") or {}).get("login") or "") == bot_login for r in current_approvals)
+              )
 
           changed_files = int(pr.get("changed_files") or 0)
           changed_lines = int(pr.get("additions") or 0) + int(pr.get("deletions") or 0)
@@ -271,7 +276,11 @@ jobs:
           if matched_blocked:
               fail_gate("touches blocked path(s): " + "; ".join(matched_blocked[:5]))
 
-          # Check GraphQL reviewThreads for any unresolved conversation.
+          # Check GraphQL reviewThreads for any unresolved blocking conversation.
+          # Threads started by the pinned review bot do not block once that bot has
+          # approved the current HEAD commit; unresolved human/other threads always block.
+          bot_slug = bot_login[:-len("[bot]")] if bot_login.endswith("[bot]") else bot_login
+          bot_logins = {x for x in (bot_login, bot_slug) if x}
           cursor = None
           unresolved = 0
           query = """
@@ -280,7 +289,14 @@ jobs:
               pullRequest(number: $pr) {
                 reviewThreads(first: 100, after: $cursor) {
                   pageInfo { hasNextPage endCursor }
-                  nodes { isResolved }
+                  nodes {
+                    isResolved
+                    comments(first: 1) {
+                      nodes {
+                        author { login }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -300,15 +316,20 @@ jobs:
               if not rt:
                   fail_gate("failed to read PR reviewThreads from GraphQL")
               for node in rt.get("nodes") or []:
-                  if not node.get("isResolved"):
-                      unresolved += 1
+                  if node.get("isResolved"):
+                      continue
+                  c_nodes = (node.get("comments") or {}).get("nodes") or []
+                  root_author = ((c_nodes[0].get("author") or {}).get("login") or "") if c_nodes else ""
+                  if bot_approved_head and root_author and root_author in bot_logins:
+                      continue
+                  unresolved += 1
               page_info = rt.get("pageInfo") or {}
               if not page_info.get("hasNextPage"):
                   break
               cursor = page_info.get("endCursor")
 
           if unresolved > 0:
-              fail_gate(f"PR has {unresolved} unresolved review thread(s)")
+              fail_gate(f"PR has {unresolved} unresolved blocking review thread(s)")
 
           write_outputs({
               "eligible": "true",
@@ -319,7 +340,7 @@ jobs:
               "head_ref": head_ref,
               "base_ref": base_ref,
               "linked_issue": linked_issue,
-              "reason": f"passed all policy gates ({changed_files} files, {changed_lines} lines, 0 unresolved threads)",
+              "reason": f"passed all policy gates ({changed_files} files, {changed_lines} lines, 0 unresolved blocking threads)",
           })
           PY_EOF
 

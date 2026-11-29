@@ -8,7 +8,8 @@
   "maxChangedLines": 500,
   "blockedPaths": [
     ".github/**",
-    "CODEOWNERS",
+    "action/**",
+    "**/CODEOWNERS",
     "config/crd/**",
     "charts/**/crds/**",
     "charts/**/templates/rbac.yaml",
