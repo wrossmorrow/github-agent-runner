@@ -31,9 +31,10 @@ jobs:
           !github.event.pull_request.draft &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.review.user.login != github.event.pull_request.user.login &&
+          !startsWith(github.event.review.body, 'Approved by merge-bot:') &&
           (
             (vars.AGENT_REVIEW_BOT_LOGIN != '' && github.event.review.user.login == vars.AGENT_REVIEW_BOT_LOGIN) ||
-            contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association)
+            (!endsWith(github.event.review.user.login, '[bot]') && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association))
           )
         )
       }}
@@ -471,6 +472,7 @@ jobs:
           AUDIT_VERDICT: ${{ needs.audit.outputs.verdict }}
         run: |
           set -euo pipefail
+          rm -f /tmp/merge_bot_approved
           python3 - <<'PY_EOF'
           import json
           import os
@@ -544,6 +546,16 @@ jobs:
           if not current_approvals:
               print(f"::error::PR #{pr_num} has no active current-HEAD approval on {expected_sha}; aborting merge.")
               sys.exit(1)
+
+          already_approved = any(
+              r.get("state") == "APPROVED"
+              and r.get("commit_id") == expected_sha
+              and (r.get("body") or "").startswith("Approved by merge-bot:")
+              for r in reviews
+          )
+          if already_approved:
+              with open("/tmp/merge_bot_approved", "w", encoding="utf-8") as fh:
+                  fh.write("true\n")
           PY_EOF
 
           if [ "$DRY_RUN" = "true" ]; then
@@ -564,7 +576,7 @@ jobs:
           # When merge-bot (Contents: Write) is configured, record a commit-pinned APPROVE
           # review so GitHub's native auto-merge satisfies "Required approvals = 1" while
           # still enforcing all required status checks asynchronously without a Ruleset bypass.
-          if [ "$USE_MERGE_BOT" = "true" ]; then
+          if [ "$USE_MERGE_BOT" = "true" ] && [ ! -f /tmp/merge_bot_approved ]; then
             gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
               --method POST \
               -f event=APPROVE \
