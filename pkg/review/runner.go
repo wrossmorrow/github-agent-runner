@@ -111,7 +111,13 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	_, err = os.Stat(filepath.Join(req.Workspace, "AGENTS.md"))
 	hasRepoAgentsMD := err == nil
 
-	userPrompt := BuildUserPrompt(req, diffStat, hasRepoAgentsMD)
+	// For PR-review / suggest runs with a poster attached and a resolvable
+	// token, pre-fetch the bot's own unresolved review threads so they can be
+	// verified in the prompt and resolved after posting if fixed.
+	priorThreads := fetchPriorBotThreads(ctx, r.Poster, req, logOut)
+
+	userPrompt := BuildUserPrompt(req, diffStat, hasRepoAgentsMD, priorThreads)
+	req.PriorBotThreads = priorThreads
 
 	sessionID, err := resolveSessionID(req.SessionID)
 	if err != nil {
@@ -288,6 +294,48 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 		Turns:     turns,
 	}
 	return outcome, nil
+}
+
+// fetchPriorBotThreads resolves the token/ghBin from the attached poster (if
+// any) and returns the bot's unresolved review threads for the PR. It is
+// fail-open: any unavailability is logged and results in no threads, so the
+// review proceeds without them.
+func fetchPriorBotThreads(ctx context.Context, poster Poster, req Request, logOut io.Writer) []ReviewThread {
+	if req.PRNumber <= 0 {
+		return nil
+	}
+	if req.Output != OutputPRReview && req.Output != OutputSuggest {
+		return nil
+	}
+	if poster == nil {
+		return nil
+	}
+	ghBin := "gh"
+	var token string
+	if ghPoster, ok := poster.(*GhPoster); ok {
+		if ghPoster.GHBin != "" {
+			ghBin = ghPoster.GHBin
+		}
+		if tok, err := ghPoster.readToken(); err == nil {
+			token = strings.TrimSpace(tok)
+		}
+	}
+	if token == "" {
+		return nil
+	}
+	threads, err := fetchUnresolvedBotThreads(ctx, ghBin, token, req.Repo, req.PRNumber)
+	if err != nil {
+		if logOut != nil {
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not fetch unresolved bot review threads: %v (continuing without them)\n", err)
+		}
+		return nil
+	}
+	if len(threads) > 0 {
+		if logOut != nil {
+			_, _ = fmt.Fprintf(logOut, "agentrunner: found %d unresolved bot review thread(s) for PR #%d\n", len(threads), req.PRNumber)
+		}
+	}
+	return threads
 }
 
 func selectDefaultSystemPrompt(mode, output string) string {

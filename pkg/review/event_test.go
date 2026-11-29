@@ -119,7 +119,7 @@ func TestBuildUserPromptIncludesEventMetadata(t *testing.T) {
 		Environment:    "staging",
 		EnvironmentURL: "https://staging.example.com",
 		Instructions:   "Verify deployment health.",
-	}, "", false)
+	}, "", false, nil)
 
 	for _, want := range []string{
 		"- Event: `deployment_status`",

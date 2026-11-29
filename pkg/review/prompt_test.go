@@ -229,3 +229,57 @@ func TestAssembleSystemPromptEmptyFragmentsSkipped(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestBuildUserPromptPriorBotThreads(t *testing.T) {
+	threads := []ReviewThread{
+		{ID: "thread-1", Path: "pkg/a.go", Line: 42, Body: "fix the thing\nhere"},
+		{ID: "thread-2", Path: "pkg/b.go", Line: 0, Body: "check this"},
+	}
+	prompt := BuildUserPrompt(Request{
+		Instructions: "Verify.",
+		PRNumber:     7,
+	}, "", false, threads)
+
+	for _, want := range []string{
+		"## Prior Unresolved Bot Threads",
+		"`thread-1`",
+		"`pkg/a.go:42`",
+		"fix the thing here",
+		"`thread-2`",
+		"`pkg/b.go`",
+		`"resolvedThreadIds"`,
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+	if strings.Contains(prompt, "pkg/b.go:0") {
+		t.Fatalf("line-less thread must not render ':0':\n%s", prompt)
+	}
+}
+
+func TestBuildUserPromptWithoutThreadsOmitsSection(t *testing.T) {
+	prompt := BuildUserPrompt(Request{
+		Instructions: "Verify.",
+	}, "", false, nil)
+	if strings.Contains(prompt, "Prior Unresolved Bot Threads") {
+		t.Fatalf("prompt should not list prior threads:\n%s", prompt)
+	}
+}
+
+func TestSystemPromptsMentionResolvedThreadIds(t *testing.T) {
+	for _, name := range []string{"reviewer", "suggest"} {
+		var prompt string
+		if name == "reviewer" {
+			prompt = DefaultReviewerSystemPrompt
+		} else {
+			prompt = DefaultSuggestSystemPrompt
+		}
+		if !strings.Contains(prompt, "resolvedThreadIds") {
+			t.Errorf("%s system prompt missing resolvedThreadIds guidance:\n%s", name, prompt)
+		}
+		if !strings.Contains(prompt, "prior unresolved bot review threads") {
+			t.Errorf("%s system prompt missing prior-thread wording:\n%s", name, prompt)
+		}
+	}
+}

@@ -25,6 +25,10 @@ type Request struct {
 	Environment    string `json:"environment,omitempty"`
 	EnvironmentURL string `json:"environmentUrl,omitempty"`
 	SessionID      string `json:"sessionId,omitempty"`
+	// PriorBotThreads carries the pre-fetched unresolved bot review threads for
+	// this run. It is populated by the runner before the prompt is built and is
+	// never deserialized from the wire body.
+	PriorBotThreads []ReviewThread `json:"-"`
 }
 
 // Comment represents an inline review finding returned by pi.
@@ -45,6 +49,10 @@ type Result struct {
 	Body           string    `json:"body,omitempty"`
 	Comments       []Comment `json:"comments"`
 	OpenedPRNumber int       `json:"-"`
+	// ResolvedThreadIds lists the IDs of prior bot review threads the reviewer
+	// confirmed as resolved against the current diff. Each ID is validated
+	// against the pre-fetched allowlist before resolution is attempted.
+	ResolvedThreadIds []string `json:"resolvedThreadIds,omitempty"`
 }
 
 // Outcome summarizes a completed review step for the caller.

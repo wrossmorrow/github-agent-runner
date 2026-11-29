@@ -143,9 +143,44 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 			}
 			_, err = runGH(ctx, ghBin, token, args, fallbackPayload)
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		p.resolvePriorThreads(ctx, ghBin, token, req, res)
+		return nil
 	default:
 		return fmt.Errorf("unsupported output mode %q", req.Output)
+	}
+}
+
+// resolvePriorThreads resolves the pre-fetched bot review threads whose IDs
+// the reviewer confirmed as resolved in res.ResolvedThreadIds. Only IDs in
+// the pre-fetched allowlist are resolved; unknown or human thread IDs are
+// ignored, and per-thread failures are logged as warnings and swallowed
+// (fail-open) so the review result is never lost.
+func (p *GhPoster) resolvePriorThreads(ctx context.Context, ghBin, token string, req Request, res *Result) {
+	if req.Output != OutputPRReview && req.Output != OutputSuggest {
+		return
+	}
+	if res == nil || len(res.ResolvedThreadIds) == 0 || len(req.PriorBotThreads) == 0 {
+		return
+	}
+	allow := make(map[string]bool, len(req.PriorBotThreads))
+	for _, t := range req.PriorBotThreads {
+		if id := strings.TrimSpace(t.ID); id != "" {
+			allow[id] = true
+		}
+	}
+	seen := make(map[string]bool, len(res.ResolvedThreadIds))
+	for _, rawID := range res.ResolvedThreadIds {
+		id := strings.TrimSpace(rawID)
+		if id == "" || !allow[id] || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if err := resolveReviewThread(ctx, ghBin, token, id); err != nil {
+			fmt.Fprintf(os.Stderr, "agentrunner: warning: could not resolve review thread %s: %v\n", id, err)
+		}
 	}
 }
 
