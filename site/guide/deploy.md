@@ -1,0 +1,110 @@
+# Deploying to Kubernetes
+
+This guide walks through deploying `agentrunner` onto a live Kubernetes cluster (such as GKE, EKS, or AKS) and wiring up a repository for the full autonomous loop. For local kind testing, see [Local Testing with kind](/docs/KIND_TESTING).
+
+## 1. Cluster Prerequisites
+
+- **Kubernetes v1.29+**: required for native sidecar `initContainers` (`restartPolicy: Always`).
+- **`NetworkPolicy`-enforcing CNI**: Cilium, Calico, GKE Dataplane V2, or AWS VPC CNI with network policy enabled (required so `agentrunner`'s generated `NetworkPolicy` restricts runner egress to Squid + DNS).
+- **ARC v2 (`gha-runner-scale-set-controller`)**: installed in the cluster (typically namespace `arc-systems`).
+
+```bash
+helm install arc \
+  --namespace arc-systems \
+  --create-namespace \
+  oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set-controller
+```
+
+## 2. Install `agentrunner-controller`
+
+Install the controller and CRDs into `agentrunner-system`:
+
+```bash
+helm upgrade --install agentrunner-controller \
+  oci://ghcr.io/wrossmorrow/charts/agentrunner-controller \
+  --namespace agentrunner-system \
+  --create-namespace
+```
+
+## 3. GitHub Apps & Kubernetes Secrets
+
+Create a dedicated namespace for your runners (for example `actions-runners`) and provision separate GitHub App credentials per role so no runner can escalate privileges or self-approve:
+
+| Secret / Credential | Purpose | Minimal GitHub App Permissions |
+| :--- | :--- | :--- |
+| `arc-github-auth` | ARC v2 runner registration (`spec.runner.githubConfigSecret`) | `Administration: Read & write` (repo) or `Self-hosted runners: Read & write` (org) |
+| `review-app-pem` | `github-auth` sidecar on review/audit runners (`read-only`) | `Contents: Read`, `Pull requests: Read & write`, `Metadata: Read` |
+| `author-app-pem` | `github-auth` sidecar on author runners (`write-branch`) | `Contents: Read & write`, `Pull requests: Read & write`, `Metadata: Read` |
+| `gateway-auth` | Bearer token / API key for your model gateway (`gateway.authSecretRef`) | — |
+| Optional `sink-auth` / MCP secrets | Auth headers for `sessionSink.authSecretRef` and `AgenticRunnerMCPServer` | — |
+
+Create the secrets in your runner namespace:
+
+```bash
+kubectl create namespace actions-runners
+
+kubectl -n actions-runners create secret generic arc-github-auth \
+  --from-literal=github_app_id="<ARC_APP_ID>" \
+  --from-literal=github_app_installation_id="<INSTALL_ID>" \
+  --from-file=github_app_private_key=./arc-app.pem
+
+kubectl -n actions-runners create secret generic review-app-pem \
+  --from-file=private-key.pem=./review-app.pem
+
+kubectl -n actions-runners create secret generic author-app-pem \
+  --from-file=private-key.pem=./author-app.pem
+
+kubectl -n actions-runners create secret generic gateway-auth \
+  --from-literal=token="<MODEL_GATEWAY_TOKEN>"
+```
+
+If you use hands-off automerge on a ruleset-protected default branch, create a separate **merge App** (`Contents: Read & write`, `Pull requests: Read & write`) and store its App ID and PEM in GitHub Actions (not in Kubernetes):
+
+- Repository Actions variable: `MERGE_BOT_APP_ID`
+- Repository Actions secret: `MERGE_BOT_PRIVATE_KEY`
+
+## Models, Self-Hosting & Agent Router
+
+`agentrunner` never holds upstream provider API keys inside runner pods — every agent invocation simply calls `spec.agent.gateway.endpoint` (any OpenAI-compatible `/v1/chat/completions` endpoint):
+
+- **Self-hosted & local models first**: run open-weight tool-calling models (such as **Qwen** or **Inkling**) on your own GPUs or locally via **`flint`**, vLLM, or Ollama — keeping code diffs inside your own infrastructure with predictable cost.
+- **Agent Router**: point `spec.agent.gateway.endpoint` at an **Agent Router** (or LiteLLM / Envoy AI Gateway) to route seamlessly across local models and hosted frontier APIs from a single cluster endpoint, centralizing auth, rate limits, and cost attribution.
+- **Per-run model selection**: each `AgenticRunnerDeployment` sets a fixed default `spec.agent.model`, and can optionally enable fail-closed per-run overrides via `spec.agent.allowedModels` (any non-allowlisted model requested from a workflow is rejected with HTTP `403`).
+
+## 4. Apply Toolchain, MCP, and Runner Manifests
+
+Apply manifests in order (`Toolchain` → optional `MCPServer` → `Deployment`):
+
+1. **`AgenticRunnerToolchain`** (cluster-scoped): picks the prebuilt toolchain image (`ghcr.io/wrossmorrow/agentrunner-golang`, `-python`, `-rust`, `-java`, etc.), compute resources, base egress allowlist, and shared `AGENTS.md` instructions.
+2. **`AgenticRunnerMCPServer`** (optional, namespace-scoped): configures HTTP or stdio MCP servers (for example session transcript recall).
+3. **`AgenticRunnerDeployment`** (namespace-scoped, one per role):
+   - **Review runner** (`mode: read-only` or `suggest`, `runnerScaleSetName: github-agent-runner-review`) referencing `review-app-pem`.
+   - **Author runner** (`mode: write-branch`, `runnerScaleSetName: github-agent-runner-author`) referencing `author-app-pem` with `limits.maxTokens >= 16384` (recommended for reasoning models) and `protectedBranches` left enabled.
+
+See ready-to-adapt starter manifests in [`examples/`](https://github.com/wrossmorrow/github-agent-runner/tree/main/examples).
+
+Confirm the controller reconciled each deployment and created the backing ARC scale sets:
+
+```bash
+kubectl -n actions-runners get agenticrunnerdeployments,autoscalingrunnersets
+```
+
+## 5. Configure the Target GitHub Repository
+
+1. In **Settings → General**: enable **Allow auto-merge** and **Automatically delete head branches**.
+2. In **Settings → Rules → Rulesets**: add an active branch ruleset on `main` requiring pull requests with **`>= 1` approving review** (and optionally **Dismiss stale pull request approvals when new commits are pushed**).
+3. In **Settings → Secrets and variables → Actions**:
+   - Set variable `AGENT_REVIEW_BOT_LOGIN` (e.g. `my-review-app[bot]`).
+   - Optionally set variable `MERGE_BOT_APP_ID` and secret `MERGE_BOT_PRIVATE_KEY`.
+4. Commit `.github/automerge-policy.json` and the four thin `agent-*.yml` workflow callers on `main` (see [Reusable Agent Workflows](/docs/REUSABLE_WORKFLOWS)).
+
+## 6. Run Preflight Verification
+
+Verify GitHub settings, rulesets, workflows, policy JSON, Actions variables/secrets, separation of powers, and Kubernetes/ARC health in one command:
+
+```bash
+go run github.com/wrossmorrow/github-agent-runner/cmd/agentrunner-doctor@main \
+  --repo owner/name
+```
+
+A healthy setup exits `0` with `0 failed` across all `[github-repo]`, `[workflows]`, `[policy]`, `[github-actions]`, and `[kubernetes]` checks.

@@ -1,0 +1,40 @@
+# Quickstart
+
+`agentrunner` packages self-hosted ARC v2 agentic runners as Kubernetes CRDs alongside reusable GitHub Actions workflows and a preflight diagnostic CLI.
+
+## 1. Install the Controller & CRDs
+
+```bash
+helm upgrade --install agentrunner-controller \
+  oci://ghcr.io/wrossmorrow/charts/agentrunner-controller \
+  --namespace agentrunner-system \
+  --create-namespace
+```
+
+Prerequisites on your cluster:
+
+- Kubernetes **v1.29+** (required for native sidecar `initContainers` with `restartPolicy: Always`) and a `NetworkPolicy`-enforcing CNI.
+- **ARC v2** (`gha-runner-scale-set-controller`) installed in the cluster.
+- Two distinct GitHub Apps for **review** (`Contents: Read`, `Pull requests: Write`) and **author** (`Contents: Write`, `Pull requests: Write`), plus an optional isolated **merge** App for hands-off auto-merge on ruleset-protected branches.
+- **Model Gateway / Agent Router**: any OpenAI-compatible `/v1/chat/completions` endpoint — from self-hosted/local models (such as **Qwen** or **Inkling** on `flint` or vLLM) to an **Agent Router** multiplexing local and hosted models.
+
+## 2. Declare Your Toolchain & Runners
+
+Apply an `AgenticRunnerToolchain` (container image, base `AGENTS.md`, default egress allowlist), optional `AgenticRunnerMCPServer` resources, and separate `AgenticRunnerDeployment` profiles for review (`read-only`) and authoring (`write-branch`).
+
+See the full walkthrough in [Deploying to Kubernetes](/guide/deploy), starter manifests in [examples/](https://github.com/wrossmorrow/github-agent-runner/tree/main/examples), or test locally on kind with [Local Testing with kind](/docs/KIND_TESTING).
+
+## 3. Wire Up GitHub Workflows
+
+Call the reusable workflows from `wrossmorrow/github-agent-runner` pinned to `@v0` (stable floating major release), an immutable `@vX.Y.Z` tag, or `@main`. See the complete inputs, permissions, and policy schema in [Reusable Agent Workflows](/docs/REUSABLE_WORKFLOWS).
+
+## 4. Verify with `agentrunner-doctor`
+
+Before triggering your first autonomous run, run the read-only preflight doctor against your repository and Kubernetes context:
+
+```bash
+go run github.com/wrossmorrow/github-agent-runner/cmd/agentrunner-doctor@main \
+  --repo owner/name
+```
+
+Use `--skip-k8s` in CI when no cluster context is available, `--json` for structured output, or `--strict` to fail on warnings.
