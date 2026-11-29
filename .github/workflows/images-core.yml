@@ -154,6 +154,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           mkdir -p /tmp/digests
+          test -n "$DIGEST" || { echo "::error::digest output empty"; exit 1; }
           printf '%s' "$DIGEST" > "/tmp/digests/github-auth-${ARCH}.txt"
 
       - if: needs.plan.outputs.push_images == 'true'
@@ -259,6 +260,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           mkdir -p /tmp/digests
+          test -n "$DIGEST" || { echo "::error::digest output empty"; exit 1; }
           printf '%s' "$DIGEST" > "/tmp/digests/usage-sink-${ARCH}.txt"
 
       - if: needs.plan.outputs.push_images == 'true'

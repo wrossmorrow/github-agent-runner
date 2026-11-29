@@ -196,6 +196,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           mkdir -p /tmp/digests
+          test -n "$DIGEST" || { echo "::error::digest output empty"; exit 1; }
           printf '%s' "$DIGEST" > "/tmp/digests/agent-${ARCH}.txt"
 
       - if: needs.plan.outputs.push_images == 'true'
@@ -333,6 +334,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           mkdir -p /tmp/digests
+          test -n "$DIGEST" || { echo "::error::digest output empty"; exit 1; }
           printf '%s' "$DIGEST" > "/tmp/digests/tc-${TC_NAME}-${TC_MINOR}-${ARCH}.txt"
 
       - if: needs.plan.outputs.push_images == 'true'
