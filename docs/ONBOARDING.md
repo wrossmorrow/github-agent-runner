@@ -214,7 +214,7 @@ Follow the ramp-up before relying on auto-merge:
 
 - **`proxy.golang.org` redirects** — Go module proxy traffic redirects to `storage.googleapis.com` (e.g. for the actual `.zip` payload). The allowlist must include `storage.googleapis.com` in addition to `proxy.golang.org`, otherwise the agent gets a Squid 403 partway through `go mod download`. (`sum.golang.org` is only consulted for the checksum verification step; keep it.)
 - **Squid 5.x rejects overlapping apex + wildcard dstdomain entries** — do not list both `example.com` and `*.example.com` (or the Squid ACL `.example.com`) for the same hostname; the proxy refuses to start. Use one entry per host — either the apex or the wildcard (`*.example.com`), not both.
-- **Session-sink / MCP hosts** — these are added to the proxy allowlist automatically when `spec.agent.sessionSink.endpoint` / `mcpServers[].url` point at external hosts; for in-cluster hosts they go into `NO_PROXY` instead (and never hit Squid).
+- **Session-sink / MCP hosts** — the host from `spec.agent.sessionSink.endpoint` / `mcpServers[].url` is added to the Squid allowlist automatically whether the endpoint is external or in-cluster; in-cluster hosts are additionally put into `NO_PROXY` (so they bypass Squid — the allowlist entry is redundant for them).
 - **Pin the expected hosts** — the platform only enforces what the allowlist says; add every host the agent needs (plus the redirect target) rather than loosening the proxy.
 
 ## Related docs

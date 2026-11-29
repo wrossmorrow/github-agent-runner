@@ -13,7 +13,7 @@ Platform admins declare toolchains (`AgenticRunnerToolchain`) and runner profile
 
 A repository wired through the reusable workflows gets a five-stage loop:
 
-1. **Solve** — `agent-solve-issue.yml` → `reusable-solve-issue.yml@v0` hydrates an issue, runs the author runner, pushes `bot/issue-<n>`, and opens a PR (or re-opens the original PR on `/fix`).
+1. **Solve** — `agent-solve-issue.yml` → `reusable-solve-issue.yml@v0` hydrates an issue, runs the author runner, pushes `bot/issue-<n>`, and opens a PR.
 2. **Review** — `agent-review.yml` → `reusable-review.yml@v0` runs a read-only reviewer, posting a verdict as a PR review or comment, and skipping drafts/dependabot where appropriate.
 3. **Fix** — `agent-fix-pr.yml` → `reusable-fix-pr.yml@v0` runs a bounded repair loop (`max-iterations`, default 3) against `/fix` or `changes_requested` feedback.
 4. **Automerge gate** — `agent-automerge.yml` → `reusable-automerge.yml@v0` enforces a deterministic policy (`.github/automerge-policy.json`) plus a read-only agent compliance audit before merge.

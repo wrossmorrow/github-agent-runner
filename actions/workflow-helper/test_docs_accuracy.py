@@ -208,5 +208,65 @@ class DocsAccuracyTest(unittest.TestCase):
             self.assertIn(app, text)
 
 
+    def test_readme_solve_stage_never_reopens_pr(self):
+        # /fix pushes to the existing PR branch (open-pr: "false" in
+        # reusable-fix-pr.yml); nothing re-opens the PR.
+        with open(README, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertNotIn("re-opens the original PR", text)
+        self.assertIn("opens a PR", text)
+
+    def test_architecture_clusterrole_bullet_matches_chart_rbac(self):
+        with open(
+            os.path.join(REPO_ROOT, "charts", "agentrunner-controller", "templates", "rbac.yaml"),
+            encoding="utf-8",
+        ) as fh:
+            rbac = fh.read()
+
+        def verbs_for(resource):
+            m = re.search(
+                r'resources: \["' + re.escape(resource) + r'"\]\s*\n\s*verbs: \[([^\]]*)\]',
+                rbac,
+            )
+            return [v.strip().strip('"') for v in m.group(1).split(",")] if m else []
+
+        self.assertEqual(verbs_for("pods"), ["create", "delete", "get"])
+        self.assertEqual(verbs_for("pods/status"), ["get"])
+        self.assertEqual(verbs_for("secrets"), ["create", "delete", "get", "list", "patch", "update"])
+        self.assertEqual(verbs_for("serviceaccounts"), ["create", "delete", "get", "patch", "update"])
+
+        with open(ARCHITECTURE, encoding="utf-8") as fh:
+            text = fh.read()
+        # pods must stay out of the RW group and keep their exact verb list
+        self.assertNotIn("roles/rolebindings, pods, secrets", text)
+        self.assertIn("create/delete/get on pods (plus pods/status get)", text)
+        self.assertIn("create/delete/get/list/patch/update on secrets", text)
+        self.assertIn("create/delete/get/patch/update on serviceaccounts", text)
+
+    def test_architecture_diagram_proxy_annotations(self):
+        with open(ARCHITECTURE, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        egress_lines = [l for l in lines if l.lstrip().startswith("|  egress-proxy")]
+        self.assertTrue(egress_lines, "diagram missing egress-proxy row")
+        for l in egress_lines:
+            # the stock runner is never proxy-configured; HTTP_PROXY lives on the agent sidecar
+            self.assertNotIn("HTTP_PROXY", l)
+        self.assertTrue(any("HTTP_PROXY" in l and "agent" in l for l in lines))
+        # the allowlist covers gateway/session-sink endpoint hosts, not just toolchain/deployment/MCP lists
+        joined = "\n".join(lines)
+        self.assertIn("gateway/session-sink endpoint hosts", joined)
+
+    def test_onboarding_egress_note_no_instead(self):
+        # addEndpoint adds the host to the Squid allowlist whether or not the
+        # endpoint is in-cluster; NO_PROXY is only the *additional* in-cluster handling.
+        with open(ONBOARDING, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn(
+            "added to the Squid allowlist automatically whether the endpoint is external or in-cluster",
+            text,
+        )
+        self.assertNotIn("go into `NO_PROXY` instead", text)
+
+
 if __name__ == "__main__":
     unittest.main()
