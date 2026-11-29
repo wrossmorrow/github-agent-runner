@@ -1,0 +1,179 @@
+// Package doctor provides read-only preflight checks that verify whether a
+// GitHub repository and its Kubernetes/ARC runners are properly configured for
+// the autonomous agent loop.
+package doctor
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os/exec"
+)
+
+// Status represents the outcome of a single preflight check.
+type Status string
+
+const (
+	StatusPass Status = "PASS"
+	StatusWarn Status = "WARN"
+	StatusFail Status = "FAIL"
+	StatusSkip Status = "SKIP"
+)
+
+const (
+	CategoryGitHubRepo    = "github-repo"
+	CategoryWorkflows     = "workflows"
+	CategoryPolicy        = "policy"
+	CategoryGitHubActions = "github-actions"
+	CategoryKubernetes    = "kubernetes"
+)
+
+var categoryOrder = []string{
+	CategoryGitHubRepo,
+	CategoryWorkflows,
+	CategoryPolicy,
+	CategoryGitHubActions,
+	CategoryKubernetes,
+}
+
+// Check records the result of a single diagnostic check.
+type Check struct {
+	Category string `json:"category"`
+	ID       string `json:"id"`
+	Status   Status `json:"status"`
+	Message  string `json:"message"`
+	Hint     string `json:"hint,omitempty"`
+}
+
+// Summary tallies checks by status.
+type Summary struct {
+	Pass int `json:"pass"`
+	Warn int `json:"warn"`
+	Fail int `json:"fail"`
+	Skip int `json:"skip"`
+}
+
+// Report captures all diagnostic checks and summary counts for a run.
+type Report struct {
+	Repo        string  `json:"repo"`
+	Branch      string  `json:"branch"`
+	Namespace   string  `json:"namespace,omitempty"`
+	KubeContext string  `json:"kubeContext,omitempty"`
+	Checks      []Check `json:"checks"`
+	Summary     Summary `json:"summary"`
+}
+
+// Add appends c to the report and increments the corresponding summary counter.
+func (r *Report) Add(c Check) {
+	r.Checks = append(r.Checks, c)
+	switch c.Status {
+	case StatusPass:
+		r.Summary.Pass++
+	case StatusWarn:
+		r.Summary.Warn++
+	case StatusFail:
+		r.Summary.Fail++
+	case StatusSkip:
+		r.Summary.Skip++
+	}
+}
+
+// HasFailures reports whether the report contains any FAIL checks, or any WARN
+// checks when strict is true.
+func (r *Report) HasFailures(strict bool) bool {
+	if r.Summary.Fail > 0 {
+		return true
+	}
+	return strict && r.Summary.Warn > 0
+}
+
+// FormatText writes a grouped human-readable report to w.
+func (r *Report) FormatText(w io.Writer) error {
+	if _, err := fmt.Fprintf(w, "agentrunner-doctor: %s (branch: %s)\n", r.Repo, r.Branch); err != nil {
+		return err
+	}
+
+	seenCategory := make(map[string]bool)
+	for _, cat := range categoryOrder {
+		seenCategory[cat] = true
+		if err := writeCategorySection(w, cat, r.Checks); err != nil {
+			return err
+		}
+	}
+	// Render any unexpected category deterministically if added later.
+	for _, c := range r.Checks {
+		if seenCategory[c.Category] {
+			continue
+		}
+		seenCategory[c.Category] = true
+		if err := writeCategorySection(w, c.Category, r.Checks); err != nil {
+			return err
+		}
+	}
+
+	_, err := fmt.Fprintf(w, "\nSummary: %d passed, %d warnings, %d failed, %d skipped\n",
+		r.Summary.Pass, r.Summary.Warn, r.Summary.Fail, r.Summary.Skip)
+	return err
+}
+
+func writeCategorySection(w io.Writer, category string, checks []Check) error {
+	var matching []Check
+	for _, c := range checks {
+		if c.Category == category {
+			matching = append(matching, c)
+		}
+	}
+	if len(matching) == 0 {
+		return nil
+	}
+	if _, err := fmt.Fprintf(w, "\n[%s]\n", category); err != nil {
+		return err
+	}
+	for _, c := range matching {
+		if _, err := fmt.Fprintf(w, "  [%s] %s: %s\n", c.Status, c.ID, c.Message); err != nil {
+			return err
+		}
+		if c.Hint != "" {
+			if _, err := fmt.Fprintf(w, "    hint: %s\n", c.Hint); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// FormatJSON writes the report as 2-space indented JSON to w.
+func (r *Report) FormatJSON(w io.Writer) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(r)
+}
+
+// Options configures a doctor run.
+type Options struct {
+	Repo        string
+	Branch      string
+	Namespace   string
+	KubeContext string
+	SkipK8s     bool
+}
+
+// CmdRunner executes external CLI commands (`gh`, `kubectl`) for inspection.
+type CmdRunner interface {
+	Run(ctx context.Context, name string, args ...string) (stdout, stderr []byte, err error)
+}
+
+// ExecRunner implements CmdRunner via os/exec.CommandContext.
+type ExecRunner struct{}
+
+// Run executes name with args and returns stdout, stderr, and any execution error.
+func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.Bytes(), stderr.Bytes(), err
+}
