@@ -735,6 +735,29 @@ func TestSelectDefaultSystemPrompt(t *testing.T) {
 	}
 }
 
+func TestSelectFormatNudgePrompt(t *testing.T) {
+	cases := []struct {
+		name   string
+		mode   string
+		output string
+		want   string
+	}{
+		{"default reviewer", v1alpha1.AgentModeReadOnly, OutputPRReview, formatNudgePrompt},
+		{"mode suggest", v1alpha1.AgentModeSuggest, OutputPRReview, formatSuggestNudgePrompt},
+		{"output suggest", v1alpha1.AgentModeReadOnly, OutputSuggest, formatSuggestNudgePrompt},
+		{"write-branch branch-commit", v1alpha1.AgentModeWriteBranch, OutputBranchCommit, formatWriteBranchNudgePrompt},
+		{"write-branch revert-pr", v1alpha1.AgentModeWriteBranch, OutputRevertPR, formatWriteBranchNudgePrompt},
+		{"write-branch stdout keeps reviewer nudge", v1alpha1.AgentModeWriteBranch, OutputStdout, formatNudgePrompt},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := selectFormatNudgePrompt(tc.mode, tc.output); got != tc.want {
+				t.Fatalf("selectFormatNudgePrompt(%q, %q) did not match expected prompt", tc.mode, tc.output)
+			}
+		})
+	}
+}
+
 func TestRunnerWriteOutputRejectsDirtyWorkspace(t *testing.T) {
 	_, repo := initTestRepoWithBareRemote(t)
 

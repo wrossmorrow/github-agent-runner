@@ -21,7 +21,7 @@ const (
 	defaultMaxTransportRetries = 2
 	defaultRetryBackoff        = 2 * time.Second
 
-	transientRetryPrompt = "The previous response was interrupted by a transient network/socket error. Continue where you left off and finish the review."
+	transientRetryPrompt = "The previous response was interrupted by a transient network/socket error. Continue where you left off and finish the task."
 
 	formatNudgePrompt = `Your previous response did not contain a valid JSON review object.
 Do not run any more tools. Apply the verdict rules exactly: APPROVE when zero error and zero warning findings (info-only notes still count as APPROVE), REQUEST_CHANGES when at least one error finding or a concrete blocking issue exists, COMMENT for warning-only or non-blocking feedback.
@@ -33,6 +33,10 @@ Do not run any more tools. Apply the verdict rules exactly: APPROVE when zero er
 Suggestion discipline: "suggestion" is rendered verbatim inside a GitHub "suggestion" code block on the inline review comment - it must be exact, drop-in replacement lines with matching indentation, never English prose or a description of the fix; omit "suggestion" entirely if the change is not a verbatim code edit.
 Respond with ONLY a single valid JSON object matching:
 {"verdict":"APPROVE"|"COMMENT"|"REQUEST_CHANGES","summary":"concise summary","comments":[{"path":"relative/path","startLine":10,"line":12,"severity":"info"|"warning"|"error","body":"comment","suggestion":"optional exact replacement code rendered verbatim (never prose; omit if not a verbatim code edit)"}]}`
+
+	formatWriteBranchNudgePrompt = `Your previous response did not contain the required final JSON summary object.
+Do not run any more tools. Respond with ONLY a single valid JSON object matching:
+{"verdict":"APPROVE","title":"concise commit/PR title","summary":"concise summary of changes made and checks run","comments":[]}`
 )
 
 // Config holds runtime settings loaded by agentrunnerd from /etc/agentrunner/config.json.
@@ -244,10 +248,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	} else {
 		reviewRes, err = ExtractReviewResult(finalText)
 		if err != nil && ctx.Err() == nil && (r.Config.Limits.MaxTurns <= 0 || turns < r.Config.Limits.MaxTurns) {
-			nudgePrompt := formatNudgePrompt
-			if r.Config.Mode == v1alpha1.AgentModeSuggest || req.Output == OutputSuggest {
-				nudgePrompt = formatSuggestNudgePrompt
-			}
+			nudgePrompt := selectFormatNudgePrompt(r.Config.Mode, req.Output)
 			_, _ = fmt.Fprintln(logOut, "agentrunner: assistant output missing valid review JSON; nudging once in-session...")
 			nudgeText, nudgeErr := sendPromptWithTransportRetries(
 				ctx, client, events, nudgePrompt, nudgePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
@@ -340,6 +341,17 @@ func fetchPriorBotThreads(ctx context.Context, poster Poster, req Request, logOu
 		}
 	}
 	return threads
+}
+
+func selectFormatNudgePrompt(mode, output string) string {
+	switch {
+	case IsWriteOutput(output):
+		return formatWriteBranchNudgePrompt
+	case mode == v1alpha1.AgentModeSuggest || output == OutputSuggest:
+		return formatSuggestNudgePrompt
+	default:
+		return formatNudgePrompt
+	}
 }
 
 func selectDefaultSystemPrompt(mode, output string) string {
