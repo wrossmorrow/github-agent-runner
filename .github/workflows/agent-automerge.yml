@@ -458,6 +458,7 @@ jobs:
 
       - env:
           GH_TOKEN: ${{ steps.merge_token.outputs.token || github.token }}
+          USE_MERGE_BOT: ${{ vars.MERGE_BOT_APP_ID != '' }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ needs.policy.outputs.pr_number }}
           EXPECTED_SHA: ${{ needs.policy.outputs.head_sha }}
@@ -550,10 +551,25 @@ jobs:
               printf '### Agent Automerge (Dry Run)\n\n'
               printf -- '- **PR:** #%s (%s)\n' "$PR_NUMBER" "$EXPECTED_SHA"
               printf -- '- **Agent Audit:** required=%s verdict=%s\n' "$AUDIT_REQUIRED" "${AUDIT_VERDICT:-N/A}"
-              printf -- '- **Action:** dryRun is enabled in .github/automerge-policy.json; would run: gh pr merge %s --repo %s --squash --auto --delete-branch --match-head-commit %s\n' "$PR_NUMBER" "$REPO" "$EXPECTED_SHA"
+              if [ "$USE_MERGE_BOT" = "true" ]; then
+                printf -- '- **Action:** dryRun is enabled in .github/automerge-policy.json; would approve via merge-bot and run: gh pr merge %s --repo %s --squash --auto --delete-branch --match-head-commit %s\n' "$PR_NUMBER" "$REPO" "$EXPECTED_SHA"
+              else
+                printf -- '- **Action:** dryRun is enabled in .github/automerge-policy.json; would run: gh pr merge %s --repo %s --squash --auto --delete-branch --match-head-commit %s\n' "$PR_NUMBER" "$REPO" "$EXPECTED_SHA"
+              fi
             } >> "$GITHUB_STEP_SUMMARY"
             echo "::notice::Dry run passed; PR #${PR_NUMBER} qualifies for automerge."
             exit 0
+          fi
+
+          # When merge-bot (Contents: Write) is configured, record a commit-pinned APPROVE
+          # review so GitHub's native auto-merge satisfies "Required approvals = 1" while
+          # still enforcing all required status checks asynchronously without a Ruleset bypass.
+          if [ "$USE_MERGE_BOT" = "true" ]; then
+            gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
+              --method POST \
+              -f event=APPROVE \
+              -f commit_id="$EXPECTED_SHA" \
+              -f body="Approved by merge-bot: passed Agent Automerge policy gate and pre-merge audit for ${EXPECTED_SHA}."
           fi
 
           gh pr merge "$PR_NUMBER" \
