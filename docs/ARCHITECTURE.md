@@ -127,28 +127,44 @@ Deployments either by name (`mcpServerRefs`) or inline (`mcpServers[]`).
 
 ## v0.0.x → v0.1.0 CRD migration steps
 
-The CRDs are `v1alpha1` in both v0.0.x and v0.1.0 — there is no `apiVersion`
-rename or conversion webhook to install. Migration is a chart/controller
-upgrade, not a schema remap.
+`v0.1.0` renames the CRD API group from `agentic.example.io/v1alpha1` to
+`agentrunner.wrossmorrow.org/v1alpha1`. Kubernetes treats CRDs in different API
+groups as distinct resource types (there is no conversion webhook), so existing
+`agentic.example.io` resources become orphaned once the `v0.1.0` controller
+replaces `v0.0.x` and must be recreated under the new group.
 
-1. **Inventory existing CRDs** before upgrading:
+1. **Inventory existing CRs** before upgrading:
    ```sh
-   kubectl get -A agenticrunnertoolchains,agenticrunnerdeployments,agenticrunnermcpservers -o yaml > ard-inventory.yaml
+   kubectl get -A \
+     agenticrunnertoolchains.agentic.example.io,agenticrunnerdeployments.agentic.example.io,agenticrunnermcpservers.agentic.example.io \
+     -o yaml > ard-inventory.yaml
    ```
-2. **Re-apply the CRD manifests out of the chart** to pick up any additive/field-level schema changes from v0.0.x → v0.1.0 (Helm applies CRDs at release install; explicit `kubectl apply` guarantees the current schema is installed):
+2. **Apply the new `agentrunner.wrossmorrow.org` CRDs** (Helm does not upgrade or install new CRDs on `helm upgrade`):
    ```sh
    kubectl apply -f charts/agentrunner-controller/crds/
    ```
-3. **Upgrade the controller** via the OCI chart:
+3. **Delete old `agentic.example.io` `AgenticRunnerDeployment`s** so Kubernetes garbage-collects their owned `AutoscalingRunnerSet`s and prevents `ScaleSetNameConflict` when the new-group deployments reconcile:
+   ```sh
+   kubectl delete -A agenticrunnerdeployments.agentic.example.io --all
+   ```
+4. **Upgrade the controller and re-apply updated manifests** (`apiVersion: agentrunner.wrossmorrow.org/v1alpha1` on all `AgenticRunnerToolchain`, `AgenticRunnerMCPServer`, and `AgenticRunnerDeployment` manifests):
    ```sh
    helm upgrade --install agentrunner-controller \
      oci://ghcr.io/wrossmorrow/charts/agentrunner-controller \
      --namespace agentrunner-system --create-namespace \
      --version 0.1.0
    ```
-4. **Verify** — `kubectl get crd` lists all three CRDs; `kubectl -n actions-runners get ard` (or your namespace) shows the Deployments; re-run `agentrunner-doctor` to confirm the controller health and schema parity.
-5. **Canary the runner pods** — render + deploy one toolchain/deployment (e.g. `go-1.26`) and check `kubectl -n actions-runners get runnersets` + `kubectl -n actions-runners get pods` before re-enabling auto-scale.
-6. **Rollback** — if the new controller has issues, `helm rollback agentrunner-controller` restores the previous controller pod; the CRDs are additive and remain valid (v1alpha1 storage).
+   > Note: `v0.1.0` also updates the controller leader-election `Lease` name from `agentrunner-controller.agentic.example.io` to `agentrunner-controller.agentrunner.wrossmorrow.org` in `agentrunner-system`. During a rolling upgrade, old and new controller replicas may briefly hold separate leases while converging via idempotent Get/Create/Patch reconciliation.
+5. **Verify, canary, and clean up**:
+   - Confirm `kubectl get crd` lists `*.agentrunner.wrossmorrow.org`, `kubectl -n actions-runners get ard,autoscalingrunnersets` shows your runners healthy, and re-run `agentrunner-doctor`.
+   - Delete the 3 old `*.agentic.example.io` CRDs (and optionally the stale `agentrunner-controller.agentic.example.io` lease in `agentrunner-system`) once the new deployments are verified:
+     ```sh
+     kubectl delete crd \
+       agenticrunnerdeployments.agentic.example.io \
+       agenticrunnertoolchains.agentic.example.io \
+       agenticrunnermcpservers.agentic.example.io
+     ```
+6. **Rollback** (before deleting the old CRDs): delete the `agentrunner.wrossmorrow.org` Deployments, run `helm rollback agentrunner-controller`, and re-apply `ard-inventory.yaml`.
 
 > Note: `config/crd/` and `charts/agentrunner-controller/crds/` are kept
 > byte-identical (`just sync-chart-crds`). If you fork the chart, run the same

@@ -69,6 +69,7 @@ Create three App registrations for the loop. The ARC registration App (`arc-gith
     agenticrunnertoolchains.agentrunner.wrossmorrow.org \
     agenticrunnermcpservers.agentrunner.wrossmorrow.org
   ```
+  - Upgrading from `v0.0.x` (`agentic.example.io/v1alpha1`)? Follow the [v0.0.x → v0.1.0 migration steps](ARCHITECTURE.md#v00x--v010-crd-migration-steps) to recreate CRs under `agentrunner.wrossmorrow.org/v1alpha1` and remove the old CRDs.
 - [ ] Fork-only: run `just sync-chart-crds` (`config/crd/` ⇄ `charts/agentrunner-controller/crds/` stay byte-identical)
 
 ## 3. Repo settings & ruleset
