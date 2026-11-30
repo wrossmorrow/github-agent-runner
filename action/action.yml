@@ -50,6 +50,9 @@ outputs:
   pr-number:
     description: Pull request number targeted or opened during this run (when applicable)
     value: ${{ steps.run.outputs.pr-number }}
+  pending-resolved-thread-ids:
+    description: "Compact JSON array of allowlisted prior bot review thread IDs marked resolved by the agent that remain pending downstream resolution"
+    value: ${{ steps.run.outputs.pending-resolved-thread-ids }}
 runs:
   using: composite
   steps:
@@ -137,6 +140,7 @@ runs:
         exit_code="$(printf '%s' "$result_json" | jq -r '.exitCode // 1')"
         session_id="$(printf '%s' "$result_json" | jq -r '.sessionId // ""')"
         pr_number="$(printf '%s' "$result_json" | jq -r 'if (.prNumber // 0) > 0 then (.prNumber | tostring) else "" end')"
+        pending_resolved_thread_ids="$(printf '%s' "$result_json" | jq -c '.pendingResolvedThreadIds // []')"
 
         if [ -n "${GITHUB_OUTPUT:-}" ]; then
           eof_delim="AGENTRUNNER_EOF_$$_${RANDOM}"
@@ -147,6 +151,7 @@ runs:
             printf 'exit-code=%s\n' "$exit_code"
             printf 'session-id=%s\n' "$session_id"
             printf 'pr-number=%s\n' "$pr_number"
+            printf 'pending-resolved-thread-ids=%s\n' "$pending_resolved_thread_ids"
             printf 'summary<<%s\n%s\n%s\n' "$eof_delim" "$summary" "$eof_delim"
           } >> "$GITHUB_OUTPUT"
         fi
