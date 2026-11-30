@@ -46,8 +46,11 @@ This repository dogfoods the entire autonomous loop in production on GKE:
 
 ### Executed Examples
 
-- [PR #36](https://github.com/wrossmorrow/github-agent-runner/pull/36) — autonomous `/solve` adding `-mcp` manifest support to `agentrunner-render`
-- [PR #37](https://github.com/wrossmorrow/github-agent-runner/pull/37) — autonomous `/solve` adding the optional `pr-number` input to `action/action.yml`
-- [PR #41](https://github.com/wrossmorrow/github-agent-runner/pull/41) — autonomous `/solve` adding GraphQL `reviewThreads` pre-fetch and resolution
-- [PR #50](https://github.com/wrossmorrow/github-agent-runner/pull/50) — full 5-stage hands-off loop solved, reviewed, policy-checked, audited, approved by `merge-bot`, and squash-merged onto ruleset-protected `main`
-- [PR #81](https://github.com/wrossmorrow/github-agent-runner/pull/81) — sticky `<!-- agentrunner:status -->` timeline status comments across the reusable workflows (`status-comments` / `session-hub-url` inputs and the automerge `report` job)
+| PR | Loop Path | Summary |
+| :--- | :--- | :--- |
+| [PR #72](https://github.com/wrossmorrow/github-agent-runner/pull/72) | Full 5-stage (`/solve` → review → `/fix` → automerge) | Incremental `status="active"` session-sink streaming; review caught a snapshot close/flush-goroutine lifecycle issue, `/fix` resolved it automatically, reviewer re-approved, and `agentrunner-merge` squash-merged onto `main`. |
+| [PR #78](https://github.com/wrossmorrow/github-agent-runner/pull/78) | Full 5-stage (`/solve` → review → `/fix` → automerge) | Treat transient HTTP status codes (`408`/`429`/`502`/`503`/`504`) as retryable transport errors; automated `/fix` anchored the status regex after review feedback before `agentrunner-merge` landed it. |
+| [PR #76](https://github.com/wrossmorrow/github-agent-runner/pull/76) | Full 5-stage (`/solve` → review → `/fix` → automerge) | Surface JSON parse error in format nudge and tolerate string comments; automated `/fix` addressed inline review findings before automerge. |
+| [PR #80](https://github.com/wrossmorrow/github-agent-runner/pull/80) | Single-pass automerge (`/solve` → review → automerge) | Semver-aware `resolvePreviousTag` lookup; approved on first review and squash-merged by `agentrunner-merge`. |
+| [PR #50](https://github.com/wrossmorrow/github-agent-runner/pull/50) | Single-pass automerge (`/solve` → review → automerge) | First hands-off loop onto ruleset-protected `main` (logging `resolveReviewThread` failures to `logOut`), solved, reviewed, policy-checked, audited, and merged by `agentrunner-merge`. |
+| [PR #84](https://github.com/wrossmorrow/github-agent-runner/pull/84) | Sticky timeline + audit veto (`/solve` → review → `audit-vetoed`) | Docs update carrying the sticky `<!-- agentrunner:status -->` timeline table; read-only audit vetoed automerge before maintainer merge. |
