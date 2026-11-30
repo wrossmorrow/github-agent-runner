@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -693,6 +694,17 @@ func streamUntilEnd(
 	}
 }
 
+// transientHTTPStatusRegex matches transient HTTP/backend status indicators
+// (408/429/502/503/504). Permanent codes (e.g. 400/401/403/404/422) are
+// deliberately excluded. Anchored to status-like positions so arbitrary
+// numbers (line numbers, token counts) in permanent-error messages do not
+// false-match.
+var transientHTTPStatusRegex = regexp.MustCompile(`(?i)("code"\s*:\s*"?(?:408|429|502|503|504)"?(?:[^0-9]|$)|(?:http|status)(?:\s+(?:status|code|error))?\s*[:=]?\s*(?:408|429|502|503|504)(?:[^0-9]|$))`)
+
+// bareTransientHTTPStatus matches a transient status code directly after the
+// "pi model error:" prefix, e.g. "pi model error: 408: {...}".
+var bareTransientHTTPStatusRegex = regexp.MustCompile(`(?i)^(?:408|429|502|503|504)(?:[^0-9]|$)`)
+
 func isTransientTransportError(err error) bool {
 	if err == nil {
 		return false
@@ -716,6 +728,15 @@ func isTransientTransportError(err error) bool {
 		if strings.Contains(msg, marker) {
 			return true
 		}
+	}
+	// Transient HTTP status codes formatted as HTTP/backend status indicators.
+	// Anchored regexes avoid false-matching arbitrary numbers (e.g. line numbers
+	// or token counts) inside permanent-error messages.
+	if bareTransientHTTPStatusRegex.MatchString(strings.TrimSpace(msg[len("pi model error:"):])) {
+		return true
+	}
+	if transientHTTPStatusRegex.MatchString(msg) {
+		return true
 	}
 	return false
 }
