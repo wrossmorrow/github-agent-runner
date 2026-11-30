@@ -193,6 +193,52 @@ func TestHelperPiReview(t *testing.T) {
 			continue
 		}
 
+		if (mode == "bad_json_then_ok" || mode == "bad_json_write_branch_then_ok") && promptCount == 1 {
+			// Malformed JSON: unescaped double quotes inside "summary".
+			_ = enc.Encode(map[string]any{"type": "turn_start"})
+			_ = enc.Encode(map[string]any{
+				"type": "agent_end",
+				"messages": []any{
+					map[string]any{
+						"role":    "assistant",
+						"content": `{"verdict":"APPROVE","summary":"status:"active","comments":[]}`,
+					},
+				},
+			})
+			continue
+		}
+
+		if mode == "bad_json_write_branch_then_ok" && promptCount == 2 {
+			// Zero-edits continuation nudge: verify the expected prompt, then
+			// emit malformed JSON again (no workspace edits) so the format nudge runs.
+			msg, _ := cmd["message"].(string)
+			if !strings.Contains(msg, "Use your file and bash tools") || strings.Contains(msg, "Do not run any more tools") {
+				_ = enc.Encode(map[string]any{
+					"type": "agent_end",
+					"messages": []any{
+						map[string]any{
+							"role":         "assistant",
+							"stopReason":   "error",
+							"errorMessage": "expected tool-enabled continuation prompt, got: " + msg,
+							"content":      []any{},
+						},
+					},
+				})
+				continue
+			}
+			_ = enc.Encode(map[string]any{"type": "turn_start"})
+			_ = enc.Encode(map[string]any{
+				"type": "agent_end",
+				"messages": []any{
+					map[string]any{
+						"role":    "assistant",
+						"content": `{"verdict":"APPROVE","summary":"status:"active","comments":[]}`,
+					},
+				},
+			})
+			continue
+		}
+
 		if mode == "write_branch_plan_then_edit" {
 			if promptCount == 1 {
 				_ = enc.Encode(map[string]any{"type": "turn_start"})
@@ -250,7 +296,7 @@ func TestHelperPiReview(t *testing.T) {
 			continue
 		}
 
-		if (mode == "transient_socket_then_ok" || mode == "bad_format_then_ok") && promptCount > 1 {
+		if (mode == "transient_socket_then_ok" || mode == "bad_format_then_ok" || mode == "bad_json_then_ok" || mode == "bad_json_write_branch_then_ok") && promptCount > 1 {
 			if sp, _ := cmd["systemPrompt"].(string); strings.TrimSpace(sp) == "" {
 				_ = enc.Encode(map[string]any{
 					"type": "agent_end",
@@ -265,17 +311,66 @@ func TestHelperPiReview(t *testing.T) {
 				})
 				continue
 			}
+			if mode == "bad_json_then_ok" || mode == "bad_json_write_branch_then_ok" {
+				msg, _ := cmd["message"].(string)
+				if !strings.Contains(msg, "Parse error:") {
+					_ = enc.Encode(map[string]any{
+						"type": "agent_end",
+						"messages": []any{
+							map[string]any{
+								"role":         "assistant",
+								"stopReason":   "error",
+								"errorMessage": "missing Parse error in format nudge prompt",
+								"content":      []any{},
+							},
+						},
+					})
+					continue
+				}
+				if !strings.Contains(msg, "invalid character") {
+					_ = enc.Encode(map[string]any{
+						"type": "agent_end",
+						"messages": []any{
+							map[string]any{
+								"role":         "assistant",
+								"stopReason":   "error",
+								"errorMessage": "missing concrete parse error in format nudge prompt",
+								"content":      []any{},
+							},
+						},
+					})
+					continue
+				}
+				if mode == "bad_json_write_branch_then_ok" && !strings.Contains(msg, `"comments": []`) {
+					_ = enc.Encode(map[string]any{
+						"type": "agent_end",
+						"messages": []any{
+							map[string]any{
+								"role":         "assistant",
+								"stopReason":   "error",
+								"errorMessage": "missing comments: [] reminder in write-branch format nudge prompt",
+								"content":      []any{},
+							},
+						},
+					})
+					continue
+				}
+			}
 			summary := "Recovered cleanly"
-			if mode == "bad_format_then_ok" {
+			if mode == "bad_format_then_ok" || mode == "bad_json_then_ok" || mode == "bad_json_write_branch_then_ok" {
 				summary = "Formatted after nudge"
 			}
 			_ = enc.Encode(map[string]any{"type": "turn_start"})
+			finalJSON := `{"verdict":"APPROVE","summary":"` + summary + `","comments":[]}`
+			if mode == "bad_json_write_branch_then_ok" {
+				finalJSON = `{"verdict":"APPROVE","title":"feat: fix json nudge","summary":"` + summary + `","comments":[]}`
+			}
 			_ = enc.Encode(map[string]any{
 				"type": "agent_end",
 				"messages": []any{
 					map[string]any{
 						"role":    "assistant",
-						"content": `{"verdict":"APPROVE","summary":"` + summary + `","comments":[]}`,
+						"content": finalJSON,
 					},
 				},
 			})
@@ -616,6 +711,90 @@ func TestRunnerFormatNudge(t *testing.T) {
 	})
 }
 
+func TestRunnerFormatNudgeIncludesParseError(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "bad_json_then_ok")
+
+	poster := &mockPoster{}
+	runner := &Runner{
+		Config: Config{
+			PiBin:  exe,
+			PiArgs: []string{"-test.run=TestHelperPiReview"},
+			Limits: v1alpha1.LimitsSpec{MaxTurns: 5, MaxDuration: "5s"},
+		},
+		Poster: poster,
+	}
+
+	var logs bytes.Buffer
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check everything",
+		Output:       "pr-review",
+		Repo:         "org/repo",
+		PRNumber:     9,
+	}, &logs)
+	if err != nil {
+		// The helper errors out when the format-nudge prompt is missing the
+		// concrete parse error.
+		t.Fatalf("expected format nudge with parse error to recover, got %v", err)
+	}
+	if outcome.Result.Verdict != "APPROVE" || outcome.Result.Summary != "Formatted after nudge" {
+		t.Fatalf("unexpected outcome after nudge: %+v", outcome)
+	}
+	if !poster.called {
+		t.Fatal("expected poster to be called after format nudge")
+	}
+	if !strings.Contains(logs.String(), "nudging once in-session") {
+		t.Fatalf("expected nudge log line, got:\n%s", logs.String())
+	}
+}
+
+func TestRunnerWriteBranchFormatNudgeIncludesParseError(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "bad_json_write_branch_then_ok")
+
+	_, repo := initTestRepoWithBareRemote(t)
+	poster := &mockPoster{}
+	runner := &Runner{
+		Config: Config{
+			PiBin:  exe,
+			PiArgs: []string{"-test.run=TestHelperPiReview"},
+			Mode:   v1alpha1.AgentModeWriteBranch,
+			Limits: v1alpha1.LimitsSpec{MaxTurns: 5, MaxDuration: "5s"},
+		},
+		Poster: poster,
+	}
+
+	var logs bytes.Buffer
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Implement the requested file",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+		IssueNumber:  53,
+	}, &logs)
+	if err != nil {
+		t.Fatalf("expected write-branch format nudge with parse error to recover, got %v\nlogs:\n%s", err, logs.String())
+	}
+	if outcome.Turns != 3 || outcome.Result.Title != "feat: fix json nudge" || outcome.Result.Summary != "Formatted after nudge" {
+		t.Fatalf("unexpected outcome: %+v", outcome)
+	}
+	if !poster.called {
+		t.Fatal("expected poster to be called")
+	}
+	if !strings.Contains(logs.String(), "nudging once in-session") {
+		t.Fatalf("expected nudge log line, got:\n%s", logs.String())
+	}
+}
+
 func TestRunnerTransportRetryRaceRecovery(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -829,6 +1008,28 @@ func TestSelectFormatNudgePrompt(t *testing.T) {
 				t.Fatalf("selectFormatNudgePrompt(%q, %q) did not match expected prompt", tc.mode, tc.output)
 			}
 		})
+	}
+}
+
+func TestFormatNudgeWithParseError(t *testing.T) {
+	base := "BASE_NUDGE_PROMPT"
+	parseErr := fmt.Errorf("no valid review result JSON found in assistant output (last parse error: invalid character 'a' after object key:value pair)")
+
+	got := formatNudgeWithParseError(base, parseErr, false)
+	for _, want := range []string{base, "Parse error: ", "invalid character", `escape any double quotes inside "summary"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("non-write-branch nudge missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, `"comments": []`) {
+		t.Errorf("non-write-branch nudge should not mention comments: []:\n%s", got)
+	}
+
+	gotWrite := formatNudgeWithParseError(base, parseErr, true)
+	for _, want := range []string{base, "Parse error: ", "invalid character", `escape any double quotes inside "summary"`, `"comments": []`} {
+		if !strings.Contains(gotWrite, want) {
+			t.Errorf("write-branch nudge missing %q:\n%s", want, gotWrite)
+		}
 	}
 }
 

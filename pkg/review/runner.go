@@ -361,7 +361,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 			}
 		}
 		if err != nil && ctx.Err() == nil && (r.Config.Limits.MaxTurns <= 0 || int(turns.Load()) < r.Config.Limits.MaxTurns) {
-			nudgePrompt := selectFormatNudgePrompt(r.Config.Mode, req.Output)
+			nudgePrompt := formatNudgeWithParseError(selectFormatNudgePrompt(r.Config.Mode, req.Output), err, IsWriteOutput(req.Output))
 			_, _ = fmt.Fprintln(logOut, "agentrunner: assistant output missing valid final JSON; nudging once in-session...")
 			nudgeText, nudgeErr := sendPromptWithTransportRetries(
 				ctx, client, events, nudgePrompt, nudgePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
@@ -454,6 +454,21 @@ func fetchPriorBotThreads(ctx context.Context, poster Poster, req Request, logOu
 		}
 	}
 	return threads
+}
+
+// formatNudgeWithParseError appends the concrete parse error and a targeted
+// reminder to the selected format nudge prompt, so the in-session retry does
+// not repeat the same JSON syntax mistake. Write-branch runs additionally get
+// told to leave "comments": [].
+func formatNudgeWithParseError(base string, err error, writeBranch bool) string {
+	var b strings.Builder
+	b.WriteString(base)
+	fmt.Fprintf(&b, "\n\nParse error: %v", err)
+	b.WriteString("\nProperly escape any double quotes inside \"summary\".")
+	if writeBranch {
+		b.WriteString(" Leave \"comments\": [] in the final JSON object.")
+	}
+	return b.String()
 }
 
 func selectFormatNudgePrompt(mode, output string) string {
