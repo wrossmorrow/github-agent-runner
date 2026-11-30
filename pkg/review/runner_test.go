@@ -1820,6 +1820,13 @@ func TestIsTransientTransportErrorHTTPStatus(t *testing.T) {
 		{"400 mentions 408 as non-status value", `pi model error: 400: {"type":"OpenAIBackendError","code":"400","message":"Bad request: failed after 408 bytes"}`, false},
 		{"400 mentions 503 as non-status value", `pi model error: 400: Bad request: expected 503 tokens in response`, false},
 		{"400 mentions 408 line number", `pi model error: 400: Bad request at line 408`, false},
+		// Permanent errors whose message body mentions transient indicators must not match.
+		{"400 body mentions status 503", `pi model error: 400: Bad request: status 503`, false},
+		{"400 body mentions http 502", `pi model error: 400: Bad request: http 502`, false},
+		{"400 body mentions status code 504", `pi model error: 400: Bad request: status code 504`, false},
+		{"400 body mentions returned status 408", `pi model error: 400: Bad request: returned status 408`, false},
+		{"400 JSON body mentions status 503", `pi model error: 400: {"type":"OpenAIBackendError","code":"400","message":"Bad request: status 503"}`, false},
+		{"401 body mentions http status 502", `pi model error: 401: Bad request: http status 502`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
