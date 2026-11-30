@@ -137,6 +137,9 @@ type resultTrailer struct {
 	Findings  int    `json:"findings"`
 	Turns     int    `json:"turns"`
 	Error     string `json:"error,omitempty"`
+	// PendingResolvedThreadIds lists allowlisted thread IDs that could not be
+	// resolved in-pod; omitted when empty.
+	PendingResolvedThreadIds []string `json:"pendingResolvedThreadIds,omitempty"`
 }
 
 func handleRun(exec reviewExecutor, cfg review.Config) http.HandlerFunc {
@@ -200,13 +203,14 @@ func handleRun(exec reviewExecutor, cfg review.Config) http.HandlerFunc {
 			_, _ = fmt.Fprintf(fw, "::error::%s\n", err.Error())
 		} else {
 			trailer = resultTrailer{
-				SessionID: outcome.SessionID,
-				PRNumber:  outcome.PRNumber,
-				ExitCode:  outcome.ExitCode,
-				Verdict:   outcome.Result.Verdict,
-				Summary:   outcome.Result.Summary,
-				Findings:  len(outcome.Result.Comments),
-				Turns:     outcome.Turns,
+				SessionID:                outcome.SessionID,
+				PRNumber:                 outcome.PRNumber,
+				ExitCode:                 outcome.ExitCode,
+				Verdict:                  outcome.Result.Verdict,
+				Summary:                  outcome.Result.Summary,
+				Findings:                 len(outcome.Result.Comments),
+				Turns:                    outcome.Turns,
+				PendingResolvedThreadIds: outcome.PendingResolvedThreadIds,
 			}
 			_, _ = fmt.Fprintf(fw, "\nSummary (%s): %s\n", outcome.Result.Verdict, outcome.Result.Summary)
 		}

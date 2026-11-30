@@ -429,3 +429,121 @@ CANNED_EOF
 		t.Fatalf("query must request __typename, got args: %s", args)
 	}
 }
+
+func TestPostReviewRecordsPendingResolvedThreadIds(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte("ghs_test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+case "$*" in
+  *resolveReviewThread*)
+    id=""
+    for arg in "$@"; do
+      case "$arg" in
+        id=*) id="${arg#id=}" ;;
+      esac
+    done
+    if [ "$id" = "ok-1" ]; then
+      cat <<'CANNED'
+{"data":{"resolveReviewThread":{"thread":{"id":"ok-1","isResolved":true}}}}
+CANNED
+      exit 0
+    fi
+    echo "gh: FORBIDDEN: Resource not accessible by integration" >&2
+    exit 1
+    ;;
+  *)
+    cat >/dev/null
+    echo '{"id":1,"state":"submitted"}'
+    ;;
+esac
+`
+	ghScript := writeFakeGHScript(t, dir, "fake-gh.sh", script)
+	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
+
+	var logBuf bytes.Buffer
+	res := &Result{
+		Verdict:           "APPROVE",
+		Summary:           "Clean",
+		ResolvedThreadIds: []string{"ok-1", "fail-1", "unknown-id", "fail-1", "fail-2", "ok-1", "", "  "},
+	}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:      "org/repo",
+		PRNumber:  7,
+		Output:    OutputPRReview,
+		SessionID: "sess-1",
+		LogOut:    &logBuf,
+		PriorBotThreads: []ReviewThread{
+			{ID: "ok-1", Path: "pkg/a.go", Line: 1, Body: "body"},
+			{ID: "fail-1", Path: "pkg/b.go", Line: 2, Body: "body"},
+			{ID: "fail-2", Path: "pkg/c.go", Line: 3, Body: "body"},
+		},
+	}, res)
+	if err != nil {
+		t.Fatalf("PostReview should be fail-open for resolve failures, got %v", err)
+	}
+
+	// Only the failed allowlisted IDs are recorded, deduplicated and in order.
+	want := []string{"fail-1", "fail-2"}
+	if len(res.PendingResolvedThreadIds) != len(want) {
+		t.Fatalf("PendingResolvedThreadIds = %v, want %v", res.PendingResolvedThreadIds, want)
+	}
+	for i := range want {
+		if res.PendingResolvedThreadIds[i] != want[i] {
+			t.Fatalf("PendingResolvedThreadIds = %v, want %v", res.PendingResolvedThreadIds, want)
+		}
+	}
+	if strings.Contains(logBuf.String(), "could not resolve review thread ok-1") {
+		t.Fatalf("successful id ok-1 must not be logged as failed: %q", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "fail-1") || !strings.Contains(logBuf.String(), "fail-2") {
+		t.Fatalf("expected fail-open warnings for both failing threads, got %q", logBuf.String())
+	}
+}
+
+func TestPostReviewPendingResolvedThreadIdsEmptyOnSuccess(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte("ghs_test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+case "$*" in
+  *resolveReviewThread*)
+    cat <<'CANNED'
+{"data":{"resolveReviewThread":{"thread":{"id":"ok-1","isResolved":true}}}}
+CANNED
+    exit 0
+    ;;
+  *)
+    cat >/dev/null
+    echo '{"id":1,"state":"submitted"}'
+    ;;
+esac
+`
+	ghScript := writeFakeGHScript(t, dir, "fake-gh.sh", script)
+	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
+
+	res := &Result{
+		Verdict:           "APPROVE",
+		Summary:           "Clean",
+		ResolvedThreadIds: []string{"ok-1", "ok-1", "unknown-id"},
+	}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:      "org/repo",
+		PRNumber:  7,
+		Output:    OutputPRReview,
+		SessionID: "sess-1",
+		PriorBotThreads: []ReviewThread{
+			{ID: "ok-1", Path: "pkg/a.go", Line: 1, Body: "body"},
+		},
+	}, res)
+	if err != nil {
+		t.Fatalf("PostReview: %v", err)
+	}
+	if len(res.PendingResolvedThreadIds) != 0 {
+		t.Fatalf("PendingResolvedThreadIds = %v, want empty on success", res.PendingResolvedThreadIds)
+	}
+}

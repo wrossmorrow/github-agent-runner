@@ -408,11 +408,12 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	}
 
 	outcome = &Outcome{
-		SessionID: sessionID,
-		PRNumber:  prNumber,
-		Result:    reviewRes,
-		ExitCode:  exitCode,
-		Turns:     int(turns.Load()),
+		SessionID:                sessionID,
+		PRNumber:                 prNumber,
+		Result:                   reviewRes,
+		ExitCode:                 exitCode,
+		Turns:                    int(turns.Load()),
+		PendingResolvedThreadIds: reviewRes.PendingResolvedThreadIds,
 	}
 	return outcome, nil
 }

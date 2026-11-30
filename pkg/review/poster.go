@@ -157,7 +157,9 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 // the reviewer confirmed as resolved in res.ResolvedThreadIds. Only IDs in
 // the pre-fetched allowlist are resolved; unknown or human thread IDs are
 // ignored, and per-thread failures are logged as warnings and swallowed
-// (fail-open) so the review result is never lost.
+// (fail-open) so the review result is never lost. Allowlisted IDs whose
+// in-pod resolution fails are recorded in res.PendingResolvedThreadIds so an
+// isolated post-review job can retry them.
 func (p *GhPoster) resolvePriorThreads(ctx context.Context, ghBin, token string, req Request, res *Result) {
 	if req.Output != OutputPRReview && req.Output != OutputSuggest {
 		return
@@ -184,6 +186,7 @@ func (p *GhPoster) resolvePriorThreads(ctx context.Context, ghBin, token string,
 		seen[id] = true
 		if err := resolveReviewThread(ctx, ghBin, token, id); err != nil {
 			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not resolve review thread %s: %v\n", id, err)
+			res.PendingResolvedThreadIds = append(res.PendingResolvedThreadIds, id)
 		}
 	}
 }
