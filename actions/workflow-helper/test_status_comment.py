@@ -2,6 +2,7 @@
 """Unit tests for the workflow-helper status-comment helper."""
 
 import io
+import json
 import os
 import re
 import sys
@@ -90,6 +91,17 @@ def call(fake, **kwargs):
     return status_comment.update_status(**args)
 
 
+class TestParseRows(unittest.TestCase):
+    def test_skips_exact_header_line(self):
+        body = "| Time (UTC) | Stage | Outcome | Details |\n| :--- | :--- | :--- | :--- |\n"
+        self.assertEqual(status_comment.parse_rows(body), [])
+
+    def test_preserves_row_whose_details_mentions_time_utc(self):
+        row = "| `2026-11-29 15:43:10Z` | `solve` | `started` | see Time (UTC) column docs |"
+        body = status_comment.build_body("solve", "started", [row])
+        self.assertEqual(status_comment.parse_rows(body), [row])
+
+
 class TestUpdateStatus(unittest.TestCase):
     def test_creates_new_sticky_comment_when_none_exists(self):
         fake = FakeGh()
@@ -129,6 +141,18 @@ class TestUpdateStatus(unittest.TestCase):
         # New header reflects the latest stage/outcome; marker is kept.
         self.assertIn(status_comment.MARKER, body)
         self.assertIn("### Agent Status: `automerge` — `declined`", body)
+
+    def test_preserves_prior_row_whose_details_mentions_time_utc(self):
+        row = "| `2026-11-29 15:43:10Z` | `solve` | `started` | see Time (UTC) column docs |"
+        prior_body = status_comment.build_body("solve", "started", [row])
+        fake = FakeGh(comments=[make_comment(body_override=prior_body)])
+        result = call(fake, details="new row")
+        self.assertEqual(result["action"], "updated")
+        body = fake.calls(method="PATCH")[0]["data"]["body"]
+        rows = status_comment.parse_rows(body)
+        self.assertEqual(len(rows), 2)
+        self.assertIn("see Time (UTC) column docs", rows[0])
+        self.assertIn("new row", rows[1])
 
     def test_ignores_non_sticky_comments(self):
         fake = FakeGh(comments=[
@@ -206,6 +230,33 @@ class TestUpdateStatus(unittest.TestCase):
         fake = FakeGh(fail_with=url_error(), fail_when=lambda m, u: True)
         result = call(fake)
         self.assertEqual(result["action"], "skipped")
+
+    def test_fails_open_on_malformed_json_body(self):
+        fake = FakeGh(
+            fail_with=json.JSONDecodeError("Expecting value: line 1 column 1 (char 0)", "<html></html>", 0),
+            fail_when=lambda m, u: True,
+        )
+        result = call(fake)
+        self.assertEqual(result["action"], "skipped")
+        self.assertIn("status comment update failed", result["detail"])
+
+    def test_fails_open_on_read_timeout(self):
+        fake = FakeGh(fail_with=TimeoutError("read timed out"), fail_when=lambda m, u: True)
+        result = call(fake)
+        self.assertEqual(result["action"], "skipped")
+        self.assertIn("read timed out", result["detail"])
+
+    def test_fails_open_on_unexpected_payload_shape(self):
+        fake = FakeGh(
+            fail_with=TypeError("expected a JSON list from https://api.github.com/repos/owner/repo/issues/12/comments, got dict"),
+            fail_when=lambda m, u: True,
+        )
+        result = call(fake)
+        self.assertEqual(result["action"], "skipped")
+        self.assertIn("expected a JSON list", result["detail"])
+
+    def test_format_warning_falls_back_to_exception_type_name(self):
+        self.assertIn("TimeoutError", status_comment.format_warning(TimeoutError()))
 
     def test_adds_and_removes_labels(self):
         fake = FakeGh()
@@ -310,6 +361,15 @@ class TestMainCli(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("::warning::", out)
         self.assertIn("HTTP 404", out)
+
+    def test_main_fails_open_on_timeout_with_warning(self):
+        fake = FakeGh(fail_with=TimeoutError("read timed out"), fail_when=lambda m, u: True)
+        with patch.object(status_comment, "GhClient") as cls:
+            cls.side_effect = lambda token: fake
+            code, out = self._capture(status_comment)
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::", out)
+        self.assertIn("read timed out", out)
 
     def test_main_prefers_issue_number_and_falls_back_to_pr_number(self):
         os.environ.pop("ISSUE_NUMBER")

@@ -8,8 +8,8 @@ preserved and the new row appended) or created when none exists.
 
 Optionally adds/removes labels (comma-separated) on the same issue/PR.
 
-Fail-open: API errors (HTTP/URL errors) print a ``::warning::`` and exit 0 so status
-reporting never breaks a workflow.
+Fail-open: API errors (HTTP/URL errors, timeouts, malformed JSON, unexpected payload
+shapes) print a ``::warning::`` and exit 0 so status reporting never breaks a workflow.
 """
 
 import argparse
@@ -74,7 +74,7 @@ def parse_rows(body):
             continue
         if _SEPARATOR_RE.match(line):
             continue
-        if "Time (UTC)" in line:
+        if line == _HEADER_LINE:
             continue
         rows.append(line)
     return rows
@@ -165,7 +165,7 @@ def update_status(*, repo, issue_number, stage, outcome, details="", run_url="",
             "rows": row_count,
             "detail": detail,
         }
-    except (urllib.error.HTTPError, urllib.error.URLError) as exc:
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError, TypeError) as exc:
         return {
             "action": "skipped",
             "comment_id": None,
@@ -186,7 +186,8 @@ def format_warning(exc):
                 "on GITHUB_TOKEN)"
             )
         return f"HTTP {code}: status comment update failed"
-    return f"{exc}: status comment update failed"
+    msg = str(exc).strip() or type(exc).__name__
+    return f"{msg}: status comment update failed"
 
 
 def main(argv=None):
