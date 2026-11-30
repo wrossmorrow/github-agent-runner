@@ -11,13 +11,17 @@ import urllib.request
 DEFAULT_TIMEOUT = 20
 
 
-def gh_request(url, token, data=None):
+def gh_request(url, token, data=None, method=None):
     """Make a GitHub REST/GraphQL JSON request.
 
     Sets ``X-GitHub-Api-Version: 2022-11-28``, an ``Accept: application/vnd.github+json``
     header, and a 20 second timeout. When ``data`` is provided it is JSON-encoded and
     POSTed with ``Content-Type: application/json`` (used for GraphQL queries);
     otherwise the request is a GET.
+
+    ``method`` overrides the verb (e.g. ``PATCH``/``DELETE``); when ``None`` the
+    existing GET/POST default is preserved. An empty response body (e.g. a
+    ``204 No Content``) yields ``{}``.
     """
     headers = {
         "Accept": "application/vnd.github+json",
@@ -28,9 +32,14 @@ def gh_request(url, token, data=None):
     if data is not None:
         body = json.dumps(data).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body, headers=headers)
+    if method is None:
+        method = "POST" if body is not None else "GET"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        raw = resp.read().decode("utf-8")
+        if not raw.strip():
+            return {}
+        return json.loads(raw)
 
 
 def gh_paginate(url, token, page_size=100, max_pages=None):
@@ -98,8 +107,8 @@ class GhClient:
     def __init__(self, token):
         self.token = token
 
-    def request(self, url, data=None):
-        return gh_request(url, self.token, data=data)
+    def request(self, url, data=None, method=None):
+        return gh_request(url, self.token, data=data, method=method)
 
     def paginate(self, url, page_size=100, max_pages=None):
         return gh_paginate(url, self.token, page_size=page_size, max_pages=max_pages)
