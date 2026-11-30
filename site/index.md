@@ -4,7 +4,7 @@ layout: home
 hero:
   name: agentrunner
   text: Self-hosted agentic GitHub Actions runners on Kubernetes
-  tagline: Declarative ARC v2 runner scale sets, native sidecar isolation, and a policy-gated 5-stage autonomous PR loop.
+  tagline: Declarative ARC v2 runner scale sets, native sidecar isolation, and a policy-gated 5-stage autonomous PR loop with auditable per-stage status timelines and near-live session logs.
   image:
     src: /logo.svg
     alt: agentrunner logo
@@ -25,7 +25,7 @@ features:
   - title: Native Sidecar Isolation
     details: Keeps the stock actions/actions-runner container unmodified while running agentrunnerd + pi, github-auth tmpfs tokens, and Squid egress-proxy in Kubernetes 1.29+ native sidecars.
   - title: 5-Stage Autonomous Loop
-    details: Issue solve (/solve) → PR review → automated fix (/fix) → default-branch policy gate & audit → merge-bot squash-merge.
+    details: Issue solve (/solve) → PR review → automated fix (/fix) → default-branch policy gate & audit → merge-bot squash-merge — with `status-comments` (on by default) recording a fail-open, auditable per-stage timeline on the issue/PR, and near-live session visibility via session-hub.
   - title: Strict Separation of Powers
     details: Enforces distinct read-only review, write-branch author, and isolated merge GitHub App identities — never allowing self-approval or author bypass.
   - title: Reusable Workflows & Doctor CLI

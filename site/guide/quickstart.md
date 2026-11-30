@@ -28,6 +28,19 @@ See the full walkthrough in [Deploying to Kubernetes](/guide/deploy), starter ma
 
 Call the reusable workflows from `wrossmorrow/github-agent-runner` pinned to `@v0` (stable floating major release), an immutable `@vX.Y.Z` tag, or `@main`. See the complete inputs, permissions, and policy schema in [Reusable Agent Workflows](/docs/REUSABLE_WORKFLOWS).
 
+Add `status-comments` (default `true`) and an optional `session-hub-url` to get an auditable sticky `<!-- agentrunner:status -->` timeline on the issue/PR with `[Session]` links into session-hub:
+
+```yaml
+jobs:
+  review:
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-review.yml@v0
+    with:
+      runner: github-agent-runner-review
+      instructions: Review the PR diff against the base branch.
+      status-comments: true
+      session-hub-url: https://session-hub.example.com
+```
+
 ## 4. Verify with `agentrunner-doctor`
 
 Before triggering your first autonomous run, run the read-only preflight doctor against your repository and Kubernetes context:
