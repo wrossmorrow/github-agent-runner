@@ -1791,3 +1791,48 @@ func TestRunnerSinkClosesActiveSnapshotOnStartFailure(t *testing.T) {
 		t.Fatalf("expected a status=\"closed\" snapshot after Start failure, got %+v", metas)
 	}
 }
+
+func TestIsTransientTransportErrorHTTPStatus(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  string
+		want bool
+	}{
+		// Exact 408 OpenAIBackendError payload, plus sibling transient statuses.
+		{"408 OpenAIBackendError payload", `pi model error: 408: {"type":"OpenAIBackendError","code":"408","message":"Missing request, possibly due to expiry or cancellation"}`, true},
+		{"429 variant", `pi model error: 429: {"type":"OpenAIBackendError","code":"429","message":"Too many requests"}`, true},
+		{"502 variant", `pi model error: 502: {"type":"OpenAIBackendError","code":"502","message":"Bad gateway"}`, true},
+		{"503 variant", `pi model error: 503: {"type":"OpenAIBackendError","code":"503","message":"Service unavailable"}`, true},
+		{"504 variant", `pi model error: 504: {"type":"OpenAIBackendError","code":"504","message":"Gateway timeout"}`, true},
+		// Status-indicator formats.
+		{"bare code with colon", `pi model error: 503: Service unavailable`, true},
+		{"status keyword", `pi model error: status 429: too many requests`, true},
+		{"http keyword", `pi model error: http 504 gateway timeout`, true},
+		{"http status 502", `pi model error: http status 502`, true},
+		{"code numeric", `pi model error: {"type":"OpenAIBackendError","code": 503,"message":"Service unavailable"}`, true},
+		// Permanent errors must not match, even when a transient-looking number
+		// appears as a non-status value in the message.
+		{"400", `pi model error: 400: {"type":"OpenAIBackendError","code":"400","message":"Bad request"}`, false},
+		{"401", `pi model error: 401: {"type":"OpenAIBackendError","code":"401","message":"Unauthorized"}`, false},
+		{"403", `pi model error: 403: {"type":"OpenAIBackendError","code":"403","message":"Forbidden"}`, false},
+		{"404", `pi model error: 404: {"type":"OpenAIBackendError","code":"404","message":"Not found"}`, false},
+		{"422", `pi model error: 422: {"type":"OpenAIBackendError","code":"422","message":"Unprocessable entity"}`, false},
+		{"400 mentions 408 as non-status value", `pi model error: 400: {"type":"OpenAIBackendError","code":"400","message":"Bad request: failed after 408 bytes"}`, false},
+		{"400 mentions 503 as non-status value", `pi model error: 400: Bad request: expected 503 tokens in response`, false},
+		{"400 mentions 408 line number", `pi model error: 400: Bad request at line 408`, false},
+		// Permanent errors whose message body mentions transient indicators must not match.
+		{"400 body mentions status 503", `pi model error: 400: Bad request: status 503`, false},
+		{"400 body mentions http 502", `pi model error: 400: Bad request: http 502`, false},
+		{"400 body mentions status code 504", `pi model error: 400: Bad request: status code 504`, false},
+		{"400 body mentions returned status 408", `pi model error: 400: Bad request: returned status 408`, false},
+		{"400 JSON body mentions status 503", `pi model error: 400: {"type":"OpenAIBackendError","code":"400","message":"Bad request: status 503"}`, false},
+		{"401 body mentions http status 502", `pi model error: 401: Bad request: http status 502`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isTransientTransportError(fmt.Errorf("%s", tc.msg)); got != tc.want {
+				t.Errorf("isTransientTransportError(%q) = %v, want %v", tc.msg, got, tc.want)
+			}
+		})
+	}
+}
