@@ -2,12 +2,13 @@ name: Workflow Helper
 description: >-
   Composite helper dispatching to the Python 3 stdlib scripts under
   actions/workflow-helper: hydrate-issue (issue hydration), hydrate-pr-fix
-  (PR-fix hydration / loop guard), automerge-policy (policy gate) and
-  automerge-merge (merge-time re-verification).
+  (PR-fix hydration / loop guard), automerge-policy (policy gate),
+  automerge-merge (merge-time re-verification) and status-comment
+  (fail-open sticky status comment for auditable loop updates).
 
 inputs:
   mode:
-    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge"
+    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment"
     required: true
   repo:
     description: "GitHub repository (owner/name). Defaults to the repository running the workflow."
@@ -97,6 +98,34 @@ inputs:
     description: "Automerge-policy: path to the automerge policy JSON file."
     required: false
     default: ".github/automerge-policy.json"
+  status-stage:
+    description: "Status-comment: agent stage (e.g. solve, review, fix, automerge)."
+    required: false
+    default: ""
+  status-outcome:
+    description: "Status-comment: outcome of that stage (e.g. started, completed, declined)."
+    required: false
+    default: ""
+  status-details:
+    description: "Status-comment: optional details cell appended to the timeline row."
+    required: false
+    default: ""
+  status-run-url:
+    description: "Status-comment: optional workflow run URL appended to the Details cell as a link."
+    required: false
+    default: ""
+  status-session-url:
+    description: "Status-comment: optional session URL appended to the Details cell as a link."
+    required: false
+    default: ""
+  add-labels:
+    description: "Status-comment: comma-separated labels to add to the issue/PR."
+    required: false
+    default: ""
+  remove-labels:
+    description: "Status-comment: comma-separated labels to remove from the issue/PR."
+    required: false
+    default: ""
 
 outputs:
   skip:
@@ -175,6 +204,13 @@ runs:
         BLOCK_LABELS: ${{ inputs['block-labels'] }}
         REQUIRE_OPT_IN_LABEL: ${{ inputs['require-opt-in-label'] }}
         POLICY_PATH: ${{ inputs['policy-path'] }}
+        STATUS_STAGE: ${{ inputs['status-stage'] }}
+        STATUS_OUTCOME: ${{ inputs['status-outcome'] }}
+        STATUS_DETAILS: ${{ inputs['status-details'] }}
+        STATUS_RUN_URL: ${{ inputs['status-run-url'] }}
+        STATUS_SESSION_URL: ${{ inputs['status-session-url'] }}
+        ADD_LABELS: ${{ inputs['add-labels'] }}
+        REMOVE_LABELS: ${{ inputs['remove-labels'] }}
       run: |
         set -euo pipefail
         case "$MODE" in
@@ -191,8 +227,11 @@ runs:
           automerge-merge)
             python3 "$ACTION_PATH/automerge_merge.py"
             ;;
+          status-comment)
+            python3 "$ACTION_PATH/status_comment.py"
+            ;;
           *)
-            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge)"
+            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment)"
             exit 1
             ;;
         esac
