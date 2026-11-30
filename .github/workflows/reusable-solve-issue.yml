@@ -45,16 +45,53 @@ on:
         required: false
         type: number
         default: 20
+      status-comments:
+        description: Post/update sticky status timeline comments on the issue
+        required: false
+        type: boolean
+        default: true
+      session-hub-url:
+        description: Optional Session Hub base URL (no trailing slash) for clickable session links
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
-  issues: read
+  issues: write
 
 jobs:
+  status_start:
+    name: "Status: Solving #${{ inputs.issue-number }}"
+    if: ${{ inputs.status-comments }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: status-comment
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          issue-number: ${{ inputs.issue-number }}
+          status-stage: solve
+          status-outcome: started
+          status-details: "Starting issue solve"
+          status-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
   solve:
     name: "Solve Issue #${{ inputs.issue-number }}"
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      skipped: ${{ steps.hydrate.outputs.skip }}
+      branch: ${{ steps.hydrate.outputs.branch }}
+      pr_number: ${{ steps.run.outputs.pr-number }}
+      session_id: ${{ steps.run.outputs.session-id }}
     steps:
       - id: hydrate
         uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
@@ -75,7 +112,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - if: steps.hydrate.outputs.skip != 'true'
+      - id: run
+        if: steps.hydrate.outputs.skip != 'true'
         uses: wrossmorrow/github-agent-runner/action@main
         with:
           instructions: ${{ steps.hydrate.outputs.instructions }}
@@ -84,3 +122,60 @@ jobs:
           output: branch-commit
           branch: ${{ steps.hydrate.outputs.branch }}
           open-pr: "true"
+
+  status_end:
+    name: "Status: Solve Result #${{ inputs.issue-number }}"
+    needs: solve
+    if: ${{ always() && inputs.status-comments }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - id: summary
+        env:
+          SOLVE_RESULT: ${{ needs.solve.result }}
+          SKIPPED: ${{ needs.solve.outputs.skipped }}
+          BRANCH: ${{ needs.solve.outputs.branch }}
+          PR_NUMBER: ${{ needs.solve.outputs.pr_number }}
+          SESSION_ID: ${{ needs.solve.outputs.session_id }}
+          SESSION_HUB_URL: ${{ inputs.session-hub-url }}
+        run: |
+          set -euo pipefail
+          outcome="failed"
+          details="Solve run failed (result=${SOLVE_RESULT})"
+          session_url=""
+          base_hub="${SESSION_HUB_URL%/}"
+
+          if [ "$SKIPPED" = "true" ]; then
+            outcome="skipped"
+            details="Skipped by hydration/loop guard"
+          elif [ "$SOLVE_RESULT" = "success" ]; then
+            outcome="completed"
+            if [ -n "$PR_NUMBER" ]; then
+              details="Opened PR #${PR_NUMBER} (branch ${BRANCH})"
+            else
+              details="Updated branch ${BRANCH}"
+            fi
+          fi
+          if [ -n "$base_hub" ] && [ -n "$SESSION_ID" ]; then
+            session_url="${base_hub}/s/${SESSION_ID}"
+          fi
+
+          {
+            printf 'outcome=%s\n' "$outcome"
+            printf 'details<<AGENTRUNNER_STATUS_EOF\n%s\nAGENTRUNNER_STATUS_EOF\n' "$details"
+            printf 'session_url=%s\n' "$session_url"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: status-comment
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          issue-number: ${{ inputs.issue-number }}
+          status-stage: solve
+          status-outcome: ${{ steps.summary.outputs.outcome }}
+          status-details: ${{ steps.summary.outputs.details }}
+          status-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          status-session-url: ${{ steps.summary.outputs.session_url }}

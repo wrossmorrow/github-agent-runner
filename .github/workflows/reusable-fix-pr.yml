@@ -65,17 +65,54 @@ on:
         required: false
         type: number
         default: 20
+      status-comments:
+        description: Post/update sticky status timeline comments on the PR
+        required: false
+        type: boolean
+        default: true
+      session-hub-url:
+        description: Optional Session Hub base URL (no trailing slash) for clickable session links
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
-  pull-requests: read
+  pull-requests: write
   issues: read
 
 jobs:
+  status_start:
+    name: "Status: Fixing PR #${{ inputs.pr-number }}"
+    if: ${{ inputs.status-comments }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: status-comment
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          pr-number: ${{ inputs.pr-number }}
+          status-stage: fix
+          status-outcome: started
+          status-details: "Starting PR fix run"
+          status-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
   fix:
     name: "Fix PR #${{ inputs.pr-number }}"
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      skipped: ${{ steps.hydrate.outputs.skip }}
+      head_ref: ${{ steps.hydrate.outputs.head_ref }}
+      session_id: ${{ steps.run.outputs.session-id }}
     steps:
       - id: hydrate
         uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
@@ -101,7 +138,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - if: steps.hydrate.outputs.skip != 'true'
+      - id: run
+        if: steps.hydrate.outputs.skip != 'true'
         uses: wrossmorrow/github-agent-runner/action@main
         with:
           instructions: ${{ steps.hydrate.outputs.instructions }}
@@ -111,3 +149,55 @@ jobs:
           branch: ${{ steps.hydrate.outputs.head_ref }}
           pr-number: ${{ inputs.pr-number }}
           open-pr: "false"
+
+  status_end:
+    name: "Status: Fix Result PR #${{ inputs.pr-number }}"
+    needs: fix
+    if: ${{ always() && inputs.status-comments }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - id: summary
+        env:
+          FIX_RESULT: ${{ needs.fix.result }}
+          SKIPPED: ${{ needs.fix.outputs.skipped }}
+          HEAD_REF: ${{ needs.fix.outputs.head_ref }}
+          SESSION_ID: ${{ needs.fix.outputs.session_id }}
+          SESSION_HUB_URL: ${{ inputs.session-hub-url }}
+        run: |
+          set -euo pipefail
+          outcome="failed"
+          details="Fix run failed (result=${FIX_RESULT}, branch=${HEAD_REF:-unknown})"
+          session_url=""
+          base_hub="${SESSION_HUB_URL%/}"
+
+          if [ "$SKIPPED" = "true" ]; then
+            outcome="skipped"
+            details="Skipped by hydration/loop guard"
+          elif [ "$FIX_RESULT" = "success" ]; then
+            outcome="completed"
+            details="Pushed fix update to ${HEAD_REF:-PR branch}"
+          fi
+          if [ -n "$base_hub" ] && [ -n "$SESSION_ID" ]; then
+            session_url="${base_hub}/s/${SESSION_ID}"
+          fi
+
+          {
+            printf 'outcome=%s\n' "$outcome"
+            printf 'details<<AGENTRUNNER_STATUS_EOF\n%s\nAGENTRUNNER_STATUS_EOF\n' "$details"
+            printf 'session_url=%s\n' "$session_url"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: status-comment
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          pr-number: ${{ inputs.pr-number }}
+          status-stage: fix
+          status-outcome: ${{ steps.summary.outputs.outcome }}
+          status-details: ${{ steps.summary.outputs.details }}
+          status-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          status-session-url: ${{ steps.summary.outputs.session_url }}

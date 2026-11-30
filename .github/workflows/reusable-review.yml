@@ -31,15 +31,57 @@ on:
         required: false
         type: number
         default: 15
+      pr-number:
+        description: Optional pull request number (defaults to github.event.pull_request.number)
+        required: false
+        type: string
+        default: ""
+      status-comments:
+        description: Post/update sticky status timeline comments on the PR
+        required: false
+        type: boolean
+        default: true
+      session-hub-url:
+        description: Optional Session Hub base URL (no trailing slash) for clickable session links
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
+  pull-requests: write
 
 jobs:
+  status_start:
+    name: Status Reviewing PR
+    if: ${{ inputs.status-comments && (inputs.pr-number != '' || github.event.pull_request.number != '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: status-comment
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          pr-number: ${{ inputs.pr-number || github.event.pull_request.number }}
+          status-stage: review
+          status-outcome: started
+          status-details: "Starting PR review"
+          status-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
   review:
     name: Review PR
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    outputs:
+      skipped: ${{ steps.gate.outputs.skip }}
+      verdict: ${{ steps.run.outputs.verdict }}
+      findings: ${{ steps.run.outputs.findings }}
+      session_id: ${{ steps.run.outputs.session-id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,10 +99,65 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - if: steps.gate.outputs.skip != 'true'
+      - id: run
+        if: steps.gate.outputs.skip != 'true'
         uses: wrossmorrow/github-agent-runner/action@main
         with:
           instructions: ${{ inputs.instructions }}
           model: ${{ inputs.model }}
           fail-on: ${{ inputs.fail-on }}
           output: ${{ inputs.output }}
+          pr-number: ${{ inputs.pr-number }}
+
+  status_end:
+    name: Status Review Result
+    needs: review
+    if: ${{ always() && inputs.status-comments && (inputs.pr-number != '' || github.event.pull_request.number != '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - id: summary
+        env:
+          REVIEW_RESULT: ${{ needs.review.result }}
+          SKIPPED: ${{ needs.review.outputs.skipped }}
+          VERDICT: ${{ needs.review.outputs.verdict }}
+          FINDINGS: ${{ needs.review.outputs.findings }}
+          SESSION_ID: ${{ needs.review.outputs.session_id }}
+          SESSION_HUB_URL: ${{ inputs.session-hub-url }}
+        run: |
+          set -euo pipefail
+          outcome="failed"
+          details="Review failed (result=${REVIEW_RESULT}, verdict=${VERDICT:-none}, findings=${FINDINGS:-0})"
+          session_url=""
+          base_hub="${SESSION_HUB_URL%/}"
+
+          if [ "$SKIPPED" = "true" ]; then
+            outcome="skipped"
+            details="Skipped review (commit opt-out marker)"
+          elif [ "$REVIEW_RESULT" = "success" ]; then
+            outcome="completed"
+            details="Verdict=${VERDICT:-none}, findings=${FINDINGS:-0}"
+          fi
+          if [ -n "$base_hub" ] && [ -n "$SESSION_ID" ]; then
+            session_url="${base_hub}/s/${SESSION_ID}"
+          fi
+
+          {
+            printf 'outcome=%s\n' "$outcome"
+            printf 'details<<AGENTRUNNER_STATUS_EOF\n%s\nAGENTRUNNER_STATUS_EOF\n' "$details"
+            printf 'session_url=%s\n' "$session_url"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: status-comment
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          pr-number: ${{ inputs.pr-number || github.event.pull_request.number }}
+          status-stage: review
+          status-outcome: ${{ steps.summary.outputs.outcome }}
+          status-details: ${{ steps.summary.outputs.details }}
+          status-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          status-session-url: ${{ steps.summary.outputs.session_url }}
