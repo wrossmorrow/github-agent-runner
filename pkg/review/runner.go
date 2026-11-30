@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -458,13 +459,24 @@ func fetchPriorBotThreads(ctx context.Context, poster Poster, req Request, logOu
 
 // formatNudgeWithParseError appends the concrete parse error and a targeted
 // reminder to the selected format nudge prompt, so the in-session retry does
-// not repeat the same JSON syntax mistake. Write-branch runs additionally get
-// told to leave "comments": [].
+// not repeat the same JSON syntax mistake. Only a JSON syntax error gets the
+// double-quote-escaping hint; other failures get a generic fix prompt.
+// Write-branch runs additionally get told to leave "comments": [].
 func formatNudgeWithParseError(base string, err error, writeBranch bool) string {
 	var b strings.Builder
 	b.WriteString(base)
-	fmt.Fprintf(&b, "\n\nParse error: %v", err)
-	b.WriteString("\nProperly escape any double quotes inside \"summary\".")
+	if err != nil {
+		fmt.Fprintf(&b, "\n\nParse error: %v", err)
+		// Only steer the retry toward double-quote escaping when the error is
+		// a JSON syntax error (the classic summary-quote mistake); other
+		// failures (e.g. type mismatches) get a generic fix prompt instead.
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) {
+			b.WriteString("\nProperly escape any double quotes inside \"summary\".")
+		} else {
+			b.WriteString("\nFix the JSON error above.")
+		}
+	}
 	if writeBranch {
 		b.WriteString(" Leave \"comments\": [] in the final JSON object.")
 	}

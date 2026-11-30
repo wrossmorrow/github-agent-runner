@@ -1013,23 +1013,58 @@ func TestSelectFormatNudgePrompt(t *testing.T) {
 
 func TestFormatNudgeWithParseError(t *testing.T) {
 	base := "BASE_NUDGE_PROMPT"
-	parseErr := fmt.Errorf("no valid review result JSON found in assistant output (last parse error: invalid character 'a' after object key:value pair)")
 
-	got := formatNudgeWithParseError(base, parseErr, false)
+	// Real syntax error shape: unescaped quotes inside "summary".
+	_, syntaxErr := ExtractReviewResult(`{"verdict":"APPROVE","summary":"status:"active","comments":[]}`)
+	if syntaxErr == nil {
+		t.Fatal("expected syntax error")
+	}
+
+	// Real type-error shape: comments entries that are not objects.
+	_, typeErr := ExtractReviewResult(`{"verdict":"APPROVE","summary":"x","comments":[7]}`)
+	if typeErr == nil {
+		t.Fatal("expected type error")
+	}
+
+	// Plain error shape: successful parse that lacked a verdict carries no
+	// parse error at all.
+	plainErr := fmt.Errorf("no valid review result JSON found in assistant output")
+
+	// Syntax errors keep the double-quote-escaping reminder.
+	got := formatNudgeWithParseError(base, syntaxErr, false)
 	for _, want := range []string{base, "Parse error: ", "invalid character", `escape any double quotes inside "summary"`} {
 		if !strings.Contains(got, want) {
-			t.Errorf("non-write-branch nudge missing %q:\n%s", want, got)
+			t.Errorf("non-write-branch syntax nudge missing %q:\n%s", want, got)
 		}
 	}
 	if strings.Contains(got, `"comments": []`) {
 		t.Errorf("non-write-branch nudge should not mention comments: []:\n%s", got)
 	}
 
-	gotWrite := formatNudgeWithParseError(base, parseErr, true)
-	for _, want := range []string{base, "Parse error: ", "invalid character", `escape any double quotes inside "summary"`, `"comments": []`} {
-		if !strings.Contains(gotWrite, want) {
-			t.Errorf("write-branch nudge missing %q:\n%s", want, gotWrite)
+	// Type errors and plain errors do NOT get the quote-escape reminder; they
+	// get a generic fix prompt instead.
+	for _, err := range []error{typeErr, plainErr} {
+		got := formatNudgeWithParseError(base, err, false)
+		if strings.Contains(got, `escape any double quotes`) {
+			t.Errorf("nudge for %v should not carry the quote-escape reminder:\n%s", err, got)
 		}
+		if !strings.Contains(got, "Fix the JSON error above") {
+			t.Errorf("nudge for %v missing generic fix wording:\n%s", err, got)
+		}
+	}
+	// Write-branch runs always get the comments: [] reminder, whatever the error shape.
+	for _, err := range []error{syntaxErr, typeErr, plainErr} {
+		got := formatNudgeWithParseError(base, err, true)
+		for _, want := range []string{base, "Parse error: ", `"comments": []`} {
+			if !strings.Contains(got, want) {
+				t.Errorf("write-branch nudge missing %q:\n%s", want, got)
+			}
+		}
+	}
+
+	gotWrite := formatNudgeWithParseError(base, syntaxErr, true)
+	if !strings.Contains(gotWrite, `escape any double quotes inside "summary"`) {
+		t.Errorf("write-branch syntax nudge missing quote-escape reminder:\n%s", gotWrite)
 	}
 }
 

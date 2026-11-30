@@ -187,6 +187,23 @@ func TestExtractReviewResultSurfacesParseError(t *testing.T) {
 	}
 }
 
+func TestExtractReviewResultIgnoresStaleFallbackParseError(t *testing.T) {
+	// The outermost-brace fallback candidate fails to parse, but the primary
+	// fenced candidate parses cleanly with an empty verdict. The stale
+	// fallback error must not be reported as the "last parse error".
+	text := "prefix ```json\n{\"summary\":\"x\"}\n``` suffix }"
+	_, err := ExtractReviewResult(text)
+	if err == nil {
+		t.Fatal("expected error for missing verdict")
+	}
+	if !strings.Contains(err.Error(), "no valid review result JSON found") {
+		t.Fatalf("error = %q, want invalid-output marker", err.Error())
+	}
+	if strings.Contains(err.Error(), "last parse error") {
+		t.Fatalf("error = %q, want no stale last parse error from the fallback candidate", err.Error())
+	}
+}
+
 func writeAgentFragment(t *testing.T, dir, name, content string) {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {

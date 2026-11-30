@@ -295,6 +295,9 @@ func ExtractReviewResult(text string) (*Result, error) {
 	var lastErr error
 	for i := len(candidates) - 1; i >= 0; i-- {
 		var res Result
+		// Reset per candidate so a parse error from one candidate is not
+		// reported for a different candidate that parsed without a verdict.
+		lastErr = nil
 		err := json.Unmarshal([]byte(candidates[i]), &res)
 		if err == nil && res.Verdict != "" {
 			return &res, nil
