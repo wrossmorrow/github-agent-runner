@@ -61,8 +61,11 @@ Read-only PR review; skips the agent run when the commit message contains
 | `fail-on` | no | `error` | `none` \| `warning` \| `error` |
 | `model` | no | `""` | Per-run model override (must match `spec.agent.allowedModels`) |
 | `timeout-minutes` | no | `15` | Job timeout in minutes |
+| `pr-number` | no | `""` | Pull request number override (defaults to event PR number) |
+| `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on PR |
+| `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 
-Secrets: none. Permissions: `contents: read`.
+Secrets: none. Permissions: `contents: read`, `pull-requests: write` (`review` runner job stays `contents: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
 
 ```yaml
 jobs:
@@ -87,8 +90,10 @@ the caller's responsibility (e.g. `/solve` comment from a trusted author).
 | `verify-command` | no | `just check` | Validation command the agent runs before finishing |
 | `model` | no | `""` | Per-run model override |
 | `timeout-minutes` | no | `20` | Job timeout in minutes |
+| `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on issue |
+| `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 
-Secrets: none. Permissions: `contents: read`, `issues: read`.
+Secrets: none. Permissions: `contents: read`, `issues: write` (`solve` runner job stays `contents: read`, `issues: read`; `ubuntu-latest` status jobs hold `issues: write`).
 
 ```yaml
 jobs:
@@ -117,8 +122,10 @@ closed/fork PRs; checkout runs against the PR head ref.
 | `verify-command` | no | `just check` | Validation command |
 | `model` | no | `""` | Per-run model override |
 | `timeout-minutes` | no | `20` | Job timeout in minutes |
+| `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on PR |
+| `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 
-Secrets: none. Permissions: `contents: read`, `pull-requests: read`, `issues: read`.
+Secrets: none. Permissions: `contents: read`, `pull-requests: write`, `issues: read` (`fix` runner job stays `pull-requests: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
 
 ```yaml
 jobs:
@@ -146,6 +153,9 @@ Policy-gated automerge in three jobs:
 3. `merge` (`ubuntu-latest`) approves via the merge bot (when configured) and
    enables native auto-merge (`--squash --auto --delete-branch --match-head-commit`).
    With `dryRun: true`, it only writes a dry-run summary.
+4. `report` (`ubuntu-latest`, when `status-comments: true`) records the final
+   automerge outcome (`declined`, `audit-vetoed`, `dry-run`, `merged`, or
+   `failed`) in the PR's sticky status comment.
 
 | Input | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
@@ -154,10 +164,12 @@ Policy-gated automerge in three jobs:
 | `merge-bot-app-id` | no | `""` | Merge bot App ID (needs `MERGE_BOT_PRIVATE_KEY`) |
 | `policy-path` | no | `.github/automerge-policy.json` | Policy JSON path on the default branch |
 | `audit-model` | no | `""` | Per-run model override for the audit step |
+| `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on PR |
+| `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 
 - Secrets: `MERGE_BOT_PRIVATE_KEY` (optional; required with `merge-bot-app-id`)
 - Permissions: `contents: write`, `pull-requests: write`, `issues: read`
-  (job ceilings: `policy` reads; `merge` writes only)
+  (job ceilings: `policy` reads; `audit` reads; `report` writes `pull-requests`; `merge` writes)
 
 ```yaml
 jobs:

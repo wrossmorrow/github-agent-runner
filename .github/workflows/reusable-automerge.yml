@@ -45,6 +45,16 @@ on:
         required: false
         type: string
         default: ""
+      status-comments:
+        description: Post/update sticky status timeline comments on the PR
+        required: false
+        type: boolean
+        default: true
+      session-hub-url:
+        description: Optional Session Hub base URL (no trailing slash) for clickable session links
+        required: false
+        type: string
+        default: ""
     secrets:
       MERGE_BOT_PRIVATE_KEY:
         description: Optional merge-bot GitHub App private key PEM
@@ -111,6 +121,7 @@ jobs:
       issues: read
     outputs:
       verdict: ${{ steps.audit.outputs.verdict }}
+      session_id: ${{ steps.audit.outputs.session-id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -256,3 +267,73 @@ jobs:
               exit 1
             fi
           fi
+
+  report:
+    name: "Status Report PR #${{ inputs.pr-number }}"
+    needs: [policy, audit, merge]
+    if: ${{ always() && inputs.status-comments }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - id: classify
+        env:
+          POLICY_RESULT: ${{ needs.policy.result }}
+          ELIGIBLE: ${{ needs.policy.outputs.eligible }}
+          REASON: ${{ needs.policy.outputs.reason }}
+          DRY_RUN: ${{ needs.policy.outputs.dry_run }}
+          REQUIRE_AUDIT: ${{ needs.policy.outputs.require_agent_audit }}
+          AUDIT_RESULT: ${{ needs.audit.result }}
+          AUDIT_VERDICT: ${{ needs.audit.outputs.verdict }}
+          AUDIT_SESSION_ID: ${{ needs.audit.outputs.session_id }}
+          MERGE_RESULT: ${{ needs.merge.result }}
+          HEAD_SHA: ${{ needs.policy.outputs.head_sha }}
+          SESSION_HUB_URL: ${{ inputs.session-hub-url }}
+        run: |
+          set -euo pipefail
+          outcome="failed"
+          details=""
+          session_url=""
+          base_hub="${SESSION_HUB_URL%/}"
+
+          if [ "$POLICY_RESULT" != "success" ]; then
+            outcome="failed"
+            details="Policy gate failed (result=${POLICY_RESULT})"
+          elif [ "$ELIGIBLE" != "true" ]; then
+            outcome="declined"
+            details="Policy gate: ${REASON}"
+          elif [ "$REQUIRE_AUDIT" = "true" ] && { [ "$AUDIT_RESULT" != "success" ] || [ "$AUDIT_VERDICT" != "APPROVE" ]; }; then
+            outcome="audit-vetoed"
+            details="Pre-merge audit did not approve (result=${AUDIT_RESULT}, verdict=${AUDIT_VERDICT:-none})"
+            if [ -n "$base_hub" ] && [ -n "$AUDIT_SESSION_ID" ]; then
+              session_url="${base_hub}/s/${AUDIT_SESSION_ID}"
+            fi
+          elif [ "$MERGE_RESULT" = "success" ] && [ "$DRY_RUN" = "true" ]; then
+            outcome="dry-run"
+            details="Eligible for automerge (dryRun=true)"
+          elif [ "$MERGE_RESULT" = "success" ]; then
+            outcome="merged"
+            details="Approved and queued/merged for ${HEAD_SHA}"
+          else
+            outcome="failed"
+            details="Merge step failed (result=${MERGE_RESULT})"
+          fi
+
+          {
+            printf 'outcome=%s\n' "$outcome"
+            printf 'details<<AGENTRUNNER_STATUS_EOF\n%s\nAGENTRUNNER_STATUS_EOF\n' "$details"
+            printf 'session_url=%s\n' "$session_url"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: status-comment
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          pr-number: ${{ inputs.pr-number }}
+          status-stage: automerge
+          status-outcome: ${{ steps.classify.outputs.outcome }}
+          status-details: ${{ steps.classify.outputs.details }}
+          status-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          status-session-url: ${{ steps.classify.outputs.session_url }}
