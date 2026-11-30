@@ -1,6 +1,7 @@
 package review
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,6 +129,78 @@ func TestExtractReviewResultApprove(t *testing.T) {
 	}
 	if got := mapEvent(res.Verdict); got != "APPROVE" {
 		t.Fatalf("mapEvent(extracted verdict) = %q, want APPROVE", got)
+	}
+}
+
+func TestCommentUnmarshalJSON(t *testing.T) {
+	// Plain string entries decode as info comments.
+	var c Comment
+	if err := json.Unmarshal([]byte(`"note 1"`), &c); err != nil {
+		t.Fatalf("json.Unmarshal(string): %v", err)
+	}
+	if c.Severity != "info" || c.Body != "note 1" {
+		t.Fatalf("plain string decoded as %+v, want Severity=info Body=note 1", c)
+	}
+
+	// JSON objects decode identically to the existing struct.
+	var o Comment
+	if err := json.Unmarshal([]byte(`{"path":"a.go","line":3,"severity":"warning","body":"looks off","suggestion":"fix it"}`), &o); err != nil {
+		t.Fatalf("json.Unmarshal(object): %v", err)
+	}
+	if o.Path != "a.go" || o.Line != 3 || o.Severity != "warning" || o.Body != "looks off" || o.Suggestion != "fix it" {
+		t.Fatalf("object decoded as %+v, want full struct", o)
+	}
+}
+
+func TestExtractReviewResultPlainStringComments(t *testing.T) {
+	text := `{"verdict":"COMMENT","summary":"noted","comments":["note 1","note 2",{"path":"pkg/a.go","line":12,"severity":"warning","body":"tighten this"}]}`
+	res, err := ExtractReviewResult(text)
+	if err != nil {
+		t.Fatalf("ExtractReviewResult: %v", err)
+	}
+	if len(res.Comments) != 3 {
+		t.Fatalf("len(comments) = %d, want 3: %+v", len(res.Comments), res.Comments)
+	}
+	if res.Comments[0].Severity != "info" || res.Comments[0].Body != "note 1" {
+		t.Fatalf("comments[0] = %+v, want info/note 1", res.Comments[0])
+	}
+	if res.Comments[1].Severity != "info" || res.Comments[1].Body != "note 2" {
+		t.Fatalf("comments[1] = %+v, want info/note 2", res.Comments[1])
+	}
+	if res.Comments[2].Severity != "warning" || res.Comments[2].Body != "tighten this" || res.Comments[2].Path != "pkg/a.go" || res.Comments[2].Line != 12 {
+		t.Fatalf("comments[2] = %+v, want standard comment object", res.Comments[2])
+	}
+}
+
+func TestExtractReviewResultSurfacesParseError(t *testing.T) {
+	// Unescaped quotes inside "summary" produce a concrete json.Unmarshal error.
+	text := `{"verdict":"APPROVE","summary":"status:"active","comments":[]}`
+	_, err := ExtractReviewResult(text)
+	if err == nil {
+		t.Fatal("expected error for malformed JSON")
+	}
+	if !strings.Contains(err.Error(), "no valid review result JSON") {
+		t.Fatalf("error = %q, want it to contain the invalid-output marker", err.Error())
+	}
+	if !strings.Contains(err.Error(), "invalid character") {
+		t.Fatalf("error = %q, want it to contain the concrete JSON parse error", err.Error())
+	}
+}
+
+func TestExtractReviewResultIgnoresStaleFallbackParseError(t *testing.T) {
+	// The outermost-brace fallback candidate fails to parse, but the primary
+	// fenced candidate parses cleanly with an empty verdict. The stale
+	// fallback error must not be reported as the "last parse error".
+	text := "prefix ```json\n{\"summary\":\"x\"}\n``` suffix }"
+	_, err := ExtractReviewResult(text)
+	if err == nil {
+		t.Fatal("expected error for missing verdict")
+	}
+	if !strings.Contains(err.Error(), "no valid review result JSON found") {
+		t.Fatalf("error = %q, want invalid-output marker", err.Error())
+	}
+	if strings.Contains(err.Error(), "last parse error") {
+		t.Fatalf("error = %q, want no stale last parse error from the fallback candidate", err.Error())
 	}
 }
 

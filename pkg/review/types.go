@@ -2,6 +2,8 @@
 package review
 
 import (
+	"bytes"
+	"encoding/json"
 	"io"
 	"strings"
 )
@@ -50,6 +52,28 @@ type Comment struct {
 	Severity   string `json:"severity"` // info | warning | error
 	Body       string `json:"body"`
 	Suggestion string `json:"suggestion,omitempty"`
+}
+
+// UnmarshalJSON accepts either a JSON object with the standard Comment fields
+// or a plain string, which decodes as an info comment whose body is the string.
+func (c *Comment) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		c.Severity = "info"
+		c.Body = s
+		return nil
+	}
+	type alias Comment
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*c = Comment(a)
+	return nil
 }
 
 // Result is the structured JSON payload emitted by pi at the end of a run.

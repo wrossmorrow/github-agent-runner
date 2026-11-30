@@ -292,11 +292,22 @@ func firstMarkdownSummaryLine(md string) string {
 // within the assistant's final text.
 func ExtractReviewResult(text string) (*Result, error) {
 	candidates := extractJSONCandidates(text)
+	var lastErr error
 	for i := len(candidates) - 1; i >= 0; i-- {
 		var res Result
-		if err := json.Unmarshal([]byte(candidates[i]), &res); err == nil && res.Verdict != "" {
+		// Reset per candidate so a parse error from one candidate is not
+		// reported for a different candidate that parsed without a verdict.
+		lastErr = nil
+		err := json.Unmarshal([]byte(candidates[i]), &res)
+		if err == nil && res.Verdict != "" {
 			return &res, nil
 		}
+		if err != nil {
+			lastErr = err
+		}
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("no valid review result JSON found in assistant output (last parse error: %w)", lastErr)
 	}
 	return nil, fmt.Errorf("no valid review result JSON found in assistant output")
 }
