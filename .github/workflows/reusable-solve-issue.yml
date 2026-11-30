@@ -126,7 +126,7 @@ jobs:
   status_end:
     name: "Status: Solve Result #${{ inputs.issue-number }}"
     needs: solve
-    if: ${{ always() && inputs.status-comments && needs.solve.outputs.skipped != 'true' }}
+    if: ${{ always() && inputs.status-comments }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -135,6 +135,7 @@ jobs:
       - id: summary
         env:
           SOLVE_RESULT: ${{ needs.solve.result }}
+          SKIPPED: ${{ needs.solve.outputs.skipped }}
           BRANCH: ${{ needs.solve.outputs.branch }}
           PR_NUMBER: ${{ needs.solve.outputs.pr_number }}
           SESSION_ID: ${{ needs.solve.outputs.session_id }}
@@ -146,7 +147,10 @@ jobs:
           session_url=""
           base_hub="${SESSION_HUB_URL%/}"
 
-          if [ "$SOLVE_RESULT" = "success" ]; then
+          if [ "$SKIPPED" = "true" ]; then
+            outcome="skipped"
+            details="Skipped by hydration/loop guard"
+          elif [ "$SOLVE_RESULT" = "success" ]; then
             outcome="completed"
             if [ -n "$PR_NUMBER" ]; then
               details="Opened PR #${PR_NUMBER} (branch ${BRANCH})"

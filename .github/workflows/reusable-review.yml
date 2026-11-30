@@ -107,11 +107,12 @@ jobs:
           model: ${{ inputs.model }}
           fail-on: ${{ inputs.fail-on }}
           output: ${{ inputs.output }}
+          pr-number: ${{ inputs.pr-number }}
 
   status_end:
     name: Status Review Result
     needs: review
-    if: ${{ always() && inputs.status-comments && needs.review.outputs.skipped != 'true' && (inputs.pr-number != '' || github.event.pull_request.number != '') }}
+    if: ${{ always() && inputs.status-comments && (inputs.pr-number != '' || github.event.pull_request.number != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -120,6 +121,7 @@ jobs:
       - id: summary
         env:
           REVIEW_RESULT: ${{ needs.review.result }}
+          SKIPPED: ${{ needs.review.outputs.skipped }}
           VERDICT: ${{ needs.review.outputs.verdict }}
           FINDINGS: ${{ needs.review.outputs.findings }}
           SESSION_ID: ${{ needs.review.outputs.session_id }}
@@ -131,7 +133,10 @@ jobs:
           session_url=""
           base_hub="${SESSION_HUB_URL%/}"
 
-          if [ "$REVIEW_RESULT" = "success" ]; then
+          if [ "$SKIPPED" = "true" ]; then
+            outcome="skipped"
+            details="Skipped review (commit opt-out marker)"
+          elif [ "$REVIEW_RESULT" = "success" ]; then
             outcome="completed"
             details="Verdict=${VERDICT:-none}, findings=${FINDINGS:-0}"
           fi

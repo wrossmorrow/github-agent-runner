@@ -306,9 +306,6 @@ jobs:
           elif [ "$REQUIRE_AUDIT" = "true" ] && { [ "$AUDIT_RESULT" != "success" ] || [ "$AUDIT_VERDICT" != "APPROVE" ]; }; then
             outcome="audit-vetoed"
             details="Pre-merge audit did not approve (result=${AUDIT_RESULT}, verdict=${AUDIT_VERDICT:-none})"
-            if [ -n "$base_hub" ] && [ -n "$AUDIT_SESSION_ID" ]; then
-              session_url="${base_hub}/s/${AUDIT_SESSION_ID}"
-            fi
           elif [ "$MERGE_RESULT" = "success" ] && [ "$DRY_RUN" = "true" ]; then
             outcome="dry-run"
             details="Eligible for automerge (dryRun=true)"
@@ -318,6 +315,9 @@ jobs:
           else
             outcome="failed"
             details="Merge step failed (result=${MERGE_RESULT})"
+          fi
+          if [ -n "$base_hub" ] && [ -n "$AUDIT_SESSION_ID" ]; then
+            session_url="${base_hub}/s/${AUDIT_SESSION_ID}"
           fi
 
           {
