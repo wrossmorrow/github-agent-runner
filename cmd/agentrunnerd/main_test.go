@@ -410,3 +410,57 @@ func TestModelOverrideEnforced(t *testing.T) {
 		}
 	})
 }
+
+func TestSuccessTrailerPendingResolvedThreadIds(t *testing.T) {
+	post := func(t *testing.T, outcome *review.Outcome) (string, resultTrailer) {
+		t.Helper()
+		exec := &stubExecutor{outcome: outcome}
+		mux := newMux(exec, review.Config{Mode: v1alpha1.AgentModeReadOnly})
+		body := strings.NewReader(`{"workspace":"/w","instructions":"check tests"}`)
+		req := httptest.NewRequest(http.MethodPost, "/run", body)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+		}
+		lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\n")
+		last := lines[len(lines)-1]
+		if !strings.HasPrefix(last, "AGENTRUNNER_RESULT=") {
+			t.Fatalf("expected AGENTRUNNER_RESULT trailer, got %q", last)
+		}
+		var trailer resultTrailer
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(last, "AGENTRUNNER_RESULT=")), &trailer); err != nil {
+			t.Fatalf("unmarshal trailer: %v", err)
+		}
+		return last, trailer
+	}
+
+	t.Run("included when non-empty", func(t *testing.T) {
+		last, trailer := post(t, &review.Outcome{
+			SessionID:                "sess-p",
+			Turns:                    1,
+			Result:                   &review.Result{Verdict: "APPROVE", Summary: "ok"},
+			PendingResolvedThreadIds: []string{"thread-a", "thread-b"},
+		})
+		if !strings.Contains(last, `"pendingResolvedThreadIds":["thread-a","thread-b"]`) {
+			t.Fatalf("trailer missing pendingResolvedThreadIds: %s", last)
+		}
+		if len(trailer.PendingResolvedThreadIds) != 2 || trailer.PendingResolvedThreadIds[0] != "thread-a" || trailer.PendingResolvedThreadIds[1] != "thread-b" {
+			t.Fatalf("trailer.PendingResolvedThreadIds = %v", trailer.PendingResolvedThreadIds)
+		}
+	})
+
+	t.Run("omitted when empty", func(t *testing.T) {
+		last, trailer := post(t, &review.Outcome{
+			SessionID: "sess-e",
+			Turns:     1,
+			Result:    &review.Result{Verdict: "APPROVE", Summary: "ok"},
+		})
+		if strings.Contains(last, "pendingResolvedThreadIds") {
+			t.Fatalf("trailer must omit pendingResolvedThreadIds when empty: %s", last)
+		}
+		if trailer.PendingResolvedThreadIds != nil {
+			t.Fatalf("trailer.PendingResolvedThreadIds = %v, want nil", trailer.PendingResolvedThreadIds)
+		}
+	})
+}

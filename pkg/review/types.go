@@ -88,6 +88,10 @@ type Result struct {
 	// confirmed as resolved against the current diff. Each ID is validated
 	// against the pre-fetched allowlist before resolution is attempted.
 	ResolvedThreadIds []string `json:"resolvedThreadIds,omitempty"`
+	// PendingResolvedThreadIds lists the allowlisted IDs from ResolvedThreadIds
+	// that could not be resolved in-pod (e.g. the token lacks contents:write).
+	// It is set by the poster and never emitted by pi.
+	PendingResolvedThreadIds []string `json:"-"`
 }
 
 // Outcome summarizes a completed review step for the caller.
@@ -97,6 +101,9 @@ type Outcome struct {
 	Result    *Result `json:"result"`
 	ExitCode  int     `json:"exitCode"`
 	Turns     int     `json:"turns"`
+	// PendingResolvedThreadIds carries the allowlisted thread IDs that could not
+	// be resolved in-pod, so an isolated post-review job can resolve them.
+	PendingResolvedThreadIds []string `json:"pendingResolvedThreadIds,omitempty"`
 }
 
 // ShouldFail reports whether any comment meets the configured fail-on threshold.
