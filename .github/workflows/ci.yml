@@ -250,3 +250,39 @@ jobs:
 
       - name: Syntax-check workflow-helper action script
         run: yq '.runs.steps[0].run' actions/workflow-helper/action.yml | bash -n
+
+  ci-gate:
+    name: CI Gate
+    needs: [changes, go, lint, action-smoke, usage-sink, workflow-helper]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all triggered CI jobs succeeded
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          GO_RESULT: ${{ needs.go.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          ACTION_SMOKE_RESULT: ${{ needs.action-smoke.result }}
+          USAGE_SINK_RESULT: ${{ needs.usage-sink.result }}
+          WORKFLOW_HELPER_RESULT: ${{ needs.workflow-helper.result }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for pair in \
+            "changes:${CHANGES_RESULT}" \
+            "go:${GO_RESULT}" \
+            "lint:${LINT_RESULT}" \
+            "action-smoke:${ACTION_SMOKE_RESULT}" \
+            "usage-sink:${USAGE_SINK_RESULT}" \
+            "workflow-helper:${WORKFLOW_HELPER_RESULT}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "$job" = "changes" ] && [ "$res" != "success" ]; then
+              echo "::error::CI job '${job}' ended with '${res}'"
+              failed=1
+            elif [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "::error::CI job '${job}' ended with '${res}'"
+              failed=1
+            fi
+          done
+          exit "$failed"
