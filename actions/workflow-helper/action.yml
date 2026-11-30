@@ -3,12 +3,13 @@ description: >-
   Composite helper dispatching to the Python 3 stdlib scripts under
   actions/workflow-helper: hydrate-issue (issue hydration), hydrate-pr-fix
   (PR-fix hydration / loop guard), automerge-policy (policy gate),
-  automerge-merge (merge-time re-verification) and status-comment
-  (fail-open sticky status comment for auditable loop updates).
+  automerge-merge (merge-time re-verification), status-comment
+  (fail-open sticky status comment for auditable loop updates) and
+  resolve-threads (fail-open bot review-thread resolution).
 
 inputs:
   mode:
-    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment"
+    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads"
     required: true
   repo:
     description: "GitHub repository (owner/name). Defaults to the repository running the workflow."
@@ -27,7 +28,7 @@ inputs:
     required: false
     default: ""
   pr-number:
-    description: "Hydrate-pr-fix / automerge modes: pull request number to target."
+    description: "Hydrate-pr-fix / automerge / resolve-threads modes: pull request number to target."
     required: false
     default: ""
   max-iterations:
@@ -67,9 +68,17 @@ inputs:
     required: false
     default: "just check"
   bot-login:
-    description: "Automerge modes: pinned agent bot login (e.g. review-bot[bot])."
+    description: "Automerge/resolve-threads modes: pinned agent bot login (e.g. review-bot[bot])."
     required: false
     default: ""
+  thread-ids:
+    description: "Resolve-threads: optional JSON array string of candidate GraphQL thread node IDs to resolve (intersected with verified unresolved bot threads)."
+    required: false
+    default: ""
+  resolve-all-bot-threads:
+    description: "Resolve-threads: resolve all verified unresolved bot threads on the PR (true | false; default: false)."
+    required: false
+    default: "false"
   review-login:
     description: "Automerge-policy: login of the triggering review."
     required: false
@@ -173,6 +182,12 @@ outputs:
   already_approved:
     description: "true when the merge-bot approval already exists for this sha (automerge-merge)"
     value: ${{ steps.helper.outputs.already_approved }}
+  resolved_count:
+    description: "Number of bot review threads resolved by resolve-threads"
+    value: ${{ steps.helper.outputs.resolved_count }}
+  failed_count:
+    description: "Number of bot review-thread resolutions that failed or were refused (resolve-threads, fail-open)"
+    value: ${{ steps.helper.outputs.failed_count }}
 
 runs:
   using: composite
@@ -211,6 +226,8 @@ runs:
         STATUS_SESSION_URL: ${{ inputs['status-session-url'] }}
         ADD_LABELS: ${{ inputs['add-labels'] }}
         REMOVE_LABELS: ${{ inputs['remove-labels'] }}
+        THREAD_IDS: ${{ inputs['thread-ids'] }}
+        RESOLVE_ALL_BOT_THREADS: ${{ inputs['resolve-all-bot-threads'] }}
       run: |
         set -euo pipefail
         case "$MODE" in
@@ -230,8 +247,11 @@ runs:
           status-comment)
             python3 "$ACTION_PATH/status_comment.py"
             ;;
+          resolve-threads)
+            python3 "$ACTION_PATH/resolve_threads.py"
+            ;;
           *)
-            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment)"
+            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads)"
             exit 1
             ;;
         esac
