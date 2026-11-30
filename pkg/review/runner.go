@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -798,9 +799,84 @@ func extractAssistantOutcome(msgAny any) (string, string) {
 	}
 }
 
+// strictSemverTagRegex matches strict vX.Y.Z tags only (e.g. v1.2.3),
+// rejecting floating major tags like v0, partial tags like v0.1, and
+// suffixed/prerelease tags like v1.0.0-rc1.
+var strictSemverTagRegex = regexp.MustCompile(`^v([0-9]+)\.([0-9]+)\.([0-9]+)$`)
+
+type semverTriple struct {
+	major, minor, patch int
+}
+
+func parseSemverTag(tag string) (semverTriple, bool) {
+	m := strictSemverTagRegex.FindStringSubmatch(tag)
+	if m == nil {
+		return semverTriple{}, false
+	}
+	major, err := strconv.Atoi(m[1])
+	if err != nil {
+		return semverTriple{}, false
+	}
+	minor, err := strconv.Atoi(m[2])
+	if err != nil {
+		return semverTriple{}, false
+	}
+	patch, err := strconv.Atoi(m[3])
+	if err != nil {
+		return semverTriple{}, false
+	}
+	return semverTriple{major, minor, patch}, true
+}
+
+func (s semverTriple) lessThan(other semverTriple) bool {
+	if s.major != other.major {
+		return s.major < other.major
+	}
+	if s.minor != other.minor {
+		return s.minor < other.minor
+	}
+	return s.patch < other.patch
+}
+
+// previousSemverTag returns the highest strict vX.Y.Z tag strictly less than
+// currentTag. Unlike git describe, this does not depend on tag ancestry, so it
+// works when releases are cut as detached commits off main. Returns "" when
+// currentTag is not a strict vX.Y.Z tag or no earlier semver tag exists.
+func previousSemverTag(ctx context.Context, workspace, currentTag string) string {
+	current, ok := parseSemverTag(strings.TrimSpace(currentTag))
+	if !ok {
+		return ""
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", workspace, "tag", "-l", "v*.*.*")
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	best := ""
+	var bestSem semverTriple
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		candidate, ok := parseSemverTag(line)
+		if !ok || !candidate.lessThan(current) {
+			continue
+		}
+		if best == "" || bestSem.lessThan(candidate) {
+			best = line
+			bestSem = candidate
+		}
+	}
+	return best
+}
+
 func resolvePreviousTag(ctx context.Context, workspace, currentTag string) string {
 	if strings.TrimSpace(workspace) == "" {
 		return ""
+	}
+	if prev := previousSemverTag(ctx, workspace, currentTag); prev != "" {
+		return prev
 	}
 	candidates := []string{"HEAD^"}
 	trimmedTag := strings.TrimSpace(currentTag)

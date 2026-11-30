@@ -963,6 +963,91 @@ func TestResolvePreviousTag(t *testing.T) {
 	})
 }
 
+func TestResolvePreviousTagDetachedReleaseCommits(t *testing.T) {
+	runGit := func(t *testing.T, dir string, args ...string) {
+		t.Helper()
+		full := append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)
+		if out, err := exec.Command("git", full...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-b", "main")
+
+	writeFile := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func(name, content, msg string) {
+		t.Helper()
+		writeFile(name, content)
+		runGit(t, repo, "add", name)
+		runGit(t, repo, "commit", "-m", msg)
+	}
+	// cutRelease tags a new detached commit off the current main tip,
+	// mirroring scripts/release.sh, then returns to main.
+	cutRelease := func(tag, msg string) {
+		t.Helper()
+		runGit(t, repo, "checkout", "--detach", "HEAD")
+		commit("release-"+tag+".txt", tag+"\n", msg)
+		runGit(t, repo, "tag", tag)
+		runGit(t, repo, "checkout", "main")
+	}
+
+	commit("main.txt", "main 1\n", "main commit 1")
+	cutRelease("v0.1.0", "release v0.1.0")
+	commit("main.txt", "main 2\n", "main commit 2")
+	cutRelease("v0.1.1", "release v0.1.1")
+	commit("main.txt", "main 3\n", "main commit 3")
+	cutRelease("v0.1.2", "release v0.1.2")
+	// Floating major tag pointing at main; it must be ignored.
+	runGit(t, repo, "tag", "v0")
+
+	if got := resolvePreviousTag(context.Background(), repo, "v0.1.2"); got != "v0.1.1" {
+		t.Fatalf("resolvePreviousTag(detached v0.1.2) = %q, want v0.1.1", got)
+	}
+	if got := resolvePreviousTag(context.Background(), repo, "v0.1.1"); got != "v0.1.0" {
+		t.Fatalf("resolvePreviousTag(detached v0.1.1) = %q, want v0.1.0", got)
+	}
+	// currentTag is not itself in the tag list yet; still resolves by semver.
+	if got := resolvePreviousTag(context.Background(), repo, "v0.1.3"); got != "v0.1.2" {
+		t.Fatalf("resolvePreviousTag(untagged v0.1.3) = %q, want v0.1.2", got)
+	}
+}
+
+func TestResolvePreviousTagNonSemverFallback(t *testing.T) {
+	runGit := func(t *testing.T, dir string, args ...string) {
+		t.Helper()
+		full := append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)
+		if out, err := exec.Command("git", full...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-b", "main")
+
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte("one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "file.txt")
+	runGit(t, repo, "commit", "-m", "first")
+	runGit(t, repo, "tag", "release-1")
+
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte("two\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "file.txt")
+	runGit(t, repo, "commit", "-m", "second")
+	runGit(t, repo, "tag", "release-2")
+
+	// Non-semver tags are not resolved via the semver path; git describe fallback applies.
+	if got := resolvePreviousTag(context.Background(), repo, "release-2"); got != "release-1" {
+		t.Fatalf("resolvePreviousTag(non-semver release-2) = %q, want release-1", got)
+	}
+}
+
 func TestSelectDefaultSystemPrompt(t *testing.T) {
 	cases := []struct {
 		name   string
