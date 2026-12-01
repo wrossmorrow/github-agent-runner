@@ -19,6 +19,9 @@ inputs:
   open-pr:
     description: Open a pull request after pushing for branch-commit output (true | false; revert-pr always opens a PR)
     default: "false"
+  allow-dirty:
+    description: "Accept pre-existing uncommitted changes in the workspace before a write-branch run (true | false; default: false)"
+    default: "false"
   tag:
     description: Git tag name for release-draft output (defaults to GITHUB_REF_NAME on tag pushes)
     default: ""
@@ -65,6 +68,7 @@ runs:
         AGENT_OUTPUT: ${{ inputs.output }}
         AGENT_BRANCH: ${{ inputs.branch }}
         AGENT_OPEN_PR: ${{ inputs.open-pr }}
+        AGENT_ALLOW_DIRTY: ${{ inputs['allow-dirty'] }}
         AGENT_TAG: ${{ inputs.tag }}
         AGENT_PR_NUMBER: ${{ inputs.pr-number }}
         AGENT_ENDPOINT: ${{ inputs.endpoint }}
@@ -99,6 +103,11 @@ runs:
           open_pr_bool=true
         fi
 
+        allow_dirty_bool=false
+        if [ "${AGENT_ALLOW_DIRTY:-false}" = "true" ]; then
+          allow_dirty_bool=true
+        fi
+
         # Grant group-write on the checkout so the agent sidecar (UID 1000) can edit
         # files and write .git state alongside the runner (UID 1001) via SharedFSGroup.
         if [ "$AGENT_OUTPUT" = "branch-commit" ] || [ "$AGENT_OUTPUT" = "revert-pr" ]; then
@@ -115,11 +124,12 @@ runs:
           --arg output "$AGENT_OUTPUT" \
           --arg targetBranch "$AGENT_BRANCH" \
           --argjson openPr "$open_pr_bool" \
+          --argjson allowDirty "$allow_dirty_bool" \
           --arg tag "$tag_val" \
           --arg repo "$GITHUB_REPOSITORY" \
           --arg runId "$GITHUB_RUN_ID" \
           --argjson prNumber "${pr_number_json:-null}" \
-          '{workspace:$workspace, eventPath:$eventPath, eventName:$eventName, instructions:$instructions, failOn:$failOn, output:$output, targetBranch:$targetBranch, openPr:$openPr, tag:$tag, repo:$repo, runId:$runId} + (if $prNumber == null then {} else {prNumber:$prNumber} end) + (if $model == "" then {} else {model:$model} end)' \
+          '{workspace:$workspace, eventPath:$eventPath, eventName:$eventName, instructions:$instructions, failOn:$failOn, output:$output, targetBranch:$targetBranch, openPr:$openPr, allowDirty:$allowDirty, tag:$tag, repo:$repo, runId:$runId} + (if $prNumber == null then {} else {prNumber:$prNumber} end) + (if $model == "" then {} else {model:$model} end)' \
         | curl --fail-with-body -sSN -X POST \
             -H 'Content-Type: application/json' \
             --data-binary @- \

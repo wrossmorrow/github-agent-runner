@@ -10,22 +10,26 @@ import (
 
 // Request defines the inputs passed from the GitHub Action step to agentrunnerd.
 type Request struct {
-	Workspace      string `json:"workspace"`
-	EventPath      string `json:"eventPath,omitempty"`
-	EventName      string `json:"eventName,omitempty"`
-	Instructions   string `json:"instructions"`
-	FailOn         string `json:"failOn,omitempty"` // none | warning | error
-	Output         string `json:"output,omitempty"` // pr-review | suggest | comment | issue-comment | release-draft | branch-commit | revert-pr | stdout
-	Repo           string `json:"repo,omitempty"`
-	RunID          string `json:"runId,omitempty"`
-	PRNumber       int    `json:"prNumber,omitempty"`
-	IssueNumber    int    `json:"issueNumber,omitempty"`
-	WorkflowRunID  int64  `json:"workflowRunId,omitempty"`
-	BaseRef        string `json:"baseRef,omitempty"`
-	HeadRef        string `json:"headRef,omitempty"`
-	HeadSHA        string `json:"headSha,omitempty"`
-	TargetBranch   string `json:"targetBranch,omitempty"`
-	OpenPR         bool   `json:"openPr,omitempty"`
+	Workspace     string `json:"workspace"`
+	EventPath     string `json:"eventPath,omitempty"`
+	EventName     string `json:"eventName,omitempty"`
+	Instructions  string `json:"instructions"`
+	FailOn        string `json:"failOn,omitempty"` // none | warning | error
+	Output        string `json:"output,omitempty"` // pr-review | suggest | comment | issue-comment | release-draft | branch-commit | revert-pr | stdout
+	Repo          string `json:"repo,omitempty"`
+	RunID         string `json:"runId,omitempty"`
+	PRNumber      int    `json:"prNumber,omitempty"`
+	IssueNumber   int    `json:"issueNumber,omitempty"`
+	WorkflowRunID int64  `json:"workflowRunId,omitempty"`
+	BaseRef       string `json:"baseRef,omitempty"`
+	HeadRef       string `json:"headRef,omitempty"`
+	HeadSHA       string `json:"headSha,omitempty"`
+	TargetBranch  string `json:"targetBranch,omitempty"`
+	OpenPR        bool   `json:"openPr,omitempty"`
+	// AllowDirty opts in to accepting pre-existing uncommitted changes in the
+	// workspace before a write-branch run (e.g. a WIP patch restored from a
+	// resumed run). Default false preserves the strict pre-run dirty guard.
+	AllowDirty     bool   `json:"allowDirty,omitempty"`
 	Tag            string `json:"tag,omitempty"`
 	Environment    string `json:"environment,omitempty"`
 	EnvironmentURL string `json:"environmentUrl,omitempty"`

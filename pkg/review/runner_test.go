@@ -1211,6 +1211,37 @@ func TestRunnerWriteOutputRejectsDirtyWorkspace(t *testing.T) {
 	}
 }
 
+func TestRunnerWriteOutputAllowDirtyProceedsPastDirtyWorkspaceGuard(t *testing.T) {
+	_, repo := initTestRepoWithBareRemote(t)
+
+	// Leave an untracked file in the workspace before running a write output.
+	if err := os.WriteFile(filepath.Join(repo, "stray-artifact.tmp"), []byte("leftover\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &Runner{
+		Config: Config{
+			PiBin: filepath.Join(t.TempDir(), "nonexistent-pi"),
+			Mode:  v1alpha1.AgentModeWriteBranch,
+		},
+	}
+
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Fix tests",
+		Output:       OutputBranchCommit,
+		TargetBranch: "bot/fix-dirty",
+		PRNumber:     19,
+		AllowDirty:   true,
+	}, nil)
+	if err == nil || strings.Contains(err.Error(), "pre-existing uncommitted changes") {
+		t.Fatalf("expected run to pass the dirty-workspace guard when AllowDirty=true, got %v", err)
+	}
+	if outcome == nil || outcome.PRNumber != 19 {
+		t.Fatalf("expected PRNumber=19 preserved on mid-run outcome, got %+v", outcome)
+	}
+}
+
 func TestBuildChildEnvStripsSidecarSecrets(t *testing.T) {
 	t.Setenv("SESSION_SINK_TOKEN", "sink-top-secret")
 	t.Setenv("AGENT_GATEWAY_TOKEN", "gateway-top-secret")

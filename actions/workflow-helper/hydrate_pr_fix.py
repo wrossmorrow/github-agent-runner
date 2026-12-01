@@ -18,12 +18,21 @@ The triggering or latest review body plus up to 16 KB of inline review comments
 helper emits ``skip=true`` unless ``[ERROR]`` or ``[WARNING]`` appears in the
 combined feedback. The formatted prompt is emitted to ``$GITHUB_OUTPUT`` together
 with ``skip``, ``head_ref`` and ``base_ref``.
+
+Supports the ``/fix resume [run-id] [extra guidance]`` subcommand (and an optional
+``resume-run-id`` input on ``workflow_dispatch``): when resume is requested it queries
+the ``agent-wip-pr-<N>-*`` WIP artifacts uploaded by a prior failed run
+(``GET /repos/{repo}/actions/artifacts``, paginated), emits ``resume_artifact_id``/``resume_artifact_name``/
+``resume_run_id`` outputs, and appends a resume section to the hydrated instructions.
+Artifact discovery fails open (HTTP 403 / no matches): warnings are printed and the
+run continues with clean-slate, empty resume outputs.
 """
 
 import argparse
 import os
 import re
 import sys
+import urllib.error
 
 from gh_api import GhClient, write_github_output
 
@@ -31,6 +40,8 @@ DEFAULT_VERIFY_COMMAND = "just check"
 PROTECTED_BRANCHES = frozenset({"main", "master", "head"})
 _UNSAFE_REF_RE = re.compile(r"^(-.*|/.*|.*/|.*\.|.*\.\..*|.*//.*)$")
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+_WIP_ARTIFACT_NAME_RE = re.compile(r"^agent-wip-pr-(\d+)-(\d+)-(\d+)$")
+MAX_ARTIFACT_PAGES = 10  # up to 300 recent artifacts scanned
 BOT_EMAIL = "agentrunner-bot@users.noreply.github.com"
 MAX_COMMITS_PAGES = 3
 MAX_INLINE_COMMENT_BYTES = 16000
@@ -50,13 +61,15 @@ def validate_ref(ref):
 
 
 def parse_trigger(comment_body, command):
-    """Extract extra guidance from a ``/<command>`` trigger comment.
+    """Extract extra guidance and resume intent from a ``/<command>`` trigger comment.
 
-    Returns the guidance text after stripping the trigger prefix, or ``None`` when
-    the comment does not start with ``/<command>`` followed by a space, tab, newline
-    or end of body (skip cleanly). The trigger must appear at the very start of the body,
-    mirroring the workflow-level \`startsWith\` gate, so a trigger later in the body
-    is not hydrated. Guidance can still carry a multi-line remainder.
+    Returns ``(guidance, resume_run_id)`` where ``resume_run_id`` is ``None`` when the
+    trigger carries no ``resume`` subcommand, else the pinned numeric run id (or ""
+    when no run id was given). Returns ``None`` when the comment does not start with
+    ``/<command>`` followed by a space, tab, newline or end of body (skip cleanly).
+    The trigger must appear at the very start of the body, mirroring the
+    workflow-level \`startsWith\` gate, so a trigger later in the body is not
+    hydrated. Guidance can still carry a multi-line remainder.
     """
     body = comment_body or ""
     pattern = re.compile(rf"^/{command}(?=[ \t\r\n]|$)")
@@ -65,7 +78,91 @@ def parse_trigger(comment_body, command):
         return None
     lines = body.split("\n")
     lines[0] = re.sub(rf"^/{command}[ \t]*", "", lines[0])
-    return "\n".join(lines).strip()
+    rest = "\n".join(lines).strip()
+    resume_run_id = None
+    rm = re.match(r"^resume(?=[ \t\r\n]|$)", rest)
+    if rm:
+        rest = rest[rm.end():].lstrip(" \t\r\n")
+        rid_m = re.match(r"^([0-9]+)(?=[ \t\r\n]|$)", rest)
+        if rid_m:
+            resume_run_id = rid_m.group(1)
+            rest = rest[rid_m.end():].lstrip(" \t\r\n")
+        else:
+            resume_run_id = ""
+    return rest, resume_run_id
+
+
+def _format_artifact_error(exc):
+    """Format a fail-open artifact-discovery error line (mentions actions: read on 403)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 403:
+            return (
+                "HTTP 403: could not list WIP artifacts (actions: read permission is "
+                "needed on GITHUB_TOKEN)"
+            )
+        return f"HTTP {exc.code}: could not list WIP artifacts"
+    msg = str(exc).strip() or type(exc).__name__
+    return f"could not list WIP artifacts: {msg}"
+
+
+def discover_resume_artifact(client, repo, *, kind, number, run_id=""):
+    """Find the latest non-expired WIP artifact for ``kind`` / ``number``.
+
+    Queries ``GET /repos/{repo}/actions/artifacts?per_page=30&page=<N>``,
+    paginating up to ``MAX_ARTIFACT_PAGES`` pages so repos with many recent
+    artifacts are not truncated to the first page. When ``run_id`` is given,
+    candidates are pinned to ``-<run_id>-`` in the artifact name or
+    ``workflow_run.id == run_id``. Otherwise the most recently created candidate is
+    picked. Returns ``(artifact, error)``: on API failure ``(None, message)``; on no
+    match ``(None, "")``; on success ``(artifact, "")``.
+    """
+    artifacts = []
+    try:
+        for page in range(1, MAX_ARTIFACT_PAGES + 1):
+            resp = client.request(
+                f"https://api.github.com/repos/{repo}/actions/artifacts"
+                f"?per_page=30&page={page}"
+            )
+            page_artifacts = resp.get("artifacts") if isinstance(resp, dict) else None
+            if not isinstance(page_artifacts, list):
+                return None, "unexpected artifacts API response shape"
+            artifacts.extend(page_artifacts)
+            if len(page_artifacts) < 30:
+                break
+    except Exception as exc:  # fail open on any API/network error
+        return None, _format_artifact_error(exc)
+    prefix = f"agent-wip-{kind}-{number}-"
+    candidates = []
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            continue
+        name = str(artifact.get("name") or "")
+        if not name.startswith(prefix):
+            continue
+        if artifact.get("expired") or artifact.get("expired_at"):
+            continue
+        candidates.append(artifact)
+    if run_id:
+        run_id = str(run_id)
+        candidates = [
+            a for a in candidates
+            if f"-{run_id}-" in str(a.get("name") or "")
+            or str(((a.get("workflow_run") or {}).get("id")) or "") == run_id
+        ]
+    if not candidates:
+        return None, ""
+    candidates.sort(key=lambda a: str(a.get("created_at") or ""), reverse=True)
+    return candidates[0], ""
+
+
+def _resume_run_id_from_artifact(artifact, fallback=""):
+    name = str(artifact.get("name") or "")
+    m = _WIP_ARTIFACT_NAME_RE.match(name)
+    if m:
+        return m.group(2)
+    wf = artifact.get("workflow_run") or {}
+    wid = str((wf.get("id") if isinstance(wf, dict) else "") or "")
+    return wid or fallback
 
 
 def fetch_pr(client, repo, pr_number):
@@ -133,13 +230,15 @@ def format_review_comments(comments, max_bytes=MAX_INLINE_COMMENT_BYTES):
 
 
 def build_prompt(*, pr_number, pr_url, pr_title, head_ref, base_ref, review_user, review_state,
-                 review_body, review_comments_md, extra, verify_command):
+                 review_body, review_comments_md, extra, verify_command, resume_section=""):
     """Build the formatted PR-fix prompt for the agent."""
     parts = [
         f"Address the review feedback on Pull Request #{pr_number} ({pr_url}).\n\n",
         f"Title: {pr_title}\n",
         f"Target branch: {head_ref} (base: {base_ref})\n\n",
     ]
+    if resume_section:
+        parts.append(f"{resume_section}\n\n")
     if review_user or review_state:
         parts.append(f"Latest review ({review_state or 'unknown'} by {review_user or 'unknown'}):\n")
     if review_body:
@@ -163,7 +262,7 @@ def build_prompt(*, pr_number, pr_url, pr_title, head_ref, base_ref, review_user
 def hydrate_pr_fix(*, repo, pr_number, max_iterations=3, event_name="workflow_dispatch",
                    comment_body="", extra_instructions="", review_id="", review_state="",
                    review_user="", review_body="", verify_command=DEFAULT_VERIFY_COMMAND,
-                   token="", gh=None):
+                   token="", gh=None, resume_run_id=""):
     """Hydrate the PR-fix context for the agent.
 
     Returns the outputs dict (``skip``, ``head_ref``, ``base_ref``, ``instructions``,
@@ -180,6 +279,8 @@ def hydrate_pr_fix(*, repo, pr_number, max_iterations=3, event_name="workflow_di
     max_iter = int(max_raw)
 
     extra = (extra_instructions or "").strip()
+    resume_requested = False
+    pinned_run_id = ""
     if event_name == "issue_comment":
         parsed = parse_trigger(comment_body, "fix")
         if parsed is None:
@@ -188,9 +289,18 @@ def hydrate_pr_fix(*, repo, pr_number, max_iterations=3, event_name="workflow_di
                 "head_ref": "",
                 "base_ref": "",
                 "instructions": "",
+                "resume_artifact_id": "",
+                "resume_artifact_name": "",
+                "resume_run_id": "",
                 "notice": "::notice::Skipping comment that does not start with /fix.",
             }
-        extra = parsed
+        extra, parsed_run_id = parsed
+        if parsed_run_id is not None:
+            resume_requested = True
+            pinned_run_id = parsed_run_id
+    else:
+        pinned_run_id = (resume_run_id or "").strip()
+        resume_requested = bool(pinned_run_id)
 
     client = gh or GhClient(token)
     pr = fetch_pr(client, repo, pr_raw)
@@ -202,6 +312,9 @@ def hydrate_pr_fix(*, repo, pr_number, max_iterations=3, event_name="workflow_di
             "head_ref": "",
             "base_ref": "",
             "instructions": "",
+            "resume_artifact_id": "",
+            "resume_artifact_name": "",
+            "resume_run_id": "",
             "notice": f"::notice::Skipping PR #{pr_raw} because state is {state}.",
         }
 
@@ -213,6 +326,9 @@ def hydrate_pr_fix(*, repo, pr_number, max_iterations=3, event_name="workflow_di
             "head_ref": "",
             "base_ref": "",
             "instructions": "",
+            "resume_artifact_id": "",
+            "resume_artifact_name": "",
+            "resume_run_id": "",
             "notice": f"::warning::Refusing to push to fork PR head repository: {head_repo}",
         }
 
@@ -241,6 +357,9 @@ def hydrate_pr_fix(*, repo, pr_number, max_iterations=3, event_name="workflow_di
                 "head_ref": "",
                 "base_ref": "",
                 "instructions": "",
+                "resume_artifact_id": "",
+                "resume_artifact_name": "",
+                "resume_run_id": "",
                 "notice": f"::warning::PR #{pr_raw} reached autonomous fix cap "
                           f"({fix_rounds}/{max_raw}); add /fix manually or assign needs-human.",
             }
@@ -272,8 +391,40 @@ def hydrate_pr_fix(*, repo, pr_number, max_iterations=3, event_name="workflow_di
                 "head_ref": "",
                 "base_ref": "",
                 "instructions": "",
+                "resume_artifact_id": "",
+                "resume_artifact_name": "",
+                "resume_run_id": "",
                 "notice": "::notice::Skipping commented review without [ERROR] or [WARNING] findings.",
             }
+
+    resume_artifact_id = ""
+    resume_artifact_name = ""
+    resume_run_id_out = ""
+    resume_section = ""
+    notice = ""
+    if resume_requested:
+        artifact, err = discover_resume_artifact(
+            client, repo, kind="pr", number=pr_raw, run_id=pinned_run_id
+        )
+        if artifact is not None:
+            resume_artifact_id = str(artifact.get("id") or "")
+            resume_artifact_name = str(artifact.get("name") or "")
+            resume_run_id_out = _resume_run_id_from_artifact(artifact, pinned_run_id)
+            resume_section = (
+                f"Resume: a WIP artifact from a prior failed run exists for this PR (WIP artifact {resume_artifact_name}, "
+                f"run {resume_run_id_out or 'unknown'}). Inspect `git status` / `git diff` (and the `session-history` "
+                "MCP server if available) before finishing, then run the verification command. If prior partial "
+                "edits are not present in the tree, re-do the work rather than assuming they exist."
+            )
+        else:
+            if err:
+                notice = f"::warning::{err}; continuing without resume (clean-slate run)."
+            else:
+                notice = (
+                    f"::warning::No matching WIP artifact found for PR #{pr_raw}"
+                    + (f" (run-id {pinned_run_id})" if pinned_run_id else "")
+                    + "; continuing without resume (clean-slate run)."
+                )
 
     prompt = build_prompt(
         pr_number=pr_raw,
@@ -287,8 +438,15 @@ def hydrate_pr_fix(*, repo, pr_number, max_iterations=3, event_name="workflow_di
         review_comments_md=review_comments_md,
         extra=extra,
         verify_command=(verify_command or DEFAULT_VERIFY_COMMAND).strip() or DEFAULT_VERIFY_COMMAND,
+        resume_section=resume_section,
     )
-    return {"skip": "false", "head_ref": head_ref, "base_ref": base_ref, "instructions": prompt}
+    vals = {"skip": "false", "head_ref": head_ref, "base_ref": base_ref, "instructions": prompt,
+            "resume_artifact_id": resume_artifact_id,
+            "resume_artifact_name": resume_artifact_name,
+            "resume_run_id": resume_run_id_out}
+    if notice:
+        vals["notice"] = notice
+    return vals
 
 
 def main(argv=None):
@@ -307,6 +465,7 @@ def main(argv=None):
     review_user = os.environ.get("REVIEW_USER", "").strip()
     review_body = os.environ.get("REVIEW_BODY", "")
     verify_command = os.environ.get("VERIFY_COMMAND", "").strip() or DEFAULT_VERIFY_COMMAND
+    resume_run_id = os.environ.get("RESUME_RUN_ID", "").strip()
 
     try:
         vals = hydrate_pr_fix(
@@ -322,6 +481,7 @@ def main(argv=None):
             review_body=review_body,
             verify_command=verify_command,
             token=token,
+            resume_run_id=resume_run_id,
         )
     except ValueError as exc:
         print(f"::error::{exc}")
