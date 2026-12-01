@@ -717,6 +717,25 @@ class TestSolveResume(unittest.TestCase):
         self.assertEqual(vals["resume_run_id"], "555")
         self.assertIn("Resume:", vals["instructions"])
 
+    def test_resume_pin_does_not_collide_with_issue_number_segment(self):
+        wrong = make_artifact(id=1, name="agent-wip-issue-12-555-1",
+                              created_at="2024-06-01T00:00:00Z", workflow_run_id=555)
+        fake = make_fake(artifacts=[wrong])
+        vals, notice = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="/solve resume 12", gh=fake,
+        ))
+        self.assertEqual(vals["resume_artifact_id"], "")
+        self.assertIn("No matching WIP artifact", notice)
+
+    def test_resume_workflow_dispatch_rejects_non_numeric_run_id(self):
+        fake = make_fake()
+        with self.assertRaises(ValueError):
+            hydrate_issue.hydrate_issue(
+                repo=REPO, issue_number="12", event_name="workflow_dispatch",
+                resume_run_id="abc", gh=fake,
+            )
+
 
 class TestPrFixResume(unittest.TestCase):
     def test_fix_resume_picks_latest_artifact_and_keeps_guidance(self):
@@ -774,6 +793,14 @@ class TestPrFixResume(unittest.TestCase):
         ))
         self.assertEqual(vals["resume_artifact_id"], "11")
         self.assertEqual(vals["resume_run_id"], "777")
+
+    def test_fix_workflow_dispatch_rejects_non_numeric_run_id(self):
+        fake = make_fake()
+        with self.assertRaises(ValueError):
+            hydrate_pr_fix.hydrate_pr_fix(
+                repo=REPO, pr_number="7", event_name="workflow_dispatch",
+                resume_run_id="not-a-number", gh=fake,
+            )
 
     def test_fix_resume_403_fails_open(self):
         class ForbiddenGh(FakeGh):
