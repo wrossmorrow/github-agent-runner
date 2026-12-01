@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -93,7 +94,7 @@ func TestUploadSessionArchive(t *testing.T) {
 		StartedAt:   time.Now().UTC().Add(-time.Second),
 		EndedAt:     time.Now().UTC(),
 	}
-	if err := uploadSessionArchive(context.Background(), client, "http://session-hub.local/v1/sessions", "sink-secret", meta, sessionFile); err != nil {
+	if err := uploadSessionArchive(context.Background(), client, "http://session-hub.local/v1/sessions", "sink-secret", meta, sessionFile, nil); err != nil {
 		t.Fatalf("uploadSessionArchive failed: %v", err)
 	}
 
@@ -225,4 +226,184 @@ func TestResolveSessionID(t *testing.T) {
 	}, nil); err == nil || !strings.Contains(err.Error(), "invalid sessionId") {
 		t.Fatalf("expected invalid sessionId error before starting pi, got %v", err)
 	}
+}
+
+func TestUploadSessionArchivePatchPart(t *testing.T) {
+	sessionFile := filepath.Join(t.TempDir(), "abc.jsonl")
+	if err := os.WriteFile(sessionFile, []byte("{\"type\":\"turn_start\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wantPatch := "diff --git a/app.go b/app.go\nindex 0000000..1111111 100644\n"
+	var gotMeta SessionArchiveMetadata
+	var gotPatch string
+	client := &http.Client{
+		Transport: handlerRoundTripper{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mr, err := r.MultipartReader()
+			if err != nil {
+				t.Errorf("MultipartReader: %v", err)
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			for {
+				part, err := mr.NextPart()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Errorf("NextPart: %v", err)
+					break
+				}
+				switch part.FormName() {
+				case "metadata":
+					if err := json.NewDecoder(part).Decode(&gotMeta); err != nil {
+						t.Errorf("decode metadata: %v", err)
+					}
+				case "patch":
+					if got := part.Header.Get("Content-Disposition"); !strings.Contains(got, `filename="wip.patch.gz"`) {
+						t.Errorf("patch Content-Disposition = %q, want filename wip.patch.gz", got)
+					}
+					if ct := part.Header.Get("Content-Type"); ct != "application/gzip" {
+						t.Errorf("patch Content-Type = %q, want application/gzip", ct)
+					}
+					gz, err := gzip.NewReader(part)
+					if err != nil {
+						t.Errorf("gzip.NewReader: %v", err)
+						continue
+					}
+					raw, err := io.ReadAll(gz)
+					_ = gz.Close()
+					if err != nil {
+						t.Errorf("read gzipped patch: %v", err)
+					}
+					gotPatch = string(raw)
+				}
+			}
+			w.WriteHeader(http.StatusAccepted)
+		})},
+	}
+
+	meta := SessionArchiveMetadata{
+		SessionID:       "uuid-1234",
+		SessionKind:     "write-branch",
+		SessionName:     "org/repo#53",
+		Status:          "closed",
+		HasWIPPatch:     true,
+		WIPPatchBaseSHA: "abc123",
+		EndReason:       "error",
+		StartedAt:       time.Now().UTC().Add(-time.Second),
+		EndedAt:         time.Now().UTC(),
+	}
+	if err := uploadSessionArchive(context.Background(), client, "http://session-hub.local/v1/sessions", "sink-secret", meta, sessionFile, []byte(wantPatch)); err != nil {
+		t.Fatalf("uploadSessionArchive failed: %v", err)
+	}
+
+	if gotPatch != wantPatch {
+		t.Fatalf("decoded patch = %q, want %q", gotPatch, wantPatch)
+	}
+	if !gotMeta.HasWIPPatch || gotMeta.WIPPatchBaseSHA != "abc123" {
+		t.Fatalf("expected has_wip_patch + wip_patch_base_sha in metadata, got %+v", gotMeta)
+	}
+}
+
+func TestCaptureDirtyWorkdirPatch(t *testing.T) {
+	_, repo := initTestRepoWithBareRemote(t)
+	headSHA := strings.TrimSpace(func() string {
+		out, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").CombinedOutput()
+		if err != nil {
+			t.Fatalf("rev-parse HEAD: %v\n%s", err, string(out))
+		}
+		return string(out)
+	}())
+
+	t.Run("returns empty patch when clean", func(t *testing.T) {
+		var logs safeBuffer
+		patch, baseSHA := captureDirtyWorkdirPatch(context.Background(), repo, 0, &logs)
+		if patch != nil {
+			t.Fatalf("expected empty patch for clean repo, got %d bytes", len(patch))
+		}
+		if baseSHA != headSHA {
+			t.Fatalf("baseSHA = %q, want %q", baseSHA, headSHA)
+		}
+	})
+
+	t.Run("captures edits and leaves the real index untouched", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n\nfunc Edited() bool { return true }\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "new-file.txt"), []byte("new\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(repo, "remove.go")); err != nil {
+			t.Fatal(err)
+		}
+
+		var logs safeBuffer
+		patch, baseSHA := captureDirtyWorkdirPatch(context.Background(), repo, 0, &logs)
+		if patch == nil {
+			t.Fatalf("expected non-empty patch, logs:\n%s", logs.String())
+		}
+		if !strings.Contains(string(patch), "diff --git a/app.go b/app.go") {
+			t.Fatalf("expected app.go change in patch, got:\n%s", string(patch))
+		}
+		if !strings.Contains(string(patch), "new file mode") && !strings.Contains(string(patch), "new file:") {
+			t.Fatalf("expected new-file in patch, got:\n%s", string(patch))
+		}
+		if !strings.Contains(string(patch), "delete file mode") && !strings.Contains(string(patch), "deleted file mode") {
+			t.Fatalf("expected deletion in patch, got:\n%s", string(patch))
+		}
+		if baseSHA != headSHA {
+			t.Fatalf("baseSHA = %q, want %q", baseSHA, headSHA)
+		}
+
+		// The repository's own index and worktree must be untouched.
+		out, err := exec.Command("git", "-C", repo, "diff", "--cached").CombinedOutput()
+		if err != nil {
+			t.Fatalf("git diff --cached: %v\n%s", err, string(out))
+		}
+		if strings.TrimSpace(string(out)) != "" {
+			t.Fatalf("real index should be untouched, got cached diff:\n%s", string(out))
+		}
+
+		// The captured patch must apply cleanly on a pristine checkout of HEAD.
+		cleanDir := filepath.Join(t.TempDir(), "clean")
+		if out, err := exec.Command("git", "clone", repo, cleanDir).CombinedOutput(); err != nil {
+			t.Fatalf("git clone: %v\n%s", err, string(out))
+		}
+		patchFile := filepath.Join(t.TempDir(), "wip.patch")
+		if err := os.WriteFile(patchFile, patch, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("git", "-C", cleanDir, "apply", "--check", patchFile).CombinedOutput(); err != nil {
+			t.Fatalf("git apply --check failed: %v\n%s", err, string(out))
+		}
+	})
+
+	t.Run("skips patch over the size cap", func(t *testing.T) {
+		var logs safeBuffer
+		patch, _ := captureDirtyWorkdirPatch(context.Background(), repo, 1, &logs)
+		if patch != nil {
+			t.Fatalf("expected nil patch over the cap, got %d bytes", len(patch))
+		}
+		if !strings.Contains(logs.String(), "skipping") {
+			t.Fatalf("expected skip warning in logs, got:\n%s", logs.String())
+		}
+	})
+
+	t.Run("clean after restore", func(t *testing.T) {
+		if out, err := exec.Command("git", "-C", repo, "checkout", "--", "app.go").CombinedOutput(); err != nil {
+			t.Fatalf("git checkout: %v\n%s", err, string(out))
+		}
+		if err := os.Remove(filepath.Join(repo, "new-file.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("git", "-C", repo, "checkout", "--", "remove.go").CombinedOutput(); err != nil {
+			t.Fatalf("git checkout: %v\n%s", err, string(out))
+		}
+		var logs safeBuffer
+		patch, _ := captureDirtyWorkdirPatch(context.Background(), repo, 0, &logs)
+		if patch != nil {
+			t.Fatalf("expected empty patch after restore, got %d bytes", len(patch))
+		}
+	})
 }

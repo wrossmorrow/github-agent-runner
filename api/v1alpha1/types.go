@@ -146,6 +146,12 @@ type GatewaySpec struct {
 type SessionSinkSpec struct {
 	Endpoint      string     `json:"endpoint"`
 	AuthSecretRef *SecretRef `json:"authSecretRef,omitempty"`
+	// AttachDirtyPatch opts in to attaching a gzipped dirty-workdir patch to
+	// the status="closed" upload on failed write-branch runs. Default false.
+	AttachDirtyPatch bool `json:"attachDirtyPatch,omitempty"`
+	// MaxPatchBytes caps the uncompressed patch size in bytes. Zero selects the
+	// default (2 MiB); negative values are rejected by Validate().
+	MaxPatchBytes int `json:"maxPatchBytes,omitempty"`
 }
 
 // SecretRef references a Kubernetes Secret.
@@ -302,6 +308,9 @@ func (d *AgenticRunnerDeployment) Validate() error {
 	if d.Spec.Agent.SessionSink != nil {
 		if err := validateURL(d.Spec.Agent.SessionSink.Endpoint, "spec.agent.sessionSink.endpoint"); err != nil {
 			errs = append(errs, err)
+		}
+		if d.Spec.Agent.SessionSink.MaxPatchBytes < 0 {
+			errs = append(errs, errors.New("spec.agent.sessionSink.maxPatchBytes must be >= 0"))
 		}
 	}
 	normToName := map[string]string{}

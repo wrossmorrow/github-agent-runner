@@ -133,6 +133,16 @@ func TestDeploymentValidate(t *testing.T) {
 		t.Fatalf("expected valid sessionSink to pass validation, got %v", err)
 	}
 
+	withAttachDirtyPatch := validDeployment()
+	withAttachDirtyPatch.Spec.Agent.SessionSink = &SessionSinkSpec{
+		Endpoint:         "http://session-hub.session-system.svc.cluster.local:8080/v1/sessions",
+		AttachDirtyPatch: true,
+		MaxPatchBytes:    1024,
+	}
+	if err := withAttachDirtyPatch.Validate(); err != nil {
+		t.Fatalf("expected sessionSink with attachDirtyPatch and positive maxPatchBytes to pass validation, got %v", err)
+	}
+
 	negRetries := -1
 	badProtected := []string{"main", "bad branch"}
 	cases := []struct {
@@ -267,6 +277,13 @@ func TestDeploymentValidate(t *testing.T) {
 				d.Spec.Agent.SessionSink = &SessionSinkSpec{Endpoint: "not-a-url"}
 			},
 			wantErr: "sessionSink.endpoint",
+		},
+		{
+			name: "negative sessionSink maxPatchBytes",
+			mutate: func(d *AgenticRunnerDeployment) {
+				d.Spec.Agent.SessionSink = &SessionSinkSpec{Endpoint: "http://session-hub.session-system.svc.cluster.local:8080/v1/sessions", MaxPatchBytes: -1}
+			},
+			wantErr: "maxPatchBytes",
 		},
 		{
 			name: "duplicate inline mcpServers name",

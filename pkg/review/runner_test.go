@@ -148,6 +148,24 @@ func TestHelperPiReview(t *testing.T) {
 			continue
 		}
 
+		if mode == "write_and_fail" {
+			// Simulate an agent that starts editing the workspace and then dies
+			// with a permanent model error (no retries).
+			_ = os.WriteFile("wip-edit.txt", []byte("wip\n"), 0o600)
+			_ = enc.Encode(map[string]any{
+				"type": "agent_end",
+				"messages": []any{
+					map[string]any{
+						"role":         "assistant",
+						"stopReason":   "error",
+						"errorMessage": "401 Unauthorized",
+						"content":      []any{},
+					},
+				},
+			})
+			continue
+		}
+
 		if mode == "model_error" {
 			_ = enc.Encode(map[string]any{
 				"type": "agent_end",
@@ -1920,4 +1938,347 @@ func TestIsTransientTransportErrorHTTPStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+type sinkCapture struct {
+	mu            sync.Mutex
+	actedHadPatch bool
+	closedMeta    SessionArchiveMetadata
+	closedPatch   []byte
+	activeMetas   []SessionArchiveMetadata
+	closedMetas   []SessionArchiveMetadata
+}
+
+func (c *sinkCapture) handler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var meta SessionArchiveMetadata
+		var patch []byte
+		if mr, err := r.MultipartReader(); err == nil {
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				switch part.FormName() {
+				case "metadata":
+					_ = json.NewDecoder(part).Decode(&meta)
+				case "patch":
+					gz, err := gzip.NewReader(part)
+					if err == nil {
+						raw, err := io.ReadAll(gz)
+						_ = gz.Close()
+						if err == nil {
+							patch = raw
+						}
+					}
+				}
+			}
+		}
+		c.mu.Lock()
+		if meta.Status == "active" {
+			c.activeMetas = append(c.activeMetas, meta)
+			if patch != nil {
+				c.actedHadPatch = true
+			}
+		} else if meta.Status == "closed" {
+			c.closedMetas = append(c.closedMetas, meta)
+			c.closedMeta = meta
+			c.closedPatch = patch
+		}
+		c.mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}
+}
+
+func (c *sinkCapture) assertPatchAppliesOnCleanClone(t *testing.T, repo string, patch []byte) {
+	t.Helper()
+	cleanDir := filepath.Join(t.TempDir(), "clean")
+	if out, err := exec.Command("git", "clone", repo, cleanDir).CombinedOutput(); err != nil {
+		t.Fatalf("git clone: %v\n%s", err, string(out))
+	}
+	patchFile := filepath.Join(t.TempDir(), "wip.patch")
+	if err := os.WriteFile(patchFile, patch, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", cleanDir, "apply", "--check", patchFile).CombinedOutput(); err != nil {
+		t.Fatalf("git apply --check failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestRunnerFailedWriteBranchAttachesDirtyPatch(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_and_fail")
+
+	_, repo := initTestRepoWithBareRemote(t)
+	headSHA := headSHAFor(t, repo)
+
+	cap := &sinkCapture{}
+	server := httptest.NewServer(cap.handler())
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:                       exe,
+			PiArgs:                      []string{"-test.run=TestHelperPiReview"},
+			Mode:                        v1alpha1.AgentModeWriteBranch,
+			SessionSinkEndpoint:         server.URL,
+			SessionSinkAttachDirtyPatch: true,
+		},
+	}
+
+	var logs safeBuffer
+	_, err = runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Implement the requested file",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+	}, &logs)
+	if err == nil {
+		t.Fatal("expected the run to fail")
+	}
+
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if cap.actedHadPatch {
+		t.Fatal("status=\"active\" uploads must never carry a patch")
+	}
+	if len(cap.closedMetas) == 0 {
+		t.Fatal("expected a status=\"closed\" upload")
+	}
+	closed := cap.closedMetas[len(cap.closedMetas)-1]
+	if len(cap.closedPatch) == 0 {
+		t.Fatalf("expected a gzipped patch part on the closed upload, logs:\n%s", logs.String())
+	}
+	if !closed.HasWIPPatch {
+		t.Fatalf("expected has_wip_patch=true in closed metadata, got %+v", closed)
+	}
+	if closed.WIPPatchBaseSHA != headSHA {
+		t.Fatalf("WIPPatchBaseSHA = %q, want %q", closed.WIPPatchBaseSHA, headSHA)
+	}
+	cap.assertPatchAppliesOnCleanClone(t, repo, cap.closedPatch)
+}
+
+func TestRunnerFailedWriteBranchPatchOmittedWhenDisabled(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_and_fail")
+
+	_, repo := initTestRepoWithBareRemote(t)
+	cap := &sinkCapture{}
+	server := httptest.NewServer(cap.handler())
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               exe,
+			PiArgs:              []string{"-test.run=TestHelperPiReview"},
+			Mode:                v1alpha1.AgentModeWriteBranch,
+			SessionSinkEndpoint: server.URL,
+		},
+	}
+
+	var logs safeBuffer
+	if _, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Implement the requested file",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+	}, &logs); err == nil {
+		t.Fatal("expected the run to fail")
+	}
+
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if len(cap.closedPatch) != 0 {
+		t.Fatalf("expected no patch part when attachDirtyPatch is disabled, got %d bytes", len(cap.closedPatch))
+	}
+	if len(cap.closedMetas) == 0 {
+		t.Fatal("expected a status=\"closed\" upload")
+	}
+	if cap.closedMetas[len(cap.closedMetas)-1].HasWIPPatch {
+		t.Fatalf("expected has_wip_patch=false when disabled, got %+v", cap.closedMetas[len(cap.closedMetas)-1])
+	}
+}
+
+func TestRunnerFailedWriteBranchPatchOmittedWhenClean(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "model_error")
+
+	_, repo := initTestRepoWithBareRemote(t)
+	cap := &sinkCapture{}
+	server := httptest.NewServer(cap.handler())
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:                       exe,
+			PiArgs:                      []string{"-test.run=TestHelperPiReview"},
+			Mode:                        v1alpha1.AgentModeWriteBranch,
+			SessionSinkEndpoint:         server.URL,
+			SessionSinkAttachDirtyPatch: true,
+		},
+	}
+
+	var logs safeBuffer
+	if _, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Implement the requested file",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+	}, &logs); err == nil {
+		t.Fatal("expected the run to fail")
+	}
+
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if len(cap.closedPatch) != 0 {
+		t.Fatalf("expected no patch part for a clean workspace, got %d bytes", len(cap.closedPatch))
+	}
+}
+
+func TestRunnerFailedWriteBranchPatchOmittedOverCap(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_and_fail")
+
+	_, repo := initTestRepoWithBareRemote(t)
+	cap := &sinkCapture{}
+	server := httptest.NewServer(cap.handler())
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:                       exe,
+			PiArgs:                      []string{"-test.run=TestHelperPiReview"},
+			Mode:                        v1alpha1.AgentModeWriteBranch,
+			SessionSinkEndpoint:         server.URL,
+			SessionSinkAttachDirtyPatch: true,
+			SessionSinkMaxPatchBytes:    1,
+		},
+	}
+
+	var logs safeBuffer
+	if _, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Implement the requested file",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+	}, &logs); err == nil {
+		t.Fatal("expected the run to fail")
+	}
+
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if len(cap.closedPatch) != 0 {
+		t.Fatalf("expected no patch part over the cap, got %d bytes", len(cap.closedPatch))
+	}
+	if !strings.Contains(logs.String(), "skipping") {
+		t.Fatalf("expected an over-cap skip warning, got:\n%s", logs.String())
+	}
+}
+
+func TestRunnerFailedReadOnlyRunNeverAttachesPatch(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "model_error")
+
+	_, repo := initTestRepoWithBareRemote(t)
+	if err := os.WriteFile(filepath.Join(repo, "dirty.txt"), []byte("dirty\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cap := &sinkCapture{}
+	server := httptest.NewServer(cap.handler())
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:                       exe,
+			PiArgs:                      []string{"-test.run=TestHelperPiReview"},
+			Mode:                        "read-only",
+			SessionSinkEndpoint:         server.URL,
+			SessionSinkAttachDirtyPatch: true,
+		},
+	}
+
+	var logs safeBuffer
+	if _, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+	}, &logs); err == nil {
+		t.Fatal("expected the run to fail")
+	}
+
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if len(cap.closedPatch) != 0 {
+		t.Fatalf("read-only runs must never attach a patch, got %d bytes", len(cap.closedPatch))
+	}
+}
+
+func TestRunnerSuccessfulRunNeverAttachesPatch(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "ok")
+
+	_, repo := initTestRepoWithBareRemote(t)
+	if err := os.WriteFile(filepath.Join(repo, "dirty.txt"), []byte("dirty\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cap := &sinkCapture{}
+	server := httptest.NewServer(cap.handler())
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:                       exe,
+			PiArgs:                      []string{"-test.run=TestHelperPiReview"},
+			SessionSinkEndpoint:         server.URL,
+			SessionSinkAttachDirtyPatch: true,
+		},
+	}
+
+	var logs safeBuffer
+	if _, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+	}, &logs); err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if len(cap.closedPatch) != 0 {
+		t.Fatalf("successful runs must never attach a patch, got %d bytes", len(cap.closedPatch))
+	}
+}
+
+func headSHAFor(t *testing.T, repo string) string {
+	t.Helper()
+	out, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").CombinedOutput()
+	if err != nil {
+		t.Fatalf("rev-parse HEAD: %v\n%s", err, string(out))
+	}
+	return strings.TrimSpace(string(out))
 }

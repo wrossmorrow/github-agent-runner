@@ -494,6 +494,38 @@ func TestRenderSessionSink(t *testing.T) {
 	}
 }
 
+func TestRenderSessionSinkAttachDirtyPatch(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+		Endpoint:         "http://session-hub.session-system.svc.cluster.local:8090/v1/sessions",
+		AttachDirtyPatch: true,
+		MaxPatchBytes:    1234,
+	}
+
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+
+	cfgJSON := bundle.AgentConfigMap["data"].(map[string]string)["config.json"]
+	if !strings.Contains(cfgJSON, `"sessionSinkAttachDirtyPatch": true`) {
+		t.Fatalf("expected sessionSinkAttachDirtyPatch in config.json, got:\n%s", cfgJSON)
+	}
+	if !strings.Contains(cfgJSON, `"sessionSinkMaxPatchBytes": 1234`) {
+		t.Fatalf("expected sessionSinkMaxPatchBytes in config.json, got:\n%s", cfgJSON)
+	}
+	var rtCfg AgentRuntimeConfig
+	if err := json.Unmarshal([]byte(cfgJSON), &rtCfg); err != nil {
+		t.Fatalf("unmarshal config.json: %v", err)
+	}
+	if !rtCfg.SessionSinkAttachDirtyPatch {
+		t.Fatalf("SessionSinkAttachDirtyPatch = false, want true")
+	}
+	if rtCfg.SessionSinkMaxPatchBytes != 1234 {
+		t.Fatalf("SessionSinkMaxPatchBytes = %d, want 1234", rtCfg.SessionSinkMaxPatchBytes)
+	}
+}
+
 func TestRenderMCPServers(t *testing.T) {
 	dep, tc := sampleInputs()
 	dep.Spec.Agent.MCPServerRefs = []v1alpha1.LocalRef{{Name: "internal-docs"}, {Name: "local-mcp"}}

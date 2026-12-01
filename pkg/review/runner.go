@@ -53,20 +53,22 @@ Use your file and bash tools to implement the requested changes in the workspace
 
 // Config holds runtime settings loaded by agentrunnerd from /etc/agentrunner/config.json.
 type Config struct {
-	PiBin               string              `json:"piBin,omitempty"`
-	PiArgs              []string            `json:"piArgs,omitempty"`
-	Harness             string              `json:"harness"`
-	Mode                string              `json:"mode,omitempty"`
-	Provider            string              `json:"provider,omitempty"`
-	Model               string              `json:"model"`
-	AllowedModels       []string            `json:"allowedModels,omitempty"`
-	GatewayEndpoint     string              `json:"gatewayEndpoint"`
-	SessionSinkEndpoint string              `json:"sessionSinkEndpoint,omitempty"`
-	Limits              v1alpha1.LimitsSpec `json:"limits,omitempty"`
-	AgentsDirs          []string            `json:"agentsDirs,omitempty"`
-	ProtectedBranches   *[]string           `json:"protectedBranches,omitempty"`
-	MCPServers          []MCPServerConfig   `json:"mcpServers,omitempty"`
-	Attribution         map[string]string   `json:"attributionHeaders,omitempty"`
+	PiBin                       string              `json:"piBin,omitempty"`
+	PiArgs                      []string            `json:"piArgs,omitempty"`
+	Harness                     string              `json:"harness"`
+	Mode                        string              `json:"mode,omitempty"`
+	Provider                    string              `json:"provider,omitempty"`
+	Model                       string              `json:"model"`
+	AllowedModels               []string            `json:"allowedModels,omitempty"`
+	GatewayEndpoint             string              `json:"gatewayEndpoint"`
+	SessionSinkEndpoint         string              `json:"sessionSinkEndpoint,omitempty"`
+	SessionSinkAttachDirtyPatch bool                `json:"sessionSinkAttachDirtyPatch,omitempty"`
+	SessionSinkMaxPatchBytes    int                 `json:"sessionSinkMaxPatchBytes,omitempty"`
+	Limits                      v1alpha1.LimitsSpec `json:"limits,omitempty"`
+	AgentsDirs                  []string            `json:"agentsDirs,omitempty"`
+	ProtectedBranches           *[]string           `json:"protectedBranches,omitempty"`
+	MCPServers                  []MCPServerConfig   `json:"mcpServers,omitempty"`
+	Attribution                 map[string]string   `json:"attributionHeaders,omitempty"`
 }
 
 // MCPServerConfig configures an MCP server rendered into $PI_CODING_AGENT_DIR/mcp.json.
@@ -192,7 +194,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 		meta.Turns = int(turns.Load())
 		activeCtx, activeCancel := context.WithTimeout(context.Background(), sessionSinkActiveTimeout)
 		defer activeCancel()
-		if uerr := uploadSessionArchive(activeCtx, r.SessionSinkClient, sinkEndpoint, sinkToken, meta, sessionFile); uerr != nil {
+		if uerr := uploadSessionArchive(activeCtx, r.SessionSinkClient, sinkEndpoint, sinkToken, meta, sessionFile, nil); uerr != nil {
 			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: session archive upload failed: %v\n", uerr)
 		}
 	}
@@ -285,6 +287,16 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 			if outcome != nil && outcome.PRNumber > 0 {
 				prNumber = outcome.PRNumber
 			}
+			// Fail-open dirty-workdir patch capture: only on failed/timed-out
+			// write-branch runs with the opt-in flag enabled.
+			var wipPatch []byte
+			var wipPatchBaseSHA string
+			if outcome == nil && IsWriteOutput(req.Output) && r.Config.SessionSinkAttachDirtyPatch {
+				patchCtx, patchCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				wipPatch, wipPatchBaseSHA = captureDirtyWorkdirPatch(patchCtx, req.Workspace, r.Config.SessionSinkMaxPatchBytes, logOut)
+				patchCancel()
+			}
+
 			meta := SessionArchiveMetadata{
 				SessionID:   sessionID,
 				SessionKind: sessionKind,
@@ -311,8 +323,12 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 				meta.Verdict = outcome.Result.Verdict
 				meta.Findings = len(outcome.Result.Comments)
 			}
+			if len(wipPatch) > 0 {
+				meta.HasWIPPatch = true
+				meta.WIPPatchBaseSHA = wipPatchBaseSHA
+			}
 			uploadCtx, uploadCancel := context.WithTimeout(context.Background(), 15*time.Second)
-			if uerr := uploadSessionArchive(uploadCtx, r.SessionSinkClient, sinkEndpoint, os.Getenv("SESSION_SINK_TOKEN"), meta, sessionFile); uerr != nil {
+			if uerr := uploadSessionArchive(uploadCtx, r.SessionSinkClient, sinkEndpoint, os.Getenv("SESSION_SINK_TOKEN"), meta, sessionFile, wipPatch); uerr != nil {
 				_, _ = fmt.Fprintf(logOut, "agentrunner: warning: session archive upload failed: %v\n", uerr)
 			}
 			uploadCancel()

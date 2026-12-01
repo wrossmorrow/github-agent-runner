@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/textproto"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -33,28 +35,30 @@ func resolveSessionID(raw string) (string, error) {
 // SessionArchiveMetadata captures generic run metadata sent alongside a compressed
 // transcript to an optional HTTP sessionSink endpoint.
 type SessionArchiveMetadata struct {
-	Status      string         `json:"status,omitempty"`
-	SessionID   string         `json:"session_id"`
-	SessionKind string         `json:"session_kind"`
-	SessionName string         `json:"session_name"`
-	Repo        string         `json:"repo,omitempty"`
-	PRNumber    int            `json:"pr_number,omitempty"`
-	IssueNumber int            `json:"issue_number,omitempty"`
-	RunID       string         `json:"run_id,omitempty"`
-	HeadSHA     string         `json:"head_sha,omitempty"`
-	BaseRef     string         `json:"base_ref,omitempty"`
-	Tag         string         `json:"tag,omitempty"`
-	Provider    string         `json:"provider,omitempty"`
-	Model       string         `json:"model,omitempty"`
-	Mode        string         `json:"mode,omitempty"`
-	Output      string         `json:"output,omitempty"`
-	Verdict     string         `json:"verdict,omitempty"`
-	Findings    int            `json:"findings"`
-	Turns       int            `json:"turns"`
-	EndReason   string         `json:"end_reason,omitempty"`
-	StartedAt   time.Time      `json:"started_at"`
-	EndedAt     time.Time      `json:"ended_at,omitzero"`
-	Stats       map[string]any `json:"stats,omitempty"`
+	Status          string         `json:"status,omitempty"`
+	SessionID       string         `json:"session_id"`
+	SessionKind     string         `json:"session_kind"`
+	SessionName     string         `json:"session_name"`
+	Repo            string         `json:"repo,omitempty"`
+	PRNumber        int            `json:"pr_number,omitempty"`
+	IssueNumber     int            `json:"issue_number,omitempty"`
+	RunID           string         `json:"run_id,omitempty"`
+	HeadSHA         string         `json:"head_sha,omitempty"`
+	BaseRef         string         `json:"base_ref,omitempty"`
+	Tag             string         `json:"tag,omitempty"`
+	Provider        string         `json:"provider,omitempty"`
+	Model           string         `json:"model,omitempty"`
+	Mode            string         `json:"mode,omitempty"`
+	Output          string         `json:"output,omitempty"`
+	Verdict         string         `json:"verdict,omitempty"`
+	Findings        int            `json:"findings"`
+	Turns           int            `json:"turns"`
+	EndReason       string         `json:"end_reason,omitempty"`
+	StartedAt       time.Time      `json:"started_at"`
+	EndedAt         time.Time      `json:"ended_at,omitzero"`
+	Stats           map[string]any `json:"stats,omitempty"`
+	HasWIPPatch     bool           `json:"has_wip_patch,omitempty"`
+	WIPPatchBaseSHA string         `json:"wip_patch_base_sha,omitempty"`
 }
 
 func generateUUIDv4() string {
@@ -99,9 +103,121 @@ func deriveSessionName(req Request, sessionID string) string {
 	}
 }
 
+// defaultMaxWIPPatchBytes is the fallback cap on the uncompressed working-tree
+// patch size in bytes when SessionSinkMaxPatchBytes is zero.
+const defaultMaxWIPPatchBytes = 2 * 1024 * 1024
+
+// captureDirtyWorkdirPatch produces a binary-safe diff of the workspace's
+// uncommitted changes against HEAD. It never mutates the repository: it stages
+// into a throwaway GIT_INDEX_FILE with a throwaway GIT_OBJECT_DIRECTORY (real
+// objects reachable via GIT_ALTERNATE_OBJECT_DIRECTORIES). Returns a non-nil
+// patch (uncompressed) and the HEAD sha when the workspace is dirty, and nil
+// patch otherwise. All failure modes are fail-open (warning + nil patch).
+func captureDirtyWorkdirPatch(ctx context.Context, workspace string, maxBytes int, logOut io.Writer) ([]byte, string) {
+	warn := func(err error) {
+		if logOut == nil {
+			return
+		}
+		_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not capture dirty workdir patch: %v\n", err)
+	}
+	if strings.TrimSpace(workspace) == "" {
+		return nil, ""
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxWIPPatchBytes
+	}
+
+	gitDirBytes, err := runPatchGit(ctx, workspace, "rev-parse", "--git-dir")
+	if err != nil {
+		warn(fmt.Errorf("resolving git dir: %w", err))
+		return nil, ""
+	}
+	gitDir := strings.TrimSpace(string(gitDirBytes))
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(workspace, gitDir)
+	}
+	objectsDir := filepath.Join(gitDir, "objects")
+	if st, err := os.Stat(objectsDir); err != nil || !st.IsDir() {
+		warn(fmt.Errorf("git objects directory %q unavailable: %w", objectsDir, err))
+		return nil, ""
+	}
+
+	baseSHABytes, err := runPatchGit(ctx, workspace, "rev-parse", "HEAD")
+	if err != nil {
+		warn(fmt.Errorf("resolving HEAD: %w", err))
+		return nil, ""
+	}
+	baseSHA := strings.TrimSpace(string(baseSHABytes))
+
+	tmpDir, err := os.MkdirTemp("", "agentrunner-patch-*")
+	if err != nil {
+		warn(err)
+		return nil, ""
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	objectDir := filepath.Join(tmpDir, "objects")
+	if err := os.MkdirAll(objectDir, 0o755); err != nil {
+		warn(err)
+		return nil, ""
+	}
+	indexFile := filepath.Join(tmpDir, "index")
+
+	// Stage everything into the temp index without touching the real one.
+	if _, err := runPatchGitWithEnv(ctx, workspace, []string{
+		"GIT_INDEX_FILE=" + indexFile,
+		"GIT_OBJECT_DIRECTORY=" + objectDir,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + objectsDir,
+	}, "add", "-A"); err != nil {
+		warn(fmt.Errorf("staging changes: %w", err))
+		return nil, ""
+	}
+	patch, err := runPatchGitWithEnv(ctx, workspace, []string{
+		"GIT_INDEX_FILE=" + indexFile,
+		"GIT_OBJECT_DIRECTORY=" + objectDir,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + objectsDir,
+	}, "diff", "--cached", "--binary", "HEAD")
+	if err != nil {
+		warn(fmt.Errorf("producing patch: %w", err))
+		return nil, ""
+	}
+	if len(patch) == 0 {
+		return nil, baseSHA
+	}
+	if len(patch) > maxBytes {
+		if logOut != nil {
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: dirty workdir patch is %d bytes (cap %d bytes); skipping attachment\n", len(patch), maxBytes)
+		}
+		return nil, baseSHA
+	}
+	return patch, baseSHA
+}
+
+// runPatchGit runs a read-only git command against the workspace.
+func runPatchGit(ctx context.Context, workspace string, args ...string) ([]byte, error) {
+	return runPatchGitWithEnv(ctx, workspace, nil, args...)
+}
+
+func runPatchGitWithEnv(ctx context.Context, workspace string, extraEnv []string, args ...string) ([]byte, error) {
+	fullArgs := append([]string{"-c", "safe.directory=" + workspace, "-C", workspace}, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	env = append(env, extraEnv...)
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git %s failed: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
 // uploadSessionArchive sends a fail-open multipart/form-data POST containing `metadata`
-// (metadata.json) and, if present, `transcript` (transcript.jsonl.gz).
-func uploadSessionArchive(ctx context.Context, client *http.Client, endpoint, token string, meta SessionArchiveMetadata, sessionFile string) error {
+// (metadata.json) and, if present, `transcript` (transcript.jsonl.gz). When a
+// non-empty patch is provided it is gzipped and attached as `patch`
+// (wip.patch.gz).
+func uploadSessionArchive(ctx context.Context, client *http.Client, endpoint, token string, meta SessionArchiveMetadata, sessionFile string, patch []byte) error {
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
 		return fmt.Errorf("marshal session metadata: %w", err)
@@ -137,6 +253,25 @@ func uploadSessionArchive(ctx context.Context, client *http.Client, endpoint, to
 					if _, err := trPart.Write(gzBuf.Bytes()); err != nil {
 						return err
 					}
+				}
+			}
+		}
+	}
+
+	if len(patch) > 0 {
+		var gzBuf bytes.Buffer
+		gz := gzip.NewWriter(&gzBuf)
+		if _, err := gz.Write(patch); err == nil {
+			if err := gz.Close(); err == nil {
+				patchHeader := make(textproto.MIMEHeader)
+				patchHeader.Set("Content-Disposition", `form-data; name="patch"; filename="wip.patch.gz"`)
+				patchHeader.Set("Content-Type", "application/gzip")
+				patchPart, err := mw.CreatePart(patchHeader)
+				if err != nil {
+					return err
+				}
+				if _, err := patchPart.Write(gzBuf.Bytes()); err != nil {
+					return err
 				}
 			}
 		}
