@@ -31,7 +31,7 @@ features:
   - title: Reusable Workflows & Doctor CLI
     details: Drop 4 thin workflow_call callers into any repo and verify settings, rulesets, secrets, and K8s runners in seconds with agentrunner-doctor.
   - title: Local Models & Agent Router
-    details: Run self-hosted and open-weight models (Qwen, Inkling, vLLM, flint) or multiplex across providers via an Agent Router — zero upstream LLM keys inside runner pods, with allowlisted per-run overrides (allowedModels) and fail-open MCP/session telemetry.
+    details: Run self-hosted and open-weight models (Qwen, Inkling, flint) or multiplex across providers via an Agent Router — zero upstream LLM keys inside runner pods, with allowlisted per-run overrides (allowedModels) and fail-open MCP/session telemetry.
 ---
 
 <div class="ag-section">

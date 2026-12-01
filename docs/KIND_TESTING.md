@@ -1,6 +1,6 @@
 # Local Testing with `kind`
 
-This guide walks through standing up a local **Kubernetes in Docker (`kind`)** cluster, installing **ARC v2**, loading locally built `agent` and `github-auth` sidecar images, and pointing the agent at a locally running model server (such as `flint` on `host.docker.internal`).
+This guide walks through standing up a local **Kubernetes in Docker (`kind`)** cluster, installing **ARC v2**, loading locally built `agent` and `github-auth` sidecar images, and pointing the agent at a locally running model server (such as `flint` served under `rec` on `host.docker.internal`).
 
 > **Why `kind` works cleanly with ARC v2**: ARC v2 uses outbound long-polling to GitHub, so no public IP, LoadBalancer, or incoming webhook tunnel is needed.
 >
@@ -41,9 +41,9 @@ Used solely by the `github-auth` sidecar so the agent pod itself is bounded by G
 
 ---
 
-## 3. Local Model Setup (`flint` or Local OpenAI-Compatible Gateway)
+## 3. Local Model Setup (`flint` on `rec` or other Local OpenAI-Compatible Gateway)
 
-If `flint` (or another local model gateway / `llama-server` / LiteLLM) is running on your host machine on port `11500`:
+If `rec` is serving `flint` (or there is another local model gateway / `llama-server` / LiteLLM) on your host machine on port `11500`:
 
 1. Make sure the host service listens on `0.0.0.0:11500` (or is reachable via `host.docker.internal:11500` from Docker containers — Docker Desktop / OrbStack routes `host.docker.internal` to the host automatically).
 2. Pass `-gateway http://host.docker.internal:11500/v1` to `agentrunner-render`.
