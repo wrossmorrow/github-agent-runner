@@ -156,6 +156,19 @@ jobs:
 
 If the agent step fails or times out with uncommitted changes in the workspace, `solve` captures `wip.patch` + `manifest.json` (`save-dirty-workdir`, fail-open, 5 MiB cap) and uploads it as a 7-day Actions artifact (`agent-wip-issue-<issue>-<run_id>-<attempt>`), linked as `[WIP patch]` in the sticky status comment's `failed` row.
 
+### Resuming a failed run
+
+Comment triggers support `/solve resume [run-id] [extra guidance]` (and `/fix resume`
+for the fix workflow). When present, hydration lists the repo's WIP artifacts
+(paginated, `agent-wip-issue-<issue>-*`, non-expired) and pins the match to the
+given run id, emits `resume_artifact_id` / `resume_artifact_name` / `resume_run_id`,
+and appends a resume section to the hydrated prompt naming the WIP artifact for
+inspection. Note that the reusable workflows do **not** download or apply the
+WIP patch yet — the workspace stays clean (clean-slate for the run) and the agent
+is told to inspect `git status` / `git diff` and re-do the work if the prior
+partial edits are not in the tree. The `actions: read` grant is needed for
+artifact discovery; a 403 fails open with a warning and falls back to clean-slate.
+
 ## 3. Reusable Agent Fix PR (`reusable-fix-pr.yml`)
 
 Updates an existing PR in response to feedback (changes requested / comments).
@@ -191,6 +204,19 @@ jobs:
 ```
 
 If the agent step fails or times out with uncommitted changes in the workspace, `fix` captures `wip.patch` + `manifest.json` (`save-dirty-workdir`, fail-open, 5 MiB cap) and uploads it as a 7-day Actions artifact (`agent-wip-pr-<pr>-<run_id>-<attempt>`), linked as `[WIP patch]` in the sticky status comment's `failed` row.
+
+### Resuming a failed run
+
+Comment triggers support `/fix resume [run-id] [extra guidance]`. When present,
+hydration lists the repo's WIP artifacts (paginated, `agent-wip-pr-<pr>-*`,
+non-expired) and pins the match to the given run id, emits
+`resume_artifact_id` / `resume_artifact_name` / `resume_run_id`, and appends a resume
+section to the hydrated prompt naming the WIP artifact for inspection. Note that the
+reusable workflows do **not** download or apply the WIP patch yet — the workspace
+stays clean (clean-slate for the run) and the agent is told to inspect `git status` /
+`git diff` and re-do the work if the prior partial edits are not in the tree. The
+`actions: read` grant is needed for artifact discovery; a 403 fails open with a
+warning and falls back to clean-slate.
 
 ## 4. Reusable Agent Automerge (`reusable-automerge.yml`)
 

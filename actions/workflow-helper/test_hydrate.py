@@ -100,7 +100,12 @@ class FakeGh:
     def request(self, url, data=None):
         self.requests.append(url)
         if "/actions/artifacts" in url:
-            return {"total_count": len(self.artifacts), "artifacts": self.artifacts}
+            q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
+            per_page = int(q.get("per_page", 100))
+            page = int(q.get("page", 1))
+            start = (page - 1) * per_page
+            return {"total_count": len(self.artifacts),
+                    "artifacts": self.artifacts[start:start + per_page]}
         if "/issues/" in url:
             return self.issue
         if "/comments" in url:
@@ -683,6 +688,24 @@ class TestSolveResume(unittest.TestCase):
         self.assertEqual(vals["resume_artifact_id"], "")
         self.assertIn("actions: read", notice)
 
+    def test_resume_paginates_beyond_first_page(self):
+        artifacts = [
+            make_artifact(id=i, name=f"agent-wip-issue-99-555-1",
+                          created_at=f"2024-06-{(i % 28) + 1:02d}T00:00:00Z")
+            for i in range(1, 31)
+        ]
+        hit = make_artifact(id=31, name="agent-wip-issue-12-555-1",
+                            created_at="2024-01-01T00:00:00Z")
+        fake = make_fake(artifacts=artifacts + [hit])
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="/solve resume", gh=fake,
+        ))
+        artifact_pages = fake.requested_artifact_urls()
+        self.assertGreaterEqual(len(artifact_pages), 2)
+        self.assertEqual(vals["resume_artifact_id"], "31")
+        self.assertEqual(vals["resume_artifact_name"], "agent-wip-issue-12-555-1")
+
     def test_resume_workflow_dispatch_input(self):
         artifact = make_artifact(id=7, name="agent-wip-issue-12-555-3", created_at="2024-01-01T00:00:00Z")
         fake = make_fake(artifacts=[artifact])
@@ -722,6 +745,24 @@ class TestPrFixResume(unittest.TestCase):
         self.assertEqual(vals["skip"], "false")
         self.assertEqual(fake.requested_artifact_urls(), [])
         self.assertEqual(vals["resume_artifact_id"], "")
+
+    def test_fix_resume_paginates_beyond_first_page(self):
+        artifacts = [
+            make_artifact(id=i, name=f"agent-wip-pr-99-555-1",
+                          created_at=f"2024-06-{(i % 28) + 1:02d}T00:00:00Z")
+            for i in range(1, 31)
+        ]
+        hit = make_artifact(id=31, name="agent-wip-pr-7-555-1",
+                            created_at="2024-01-01T00:00:00Z", workflow_run_id=555)
+        fake = make_fake(artifacts=artifacts + [hit])
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", event_name="issue_comment",
+            comment_body="/fix resume", gh=fake,
+        ))
+        artifact_pages = fake.requested_artifact_urls()
+        self.assertGreaterEqual(len(artifact_pages), 2)
+        self.assertEqual(vals["resume_artifact_id"], "31")
+        self.assertEqual(vals["resume_artifact_name"], "agent-wip-pr-7-555-1")
 
     def test_fix_workflow_dispatch_input(self):
         artifact = make_artifact(id=11, name="agent-wip-pr-7-777-1", created_at="2024-01-01T00:00:00Z",

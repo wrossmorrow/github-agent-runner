@@ -22,7 +22,7 @@ with ``skip``, ``head_ref`` and ``base_ref``.
 Supports the ``/fix resume [run-id] [extra guidance]`` subcommand (and an optional
 ``resume-run-id`` input on ``workflow_dispatch``): when resume is requested it queries
 the ``agent-wip-pr-<N>-*`` WIP artifacts uploaded by a prior failed run
-(``GET /repos/{repo}/actions/artifacts``), emits ``resume_artifact_id``/``resume_artifact_name``/
+(``GET /repos/{repo}/actions/artifacts``, paginated), emits ``resume_artifact_id``/``resume_artifact_name``/
 ``resume_run_id`` outputs, and appends a resume section to the hydrated instructions.
 Artifact discovery fails open (HTTP 403 / no matches): warnings are printed and the
 run continues with clean-slate, empty resume outputs.
@@ -41,6 +41,7 @@ PROTECTED_BRANCHES = frozenset({"main", "master", "head"})
 _UNSAFE_REF_RE = re.compile(r"^(-.*|/.*|.*/|.*\.|.*\.\..*|.*//.*)$")
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 _WIP_ARTIFACT_NAME_RE = re.compile(r"^agent-wip-pr-(\d+)-(\d+)-(\d+)$")
+MAX_ARTIFACT_PAGES = 10  # up to 300 recent artifacts scanned
 BOT_EMAIL = "agentrunner-bot@users.noreply.github.com"
 MAX_COMMITS_PAGES = 3
 MAX_INLINE_COMMENT_BYTES = 16000
@@ -107,21 +108,29 @@ def _format_artifact_error(exc):
 def discover_resume_artifact(client, repo, *, kind, number, run_id=""):
     """Find the latest non-expired WIP artifact for ``kind`` / ``number``.
 
-    Queries ``GET /repos/{repo}/actions/artifacts?per_page=30``. When ``run_id`` is
-    given, candidates are pinned to ``-<run_id>-`` in the artifact name or
+    Queries ``GET /repos/{repo}/actions/artifacts?per_page=30&page=<N>``,
+    paginating up to ``MAX_ARTIFACT_PAGES`` pages so repos with many recent
+    artifacts are not truncated to the first page. When ``run_id`` is given,
+    candidates are pinned to ``-<run_id>-`` in the artifact name or
     ``workflow_run.id == run_id``. Otherwise the most recently created candidate is
     picked. Returns ``(artifact, error)``: on API failure ``(None, message)``; on no
     match ``(None, "")``; on success ``(artifact, "")``.
     """
+    artifacts = []
     try:
-        resp = client.request(
-            f"https://api.github.com/repos/{repo}/actions/artifacts?per_page=30"
-        )
+        for page in range(1, MAX_ARTIFACT_PAGES + 1):
+            resp = client.request(
+                f"https://api.github.com/repos/{repo}/actions/artifacts"
+                f"?per_page=30&page={page}"
+            )
+            page_artifacts = resp.get("artifacts") if isinstance(resp, dict) else None
+            if not isinstance(page_artifacts, list):
+                return None, "unexpected artifacts API response shape"
+            artifacts.extend(page_artifacts)
+            if len(page_artifacts) < 30:
+                break
     except Exception as exc:  # fail open on any API/network error
         return None, _format_artifact_error(exc)
-    artifacts = resp.get("artifacts") if isinstance(resp, dict) else None
-    if not isinstance(artifacts, list):
-        return None, "unexpected artifacts API response shape"
     prefix = f"agent-wip-{kind}-{number}-"
     candidates = []
     for artifact in artifacts:
@@ -402,10 +411,10 @@ def hydrate_pr_fix(*, repo, pr_number, max_iterations=3, event_name="workflow_di
             resume_artifact_name = str(artifact.get("name") or "")
             resume_run_id_out = _resume_run_id_from_artifact(artifact, pinned_run_id)
             resume_section = (
-                "Resume: partial edits from a prior failed run have been restored into the "
-                f"working tree (WIP artifact {resume_artifact_name}, run {resume_run_id_out or 'unknown'}). "
-                "Inspect `git status` / `git diff` (and the `session-history` MCP server if "
-                "available) before finishing, then run the verification command."
+                f"Resume: a WIP artifact from a prior failed run exists for this PR (WIP artifact {resume_artifact_name}, "
+                f"run {resume_run_id_out or 'unknown'}). Inspect `git status` / `git diff` (and the `session-history` "
+                "MCP server if available) before finishing, then run the verification command. If prior partial "
+                "edits are not present in the tree, re-do the work rather than assuming they exist."
             )
         else:
             if err:
