@@ -69,7 +69,7 @@ jobs:
     permissions:
       issues: write
     steps:
-      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.1.4
         with:
           mode: status-comment
           repo: ${{ github.repository }}
@@ -94,7 +94,7 @@ jobs:
       session_id: ${{ steps.run.outputs.session-id }}
     steps:
       - id: hydrate
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.1.4
         with:
           mode: hydrate-issue
           repo: ${{ github.repository }}
@@ -114,7 +114,7 @@ jobs:
 
       - id: run
         if: steps.hydrate.outputs.skip != 'true'
-        uses: wrossmorrow/github-agent-runner/action@main
+        uses: wrossmorrow/github-agent-runner/action@v0.1.4
         with:
           instructions: ${{ steps.hydrate.outputs.instructions }}
           model: ${{ inputs.model }}
@@ -168,7 +168,7 @@ jobs:
             printf 'session_url=%s\n' "$session_url"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.1.4
         with:
           mode: status-comment
           repo: ${{ github.repository }}
