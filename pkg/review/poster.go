@@ -153,6 +153,18 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 	}
 }
 
+// isResolveForbiddenError reports whether err is a GitHub permission failure
+// for a resolveReviewThread call ("FORBIDDEN: Resource not accessible by
+// integration" or similar). Such a failure is not transient: every subsequent
+// allowlisted thread would fail the same way, so callers can short-circuit.
+func isResolveForbiddenError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToUpper(err.Error())
+	return strings.Contains(s, "FORBIDDEN") || strings.Contains(s, "RESOURCE NOT ACCESSIBLE BY INTEGRATION")
+}
+
 // resolvePriorThreads resolves the pre-fetched bot review threads whose IDs
 // the reviewer confirmed as resolved in res.ResolvedThreadIds. Only IDs in
 // the pre-fetched allowlist are resolved; unknown or human thread IDs are
@@ -160,6 +172,15 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 // (fail-open) so the review result is never lost. Allowlisted IDs whose
 // in-pod resolution fails are recorded in res.PendingResolvedThreadIds so an
 // isolated post-review job can retry them.
+//
+// When a resolveReviewThread call fails with a forbidden error (the token
+// lacks permission for resolveReviewThread), the loop short-circuits: a single
+// fail-open warning notes that the remaining allowlisted threads are deferred
+// to downstream resolution, no further resolveReviewThread calls are made,
+// and every remaining allowlisted, deduplicated thread ID is still appended
+// to res.PendingResolvedThreadIds in order. Non-forbidden errors (e.g.
+// transient network/HTTP errors) do not short-circuit: subsequent threads are
+// still attempted and only failed allowlisted IDs are recorded.
 func (p *GhPoster) resolvePriorThreads(ctx context.Context, ghBin, token string, req Request, res *Result) {
 	if req.Output != OutputPRReview && req.Output != OutputSuggest {
 		return
@@ -185,6 +206,19 @@ func (p *GhPoster) resolvePriorThreads(ctx context.Context, ghBin, token string,
 		}
 		seen[id] = true
 		if err := resolveReviewThread(ctx, ghBin, token, id); err != nil {
+			if isResolveForbiddenError(err) {
+				_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not resolve review thread %s: %v (remaining allowlisted threads deferred to downstream resolution)\n", id, err)
+				res.PendingResolvedThreadIds = append(res.PendingResolvedThreadIds, id)
+				for _, restID := range res.ResolvedThreadIds {
+					rest := strings.TrimSpace(restID)
+					if rest == "" || !allow[rest] || seen[rest] {
+						continue
+					}
+					seen[rest] = true
+					res.PendingResolvedThreadIds = append(res.PendingResolvedThreadIds, rest)
+				}
+				return
+			}
 			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not resolve review thread %s: %v\n", id, err)
 			res.PendingResolvedThreadIds = append(res.PendingResolvedThreadIds, id)
 		}

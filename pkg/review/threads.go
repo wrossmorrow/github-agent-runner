@@ -24,23 +24,50 @@ var repoNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
 // maxThreadBodyRunes bounds the body text included in the review prompt.
 const maxThreadBodyRunes = 240
 
+// maxReviewThreadPages bounds the number of reviewThreads pages fetched
+// (100 threads per page) so a misbehaving response cannot loop indefinitely.
+// A real PR can have arbitrarily many threads, but 100 pages is far above
+// any real PR (mirrors resolve_threads.py).
+var maxReviewThreadPages = 100
+
+// reviewThreadNode is a single reviewThreads node as returned by the GraphQL
+// query (id, unresolved state, path/line, and the root comment's author and
+// body).
+type reviewThreadNode struct {
+	ID         string `json:"id"`
+	IsResolved bool   `json:"isResolved"`
+	Path       string `json:"path"`
+	Line       *int   `json:"line"`
+	Comments   struct {
+		Nodes []struct {
+			Author struct {
+				Typename string `json:"__typename"`
+				Login    string `json:"login"`
+			} `json:"author"`
+			Body string `json:"body"`
+		} `json:"nodes"`
+	} `json:"comments"`
+}
+
 // fetchUnresolvedBotThreads queries GitHub for unresolved review threads on
 // req's PR and returns only those whose root comment was authored by the
 // current authenticated viewer (the bot). Human threads are never included,
-// and therefore can never be auto-resolved.
+// and therefore can never be auto-resolved. Results are collected across all
+// pages of reviewThreads (100 per page) via cursor pagination.
 func fetchUnresolvedBotThreads(ctx context.Context, ghBin, token, repo string, prNumber int) ([]ReviewThread, error) {
 	if !repoNamePattern.MatchString(repo) {
 		return nil, fmt.Errorf("invalid repo %q", repo)
 	}
 	owner, name, _ := strings.Cut(repo, "/")
 
-	query := `query($owner: String!, $name: String!, $number: Int!) {
+	query := `query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
   viewer {
     login
   }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      reviewThreads(first: 100) {
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
         nodes {
           id
           isResolved
@@ -60,63 +87,80 @@ func fetchUnresolvedBotThreads(ctx context.Context, ghBin, token, repo string, p
     }
   }
 }`
-	args := []string{
-		"api", "graphql",
-		"-f", "query=" + query,
-		"-f", "owner=" + owner,
-		"-f", "name=" + name,
-		"-F", fmt.Sprintf("number=%d", prNumber),
-	}
-	out, err := runGH(ctx, ghBin, token, args, nil)
-	if err != nil {
-		return nil, err
-	}
 
-	var resp struct {
-		Data struct {
-			Viewer struct {
-				Login string `json:"login"`
-			} `json:"viewer"`
-			Repository struct {
-				PullRequest struct {
-					ReviewThreads struct {
-						Nodes []struct {
-							ID         string `json:"id"`
-							IsResolved bool   `json:"isResolved"`
-							Path       string `json:"path"`
-							Line       *int   `json:"line"`
-							Comments   struct {
-								Nodes []struct {
-									Author struct {
-										Typename string `json:"__typename"`
-										Login    string `json:"login"`
-									} `json:"author"`
-									Body string `json:"body"`
-								} `json:"nodes"`
-							} `json:"comments"`
-						} `json:"nodes"`
-					} `json:"reviewThreads"`
-				} `json:"pullRequest"`
-			} `json:"repository"`
-		} `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
-	}
-	if err := json.Unmarshal(out, &resp); err != nil {
-		return nil, fmt.Errorf("parsing graphql response: %w", err)
-	}
-	if len(resp.Errors) > 0 {
-		return nil, fmt.Errorf("graphql error: %s", strings.TrimSpace(resp.Errors[0].Message))
-	}
-
-	viewer := strings.ToLower(strings.TrimSpace(resp.Data.Viewer.Login))
-	if viewer == "" {
-		return nil, fmt.Errorf("viewer login unavailable")
-	}
-
+	var viewer string
 	var threads []ReviewThread
-	for _, node := range resp.Data.Repository.PullRequest.ReviewThreads.Nodes {
+	cursor := ""
+	for page := 0; page < maxReviewThreadPages; page++ {
+		args := []string{
+			"api", "graphql",
+			"-f", "query=" + query,
+			"-f", "owner=" + owner,
+			"-f", "name=" + name,
+			"-F", fmt.Sprintf("number=%d", prNumber),
+		}
+		if cursor != "" {
+			args = append(args, "-f", "cursor="+cursor)
+		}
+		out, err := runGH(ctx, ghBin, token, args, nil)
+		if err != nil {
+			return nil, err
+		}
+
+		var resp struct {
+			Data struct {
+				Viewer struct {
+					Login string `json:"login"`
+				} `json:"viewer"`
+				Repository struct {
+					PullRequest struct {
+						ReviewThreads struct {
+							PageInfo struct {
+								HasNextPage bool   `json:"hasNextPage"`
+								EndCursor   string `json:"endCursor"`
+							} `json:"pageInfo"`
+							Nodes []reviewThreadNode `json:"nodes"`
+						} `json:"reviewThreads"`
+					} `json:"pullRequest"`
+				} `json:"repository"`
+			} `json:"data"`
+			Errors []struct {
+				Message string `json:"message"`
+			} `json:"errors"`
+		}
+		if err := json.Unmarshal(out, &resp); err != nil {
+			return nil, fmt.Errorf("parsing graphql response: %w", err)
+		}
+		if len(resp.Errors) > 0 {
+			return nil, fmt.Errorf("graphql error: %s", strings.TrimSpace(resp.Errors[0].Message))
+		}
+
+		if page == 0 {
+			viewer = strings.ToLower(strings.TrimSpace(resp.Data.Viewer.Login))
+			if viewer == "" {
+				return nil, fmt.Errorf("viewer login unavailable")
+			}
+		}
+
+		threads = append(threads, collectBotThreads(resp.Data.Repository.PullRequest.ReviewThreads.Nodes, viewer)...)
+
+		pageInfo := resp.Data.Repository.PullRequest.ReviewThreads.PageInfo
+		if !pageInfo.HasNextPage {
+			return threads, nil
+		}
+		if strings.TrimSpace(pageInfo.EndCursor) == "" {
+			return nil, fmt.Errorf("review threads pagination: hasNextPage without endCursor (page %d)", page+1)
+		}
+		cursor = pageInfo.EndCursor
+	}
+	return nil, fmt.Errorf("review threads pagination exceeded %d pages", maxReviewThreadPages)
+}
+
+// collectBotThreads filters a page of reviewThreads nodes down to the
+// unresolved bot-authored threads (viewer match) with a non-empty body.
+func collectBotThreads(nodes []reviewThreadNode, viewer string) []ReviewThread {
+	var threads []ReviewThread
+	for _, node := range nodes {
 		if node.IsResolved || strings.TrimSpace(node.ID) == "" {
 			continue
 		}
@@ -142,7 +186,7 @@ func fetchUnresolvedBotThreads(ctx context.Context, ghBin, token, repo string, p
 			Body: truncateThreadBody(root.Body),
 		})
 	}
-	return threads, nil
+	return threads
 }
 
 // truncateThreadBody collapses whitespace and truncates s to maxThreadBodyRunes runes.
