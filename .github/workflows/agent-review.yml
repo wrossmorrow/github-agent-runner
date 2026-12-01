@@ -53,6 +53,9 @@ jobs:
         For small, locally verified fixes inside a single diff hunk, you may include a
         "suggestion" (and optional "startLine" < "line") on the inline comment.
 
+        Note that `bot/*` PRs cannot modify `.github/workflows/**` or `CODEOWNERS`, so missing
+        workflow wiring on a plumbing PR should use `info` severity, not `warning` or `error`.
+
   resolve_threads:
     name: Resolve Addressed Review Threads
     needs: review
