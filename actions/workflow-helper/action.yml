@@ -201,6 +201,15 @@ outputs:
   failed_count:
     description: "Number of bot review-thread resolutions that failed or were refused (resolve-threads, fail-open)"
     value: ${{ steps.helper.outputs.failed_count }}
+  has_changes:
+    description: "true when a wip.patch was captured (save-dirty-workdir)"
+    value: ${{ steps.helper.outputs.has_changes }}
+  patch_path:
+    description: "Absolute path to the wip.patch written (save-dirty-workdir)"
+    value: ${{ steps.helper.outputs.patch_path }}
+  manifest_path:
+    description: "Absolute path to the manifest.json written (save-dirty-workdir)"
+    value: ${{ steps.helper.outputs.manifest_path }}
 
 runs:
   using: composite

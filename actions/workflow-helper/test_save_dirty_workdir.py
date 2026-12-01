@@ -325,6 +325,118 @@ class TestSafetyFlag(TestHelpers):
         self.assertTrue(result["has_changes"])
 
 
+class TestUnbornHead(TestHelpers):
+    def test_unborn_head_is_captured_against_empty_tree(self):
+        repo = make_repo(self.tmp, commit_all=False)
+        with open(os.path.join(repo, "newfile.txt"), "w") as fh:
+            fh.write("fresh wip\n")
+        out_dir = os.path.join(self.tmp, "out")
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        self.assertTrue(os.path.exists(os.path.join(out_dir, "wip.patch")))
+        with open(os.path.join(out_dir, "manifest.json")) as fh: manifest = json.load(fh)
+        self.assertEqual(manifest["status"], "ok")
+        self.assertTrue(manifest["has_changes"])
+        self.assertEqual(manifest["base_ref"], "empty-tree")
+        self.assertEqual(manifest["head_sha"], "")
+        self.assertEqual(manifest["head_short_sha"], "")
+        self.assertIn("newfile.txt", manifest["files"])
+        # The patch must apply cleanly onto a fresh clone (no commits).
+        clone = os.path.join(self.tmp, "clone")
+        git_cmd(repo, "clone", "-q", repo, clone)
+        apply_check = git_cmd(clone, "apply", "--check", os.path.join(out_dir, "wip.patch"))
+        self.assertEqual(apply_check.returncode, 0, apply_check.stderr)
+
+    def test_unborn_head_without_real_index_succeeds(self):
+        repo = make_repo(self.tmp, commit_all=False)
+        # Fresh repo: .git/index does not exist yet.
+        self.assertFalse(os.path.exists(os.path.join(repo, ".git", "index")))
+        with open(os.path.join(repo, "fresh.txt"), "w") as fh:
+            fh.write("wip\n")
+        out_dir = os.path.join(self.tmp, "out")
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        with open(os.path.join(out_dir, "manifest.json")) as fh: manifest = json.load(fh)
+        self.assertEqual(manifest["status"], "ok")
+        self.assertTrue(manifest["has_changes"])
+
+
+class TestStalePatchRemoval(TestHelpers):
+    def test_clean_run_removes_stale_wip_patch(self):
+        repo = make_repo(self.tmp)
+        out_dir = os.path.join(self.tmp, "out")
+        os.makedirs(out_dir)
+        with open(os.path.join(out_dir, "wip.patch"), "w") as fh:
+            fh.write("stale content from an earlier run\n")
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "wip.patch")))
+        with open(os.path.join(out_dir, "manifest.json")) as fh: manifest = json.load(fh)
+        self.assertEqual(manifest["status"], "clean")
+
+    def test_cap_exceeded_run_removes_stale_wip_patch(self):
+        repo = make_repo(self.tmp)
+        with open(os.path.join(repo, "file.txt"), "w") as fh:
+            fh.write("x" * 4096)
+        out_dir = os.path.join(self.tmp, "out")
+        os.makedirs(out_dir)
+        with open(os.path.join(out_dir, "wip.patch"), "w") as fh:
+            fh.write("stale content from an earlier run\n")
+        code, stdout = run_helper(repo, out_dir, max_bytes=1024)
+        self.assertEqual(code, 0)
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "wip.patch")))
+        with open(os.path.join(out_dir, "manifest.json")) as fh: manifest = json.load(fh)
+        self.assertEqual(manifest["status"], "cap_exceeded")
+
+    def test_ok_run_overwrites_stale_wip_patch(self):
+        repo = make_repo(self.tmp)
+        with open(os.path.join(repo, "file.txt"), "w") as fh:
+            fh.write("brand new content\n")
+        out_dir = os.path.join(self.tmp, "out")
+        os.makedirs(out_dir)
+        with open(os.path.join(out_dir, "wip.patch"), "w") as fh:
+            fh.write("stale content from an earlier run\n")
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        with open(os.path.join(out_dir, "wip.patch"), "rb") as fh: patch = fh.read()
+        self.assertIn(b"brand new content", patch)
+        self.assertNotIn(b"stale content", patch)
+
+
+class TestQuotedPaths(TestHelpers):
+    def test_porcelain_paths_with_spaces_and_non_ascii_are_unquoted(self):
+        repo = make_repo(self.tmp)
+        with open(os.path.join(repo, "my file.txt"), "w") as fh:
+            fh.write("spaced\n")
+        with open(os.path.join(repo, "caf\u00e9.txt"), "w", encoding="utf-8") as fh:
+            fh.write("nonascii\n")
+        git_cmd(repo, "add", "-A")
+        out_dir = os.path.join(self.tmp, "out")
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        with open(os.path.join(out_dir, "manifest.json")) as fh: manifest = json.load(fh)
+        self.assertEqual(manifest["status"], "ok")
+        self.assertIn("my file.txt", manifest["files"])
+        self.assertIn("caf\u00e9.txt", manifest["files"])
+        for path in manifest["files"]:
+            self.assertNotIn('"', path)
+
+
+class TestGitAddErrorMessage(TestHelpers):
+    def test_git_add_failure_message_has_no_bytes_repr(self):
+        repo = make_repo(self.tmp)
+        # Corrupt the real index (0-byte file) so git add -A fails.
+        index_path = os.path.join(repo, ".git", "index")
+        with open(index_path, "wb"):
+            pass
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "error")
+        self.assertTrue(result["error"])
+        self.assertNotIn("b'", result["error"])
+        self.assertIn("fatal:", result["error"].lower())
+
+
 class TestGitOutput(TestHelpers):
     def test_github_output_capture(self):
         repo = make_repo(self.tmp)
