@@ -215,13 +215,16 @@ def resolve_threads(*, repo, pr_number, bot_login, thread_ids=None, resolve_all=
         result["warnings"].append("BOT_LOGIN is empty; refusing to resolve any threads (fail-open)")
         return result
 
+    if not thread_ids:
+        return result
+
     try:
         verified = fetch_unresolved_bot_thread_ids(client, repo, pr_number, bot_login)
     except (urllib.error.HTTPError, urllib.error.URLError, GraphQLError, ValueError, TypeError) as exc:
         result["warnings"].append(_format_warning(exc, "review-thread verification"))
         return result
 
-    if verified:
+    if not verified:
         return result
 
     if resolve_all:
