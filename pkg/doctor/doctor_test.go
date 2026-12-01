@@ -611,3 +611,355 @@ func TestRunMalformedActionsJSON(t *testing.T) {
 		t.Fatalf("expected no FAILs when Actions JSON decode fails, got fail=%d", report.Summary.Fail)
 	}
 }
+
+// ---- Caller permission checks ----
+
+func permissionReport(t *testing.T, reviewWF, solveWF, fixWF, automergeWF string) *Report {
+	t.Helper()
+	m := healthyMockRunner()
+	if reviewWF != "" {
+		m.responses["gh api repos/acme/demo/contents/.github/workflows/agent-review.yml?ref=main"] = mockResp{stdout: b64JSONContent(reviewWF)}
+	}
+	if solveWF != "" {
+		m.responses["gh api repos/acme/demo/contents/.github/workflows/agent-solve-issue.yml?ref=main"] = mockResp{stdout: b64JSONContent(solveWF)}
+	}
+	if fixWF != "" {
+		m.responses["gh api repos/acme/demo/contents/.github/workflows/agent-fix-pr.yml?ref=main"] = mockResp{stdout: b64JSONContent(fixWF)}
+	}
+	if automergeWF != "" {
+		m.responses["gh api repos/acme/demo/contents/.github/workflows/agent-automerge.yml?ref=main"] = mockResp{stdout: b64JSONContent(automergeWF)}
+	}
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo", SkipK8s: true})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	return report
+}
+
+func checksByID(report *Report, id string) []Check {
+	var out []Check
+	for _, c := range report.Checks {
+		if c.ID == id {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func TestPermissionsReviewCallerNarrowThenFixed(t *testing.T) {
+	narrow := `name: Agent Review
+permissions:
+  contents: read
+jobs:
+  review:
+    uses: ./.github/workflows/reusable-review.yml
+    with:
+      runner: github-agent-runner-review
+`
+	report := permissionReport(t, narrow, "", "", "")
+	warns := checksByID(report, "workflow.agent-review.yml.permissions.pull-requests")
+	if len(warns) != 1 {
+		t.Fatalf("expected 1 pull-requests warning, got %d (checks=%v)", len(warns), report.Checks)
+	}
+	if warns[0].Status != StatusWarn {
+		t.Errorf("pull-requests warning status = %s, want WARN", warns[0].Status)
+	}
+	// contents: read is fine on the review caller job.
+	if fails := checksByID(report, "workflow.agent-review.yml.permissions"); len(fails) != 0 {
+		t.Errorf("did not expect contents: write failure, got %v", fails)
+	}
+
+	fixed := strings.Replace(narrow, "contents: read\n", "contents: read\n  pull-requests: write\n", 1)
+	report2 := permissionReport(t, fixed, "", "", "")
+	if got := checksByID(report2, "workflow.agent-review.yml.permissions.pull-requests"); len(got) != 0 {
+		t.Errorf("expected no pull-requests warning after adding pull-requests: write, got %v", got)
+	}
+}
+
+func TestPermissionsReviewStatusCommentsFalseSkipsPullRequestsWarning(t *testing.T) {
+	wf := `name: Agent Review
+permissions:
+  contents: read
+jobs:
+  review:
+    uses: ./.github/workflows/reusable-review.yml
+    with:
+      runner: github-agent-runner-review
+      status-comments: false
+`
+	report := permissionReport(t, wf, "", "", "")
+	if got := checksByID(report, "workflow.agent-review.yml.permissions.pull-requests"); len(got) != 0 {
+		t.Errorf("expected no pull-requests warning when status-comments: false, got %v", got)
+	}
+}
+
+func TestPermissionsReviewResolveThreadsPass(t *testing.T) {
+	wf := `name: Agent Review
+permissions: {}
+jobs:
+  review:
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/reusable-review.yml
+    with:
+      runner: github-agent-runner-review
+  resolve_threads:
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: resolve-threads
+`
+	report := permissionReport(t, wf, "", "", "")
+	got := checksByID(report, "workflow.agent-review.yml.resolve_threads")
+	if len(got) != 1 || got[0].Status != StatusPass {
+		t.Fatalf("expected PASS resolve_threads check, got %v", got)
+	}
+	if got := checksByID(report, "workflow.agent-review.yml.permissions.pull-requests"); len(got) != 0 {
+		t.Errorf("did not expect pull-requests warning, got %v", got)
+	}
+	if got := checksByID(report, "workflow.agent-review.yml.permissions"); len(got) != 0 {
+		t.Errorf("did not expect contents: write failure, got %v", got)
+	}
+}
+
+func TestPermissionsReviewContentsWriteFails(t *testing.T) {
+	wf := `name: Agent Review
+permissions: {}
+jobs:
+  review:
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/reusable-review.yml
+    with:
+      runner: github-agent-runner-review
+`
+	report := permissionReport(t, wf, "", "", "")
+	got := checksByID(report, "workflow.agent-review.yml.permissions")
+	if len(got) != 1 {
+		t.Fatalf("expected 1 contents: write failure, got %v", got)
+	}
+	if got[0].Status != StatusFail {
+		t.Fatalf("status = %s, want FAIL", got[0].Status)
+	}
+	if !strings.Contains(got[0].Message, "contents: write") {
+		t.Errorf("message missing contents: write context: %q", got[0].Message)
+	}
+}
+
+func TestPermissionsResolveThreadsMissingContentsWarns(t *testing.T) {
+	wf := `name: Agent Review
+permissions: {}
+jobs:
+  review:
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/reusable-review.yml
+    with:
+      runner: github-agent-runner-review
+  resolve_threads:
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: resolve-threads
+`
+	report := permissionReport(t, wf, "", "", "")
+	got := checksByID(report, "workflow.agent-review.yml.resolve_threads")
+	if len(got) != 1 {
+		t.Fatalf("expected 1 resolve_threads warning, got %v", got)
+	}
+	if got[0].Status != StatusWarn {
+		t.Fatalf("status = %s, want WARN", got[0].Status)
+	}
+	if !strings.Contains(got[0].Message, "contents") {
+		t.Errorf("message missing contents: %q", got[0].Message)
+	}
+	if !strings.Contains(got[0].Hint, "resolveReviewThread") {
+		t.Errorf("hint missing resolveReviewThread GraphQL requirement: %q", got[0].Hint)
+	}
+}
+
+func TestPermissionsResolveThreadsDetectedViaStep(t *testing.T) {
+	wf := `name: Agent Review
+permissions: {}
+jobs:
+  review:
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/reusable-review.yml
+    with:
+      runner: github-agent-runner-review
+  threads-step:
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: resolve-threads
+`
+	report := permissionReport(t, wf, "", "", "")
+	got := checksByID(report, "workflow.agent-review.yml.resolve_threads")
+	if len(got) != 1 || got[0].Status != StatusPass {
+		t.Fatalf("expected PASS resolve_threads check via workflow-helper step, got %v", got)
+	}
+}
+
+func TestPermissionsSolveIssueMissingIssuesWarns(t *testing.T) {
+	wf := `name: Agent Solve Issue
+permissions:
+  contents: read
+jobs:
+  solve:
+    uses: ./.github/workflows/reusable-solve-issue.yml
+    with:
+      runner: github-agent-runner-author
+`
+	report := permissionReport(t, "", wf, "", "")
+	got := checksByID(report, "workflow.agent-solve-issue.yml.permissions.issues")
+	if len(got) != 1 || got[0].Status != StatusWarn {
+		t.Fatalf("expected issues: write warning, got %v", got)
+	}
+}
+
+func TestPermissionsFixPRMissingPullRequestsWarns(t *testing.T) {
+	wf := `name: Agent Fix PR
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  fix:
+    uses: ./.github/workflows/reusable-fix-pr.yml
+    with:
+      runner: github-agent-runner-author
+`
+	report := permissionReport(t, "", "", wf, "")
+	got := checksByID(report, "workflow.agent-fix-pr.yml.permissions.pull-requests")
+	if len(got) != 1 || got[0].Status != StatusWarn {
+		t.Fatalf("expected pull-requests: write warning, got %v", got)
+	}
+}
+
+func TestPermissionsAutomergeMissingScopesWarns(t *testing.T) {
+	noContents := `name: Agent Automerge
+permissions:
+  pull-requests: write
+jobs:
+  automerge:
+    uses: ./.github/workflows/reusable-automerge.yml
+`
+	report := permissionReport(t, "", "", "", noContents)
+	if got := checksByID(report, "workflow.agent-automerge.yml.permissions.contents"); len(got) != 1 || got[0].Status != StatusWarn {
+		t.Errorf("expected contents warning, got %v", got)
+	}
+	if got := checksByID(report, "workflow.agent-automerge.yml.permissions.pull-requests"); len(got) != 0 {
+		t.Errorf("did not expect pull-requests warning, got %v", got)
+	}
+
+	noPullRequests := `name: Agent Automerge
+permissions:
+  contents: write
+jobs:
+  automerge:
+    uses: ./.github/workflows/reusable-automerge.yml
+`
+	report2 := permissionReport(t, "", "", "", noPullRequests)
+	if got := checksByID(report2, "workflow.agent-automerge.yml.permissions.pull-requests"); len(got) != 1 || got[0].Status != StatusWarn {
+		t.Errorf("expected pull-requests warning, got %v", got)
+	}
+	if got := checksByID(report2, "workflow.agent-automerge.yml.permissions.contents"); len(got) != 0 {
+		t.Errorf("did not expect contents warning, got %v", got)
+	}
+}
+
+func TestPermissionsOmittedAreClean(t *testing.T) {
+	m := healthyMockRunner()
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo", SkipK8s: true})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	for _, id := range []string{
+		"workflow.agent-review.yml.permissions",
+		"workflow.agent-review.yml.permissions.pull-requests",
+		"workflow.agent-review.yml.resolve_threads",
+		"workflow.agent-solve-issue.yml.permissions.issues",
+		"workflow.agent-fix-pr.yml.permissions.pull-requests",
+		"workflow.agent-automerge.yml.permissions.contents",
+		"workflow.agent-automerge.yml.permissions.pull-requests",
+	} {
+		if got := checksByID(report, id); len(got) != 0 {
+			t.Errorf("did not expect %s when permissions are omitted, got %v", id, got)
+		}
+	}
+}
+
+func TestPermissionsWriteAllClean(t *testing.T) {
+	solve := `name: Agent Solve Issue
+permissions: write-all
+jobs:
+  solve:
+    uses: ./.github/workflows/reusable-solve-issue.yml
+    with:
+      runner: github-agent-runner-author
+`
+	automerge := `name: Agent Automerge
+permissions: write-all
+jobs:
+  automerge:
+    uses: ./.github/workflows/reusable-automerge.yml
+`
+	report := permissionReport(t, "", solve, "", automerge)
+	for _, id := range []string{
+		"workflow.agent-solve-issue.yml.permissions.issues",
+		"workflow.agent-automerge.yml.permissions.contents",
+		"workflow.agent-automerge.yml.permissions.pull-requests",
+	} {
+		if got := checksByID(report, id); len(got) != 0 {
+			t.Errorf("did not expect %s with write-all, got %v", id, got)
+		}
+	}
+}
+
+func TestEffectiveScopePermission(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		jobPerms    any
+		wfPerms     any
+		scope       string
+		wantLevel   string
+		wantDeclare bool
+	}{
+		{"neither declared", nil, nil, "contents", "", false},
+		{"job map, scope present", map[string]any{"contents": "read"}, nil, "contents", "read", true},
+		{"job map, scope omitted", map[string]any{"contents": "read"}, nil, "pull-requests", "none", true},
+		{"job map empty", map[string]any{}, nil, "contents", "none", true},
+		{"job raw string write-all", "write-all", nil, "pull-requests", "write", true},
+		{"job raw string read-all", "read-all", nil, "contents", "read", true},
+		{"job raw string none", "none", nil, "issues", "none", true},
+		{"workflow map wins when job omits", nil, map[string]any{"contents": "write"}, "contents", "write", true},
+		{"workflow map omitted scope", nil, map[string]any{"contents": "write"}, "issues", "none", true},
+		{"job replaces workflow", map[string]any{"contents": "read"}, map[string]any{"contents": "write", "pull-requests": "write"}, "pull-requests", "none", true},
+		{"workflow write-all", nil, "write-all", "issues", "write", true},
+		{"workflow read-all", nil, "read-all", "pull-requests", "read", true},
+		{"workflow empty map", nil, map[string]any{}, "contents", "none", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			level, declared := effectiveScopePermission(tc.jobPerms, tc.wfPerms, tc.scope)
+			if declared != tc.wantDeclare || level != tc.wantLevel {
+				t.Errorf("effectiveScopePermission(%v, %v, %q) = (%q, %v), want (%q, %v)",
+					tc.jobPerms, tc.wfPerms, tc.scope, level, declared, tc.wantLevel, tc.wantDeclare)
+			}
+		})
+	}
+}
