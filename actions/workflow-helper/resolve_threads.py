@@ -215,15 +215,7 @@ def resolve_threads(*, repo, pr_number, bot_login, thread_ids=None, resolve_all=
         result["warnings"].append("BOT_LOGIN is empty; refusing to resolve any threads (fail-open)")
         return result
 
-    try:
-        verified = fetch_unresolved_bot_thread_ids(client, repo, pr_number, bot_login)
-    except (urllib.error.HTTPError, urllib.error.URLError, GraphQLError, ValueError, TypeError) as exc:
-        result["warnings"].append(_format_warning(exc, "review-thread verification"))
-        return result
-
-    if resolve_all:
-        targets = list(verified)
-    else:
+    if not resolve_all:
         raw = (thread_ids or "").strip()
         if not raw:
             return result
@@ -237,6 +229,21 @@ def resolve_threads(*, repo, pr_number, bot_login, thread_ids=None, resolve_all=
         if not isinstance(parsed, list):
             result["warnings"].append("THREAD_IDS must be a JSON array of strings; resolving nothing")
             return result
+        if not parsed:
+            return result
+
+    try:
+        verified = fetch_unresolved_bot_thread_ids(client, repo, pr_number, bot_login)
+    except (urllib.error.HTTPError, urllib.error.URLError, GraphQLError, ValueError, TypeError) as exc:
+        result["warnings"].append(_format_warning(exc, "review-thread verification"))
+        return result
+
+    if not verified:
+        return result
+
+    if resolve_all:
+        targets = list(verified)
+    elif parsed:
         seen = set()
         wanted = []
         for item in parsed:
