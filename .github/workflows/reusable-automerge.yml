@@ -219,6 +219,17 @@ jobs:
           require-opt-in-label: ${{ needs.policy.outputs.require_opt_in_label }}
           bot-login: ${{ inputs.review-bot-login }}
 
+      - id: resolve_bot_threads
+        if: needs.policy.outputs.dry_run != 'true' && inputs.review-bot-login != ''
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: resolve-threads
+          repo: ${{ github.repository }}
+          token: ${{ steps.merge_token.outputs.token || github.token }}
+          pr-number: ${{ needs.policy.outputs.pr_number }}
+          bot-login: ${{ inputs.review-bot-login }}
+          resolve-all-bot-threads: "true"
+
       - env:
           GH_TOKEN: ${{ steps.merge_token.outputs.token || github.token }}
           USE_MERGE_BOT: ${{ inputs.merge-bot-app-id != '' }}
