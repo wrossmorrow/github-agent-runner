@@ -4,12 +4,13 @@ description: >-
   actions/workflow-helper: hydrate-issue (issue hydration), hydrate-pr-fix
   (PR-fix hydration / loop guard), automerge-policy (policy gate),
   automerge-merge (merge-time re-verification), status-comment
-  (fail-open sticky status comment for auditable loop updates) and
-  resolve-threads (fail-open bot review-thread resolution).
+  (fail-open sticky status comment for auditable loop updates), resolve-threads
+  (fail-open bot review-thread resolution) and
+  save-dirty-workdir (fail-open dirty-workdir patch snapshot).
 
 inputs:
   mode:
-    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads"
+    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir"
     required: true
   repo:
     description: "GitHub repository (owner/name). Defaults to the repository running the workflow."
@@ -135,6 +136,18 @@ inputs:
     description: "Status-comment: comma-separated labels to remove from the issue/PR."
     required: false
     default: ""
+  workdir:
+    description: "Save-dirty-workdir: workdir to snapshot (default: $GITHUB_WORKSPACE)."
+    required: false
+    default: ""
+  out-dir:
+    description: "Save-dirty-workdir: directory to write wip.patch + manifest.json into (default: $RUNNER_TEMP/agent-dirty-workdir)."
+    required: false
+    default: ""
+  max-patch-bytes:
+    description: "Save-dirty-workdir: maximum wip.patch size in bytes (default: 5242880, 5 MiB). A patch exceeding the cap fails open with has-changes=false."
+    required: false
+    default: "5242880"
 
 outputs:
   skip:
@@ -188,6 +201,15 @@ outputs:
   failed_count:
     description: "Number of bot review-thread resolutions that failed or were refused (resolve-threads, fail-open)"
     value: ${{ steps.helper.outputs.failed_count }}
+  has_changes:
+    description: "true when a wip.patch was captured (save-dirty-workdir)"
+    value: ${{ steps.helper.outputs.has_changes }}
+  patch_path:
+    description: "Absolute path to the wip.patch written (save-dirty-workdir)"
+    value: ${{ steps.helper.outputs.patch_path }}
+  manifest_path:
+    description: "Absolute path to the manifest.json written (save-dirty-workdir)"
+    value: ${{ steps.helper.outputs.manifest_path }}
 
 runs:
   using: composite
@@ -228,6 +250,9 @@ runs:
         REMOVE_LABELS: ${{ inputs['remove-labels'] }}
         THREAD_IDS: ${{ inputs['thread-ids'] }}
         RESOLVE_ALL_BOT_THREADS: ${{ inputs['resolve-all-bot-threads'] }}
+        WORKDIR: ${{ inputs.workdir }}
+        OUT_DIR: ${{ inputs['out-dir'] }}
+        MAX_PATCH_BYTES: ${{ inputs['max-patch-bytes'] }}
       run: |
         set -euo pipefail
         case "$MODE" in
@@ -250,8 +275,11 @@ runs:
           resolve-threads)
             python3 "$ACTION_PATH/resolve_threads.py"
             ;;
+          save-dirty-workdir)
+            python3 "$ACTION_PATH/save_dirty_workdir.py"
+            ;;
           *)
-            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads)"
+            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir)"
             exit 1
             ;;
         esac

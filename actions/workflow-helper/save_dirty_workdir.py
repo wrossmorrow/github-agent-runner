@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""Fail-open dirty-workdir capture helper for the workflow-helper gate.
+
+Snapshots the working tree state of a (possibly dirty) checkout into a pure
+``git apply`` patch (``wip.patch``) plus a sibling ``manifest.json`` so that
+in-progress work from a failed run (maxTurns/maxDuration limits, model/network
+errors, sidecar crashes, job timeouts) can be preserved and recovered later.
+
+The patch is produced by copying ``.git/index`` to a temp file (cleaned up in a
+``finally`` block) and running ``git add -A`` / ``git diff --cached --binary HEAD``
+with ``GIT_INDEX_FILE`` pointed at the temp copy — the real ``.git/index`` is
+never touched, so this works even with a read-only ``.git/``. Every git call
+passes ``-c safe.directory=<workdir>`` so the agent (UID 1000) -> runner (UID 1001)
+ownership gap in the ARC pod topology still resolves.
+
+Fail-open: git errors, missing/non-git workdir, read-only failures, or a patch
+exceeding the size cap all print ``::warning::`` and exit 0 with
+``has-changes=false`` so a snapshot failure never blocks a workflow.
+
+A workdir on an unborn branch (no commits yet) is still captured: the patch is
+diffed against git's empty tree and ``base_ref``/``head_sha`` are reported as
+``empty-tree``/blank. When the run does not write a patch (clean, cap_exceeded,
+or an error), any pre-existing ``wip.patch`` left in the out dir by an earlier
+run is removed so consumers never apply stale content.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from gh_api import write_github_output, append_step_summary
+
+DEFAULT_MAX_PATCH_BYTES = 5 * 1024 * 1024  # 5 MiB
+WIP_PATCH_NAME = "wip.patch"
+# Well-known git empty-tree object id (diff base when HEAD cannot resolve).
+EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+MANIFEST_NAME = "manifest.json"
+
+
+class SnapshotError(Exception):
+    """Raised internally when a run cannot be completed; fail-open."""
+
+
+def _git_cmd(workdir, *args):
+    return ["git", "-c", f"safe.directory={workdir}", *args]
+
+
+def _git_env(workdir, index_file=None, object_dir=None, alt_object_dir=None):
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    if index_file:
+        env["GIT_INDEX_FILE"] = index_file
+    if object_dir:
+        # Redirect the object store to a temp dir: 'git add' stages blobs, and
+        # those objects must not land in the real (possibly read-only) .git/.
+        # HEAD objects are still read via the alternates.
+        env["GIT_OBJECT_DIRECTORY"] = object_dir
+        if alt_object_dir:
+            env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alt_object_dir
+    return env
+
+
+def _git(workdir, args, env=None, text=True):
+    proc = subprocess.run(
+        _git_cmd(workdir, *args),
+        cwd=workdir,
+        capture_output=True,
+        text=text,
+        env=env,
+    )
+    return proc
+
+
+def _git_stdout(workdir, args, env=None):
+    proc = _git(workdir, args, env=env, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        raise SnapshotError(
+            detail[0] if detail else f"git {' '.join(args)} failed (exit {proc.returncode})"
+        )
+    return proc.stdout.strip()
+
+
+def _resolve_path(workdir, path):
+    """Resolve a possibly relative path against the workdir."""
+    if not os.path.isabs(path):
+        path = os.path.join(workdir, path)
+    return os.path.normpath(path)
+
+
+def _result():
+    return {
+        "status": "error",  # error | clean | cap_exceeded | ok
+        "has_changes": False,
+        "warning": "",
+        "workdir": "",
+        "base_ref": "HEAD",
+        "branch": "",
+        "head_sha": "",
+        "head_short_sha": "",
+        "porcelain": [],
+        "files": [],
+        "patch_bytes": 0,
+        "max_patch_bytes": 0,
+        "patch_path": "",
+        "manifest_path": "",
+        "cap_exceeded": False,
+        "diff_stat": "",
+        "error": "",
+    }
+
+
+def _unquote_path(path):
+    """Decode a C-quoted porcelain path into a plain string."""
+    if len(path) < 2 or path[0] != '"' or path[-1] != '"':
+        return path
+    inner = path[1:-1]
+    escapes = {'n': 0x0A, 't': 0x09, 'r': 0x0D, 'a': 0x07, 'b': 0x08,
+               'v': 0x0B, 'f': 0x0C, '"': 0x22, '\\': 0x5C}
+    data = bytearray()
+    i = 0
+    while i < len(inner):
+        if inner[i] == '\\' and i + 1 < len(inner) and inner[i + 1] in '01234567':
+            m = re.match(r'\\([0-7]{1,3})', inner[i:])
+            data.append(int(m.group(1), 8))
+            i += 1 + len(m.group(1))
+            continue
+        if inner[i] == '\\' and i + 1 < len(inner) and inner[i + 1] in escapes:
+            data.append(escapes[inner[i + 1]])
+            i += 2
+            continue
+        data.extend(inner[i].encode('utf-8'))
+        i += 1
+    return data.decode('utf-8', 'replace')
+
+
+def _remove_stale_patch(out_dir_abs):
+    """Remove a pre-existing wip.patch left in the out dir (best-effort)."""
+    try:
+        stale = os.path.join(out_dir_abs, WIP_PATCH_NAME)
+        if os.path.isfile(stale):
+            os.remove(stale)
+    except OSError:
+        pass
+
+
+def _porcelain_paths(lines):
+    paths = []
+    for line in lines:
+        if len(line) < 3:
+            continue
+        rest = line[3:]
+        if " -> " in rest:
+            rest = rest.split(" -> ", 1)[1]
+        rest = _unquote_path(rest.strip())
+        if rest and rest not in paths:
+            paths.append(rest)
+    return paths
+
+
+def _default_out_dir():
+    runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
+    if runner_temp:
+        return os.path.join(runner_temp, "agent-dirty-workdir")
+    return os.path.join(tempfile.gettempdir(), "agent-dirty-workdir")
+
+
+def _write_manifest(result, out_dir):
+    manifest_path = os.path.join(out_dir, MANIFEST_NAME)
+    manifest = {
+        "workdir": result["workdir"],
+        "base_ref": result["base_ref"],
+        "branch": result["branch"],
+        "head_sha": result["head_sha"],
+        "head_short_sha": result["head_short_sha"],
+        "porcelain": result["porcelain"],
+        "files": result["files"],
+        "patch_bytes": result["patch_bytes"],
+        "max_patch_bytes": result["max_patch_bytes"],
+        "has_changes": result["has_changes"],
+        "status": result["status"],
+        "patch_path": result["patch_path"],
+        "manifest_path": manifest_path,
+    }
+    if result["cap_exceeded"]:
+        manifest["cap_exceeded"] = True
+    if result["error"]:
+        manifest["error"] = result["error"]
+    if result["warning"]:
+        manifest["warning"] = result["warning"]
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2, sort_keys=False)
+    result["manifest_path"] = manifest_path
+
+
+def _append_summary(result):
+    if result["status"] == "ok":
+        stat = result.get("diff_stat", "").strip()
+        lines = ["### Dirty workdir captured", ""]
+        if stat:
+            lines.append("```text")
+            lines.append(stat)
+            lines.append("```")
+            lines.append("")
+        base = result["head_short_sha"] or "the manifest's HEAD"
+        lines.append(f"Recovery: `git apply wip.patch` in a fresh checkout at {base}")
+        append_step_summary("\n".join(lines) + "\n")
+    elif result["status"] == "clean":
+        append_step_summary("### Dirty workdir capture — no changes detected\n")
+    elif result["status"] == "cap_exceeded":
+        append_step_summary(
+            "### Dirty workdir capture skipped\n\n"
+            f"Patch would exceed the {result['max_patch_bytes']}-byte cap "
+            f"({result['patch_bytes']} bytes); see `manifest.json` for details.\n"
+        )
+
+
+def snapshot(workdir, out_dir, max_patch_bytes=DEFAULT_MAX_PATCH_BYTES):
+    """Snapshot the dirty workdir. Always returns a result dict.
+
+    Never raises for git/IO/permission failures; those are reported via
+    ``result[\"error\"]`` / ``result[\"warning\"]`` with ``has_changes=False``.
+    """
+    result = _result()
+    result["max_patch_bytes"] = max_patch_bytes
+    abs_workdir = os.path.abspath(workdir.strip()) if workdir and workdir.strip() else ""
+    result["workdir"] = abs_workdir
+    out_dir_abs = os.path.abspath(out_dir)
+    if not abs_workdir or not os.path.isdir(abs_workdir):
+        result["error"] = f"workdir not found or not a directory: {workdir!r}"
+        result["warning"] = result["error"]
+        _remove_stale_patch(out_dir_abs)
+        return result
+    if not isinstance(max_patch_bytes, int) or max_patch_bytes <= 0:
+        result["error"] = f"invalid max-patch-bytes: {max_patch_bytes!r}"
+        result["warning"] = result["error"]
+        _remove_stale_patch(out_dir_abs)
+        return result
+    try:
+        os.makedirs(out_dir_abs, exist_ok=True)
+    except OSError as exc:
+        result["error"] = f"could not create out-dir {out_dir_abs!r}: {exc}"
+        result["warning"] = result["error"]
+        _remove_stale_patch(out_dir_abs)
+        return result
+
+    tmp_index = None
+    tmp_patch = None
+    objdir = None
+    try:
+        objdir = tempfile.mkdtemp(prefix="save-dirty-workdir-objects-")
+        git_dir_rel = _git_stdout(abs_workdir, ["rev-parse", "--git-dir"], env=_git_env(abs_workdir))
+        git_dir = _resolve_path(abs_workdir, git_dir_rel)
+        if not os.path.isdir(git_dir):
+            raise SnapshotError(f"not a git worktree (git-dir: {git_dir!r})")
+
+        try:
+            full_sha = _git_stdout(abs_workdir, ["rev-parse", "HEAD"], env=_git_env(abs_workdir))
+        except SnapshotError:
+            full_sha = ""
+        if full_sha:
+            result["head_sha"] = full_sha
+            try:
+                result["head_short_sha"] = _git_stdout(
+                    abs_workdir, ["rev-parse", "--short", "HEAD"], env=_git_env(abs_workdir)
+                )
+            except SnapshotError:
+                result["head_short_sha"] = ""
+            base_ref = "HEAD"
+        else:
+            # Unborn branch (no commits yet): the WIP is still capturable —
+            # diff against the empty tree.
+            result["base_ref"] = "empty-tree"
+            base_ref = EMPTY_TREE_SHA
+        branch = ""
+        try:
+            branch = _git_stdout(abs_workdir, ["symbolic-ref", "--short", "HEAD"], env=_git_env(abs_workdir))
+        except SnapshotError:
+            branch = ""  # detached HEAD — leave blank
+        result["branch"] = branch
+
+        try:
+            index_rel = _git_stdout(abs_workdir, ["rev-parse", "--git-path", "index"], env=_git_env(abs_workdir))
+            index_path = _resolve_path(abs_workdir, index_rel)
+        except SnapshotError:
+            index_path = os.path.join(git_dir, "index")
+
+        fd, tmp_index = tempfile.mkstemp(prefix="save-dirty-workdir-index-", suffix=".idx")
+        os.close(fd)
+        if os.path.isfile(index_path):
+            shutil.copy2(index_path, tmp_index)
+        else:
+            # Real index absent (e.g. fresh/unborn repo): drop the empty temp
+            # index file and let git create a fresh one at that path instead
+            # of choking on a 0-byte index.
+            os.unlink(tmp_index)
+
+        # Resolve the true object store (correct for worktrees, where objects
+        # live in the main repo's .git), falling back to <git_dir>/objects.
+        try:
+            real_objects = _resolve_path(
+                abs_workdir,
+                _git_stdout(abs_workdir, ["rev-parse", "--git-path", "objects"], env=_git_env(abs_workdir)),
+            )
+        except SnapshotError:
+            real_objects = os.path.join(git_dir, "objects")
+        env_idx = _git_env(
+            abs_workdir,
+            index_file=tmp_index,
+            object_dir=objdir,
+            alt_object_dir=real_objects if os.path.isdir(real_objects) else None,
+        )
+
+        proc = subprocess.run(
+            _git_cmd(abs_workdir, "add", "-A"),
+            cwd=abs_workdir,
+            capture_output=True,
+            text=True,
+            env=env_idx,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            raise SnapshotError(
+                detail[0] if detail else f"git add -A failed (exit {proc.returncode})"
+            )
+
+        # Stream the patch to a temp file; never write an over-cap patch.
+        patch_tmp_dir = out_dir_abs
+        fd, tmp_patch = tempfile.mkstemp(prefix=".wip.patch.", suffix=".tmp", dir=patch_tmp_dir)
+        os.close(fd)
+        with open(tmp_patch, "wb") as patch_fp:
+            proc = subprocess.run(
+                _git_cmd(abs_workdir, "diff", "--cached", "--binary", base_ref),
+                cwd=abs_workdir,
+                stdout=patch_fp,
+                stderr=subprocess.PIPE,
+                env=env_idx,
+            )
+        patch_bytes = os.path.getsize(tmp_patch)
+        if proc.returncode != 0 and patch_bytes == 0:
+            detail = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+            raise SnapshotError(
+                detail[0] if detail else f"git diff --cached failed (exit {proc.returncode})"
+            )
+
+        porcelain_proc = subprocess.run(
+            ["git", "-c", f"safe.directory={abs_workdir}", "-c", "core.quotePath=false",
+             "status", "--porcelain"],
+            cwd=abs_workdir,
+            capture_output=True,
+            text=False,
+            env=env_idx,
+        )
+        if porcelain_proc.returncode == 0:
+            status_text = porcelain_proc.stdout.decode("utf-8", "replace")
+            result["porcelain"] = [ln for ln in status_text.splitlines() if ln.strip()]
+            result["files"] = _porcelain_paths(result["porcelain"])
+
+        stat_proc = _git(abs_workdir, ["diff", "--cached", "--stat", base_ref], env=env_idx, text=True)
+        if stat_proc.returncode == 0:
+            result["diff_stat"] = stat_proc.stdout.strip()
+
+        result["patch_bytes"] = patch_bytes
+        if patch_bytes == 0:
+            result["status"] = "clean"
+            result["warning"] = ""
+            result["files"] = []
+            result["porcelain"] = []
+        elif patch_bytes > max_patch_bytes:
+            result["status"] = "cap_exceeded"
+            result["cap_exceeded"] = True
+            result["error"] = (
+                f"patch ({patch_bytes} bytes) exceeds max-patch-bytes cap "
+                f"({max_patch_bytes} bytes)"
+            )
+            result["warning"] = (
+                f"snapshot skipped: wip.patch would exceed the {max_patch_bytes}-byte cap "
+                f"({patch_bytes} bytes); see manifest.json for details"
+            )
+        else:
+            result["status"] = "ok"
+            result["has_changes"] = True
+            patch_path = os.path.join(out_dir_abs, WIP_PATCH_NAME)
+            os.replace(tmp_patch, patch_path)
+            try:
+                os.chmod(patch_path, 0o644)
+            except OSError:
+                pass
+            tmp_patch = None  # moved
+            result["patch_path"] = patch_path
+    except (SnapshotError, OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+        result["status"] = "error"
+        result["error"] = str(exc).strip() or exc.__class__.__name__
+        result["warning"] = f"dirty-workdir snapshot failed: {result['error']}"
+    finally:
+        for tmp_path in (tmp_index, tmp_patch):
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        if objdir and os.path.isdir(objdir):
+            try:
+                shutil.rmtree(objdir)
+            except OSError:
+                pass
+
+    if not result["patch_path"]:
+        # The run did not write a patch; drop a stale wip.patch left by an
+        # earlier run so consumers never apply outdated content.
+        _remove_stale_patch(out_dir_abs)
+
+    try:
+        _write_manifest(result, out_dir_abs)
+    except OSError as exc:
+        result["error"] = f"could not write manifest: {exc}"
+        result["warning"] = result["warning"] or result["error"]
+        result["manifest_path"] = ""
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Snapshot the dirty workdir as a git apply patch + sibling manifest (fail-open)."
+    )
+    parser.add_argument(
+        "--workdir",
+        default=None,
+        help="Workdir to snapshot (default: $WORKDIR, then $GITHUB_WORKSPACE).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=None,
+        help="Directory to write wip.patch + manifest.json into "
+        "(default: $OUT_DIR, then $RUNNER_TEMP/agent-dirty-workdir).",
+    )
+    parser.add_argument(
+        "--max-patch-bytes",
+        type=int,
+        default=None,
+        help=f"Maximum wip.patch size in bytes (default: {DEFAULT_MAX_PATCH_BYTES}, 5 MiB).",
+    )
+    args = parser.parse_args(argv)
+
+    workdir = args.workdir or os.environ.get("WORKDIR") or os.environ.get("GITHUB_WORKSPACE") or ""
+    out_dir = args.out_dir or os.environ.get("OUT_DIR") or _default_out_dir()
+
+    max_bytes = args.max_patch_bytes
+    env_max = (os.environ.get("MAX_PATCH_BYTES") or "").strip()
+    if max_bytes is None:
+        if env_max:
+            try:
+                max_bytes = int(env_max)
+            except ValueError:
+                max_bytes = DEFAULT_MAX_PATCH_BYTES
+                print(
+                    f"::warning::could not parse MAX_PATCH_BYTES={env_max!r}; "
+                    f"using default {DEFAULT_MAX_PATCH_BYTES}"
+                )
+        else:
+            max_bytes = DEFAULT_MAX_PATCH_BYTES
+
+    result = snapshot(workdir, out_dir, max_bytes)
+
+    used_output = {
+        "patch_path": result["patch_path"],
+        "manifest_path": result["manifest_path"],
+        "has_changes": "true" if result["has_changes"] else "false",
+    }
+    try:
+        write_github_output(used_output)
+    except OSError as exc:
+        print(f"::warning::could not write outputs to GITHUB_OUTPUT: {exc}")
+
+    try:
+        _append_summary(result)
+    except OSError as exc:
+        print(f"::warning::could not append step summary: {exc}")
+
+    if result["status"] == "ok":
+        print(
+            f"::notice::captured dirty workdir "
+            f"({result['patch_bytes']} bytes, {len(result['files'])} file(s)) -> {result['patch_path']}"
+        )
+    elif result["status"] == "clean":
+        print("::notice::no changes detected in the workdir; no patch written")
+    elif result["status"] == "cap_exceeded":
+        print(f"::warning::{result['warning']}")
+    else:
+        print(f"::warning::{result['warning']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
