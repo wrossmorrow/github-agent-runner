@@ -215,8 +215,20 @@ def resolve_threads(*, repo, pr_number, bot_login, thread_ids=None, resolve_all=
         result["warnings"].append("BOT_LOGIN is empty; refusing to resolve any threads (fail-open)")
         return result
 
-    if not thread_ids and not resolve_all:
-        return result
+    if not resolve_all:
+        raw = (thread_ids or "[]").strip()
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError) as exc:
+            result["warnings"].append(
+                f"could not parse THREAD_IDS as JSON ({exc}); resolving nothing"
+            )
+            return result
+        if not isinstance(parsed, list):
+            result["warnings"].append("THREAD_IDS must be a JSON array of strings; resolving nothing")
+            return result
+        if not parsed:
+            return result
 
     try:
         verified = fetch_unresolved_bot_thread_ids(client, repo, pr_number, bot_login)
@@ -229,20 +241,7 @@ def resolve_threads(*, repo, pr_number, bot_login, thread_ids=None, resolve_all=
 
     if resolve_all:
         targets = list(verified)
-    else:
-        raw = (thread_ids or "").strip()
-        if not raw:
-            return result
-        try:
-            parsed = json.loads(raw)
-        except (ValueError, TypeError) as exc:
-            result["warnings"].append(
-                f"could not parse THREAD_IDS as JSON ({exc}); resolving nothing"
-            )
-            return result
-        if not isinstance(parsed, list):
-            result["warnings"].append("THREAD_IDS must be a JSON array of strings; resolving nothing")
-            return result
+    elif parsed:
         seen = set()
         wanted = []
         for item in parsed:
