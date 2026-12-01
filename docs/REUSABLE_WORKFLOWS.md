@@ -140,8 +140,9 @@ the caller's responsibility (e.g. `/solve` comment from a trusted author).
 | `timeout-minutes` | no | `20` | Job timeout in minutes |
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on issue |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
+| `resume-run-id` | no | `""` | Optional workflow run ID whose WIP patch artifact to restore before solving |
 
-Secrets: none. Permissions: `contents: read`, `issues: write` (`solve` runner job stays `contents: read`, `issues: read`; `ubuntu-latest` status jobs hold `issues: write`).
+Secrets: none. Permissions: `contents: read`, `issues: write`, `actions: read` (`solve` runner job holds `contents: read`, `issues: read`, `actions: read`; `ubuntu-latest` status jobs hold `issues: write`).
 
 ```yaml
 jobs:
@@ -158,16 +159,7 @@ If the agent step fails or times out with uncommitted changes in the workspace, 
 
 ### Resuming a failed run
 
-Comment triggers support `/solve resume [run-id] [extra guidance]` (and `/fix resume`
-for the fix workflow). When present, hydration lists the repo's WIP artifacts
-(paginated, `agent-wip-issue-<issue>-*`, non-expired) and pins the match to the
-given run id, emits `resume_artifact_id` / `resume_artifact_name` / `resume_run_id`,
-and appends a resume section to the hydrated prompt naming the WIP artifact for
-inspection. Note that the reusable workflows do **not** download or apply the
-WIP patch yet — the workspace stays clean (clean-slate for the run) and the agent
-is told to inspect `git status` / `git diff` and re-do the work if the prior
-partial edits are not in the tree. The `actions: read` grant is needed for
-artifact discovery; a 403 fails open with a warning and falls back to clean-slate.
+Comment triggers support `/solve resume [run-id] [extra guidance]` (and `workflow_dispatch` supports `resume-run-id`). When present, hydration lists the repo's WIP artifacts (paginated, `agent-wip-issue-<issue>-*`, non-expired), pins the match to the given run id when provided, downloads and applies `wip.patch` fail-open via `actions/download-artifact` + `git apply`, and passes `allow-dirty: "true"` to the agent step. `actions: read` is required for artifact discovery and download (403 fails open with a warning and falls back to clean-slate).
 
 ## 3. Reusable Agent Fix PR (`reusable-fix-pr.yml`)
 
@@ -187,8 +179,9 @@ closed/fork PRs; checkout runs against the PR head ref.
 | `timeout-minutes` | no | `20` | Job timeout in minutes |
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on PR |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
+| `resume-run-id` | no | `""` | Optional workflow run ID whose WIP patch artifact to restore before fixing |
 
-Secrets: none. Permissions: `contents: read`, `pull-requests: write`, `issues: read` (`fix` runner job stays `pull-requests: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
+Secrets: none. Permissions: `contents: read`, `pull-requests: write`, `issues: read`, `actions: read` (`fix` runner job holds `contents: read`, `pull-requests: read`, `issues: read`, `actions: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
 
 ```yaml
 jobs:
@@ -207,16 +200,7 @@ If the agent step fails or times out with uncommitted changes in the workspace, 
 
 ### Resuming a failed run
 
-Comment triggers support `/fix resume [run-id] [extra guidance]`. When present,
-hydration lists the repo's WIP artifacts (paginated, `agent-wip-pr-<pr>-*`,
-non-expired) and pins the match to the given run id, emits
-`resume_artifact_id` / `resume_artifact_name` / `resume_run_id`, and appends a resume
-section to the hydrated prompt naming the WIP artifact for inspection. Note that the
-reusable workflows do **not** download or apply the WIP patch yet — the workspace
-stays clean (clean-slate for the run) and the agent is told to inspect `git status` /
-`git diff` and re-do the work if the prior partial edits are not in the tree. The
-`actions: read` grant is needed for artifact discovery; a 403 fails open with a
-warning and falls back to clean-slate.
+Comment triggers support `/fix resume [run-id] [extra guidance]` (and `workflow_dispatch` supports `resume-run-id`). When present, hydration lists the repo's WIP artifacts (paginated, `agent-wip-pr-<pr>-*`, non-expired), pins the match to the given run id when provided, downloads and applies `wip.patch` fail-open via `actions/download-artifact` + `git apply`, and passes `allow-dirty: "true"` to the agent step. `actions: read` is required for artifact discovery and download (403 fails open with a warning and falls back to clean-slate).
 
 ## 4. Reusable Agent Automerge (`reusable-automerge.yml`)
 

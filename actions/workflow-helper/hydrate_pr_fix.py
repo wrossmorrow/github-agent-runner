@@ -146,7 +146,7 @@ def discover_resume_artifact(client, repo, *, kind, number, run_id=""):
         run_id = str(run_id)
         candidates = [
             a for a in candidates
-            if f"-{run_id}-" in str(a.get("name") or "")
+            if _resume_run_id_from_artifact(a) == run_id
             or str(((a.get("workflow_run") or {}).get("id")) or "") == run_id
         ]
     if not candidates:
@@ -300,6 +300,8 @@ def hydrate_pr_fix(*, repo, pr_number, max_iterations=3, event_name="workflow_di
             pinned_run_id = parsed_run_id
     else:
         pinned_run_id = (resume_run_id or "").strip()
+        if pinned_run_id and not re.fullmatch(r"[0-9]+", pinned_run_id):
+            raise ValueError(f"resume_run_id must be numeric, got: {pinned_run_id!r}")
         resume_requested = bool(pinned_run_id)
 
     client = gh or GhClient(token)

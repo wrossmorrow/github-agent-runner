@@ -75,11 +75,17 @@ on:
         required: false
         type: string
         default: ""
+      resume-run-id:
+        description: Optional workflow run ID whose WIP patch artifact to restore before fixing
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
   pull-requests: write
   issues: read
+  actions: read
 
 jobs:
   status_start:
@@ -109,6 +115,7 @@ jobs:
       contents: read
       pull-requests: read
       issues: read
+      actions: read
     outputs:
       skipped: ${{ steps.hydrate.outputs.skip }}
       head_ref: ${{ steps.hydrate.outputs.head_ref }}
@@ -131,6 +138,7 @@ jobs:
           review-user: ${{ inputs.review-user }}
           review-body: ${{ inputs.review-body }}
           verify-command: ${{ inputs.verify-command }}
+          resume-run-id: ${{ inputs.resume-run-id }}
 
       - if: steps.hydrate.outputs.skip != 'true'
         uses: actions/checkout@v7
@@ -138,6 +146,35 @@ jobs:
           ref: ${{ steps.hydrate.outputs.head_ref }}
           fetch-depth: 0
           persist-credentials: false
+
+      - id: download_wip
+        if: steps.hydrate.outputs.skip != 'true' && steps.hydrate.outputs.resume_artifact_name != '' && steps.hydrate.outputs.resume_run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.hydrate.outputs.resume_artifact_name }}
+          run-id: ${{ steps.hydrate.outputs.resume_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/agent-resume-wip
+
+      - id: apply_wip
+        if: steps.download_wip.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          patch_file="${RUNNER_TEMP}/agent-resume-wip/wip.patch"
+          if [ ! -s "$patch_file" ]; then
+            echo "::warning::Downloaded WIP artifact contained no wip.patch; continuing clean-slate."
+            echo "applied=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git apply --check "$patch_file" && git apply "$patch_file"; then
+            echo "::notice::Restored WIP patch from ${patch_file}."
+            echo "applied=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Failed to apply WIP patch cleanly; continuing clean-slate."
+            echo "applied=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - id: run
         if: steps.hydrate.outputs.skip != 'true'
@@ -150,6 +187,7 @@ jobs:
           branch: ${{ steps.hydrate.outputs.head_ref }}
           pr-number: ${{ inputs.pr-number }}
           open-pr: "false"
+          allow-dirty: ${{ steps.apply_wip.outputs.applied == 'true' && 'true' || 'false' }}
 
       - id: snapshot
         if: ${{ always() && steps.hydrate.outputs.skip != 'true' && steps.run.outcome != 'success' && steps.run.outcome != 'skipped' }}
