@@ -216,7 +216,7 @@ def resolve_threads(*, repo, pr_number, bot_login, thread_ids=None, resolve_all=
         return result
 
     if not resolve_all:
-        raw = (thread_ids or "[]").strip()
+        raw = (thread_ids or "").strip()
         try:
             parsed = json.loads(raw)
         except (ValueError, TypeError) as exc:
