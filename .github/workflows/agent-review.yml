@@ -9,9 +9,7 @@ on:
       - '.gitignore'
       - 'docs/**'
 
-permissions:
-  contents: read
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: agent-review-${{ github.event.pull_request.number }}
@@ -28,6 +26,9 @@ jobs:
         !contains(github.event.pull_request.labels.*.name, 'skip-agent-review') &&
         !contains(github.event.pull_request.title, '[skip review]')
       }}
+    permissions:
+      contents: read
+      pull-requests: write
     uses: ./.github/workflows/reusable-review.yml
     with:
       runner: github-agent-runner-review
@@ -51,3 +52,30 @@ jobs:
         Only emit `error` severity for concrete bugs, security regressions, or broken invariants.
         For small, locally verified fixes inside a single diff hunk, you may include a
         "suggestion" (and optional "startLine" < "line") on the inline comment.
+
+  resolve_threads:
+    name: Resolve Addressed Review Threads
+    needs: review
+    if: >-
+      ${{
+        always() &&
+        !cancelled() &&
+        (needs.review.result == 'success' || needs.review.result == 'failure') &&
+        vars.AGENT_REVIEW_BOT_LOGIN != '' &&
+        needs.review.outputs.pending-resolved-thread-ids != '' &&
+        needs.review.outputs.pending-resolved-thread-ids != '[]'
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: resolve-threads
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          pr-number: ${{ github.event.pull_request.number }}
+          bot-login: ${{ vars.AGENT_REVIEW_BOT_LOGIN }}
+          thread-ids: ${{ needs.review.outputs.pending-resolved-thread-ids }}

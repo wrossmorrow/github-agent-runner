@@ -41,7 +41,7 @@ jobs:
 
 | Name | Kind | Required | Used by | Purpose |
 | :--- | :--- | :---: | :--- | :--- |
-| `AGENT_REVIEW_BOT_LOGIN` | variable | Optional | fix-pr / automerge callers | Pinned review-bot login (e.g. `review-bot[bot]`). When set, only reviews by that bot trigger the loop; empty disables bot-only gating. |
+| `AGENT_REVIEW_BOT_LOGIN` | variable | Optional | review (optional) / fix-pr / automerge callers | Pinned review-bot login (e.g. `review-bot[bot]`). When set, only reviews by that bot trigger the loop, and thread-resolution steps know which bot threads may be resolved; empty disables bot-only gating. |
 | `MERGE_BOT_APP_ID` | variable | Optional | automerge caller | GitHub App ID of the merge bot. Set it together with the secret below. |
 | `MERGE_BOT_PRIVATE_KEY` | secret | Only when `MERGE_BOT_APP_ID` is set | automerge caller | PEM private key of the merge-bot GitHub App, used by `actions/create-github-app-token` inside the workflow. |
 
@@ -67,6 +67,8 @@ Read-only PR review; skips the agent run when the commit message contains
 
 Secrets: none. Permissions: `contents: read`, `pull-requests: write` (`review` runner job stays `contents: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
 
+Outputs: `verdict`, `findings`, `session-id`, and `pending-resolved-thread-ids` (compact JSON array of allowlisted prior bot thread IDs the reviewer confirmed resolved that could not be resolved in-pod).
+
 ```yaml
 jobs:
   review:
@@ -75,6 +77,52 @@ jobs:
       runner: github-agent-runner-review
       instructions: Review the diff against ${{ github.base_ref }}.
 ```
+
+### Optional: Resolving addressed bot review threads
+
+GitHub's `resolveReviewThread` GraphQL mutation requires `contents: write` alongside `pull-requests: write`. Rather than widening `reusable-review.yml` or the read-only `review-bot` App, callers can keep `review` strictly `contents: read` and add an isolated, checkout-free `ubuntu-latest` follow-up job with per-job downscoped permissions:
+
+```yaml
+permissions: {}
+
+jobs:
+  review:
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-review.yml@main
+    with:
+      runner: github-agent-runner-review
+      instructions: Review the diff against ${{ github.base_ref }}.
+
+  resolve_threads:
+    needs: review
+    if: >-
+      ${{
+        always() &&
+        !cancelled() &&
+        (needs.review.result == 'success' || needs.review.result == 'failure') &&
+        vars.AGENT_REVIEW_BOT_LOGIN != '' &&
+        needs.review.outputs.pending-resolved-thread-ids != '' &&
+        needs.review.outputs.pending-resolved-thread-ids != '[]'
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: resolve-threads
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          pr-number: ${{ github.event.pull_request.number }}
+          bot-login: ${{ vars.AGENT_REVIEW_BOT_LOGIN }}
+          thread-ids: ${{ needs.review.outputs.pending-resolved-thread-ids }}
+```
+
+`resolve-threads` is fail-open and re-verifies server-side via GraphQL that every thread ID is unresolved, belongs to the PR, and was opened by `AGENT_REVIEW_BOT_LOGIN` before mutating.
 
 ## 2. Reusable Agent Solve Issue (`reusable-solve-issue.yml`)
 
@@ -150,8 +198,7 @@ Policy-gated automerge in three jobs:
    size budgets, blocked paths, unresolved review threads, current-HEAD approval).
 2. `audit` (`review-runner`, conditional) is a read-only final compliance audit
    over the linked issue's untrusted text — a blocking veto, never a weakening.
-3. `merge` (`ubuntu-latest`) approves via the merge bot (when configured) and
-   enables native auto-merge (`--squash --auto --delete-branch --match-head-commit`).
+3. `merge` (`ubuntu-latest`) re-verifies PR state/HEAD/approval/threads (`automerge-merge`), resolves any remaining unresolved bot threads when `dryRun: false` and `review-bot-login` is set (`resolve-threads`, fail-open), approves via the merge bot (when configured), and enables native auto-merge (`--squash --auto --delete-branch --match-head-commit`).
    With `dryRun: true`, it only writes a dry-run summary.
 4. `report` (`ubuntu-latest`, when `status-comments: true`) records the final
    automerge outcome (`declined`, `audit-vetoed`, `dry-run`, `merged`, or
