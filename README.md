@@ -69,7 +69,7 @@ An `AgenticRunnerDeployment` compiles into an ARC v2 `AutoscalingRunnerSet` whos
   1. **Runner registration (`arc-github-auth`)**: An ARC GitHub App with `Administration: Read & write` (repo-scoped) or `Self-hosted runners: Read & write` (org-scoped)—or a PAT for quick local testing.
   2. **Review bot (`review-bot-app-key`)**: A dedicated GitHub App with **`Contents: Read-only`** and **`Pull requests: Read & write`** so the review agent pod cannot push commits even if prompt-injected.
   3. **Author bot (`author-bot-app-key` — only for `write-branch` author deployments)**: A separate GitHub App with **`Contents: Read & write`** and **`Pull requests: Read & write`** and **no `Workflows` permission** so author pods cannot touch workflow files.
-- **Model Gateway / Endpoint**: An OpenAI-compatible (`/v1/chat/completions`) endpoint or AI gateway serving a tool-calling model capable of code review (e.g., an org agent gateway, LiteLLM, or a local server like `flint` for testing).
+- **Model Gateway / Endpoint**: An OpenAI-compatible (`/v1/chat/completions`) endpoint or AI gateway serving a tool-calling model capable of code review. Gateways include [Agent Router](https://theagentrouter.ai/), [LiteLLM](https://www.litellm.ai/), [OpenRouter](https://openrouter.ai/), or a local [vLLM](https://vllm.ai/)/[llama.cpp](https://github.com/ggml-org/llama.cpp) server for testing.
 - **Container Images**: Cluster pull access (or preloaded `kind` images) for stock `ghcr.io/actions/actions-runner:latest`, `ubuntu/squid:latest`, and the `agentrunner-*` images.
 
 ---

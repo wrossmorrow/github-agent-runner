@@ -67,8 +67,8 @@ If you use hands-off automerge on a ruleset-protected default branch, create a s
 
 `agentrunner` never holds upstream provider API keys inside runner pods — every agent invocation simply calls `spec.agent.gateway.endpoint` (any OpenAI-compatible `/v1/chat/completions` endpoint):
 
-- **Self-hosted & local models first**: run open-weight tool-calling models (such as **Qwen** or **Inkling**) on your own GPUs or locally via **`flint`**, vLLM, or Ollama — keeping code diffs inside your own infrastructure with predictable cost.
-- **Agent Router**: point `spec.agent.gateway.endpoint` at an **Agent Router** (or LiteLLM / Envoy AI Gateway) to route seamlessly across local models and hosted frontier APIs from a single cluster endpoint, centralizing auth, rate limits, and cost attribution.
+- **Self-hosted & local models first**: run open-weight tool-calling models (such as Qwen, Inkling, flint) on your own GPUs or locally via vLLM or llama.cpp — keeping code diffs inside your own infrastructure with predictable cost.
+- **Agent Router**: point `spec.agent.gateway.endpoint` at a model gateway (Agent Router, LiteLLM) to route seamlessly across local models and hosted frontier APIs from a single cluster endpoint, centralizing auth, rate limits, and cost attribution.
 - **Per-run model selection**: each `AgenticRunnerDeployment` sets a fixed default `spec.agent.model`, and can optionally enable fail-closed per-run overrides via `spec.agent.allowedModels` (any non-allowlisted model requested from a workflow is rejected with HTTP `403`).
 
 ## 4. Apply Toolchain, MCP, and Runner Manifests

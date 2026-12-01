@@ -1,6 +1,6 @@
 # Quickstart
 
-`agentrunner` packages self-hosted ARC v2 agentic runners as Kubernetes CRDs alongside reusable GitHub Actions workflows and a preflight diagnostic CLI.
+`agentrunner` packages self-hosted ARC v2 agentic runners as Kubernetes CRDs alongside reusable GitHub Actions workflows and a preflight diagnostic CLI ("doctor").
 
 ## 1. Install the Controller & CRDs
 
@@ -16,13 +16,13 @@ Prerequisites on your cluster:
 - Kubernetes **v1.29+** (required for native sidecar `initContainers` with `restartPolicy: Always`) and a `NetworkPolicy`-enforcing CNI.
 - **ARC v2** (`gha-runner-scale-set-controller`) installed in the cluster.
 - Two distinct GitHub Apps for **review** (`Contents: Read`, `Pull requests: Write`) and **author** (`Contents: Write`, `Pull requests: Write`), plus an optional isolated **merge** App for hands-off auto-merge on ruleset-protected branches.
-- **Model Gateway / Agent Router**: any OpenAI-compatible `/v1/chat/completions` endpoint — from self-hosted/local models (such as **Qwen** or **Inkling** on `flint` or vLLM) to an **Agent Router** multiplexing local and hosted models.
+- **Model Gateway**: any OpenAI-compatible `/v1/chat/completions` endpoint — pointing at OpenRouter, Labs, self-hosted/local models (such as `Qwen/Qwen3.8-27B` or `thinkingmachines/inkling-2-mini` or `RecursiveSI/flint` or vLLM), or (better) to a gateway multiplexing local and hosted models. We use [Agent Router](https://theagentrouter.ai/) for development of this project.
 
 ## 2. Declare Your Toolchain & Runners
 
 Apply an `AgenticRunnerToolchain` (container image, base `AGENTS.md`, default egress allowlist), optional `AgenticRunnerMCPServer` resources, and separate `AgenticRunnerDeployment` profiles for review (`read-only`) and authoring (`write-branch`).
 
-See the full walkthrough in [Deploying to Kubernetes](/guide/deploy), starter manifests in [examples/](https://github.com/wrossmorrow/github-agent-runner/tree/main/examples), or test locally on kind with [Local Testing with kind](/docs/KIND_TESTING).
+Read the full walkthrough in [Deploying to Kubernetes](/guide/deploy), starter manifests in [examples/](https://github.com/wrossmorrow/github-agent-runner/tree/main/examples), or test locally on kind with [Local Testing with kind](/docs/KIND_TESTING).
 
 ## 3. Wire Up GitHub Workflows
 
@@ -45,9 +45,11 @@ jobs:
       session-hub-url: https://session-hub.example.com
 ```
 
+Our own `session-hub` implementation is here: https://github.com/wrossmorrow/interactive-coding-kubernetes.
+
 ## 4. Verify with `agentrunner-doctor`
 
-Before triggering your first autonomous run, run the read-only preflight doctor against your repository and Kubernetes context:
+Before triggering your first review/author or full autonomous run, run the read-only preflight doctor against your repository and Kubernetes context:
 
 ```bash
 go run github.com/wrossmorrow/github-agent-runner/cmd/agentrunner-doctor@main \
