@@ -68,6 +68,10 @@ inputs:
     description: "Hydrate modes: command the agent should run to verify changes (default: just check)."
     required: false
     default: "just check"
+  resume-run-id:
+    description: "Hydrate modes (workflow_dispatch): run id of the prior failed run to resume from (empty = clean-slate)."
+    required: false
+    default: ""
   bot-login:
     description: "Automerge/resolve-threads modes: pinned agent bot login (e.g. review-bot[bot])."
     required: false
@@ -165,6 +169,15 @@ outputs:
   instructions:
     description: "Formatted agent prompt (hydrate-issue, hydrate-pr-fix)"
     value: ${{ steps.helper.outputs.instructions }}
+  resume_artifact_id:
+    description: "Resume: id of the matched WIP artifact (hydrate-issue, hydrate-pr-fix; empty when not resuming or no match)"
+    value: ${{ steps.helper.outputs.resume_artifact_id }}
+  resume_artifact_name:
+    description: "Resume: name of the matched WIP artifact (hydrate-issue, hydrate-pr-fix; empty when not resuming or no match)"
+    value: ${{ steps.helper.outputs.resume_artifact_name }}
+  resume_run_id:
+    description: "Resume: run id of the matched WIP artifact (hydrate-issue, hydrate-pr-fix; empty when not resuming or no match)"
+    value: ${{ steps.helper.outputs.resume_run_id }}
   eligible:
     description: "true when the PR passed the policy gate (automerge-policy)"
     value: ${{ steps.helper.outputs.eligible }}
@@ -233,6 +246,7 @@ runs:
         REVIEW_USER: ${{ inputs['review-user'] }}
         REVIEW_BODY: ${{ inputs['review-body'] }}
         VERIFY_COMMAND: ${{ inputs['verify-command'] }}
+        RESUME_RUN_ID: ${{ inputs['resume-run-id'] }}
         BOT_LOGIN: ${{ inputs['bot-login'] }}
         REVIEW_LOGIN: ${{ inputs['review-login'] }}
         REVIEW_COMMIT_ID: ${{ inputs['review-commit-id'] }}

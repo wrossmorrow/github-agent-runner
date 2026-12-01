@@ -8,6 +8,7 @@ import re
 import sys
 import tempfile
 import unittest
+import urllib.error
 import urllib.parse
 from contextlib import redirect_stdout
 from unittest.mock import patch
@@ -63,6 +64,20 @@ def make_review(**overrides):
     return review
 
 
+def make_artifact(id=1, name="agent-wip-issue-12-555-1", created_at="2024-01-01T00:00:00Z",
+                  expired=False, expired_at=None, workflow_run_id=None):
+    run_id = workflow_run_id if workflow_run_id is not None else 555
+    artifact = {
+        "id": id,
+        "name": name,
+        "created_at": created_at,
+        "expired": expired,
+        "expired_at": expired_at,
+        "workflow_run": {"id": run_id},
+    }
+    return artifact
+
+
 class FakeGh:
     """Test double exposing request/paginate (same interface as GhClient).
 
@@ -72,14 +87,20 @@ class FakeGh:
     than through these tests. Keep that test in sync if the loop semantics change.
     """
 
-    def __init__(self, issue=None, pr=None, commits=None, reviews=None, review_comments=None):
+    def __init__(self, issue=None, pr=None, commits=None, reviews=None, review_comments=None,
+                 artifacts=None):
         self.issue = issue if issue is not None else make_issue()
         self.pr = pr if pr is not None else make_pr()
         self.commits = list(commits or [])
         self.reviews = list(reviews or [])
         self.review_comments = dict(review_comments or {})
+        self.artifacts = list(artifacts or [])
+        self.requests = []
 
     def request(self, url, data=None):
+        self.requests.append(url)
+        if "/actions/artifacts" in url:
+            return {"total_count": len(self.artifacts), "artifacts": self.artifacts}
         if "/issues/" in url:
             return self.issue
         if "/comments" in url:
@@ -107,6 +128,9 @@ class FakeGh:
                 break
             page += 1
         return results
+
+    def requested_artifact_urls(self):
+        return [u for u in self.requests if "/actions/artifacts" in u]
 
     @staticmethod
     def _parse_page(url):
@@ -565,6 +589,166 @@ class TestRealGhPaginateMaxPages(unittest.TestCase):
             result = gh_api.gh_paginate("https://api.github.com/repos/o/r/pulls/1/commits",
                                         "tok", page_size=2, max_pages=2)
         self.assertEqual(result, ["a", "b", "c", "d"])
+
+
+class TestSolveResume(unittest.TestCase):
+    def test_plain_solve_does_not_query_artifacts(self):
+        fake = make_fake()
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="/solve do the thing", gh=fake,
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(fake.requested_artifact_urls(), [])
+        self.assertEqual(vals["resume_artifact_id"], "")
+        self.assertEqual(vals["resume_artifact_name"], "")
+        self.assertEqual(vals["resume_run_id"], "")
+        self.assertNotIn("Resume:", vals["instructions"])
+
+    def test_resume_picks_latest_non_expired_matching_artifact(self):
+        older = make_artifact(id=1, name="agent-wip-issue-12-555-1",
+                              created_at="2024-01-01T00:00:00Z")
+        newer = make_artifact(id=2, name="agent-wip-issue-12-555-2",
+                              created_at="2024-06-01T00:00:00Z")
+        expired = make_artifact(id=3, name="agent-wip-issue-12-555-1",
+                                created_at="2024-12-01T00:00:00Z", expired=True,
+                                expired_at="2025-01-01T00:00:00Z")
+        other = make_artifact(id=4, name="agent-wip-issue-99-555-1",
+                              created_at="2024-12-01T00:00:00Z")
+        fake = make_fake(artifacts=[older, newer, expired, other])
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="/solve resume", gh=fake,
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(fake.requested_artifact_urls() != [], True)
+        self.assertEqual(vals["resume_artifact_id"], "2")
+        self.assertEqual(vals["resume_artifact_name"], "agent-wip-issue-12-555-2")
+        self.assertEqual(vals["resume_run_id"], "555")
+        self.assertIn("Resume:", vals["instructions"])
+        self.assertIn("session-history", vals["instructions"])
+
+    def test_resume_with_run_id_and_guidance(self):
+        pinned = make_artifact(id=1, name="agent-wip-issue-12-555-1",
+                               created_at="2024-01-01T00:00:00Z", workflow_run_id=555)
+        other = make_artifact(id=2, name="agent-wip-issue-12-777-1",
+                              created_at="2024-06-01T00:00:00Z", workflow_run_id=777)
+        fake = make_fake(artifacts=[pinned, other])
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="/solve resume 555 fix the login bug", gh=fake,
+        ))
+        self.assertEqual(vals["resume_artifact_id"], "1")
+        self.assertEqual(vals["resume_artifact_name"], "agent-wip-issue-12-555-1")
+        self.assertEqual(vals["resume_run_id"], "555")
+        self.assertIn("Additional guidance:", vals["instructions"])
+        self.assertIn("fix the login bug", vals["instructions"])
+
+    def test_resume_matching_by_workflow_run_id(self):
+        artifact = make_artifact(id=9, name="agent-wip-issue-12-999-1",
+                                 created_at="2024-01-01T00:00:00Z", workflow_run_id=555)
+        fake = make_fake(artifacts=[artifact])
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="/solve resume 555", gh=fake,
+        ))
+        self.assertEqual(vals["resume_artifact_id"], "9")
+
+    def test_resume_no_match_falls_back_cleanly(self):
+        fake = make_fake(artifacts=[])
+        vals, notice = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="/solve resume 555", gh=fake,
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(vals["resume_artifact_id"], "")
+        self.assertEqual(vals["resume_artifact_name"], "")
+        self.assertEqual(vals["resume_run_id"], "")
+        self.assertNotIn("Resume:", vals["instructions"])
+        self.assertIn("No matching WIP artifact", notice)
+
+    def test_resume_403_fails_open(self):
+        class ForbiddenGh(FakeGh):
+            def request(self, url, data=None):
+                if "/actions/artifacts" in url:
+                    raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+                return super().request(url, data)
+
+        fake = ForbiddenGh()
+        vals, notice = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="issue_comment",
+            comment_body="/solve resume", gh=fake,
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(vals["resume_artifact_id"], "")
+        self.assertIn("actions: read", notice)
+
+    def test_resume_workflow_dispatch_input(self):
+        artifact = make_artifact(id=7, name="agent-wip-issue-12-555-3", created_at="2024-01-01T00:00:00Z")
+        fake = make_fake(artifacts=[artifact])
+        vals, _ = strip_notice(hydrate_issue.hydrate_issue(
+            repo=REPO, issue_number="12", event_name="workflow_dispatch",
+            resume_run_id="555", gh=fake,
+        ))
+        self.assertEqual(vals["resume_artifact_id"], "7")
+        self.assertEqual(vals["resume_run_id"], "555")
+        self.assertIn("Resume:", vals["instructions"])
+
+
+class TestPrFixResume(unittest.TestCase):
+    def test_fix_resume_picks_latest_artifact_and_keeps_guidance(self):
+        older = make_artifact(id=1, name="agent-wip-pr-7-555-1",
+                              created_at="2024-01-01T00:00:00Z", workflow_run_id=555)
+        newer = make_artifact(id=2, name="agent-wip-pr-7-555-2",
+                              created_at="2024-06-01T00:00:00Z", workflow_run_id=555)
+        fake = make_fake(artifacts=[older, newer])
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", event_name="issue_comment",
+            comment_body="/fix resume", gh=fake,
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(vals["resume_artifact_id"], "2")
+        self.assertEqual(vals["resume_artifact_name"], "agent-wip-pr-7-555-2")
+        self.assertEqual(vals["resume_run_id"], "555")
+        self.assertIn("Resume:", vals["instructions"])
+        self.assertIn("session-history", vals["instructions"])
+
+    def test_plain_fix_does_not_query_artifacts(self):
+        fake = make_fake()
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", event_name="issue_comment",
+            comment_body="/fix tighten the error handling", gh=fake,
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(fake.requested_artifact_urls(), [])
+        self.assertEqual(vals["resume_artifact_id"], "")
+
+    def test_fix_workflow_dispatch_input(self):
+        artifact = make_artifact(id=11, name="agent-wip-pr-7-777-1", created_at="2024-01-01T00:00:00Z",
+                                 workflow_run_id=777)
+        fake = make_fake(artifacts=[artifact])
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", event_name="workflow_dispatch",
+            resume_run_id="777", gh=fake,
+        ))
+        self.assertEqual(vals["resume_artifact_id"], "11")
+        self.assertEqual(vals["resume_run_id"], "777")
+
+    def test_fix_resume_403_fails_open(self):
+        class ForbiddenGh(FakeGh):
+            def request(self, url, data=None):
+                if "/actions/artifacts" in url:
+                    raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+                return super().request(url, data)
+
+        fake = ForbiddenGh()
+        vals, notice = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", event_name="issue_comment",
+            comment_body="/fix resume", gh=fake,
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(vals["resume_artifact_id"], "")
+        self.assertIn("actions: read", notice)
 
 
 class TestCliMain(unittest.TestCase):

@@ -106,7 +106,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	}
 
 	req = HydrateFromEvent(req)
-	if IsWriteOutput(req.Output) {
+	if IsWriteOutput(req.Output) && !req.AllowDirty {
 		dirty, err := listChangedPaths(ctx, req.Workspace)
 		if err != nil {
 			return &Outcome{PRNumber: req.PRNumber}, fmt.Errorf("checking workspace git status before write-branch run: %w", err)
