@@ -123,17 +123,19 @@ func (b *Bundle) List() K8sObject {
 // AgentRuntimeConfig is the JSON structure written to /etc/agentrunner/config.json
 // and read by agentrunnerd inside the agent sidecar.
 type AgentRuntimeConfig struct {
-	Harness             string              `json:"harness"`
-	Mode                string              `json:"mode,omitempty"`
-	Provider            string              `json:"provider,omitempty"`
-	Model               string              `json:"model"`
-	AllowedModels       []string            `json:"allowedModels,omitempty"`
-	GatewayEndpoint     string              `json:"gatewayEndpoint"`
-	SessionSinkEndpoint string              `json:"sessionSinkEndpoint,omitempty"`
-	Limits              v1alpha1.LimitsSpec `json:"limits,omitempty"`
-	ProtectedBranches   *[]string           `json:"protectedBranches,omitempty"`
-	MCPServers          []RuntimeMCPServer  `json:"mcpServers,omitempty"`
-	Attribution         map[string]string   `json:"attributionHeaders,omitempty"`
+	Harness                     string              `json:"harness"`
+	Mode                        string              `json:"mode,omitempty"`
+	Provider                    string              `json:"provider,omitempty"`
+	Model                       string              `json:"model"`
+	AllowedModels               []string            `json:"allowedModels,omitempty"`
+	GatewayEndpoint             string              `json:"gatewayEndpoint"`
+	SessionSinkEndpoint         string              `json:"sessionSinkEndpoint,omitempty"`
+	SessionSinkAttachDirtyPatch bool                `json:"sessionSinkAttachDirtyPatch,omitempty"`
+	SessionSinkMaxPatchBytes    int                 `json:"sessionSinkMaxPatchBytes,omitempty"`
+	Limits                      v1alpha1.LimitsSpec `json:"limits,omitempty"`
+	ProtectedBranches           *[]string           `json:"protectedBranches,omitempty"`
+	MCPServers                  []RuntimeMCPServer  `json:"mcpServers,omitempty"`
+	Attribution                 map[string]string   `json:"attributionHeaders,omitempty"`
 }
 
 // RuntimeMCPServer describes a resolved MCP server written into config.json for agentrunnerd.
@@ -289,24 +291,30 @@ func buildAgentConfigMap(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.Age
 		harness = "pi"
 	}
 	var sessionSinkEndpoint string
+	var sessionSinkAttachDirtyPatch bool
+	var sessionSinkMaxPatchBytes int
 	if dep.Spec.Agent.SessionSink != nil {
 		sessionSinkEndpoint = dep.Spec.Agent.SessionSink.Endpoint
+		sessionSinkAttachDirtyPatch = dep.Spec.Agent.SessionSink.AttachDirtyPatch
+		sessionSinkMaxPatchBytes = dep.Spec.Agent.SessionSink.MaxPatchBytes
 	}
 	var runtimeMCPs []RuntimeMCPServer
 	for _, m := range mcps {
 		runtimeMCPs = append(runtimeMCPs, m.runtime)
 	}
 	cfg := AgentRuntimeConfig{
-		Harness:             harness,
-		Mode:                effectiveMode(dep),
-		Provider:            dep.Spec.Agent.Provider,
-		Model:               dep.Spec.Agent.Model,
-		AllowedModels:       dep.Spec.Agent.AllowedModels,
-		GatewayEndpoint:     dep.Spec.Agent.Gateway.Endpoint,
-		SessionSinkEndpoint: sessionSinkEndpoint,
-		Limits:              dep.Spec.Agent.Limits,
-		ProtectedBranches:   dep.Spec.Agent.ProtectedBranches,
-		MCPServers:          runtimeMCPs,
+		Harness:                     harness,
+		Mode:                        effectiveMode(dep),
+		Provider:                    dep.Spec.Agent.Provider,
+		Model:                       dep.Spec.Agent.Model,
+		AllowedModels:               dep.Spec.Agent.AllowedModels,
+		GatewayEndpoint:             dep.Spec.Agent.Gateway.Endpoint,
+		SessionSinkEndpoint:         sessionSinkEndpoint,
+		SessionSinkAttachDirtyPatch: sessionSinkAttachDirtyPatch,
+		SessionSinkMaxPatchBytes:    sessionSinkMaxPatchBytes,
+		Limits:                      dep.Spec.Agent.Limits,
+		ProtectedBranches:           dep.Spec.Agent.ProtectedBranches,
+		MCPServers:                  runtimeMCPs,
 		Attribution: map[string]string{
 			"sessionId":   "x-session-id",
 			"sessionKind": "x-session-kind",

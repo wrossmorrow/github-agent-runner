@@ -138,6 +138,12 @@ spec:
                       properties:
                         endpoint:
                           type: string
+                        attachDirtyPatch:
+                          type: boolean
+                          default: false
+                        maxPatchBytes:
+                          type: integer
+                          minimum: 0
                         authSecretRef:
                           type: object
                           required: [name]
