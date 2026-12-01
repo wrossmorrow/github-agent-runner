@@ -154,6 +154,8 @@ jobs:
       comment-body: ${{ github.event.comment.body }}
 ```
 
+If the agent step fails or times out with uncommitted changes in the workspace, `solve` captures `wip.patch` + `manifest.json` (`save-dirty-workdir`, fail-open, 5 MiB cap) and uploads it as a 7-day Actions artifact (`agent-wip-issue-<issue>-<run_id>-<attempt>`), linked as `[WIP patch]` in the sticky status comment's `failed` row.
+
 ## 3. Reusable Agent Fix PR (`reusable-fix-pr.yml`)
 
 Updates an existing PR in response to feedback (changes requested / comments).
@@ -187,6 +189,8 @@ jobs:
       review-user: ${{ github.event.review.user.login }}
       review-body: ${{ github.event.review.body }}
 ```
+
+If the agent step fails or times out with uncommitted changes in the workspace, `fix` captures `wip.patch` + `manifest.json` (`save-dirty-workdir`, fail-open, 5 MiB cap) and uploads it as a 7-day Actions artifact (`agent-wip-pr-<pr>-<run_id>-<attempt>`), linked as `[WIP patch]` in the sticky status comment's `failed` row.
 
 ## 4. Reusable Agent Automerge (`reusable-automerge.yml`)
 

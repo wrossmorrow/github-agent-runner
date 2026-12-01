@@ -113,6 +113,7 @@ jobs:
       skipped: ${{ steps.hydrate.outputs.skip }}
       head_ref: ${{ steps.hydrate.outputs.head_ref }}
       session_id: ${{ steps.run.outputs.session-id }}
+      wip_artifact_url: ${{ steps.upload_snapshot.outputs.artifact-url }}
     steps:
       - id: hydrate
         uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
@@ -150,6 +151,23 @@ jobs:
           pr-number: ${{ inputs.pr-number }}
           open-pr: "false"
 
+      - id: snapshot
+        if: ${{ always() && steps.hydrate.outputs.skip != 'true' && steps.run.outcome != 'success' && steps.run.outcome != 'skipped' }}
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: save-dirty-workdir
+          out-dir: ${{ runner.temp }}/agent-dirty-workdir
+
+      - id: upload_snapshot
+        if: ${{ always() && steps.snapshot.outputs.has_changes == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-wip-pr-${{ inputs.pr-number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/agent-dirty-workdir
+          retention-days: 7
+          if-no-files-found: ignore
+
   status_end:
     name: "Status: Fix Result PR #${{ inputs.pr-number }}"
     needs: fix
@@ -165,6 +183,7 @@ jobs:
           SKIPPED: ${{ needs.fix.outputs.skipped }}
           HEAD_REF: ${{ needs.fix.outputs.head_ref }}
           SESSION_ID: ${{ needs.fix.outputs.session_id }}
+          WIP_ARTIFACT_URL: ${{ needs.fix.outputs.wip_artifact_url }}
           SESSION_HUB_URL: ${{ inputs.session-hub-url }}
         run: |
           set -euo pipefail
@@ -179,6 +198,8 @@ jobs:
           elif [ "$FIX_RESULT" = "success" ]; then
             outcome="completed"
             details="Pushed fix update to ${HEAD_REF:-PR branch}"
+          elif [ -n "$WIP_ARTIFACT_URL" ]; then
+            details="${details}; [WIP patch](${WIP_ARTIFACT_URL})"
           fi
           if [ -n "$base_hub" ] && [ -n "$SESSION_ID" ]; then
             session_url="${base_hub}/s/${SESSION_ID}"

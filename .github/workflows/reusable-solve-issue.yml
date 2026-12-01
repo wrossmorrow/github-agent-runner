@@ -92,6 +92,7 @@ jobs:
       branch: ${{ steps.hydrate.outputs.branch }}
       pr_number: ${{ steps.run.outputs.pr-number }}
       session_id: ${{ steps.run.outputs.session-id }}
+      wip_artifact_url: ${{ steps.upload_snapshot.outputs.artifact-url }}
     steps:
       - id: hydrate
         uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
@@ -123,6 +124,23 @@ jobs:
           branch: ${{ steps.hydrate.outputs.branch }}
           open-pr: "true"
 
+      - id: snapshot
+        if: ${{ always() && steps.hydrate.outputs.skip != 'true' && steps.run.outcome != 'success' && steps.run.outcome != 'skipped' }}
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: save-dirty-workdir
+          out-dir: ${{ runner.temp }}/agent-dirty-workdir
+
+      - id: upload_snapshot
+        if: ${{ always() && steps.snapshot.outputs.has_changes == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-wip-issue-${{ inputs.issue-number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/agent-dirty-workdir
+          retention-days: 7
+          if-no-files-found: ignore
+
   status_end:
     name: "Status: Solve Result #${{ inputs.issue-number }}"
     needs: solve
@@ -139,6 +157,7 @@ jobs:
           BRANCH: ${{ needs.solve.outputs.branch }}
           PR_NUMBER: ${{ needs.solve.outputs.pr_number }}
           SESSION_ID: ${{ needs.solve.outputs.session_id }}
+          WIP_ARTIFACT_URL: ${{ needs.solve.outputs.wip_artifact_url }}
           SESSION_HUB_URL: ${{ inputs.session-hub-url }}
         run: |
           set -euo pipefail
@@ -157,6 +176,8 @@ jobs:
             else
               details="Updated branch ${BRANCH}"
             fi
+          elif [ -n "$WIP_ARTIFACT_URL" ]; then
+            details="${details}; [WIP patch](${WIP_ARTIFACT_URL})"
           fi
           if [ -n "$base_hub" ] && [ -n "$SESSION_ID" ]; then
             session_url="${base_hub}/s/${SESSION_ID}"
