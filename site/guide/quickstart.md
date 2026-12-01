@@ -16,7 +16,7 @@ Prerequisites on your cluster:
 - Kubernetes **v1.29+** (required for native sidecar `initContainers` with `restartPolicy: Always`) and a `NetworkPolicy`-enforcing CNI.
 - **ARC v2** (`gha-runner-scale-set-controller`) installed in the cluster.
 - Two distinct GitHub Apps for **review** (`Contents: Read`, `Pull requests: Write`) and **author** (`Contents: Write`, `Pull requests: Write`), plus an optional isolated **merge** App for hands-off auto-merge on ruleset-protected branches.
-- **Model Gateway**: any OpenAI-compatible `/v1/chat/completions` endpoint — pointing at OpenRouter, Labs, self-hosted/local models (such as `Qwen/Qwen3.8-27B` or `thinkingmachines/inkling-2-mini` or `RecursiveSI/flint` or vLLM), or (better) to a gateway multiplexing local and hosted models. We use [Agent Router](https://theagentrouter.ai/) for development of this project.
+- **Model Gateway**: any OpenAI-compatible `/v1/chat/completions` endpoint — pointing at OpenRouter, Labs, self-hosted/local models (such as `Qwen/Qwen3.8-27B` or `thinkingmachines/inkling-2-mini` or `RecursiveSI/flint`), or (better) to a gateway multiplexing local and hosted models. We use [Agent Router](https://theagentrouter.ai/) for development of this project.
 
 ## 2. Declare Your Toolchain & Runners
 
