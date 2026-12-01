@@ -215,7 +215,7 @@ def resolve_threads(*, repo, pr_number, bot_login, thread_ids=None, resolve_all=
         result["warnings"].append("BOT_LOGIN is empty; refusing to resolve any threads (fail-open)")
         return result
 
-    if not thread_ids:
+    if not thread_ids and not resolve_all:
         return result
 
     try:
