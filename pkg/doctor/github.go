@@ -390,7 +390,7 @@ func checkWorkflowsAndPolicy(ctx context.Context, runner CmdRunner, ownerRepo, b
 			continue
 		}
 
-		mode, refs, parseErr := inspectWorkflowYAML(wfName, raw)
+		mode, refs, parsed, parseErr := inspectWorkflowYAML(wfName, raw)
 		if parseErr != nil {
 			report.Add(Check{
 				Category: CategoryWorkflows,
@@ -400,6 +400,9 @@ func checkWorkflowsAndPolicy(ctx context.Context, runner CmdRunner, ownerRepo, b
 			})
 			continue
 		}
+
+		checkCallerWorkflowPermissions(wfName, parsed, report)
+		checkResolveThreadsJob(wfName, parsed, report)
 
 		var refSummaries []string
 		for _, ref := range refs {
@@ -498,18 +501,28 @@ func fetchRepoFileContent(ctx context.Context, runner CmdRunner, ownerRepo, path
 	return raw, nil
 }
 
-type parsedWorkflow struct {
-	Jobs map[string]struct {
-		Uses   string         `json:"uses"`
-		RunsOn any            `json:"runs-on"`
-		With   map[string]any `json:"with"`
-	} `json:"jobs"`
+type parsedStep struct {
+	Uses string         `json:"uses"`
+	With map[string]any `json:"with"`
 }
 
-func inspectWorkflowYAML(wfName string, raw []byte) (string, []runnerRef, error) {
+type parsedJob struct {
+	Uses        string         `json:"uses"`
+	RunsOn      any            `json:"runs-on"`
+	With        map[string]any `json:"with"`
+	Permissions any            `json:"permissions"`
+	Steps       []parsedStep   `json:"steps"`
+}
+
+type parsedWorkflow struct {
+	Permissions any                  `json:"permissions"`
+	Jobs        map[string]parsedJob `json:"jobs"`
+}
+
+func inspectWorkflowYAML(wfName string, raw []byte) (string, []runnerRef, *parsedWorkflow, error) {
 	var wf parsedWorkflow
 	if err := yaml.Unmarshal(raw, &wf); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
 	mode := "inline"
@@ -545,7 +558,261 @@ func inspectWorkflowYAML(wfName string, raw []byte) (string, []runnerRef, error)
 		}
 	}
 
-	return mode, refs, nil
+	return mode, refs, &wf, nil
+}
+
+func normalizePermissionLevel(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "write-all":
+		return "write"
+	case "read-all":
+		return "read"
+	case "none":
+		return "none"
+	case "read":
+		return "read"
+	case "write":
+		return "write"
+	case "":
+		return "none"
+	default:
+		return strings.ToLower(strings.TrimSpace(s))
+	}
+}
+
+// scopePermissionFrom resolves the effective level for scope from a single
+// permissions declaration (a map of scope->level, a string such as "read-all"/
+// "write-all"/"none", or any other value). It reports whether the declaration
+// was explicitly present.
+func scopePermissionFrom(raw any, scope string) (string, bool) {
+	if raw == nil {
+		return "", false
+	}
+	switch v := raw.(type) {
+	case string:
+		return normalizePermissionLevel(v), true
+	case map[string]any:
+		rawLevel, ok := v[scope]
+		if !ok {
+			return "none", true
+		}
+		s, ok := rawLevel.(string)
+		if !ok {
+			// Unrecognized value; treat as not granting the scope.
+			return "none", true
+		}
+		return normalizePermissionLevel(s), true
+	}
+	return "none", true
+}
+
+// effectiveScopePermission computes the effective level for scope on a job:
+// a job-level permissions declaration replaces the workflow-level one (omitted
+// scopes read as "none"); otherwise the workflow-level declaration is used;
+// when neither declares permissions, the scope is unspecified (repo default
+// inherited).
+func effectiveScopePermission(jobPerms any, wfPerms any, scope string) (string, bool) {
+	if jobPerms != nil {
+		return scopePermissionFrom(jobPerms, scope)
+	}
+	if wfPerms != nil {
+		return scopePermissionFrom(wfPerms, scope)
+	}
+	return "", false
+}
+
+func sortedJobIDs(jobs map[string]parsedJob) []string {
+	ids := make([]string, 0, len(jobs))
+	for id := range jobs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// statusCommentsDisabled reports whether a caller job's with block explicitly
+// sets status-comments: false (sticky status comments default to true).
+func statusCommentsDisabled(with map[string]any) bool {
+	if with == nil {
+		return false
+	}
+	v, ok := with["status-comments"]
+	if !ok {
+		return false
+	}
+	switch s := v.(type) {
+	case bool:
+		return !s
+	case string:
+		return strings.EqualFold(strings.TrimSpace(s), "false")
+	}
+	return false
+}
+
+// reusableCallerKind returns the reusable-workflow kind for a job whose uses
+// contains one of the known reusable workflow paths, or "" for other jobs.
+func reusableCallerKind(uses string) string {
+	switch {
+	case strings.Contains(uses, "reusable-review.yml"):
+		return "review"
+	case strings.Contains(uses, "reusable-solve-issue.yml"):
+		return "solve-issue"
+	case strings.Contains(uses, "reusable-fix-pr.yml"):
+		return "fix-pr"
+	case strings.Contains(uses, "reusable-automerge.yml"):
+		return "automerge"
+	}
+	return ""
+}
+
+// checkCallerWorkflowPermissions validates reusable-workflow caller jobs
+// against the reusable workflows' permission requirements.
+func checkCallerWorkflowPermissions(wfName string, wf *parsedWorkflow, report *Report) {
+	if wf == nil || len(wf.Jobs) == 0 {
+		return
+	}
+	baseID := "workflow." + wfName + ".permissions"
+	for _, jobID := range sortedJobIDs(wf.Jobs) {
+		job := wf.Jobs[jobID]
+		kind := reusableCallerKind(job.Uses)
+		if kind == "" {
+			continue
+		}
+		switch kind {
+		case "review":
+			// The review caller job must stay read-only; contents: write belongs
+			// only on an isolated resolve_threads job.
+			if level, declared := effectiveScopePermission(job.Permissions, wf.Permissions, "contents"); declared && level == "write" {
+				report.Add(Check{
+					Category: CategoryWorkflows,
+					ID:       baseID,
+					Status:   StatusFail,
+					Message:  fmt.Sprintf("job %q (reusable-review.yml) grants contents: write (read-only reviewer ceiling must stay contents: read)", jobID),
+					Hint:     "Keep contents: write off the review caller job; grant contents: write only on an isolated resolve_threads job (workflow-helper mode: resolve-threads).",
+				})
+			}
+			if !statusCommentsDisabled(job.With) {
+				if level, declared := effectiveScopePermission(job.Permissions, wf.Permissions, "pull-requests"); declared && level != "write" {
+					report.Add(Check{
+						Category: CategoryWorkflows,
+						ID:       baseID + ".pull-requests",
+						Status:   StatusWarn,
+						Message:  fmt.Sprintf("job %q (reusable-review.yml) grants pull-requests: %s (<write); sticky status comments default to enabled", jobID, level),
+						Hint:     "Grant pull-requests: write via the job or workflow permissions ceiling, or pass with: { status-comments: false } to disable sticky status comments.",
+					})
+				}
+			}
+		case "solve-issue":
+			if !statusCommentsDisabled(job.With) {
+				if level, declared := effectiveScopePermission(job.Permissions, wf.Permissions, "issues"); declared && level != "write" {
+					report.Add(Check{
+						Category: CategoryWorkflows,
+						ID:       baseID + ".issues",
+						Status:   StatusWarn,
+						Message:  fmt.Sprintf("job %q (reusable-solve-issue.yml) grants issues: %s (<write); sticky status comments default to enabled", jobID, level),
+						Hint:     "Grant issues: write via the job or workflow permissions ceiling, or pass with: { status-comments: false } to disable sticky status comments.",
+					})
+				}
+			}
+		case "fix-pr":
+			if !statusCommentsDisabled(job.With) {
+				if level, declared := effectiveScopePermission(job.Permissions, wf.Permissions, "pull-requests"); declared && level != "write" {
+					report.Add(Check{
+						Category: CategoryWorkflows,
+						ID:       baseID + ".pull-requests",
+						Status:   StatusWarn,
+						Message:  fmt.Sprintf("job %q (reusable-fix-pr.yml) grants pull-requests: %s (<write); sticky status comments default to enabled", jobID, level),
+						Hint:     "Grant pull-requests: write via the job or workflow permissions ceiling, or pass with: { status-comments: false } to disable sticky status comments.",
+					})
+				}
+			}
+		case "automerge":
+			for _, scope := range []string{"contents", "pull-requests"} {
+				if level, declared := effectiveScopePermission(job.Permissions, wf.Permissions, scope); declared && level != "write" {
+					report.Add(Check{
+						Category: CategoryWorkflows,
+						ID:       baseID + "." + scope,
+						Status:   StatusWarn,
+						Message:  fmt.Sprintf("job %q (reusable-automerge.yml) grants %s: %s (<write)", jobID, scope, level),
+						Hint:     "reusable-automerge requires contents: write and pull-requests: write; grant both via the job or workflow permissions ceiling.",
+					})
+				}
+			}
+		}
+	}
+}
+
+// hasResolveThreadsStep reports whether job runs a workflow-helper step with
+// mode: resolve-threads.
+func hasResolveThreadsStep(job parsedJob) bool {
+	for _, step := range job.Steps {
+		if !strings.Contains(step.Uses, "workflow-helper") {
+			continue
+		}
+		mode, ok := step.With["mode"].(string)
+		if ok && strings.TrimSpace(mode) == "resolve-threads" {
+			return true
+		}
+	}
+	return false
+}
+
+func levelLabel(level string, declared bool) string {
+	if !declared {
+		return "unspecified"
+	}
+	return level
+}
+
+// checkResolveThreadsJob verifies the optional Path B resolve_threads job in
+// agent-review.yml grants both contents: write and pull-requests: write.
+func checkResolveThreadsJob(wfName string, wf *parsedWorkflow, report *Report) {
+	if wfName != "agent-review.yml" || wf == nil {
+		return
+	}
+	var targetID string
+	var target *parsedJob
+	for _, jobID := range sortedJobIDs(wf.Jobs) {
+		job := wf.Jobs[jobID]
+		if jobID == "resolve_threads" || hasResolveThreadsStep(job) {
+			target = &job
+			targetID = jobID
+			break
+		}
+	}
+	if target == nil {
+		return
+	}
+	contents, cDeclared := effectiveScopePermission(target.Permissions, wf.Permissions, "contents")
+	pullRequests, pDeclared := effectiveScopePermission(target.Permissions, wf.Permissions, "pull-requests")
+	if !cDeclared && !pDeclared {
+		// Neither workflow nor job declares permissions: inherited from the repo
+		// default, do not false-fail.
+		return
+	}
+	if cDeclared && pDeclared && contents == "write" && pullRequests == "write" {
+		report.Add(Check{
+			Category: CategoryWorkflows,
+			ID:       "workflow.agent-review.yml.resolve_threads",
+			Status:   StatusPass,
+			Message:  fmt.Sprintf("resolve_threads job %q grants contents: write and pull-requests: write", targetID),
+		})
+		return
+	}
+	var missing []string
+	if !cDeclared || contents != "write" {
+		missing = append(missing, "contents: "+levelLabel(contents, cDeclared))
+	}
+	if !pDeclared || pullRequests != "write" {
+		missing = append(missing, "pull-requests: "+levelLabel(pullRequests, pDeclared))
+	}
+	report.Add(Check{
+		Category: CategoryWorkflows,
+		ID:       "workflow.agent-review.yml.resolve_threads",
+		Status:   StatusWarn,
+		Message:  fmt.Sprintf("resolve_threads job %q is missing required permissions (%s)", targetID, strings.Join(missing, " and ")),
+		Hint:     "The resolve_threads job runs GitHub's resolveReviewThread GraphQL mutation, which requires contents: write and pull-requests: write on GITHUB_TOKEN; grant both on the job.",
+	})
 }
 
 func stringVal(v any) (string, bool) {
