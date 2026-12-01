@@ -15,6 +15,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 README = os.path.join(REPO_ROOT, "README.md")
 ONBOARDING = os.path.join(REPO_ROOT, "docs", "ONBOARDING.md")
 ARCHITECTURE = os.path.join(REPO_ROOT, "docs", "ARCHITECTURE.md")
+QUICKSTART = os.path.join(REPO_ROOT, "site", "guide", "quickstart.md")
 DOCS = [README, ONBOARDING, ARCHITECTURE]
 
 CRD_FILES = {
@@ -182,6 +183,60 @@ class DocsAccuracyTest(unittest.TestCase):
         for wf in ("agent-review", "agent-solve-issue", "agent-fix-pr", "agent-automerge"):
             self.assertIn(wf, onboarding)
         self.assertIn(".github/automerge-policy.json", onboarding)
+
+    def test_onboarding_example_agent_review_grants_write_permissions(self):
+        with open(ONBOARDING, encoding="utf-8") as fh:
+            text = fh.read()
+        fence = re.findall(r"```yaml(.*?)```", text, re.DOTALL)
+        example = next((f for f in fence if "reusable-review.yml" in f), None)
+        self.assertIsNotNone(example, "ONBOARDING.md is missing the agent-review.yml example")
+        self.assertIn("contents: read", example)
+        self.assertIn("pull-requests: write", example,
+                      "agent-review.yml example must grant pull-requests: write (sticky status comments)")
+
+    def test_onboarding_bot_login_example_uses_bot_suffix(self):
+        with open(ONBOARDING, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("review-bot[bot]", text)
+        # the prior bare example (e.g. `review-bot`) must be gone
+        self.assertNotIn("`review-bot`)", text)
+
+    def test_onboarding_documents_sticky_status_comments_and_session_hub_url(self):
+        with open(ONBOARDING, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("status-comments", text)
+        self.assertIn("session-hub-url", text)
+        self.assertIn("pull-requests: write", text)
+        self.assertIn("issues: write", text)
+
+    def test_onboarding_recommends_ci_gate_aggregator(self):
+        with open(ONBOARDING, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("CI Gate", text)
+        self.assertIn(".github/workflows/ci.yml", text)
+
+    def test_onboarding_keeps_max_duration_below_timeout_minutes(self):
+        with open(ONBOARDING, encoding="utf-8") as fh:
+            text = fh.read()
+        for item in ("maxDuration", "timeout-minutes", "save-dirty-workdir", "[WIP patch]"):
+            self.assertIn(item, text)
+
+    def test_onboarding_mentions_resolve_threads_path_b(self):
+        with open(ONBOARDING, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("resolve_threads", text)
+        self.assertIn("pending-resolved-thread-ids", text)
+        self.assertIn("REUSABLE_WORKFLOWS.md", text)
+
+    def test_quickstart_review_example_grants_permissions(self):
+        with open(QUICKSTART, encoding="utf-8") as fh:
+            text = fh.read()
+        fence = re.findall(r"```yaml(.*?)```", text, re.DOTALL)
+        example = next((f for f in fence if "reusable-review.yml" in f), None)
+        self.assertIsNotNone(example, "quickstart.md is missing the reusable-review.yml example")
+        self.assertIn("permissions:", example)
+        self.assertIn("contents: read", example)
+        self.assertIn("pull-requests: write", example)
 
     def test_onboarding_covers_sized_requirements(self):
         with open(ONBOARDING, encoding="utf-8") as fh:

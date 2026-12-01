@@ -28,9 +28,13 @@ See the full walkthrough in [Deploying to Kubernetes](/guide/deploy), starter ma
 
 Call the reusable workflows from `wrossmorrow/github-agent-runner` pinned to `@v0` (stable floating major release), an immutable `@vX.Y.Z` tag, or `@main`. See the complete inputs, permissions, and policy schema in [Reusable Agent Workflows](/docs/REUSABLE_WORKFLOWS).
 
-Add `status-comments` (default `true`) and an optional `session-hub-url` to get an auditable sticky `<!-- agentrunner:status -->` timeline on the issue/PR with `[Session]` links into session-hub:
+Grant at least `contents: read` and `pull-requests: write` (shown in the snippet) — the reusable review workflow declares both because its sticky status-comment jobs write to the PR (`status-comments` defaults to `true`), and GitHub fails a job statically if the caller grants less. Add `status-comments` (default `true`) and an optional `session-hub-url` to get an auditable sticky `<!-- agentrunner:status -->` timeline on the issue/PR with `[Session]` links into session-hub:
 
 ```yaml
+permissions:
+  contents: read
+  pull-requests: write
+
 jobs:
   review:
     uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-review.yml@v0

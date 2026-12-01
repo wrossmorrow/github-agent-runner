@@ -83,6 +83,7 @@ Create three App registrations for the loop. The ARC registration App (`arc-gith
 - [ ] Enable GitHub "Allow auto-merge" (repo settings → General → Allow auto-merge) — `reusable-automerge.yml` enables native auto-merge on the PR
 - [ ] Add the `automerge` opt-in label and the `needs-human` / `do-not-merge` / `skip-automerge` block labels (defaults in `.github/automerge-policy.json`)
 - [ ] Disable stale branches via GitHub auto-delete / repository settings (optional hygiene)
+- [ ] If your CI uses path-filtered jobs (e.g. `.github/workflows/ci.yml`), require a `CI Gate` aggregator check (like the `ci-gate` job in `.github/workflows/ci.yml`) instead of the individual filtered jobs: filtered jobs report `skipped` for unrelated PRs, which leaves a ruleset requiring one of them blocked forever on PRs that legitimately don't trigger it. A single `CI Gate` job that waits on the filtered jobs and passes when they are skipped gives the ruleset one stable check to require.
 
 ## 4. Actions vars & secrets
 
@@ -90,7 +91,7 @@ Set these on the repo (Settings → Secrets and variables → Actions → Variab
 
 | Name | Kind | Purpose |
 |---|---|---|
-| `AGENT_REVIEW_BOT_LOGIN` | Variable | Review-bot login (e.g. `review-bot`); used by the policy gate. Fall back (`""`) if the repo has no review bot — the doctor will warn. |
+| `AGENT_REVIEW_BOT_LOGIN` | Variable | Review-bot login (e.g. `review-bot[bot]` — the `[bot]` suffix is required to match `pull_request_review.user.login`; the doctor warns without it). Used by the policy gate and the bot-thread-resolution steps. Fall back (`""`) if the repo has no review bot — the doctor will warn. |
 | `MERGE_BOT_APP_ID` | Variable | App id of the merge bot (enabled only when `MERGE_BOT_PRIVATE_KEY` is set). |
 | `MERGE_BOT_PRIVATE_KEY` | Secret | PEM key for the merge-bot App; consumed by the reusable-automerge merge job. |
 | (gateway/session-sink/MCP secrets) | Secrets | `agent-gateway-token`, `session-hub-token` (or your sink token), per-MCP-server tokens — created in the runner namespace, not in Actions. |
@@ -119,6 +120,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 jobs:
   review:
@@ -129,6 +131,30 @@ jobs:
         Review this PR against the repo conventions in AGENTS.md.
       output: suggest
 ```
+
+> **Caller permissions.** Grant enough for the workflow's sticky status comments,
+> which default to `status-comments: true` in `v0.1.x` — GitHub intersects caller
+> and reusable permissions, and the runner jobs themselves only need the read scopes:
+>
+> | Caller workflow | Required caller permissions |
+> | --- | --- |
+> | `agent-review.yml` (`reusable-review.yml`) | `contents: read` + `pull-requests: write` |
+> | `agent-fix-pr.yml` (`reusable-fix-pr.yml`) | `contents: read` + `pull-requests: write` + `issues: read` |
+> | `agent-solve-issue.yml` (`reusable-solve-issue.yml`) | `contents: read` + `issues: write` |
+> | `agent-automerge.yml` (`reusable-automerge.yml`) | `contents: write` + `pull-requests: write` + `issues: read` |
+>
+> Without them, the sticky `<!-- agentrunner:status -->` timeline fails static
+> permission validation at workflow startup. The optional `session-hub-url` input
+> (no trailing slash, e.g. `https://session-hub.example.com`) turns the `[Session]`
+> links in the sticky comment into clickable URLs; leave it unset otherwise.
+>
+> **Path B — in-flight bot thread resolution.** If you would rather keep `review`
+> strictly `contents: read`, add an isolated caller-side `resolve_threads` job to
+> `agent-review.yml` that resolves the in-flight bot threads the reviewer confirmed
+> resolved but could not be resolved in-pod (the `review` job emits the IDs via the
+> `pending-resolved-thread-ids` output; the follow-up job needs `contents: write` +
+> `pull-requests: write`). See [REUSABLE_WORKFLOWS.md](REUSABLE_WORKFLOWS.md#optional-resolving-addressed-bot-review-threads)
+> ("Resolving addressed bot review threads") for the full snippet.
 
 - [ ] Copy the four caller workflow files into `.github/workflows/`, swap in the reusable-workflow refs (`@v0`), and set `runner:` to your own scale-set name (e.g. `<repo>-review`)
 - [ ] Copy `.github/automerge-policy.json` as-is for now (see ramp-up in §8)
@@ -156,6 +182,7 @@ Create the toolchain and deployment manifests (namespaced):
   - `spec.agent.protectedBranches: [main, master, HEAD]` (default)
   - `spec.agent.githubAppSecretRef.name: review-bot-app-key` (review) or `author-bot-app-key` (write-branch)
 - [ ] Apply: `kubectl -n actions-runners apply -f <your-yaml>.yaml`
+- [ ] Keep `spec.agent.limits.maxDuration` strictly below the reusable workflow's `timeout-minutes` (e.g. `10m` review vs the 15-minute default, `15m` write-branch vs the 20-minute default): when the agent-side duration fires first, the agent exits cleanly, the run is marked failed instead of being SIGKILLed mid-write, and `save-dirty-workdir` gets a chance to upload the `[WIP patch]` artifact (`agent-wip-issue-<issue>-<run_id>-<attempt>` / `agent-wip-pr-<pr>-<run_id>-<attempt>`).
 - [ ] Deployments:
   - [ ] **Read-only reviewer** (this checklist's default) — `mode: read-only` (suggest)
   - [ ] **Write-branch author** — `mode: write-branch`, `model: <reasoning-model>`, `limits.maxTokens: 32768`, `limits.maxDuration: 15m`
