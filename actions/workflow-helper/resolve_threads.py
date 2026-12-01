@@ -221,6 +221,9 @@ def resolve_threads(*, repo, pr_number, bot_login, thread_ids=None, resolve_all=
         result["warnings"].append(_format_warning(exc, "review-thread verification"))
         return result
 
+    if verified:
+        return result
+
     if resolve_all:
         targets = list(verified)
     else:
