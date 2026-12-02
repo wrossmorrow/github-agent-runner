@@ -23,6 +23,16 @@ func main() {
 	jsonOut := flag.Bool("json", false, "emit machine-readable JSON output")
 	strict := flag.Bool("strict", false, "exit non-zero on WARN checks as well as FAIL checks")
 	timeout := flag.Duration("timeout", 60*time.Second, "overall diagnostic command timeout")
+	init := flag.Bool("init", false, "enter onboarding/setup mode (dry-run preview unless --apply is also set)")
+	apply := flag.Bool("apply", false, "execute planned --init actions (requires --init)")
+	workflowRef := flag.String("workflow-ref", "v0", "ref embedded in generated reusable-workflow uses: lines")
+	reviewRunner := flag.String("review-runner", "", "ARC scale-set label for the review runner (default <repo-name>-review)")
+	authorRunner := flag.String("author-runner", "", "ARC scale-set label for the author runner (default <repo-name>-author)")
+	reviewBotLogin := flag.String("review-bot-login", "", "optional AGENT_REVIEW_BOT_LOGIN value to set")
+	mergeBotAppID := flag.String("merge-bot-app-id", "", "optional MERGE_BOT_APP_ID value to set")
+	resolveThreads := flag.Bool("resolve-threads", false, "include the opt-in Path B resolve_threads job in generated agent-review.yml")
+	writeWorkflowsDir := flag.String("write-workflows-dir", "", "directory into which to write generated .github/workflows and automerge-policy.json")
+	force := flag.Bool("force", false, "allow overwriting existing generated workflow/policy files")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -31,6 +41,74 @@ func main() {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, *timeout)
 		defer cancel()
+	}
+
+	if *apply && !*init {
+		fmt.Fprintln(os.Stderr, "agentrunner-doctor: --apply requires --init")
+		os.Exit(2)
+	}
+
+	if *init {
+		result, err := doctor.RunInit(ctx, doctor.ExecRunner{}, doctor.InitOptions{
+			Repo:              *repo,
+			Branch:            *branch,
+			Namespace:         *namespace,
+			KubeContext:       *kubeContext,
+			SkipK8s:           *skipK8s,
+			Init:              *init,
+			Apply:             *apply,
+			WorkflowRef:       *workflowRef,
+			ReviewRunner:      *reviewRunner,
+			AuthorRunner:      *authorRunner,
+			ReviewBotLogin:    *reviewBotLogin,
+			MergeBotAppID:     *mergeBotAppID,
+			ResolveThreads:    *resolveThreads,
+			WriteWorkflowsDir: *writeWorkflowsDir,
+			Force:             *force,
+		})
+		if err != nil {
+			// Print the plan even on hard failure so partial apply state and
+			// the verification error are both visible to the operator.
+			if result != nil {
+				if *jsonOut {
+					if err := result.FormatJSON(os.Stdout); err != nil {
+						fmt.Fprintf(os.Stderr, "format json: %v\n", err)
+					}
+				} else {
+					if err := result.FormatText(os.Stdout); err != nil {
+						fmt.Fprintf(os.Stderr, "format text: %v\n", err)
+					}
+				}
+			}
+			fmt.Fprintf(os.Stderr, "agentrunner-doctor: %v\n", err)
+			os.Exit(2)
+		}
+		if *jsonOut {
+			if err := result.FormatJSON(os.Stdout); err != nil {
+				fmt.Fprintf(os.Stderr, "format json: %v\n", err)
+				os.Exit(2)
+			}
+		} else {
+			if err := result.FormatText(os.Stdout); err != nil {
+				fmt.Fprintf(os.Stderr, "format text: %v\n", err)
+				os.Exit(2)
+			}
+		}
+		// Exit 1 when apply-mode failed any action or verification found failures.
+		failed := false
+		for _, a := range result.Actions {
+			if a.Status == "failed" {
+				failed = true
+				break
+			}
+		}
+		if failed {
+			os.Exit(1)
+		}
+		if result.Report != nil && result.Report.HasFailures(*strict) {
+			os.Exit(1)
+		}
+		return
 	}
 
 	report, err := doctor.Run(ctx, doctor.ExecRunner{}, doctor.Options{

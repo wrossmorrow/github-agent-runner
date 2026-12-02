@@ -316,3 +316,15 @@ Useful flags:
 - `--strict`: treat `WARN` checks as failures.
 
 Exit codes: `0` when no failures occur (and no warnings under `--strict`), `1` when checks fail (or warn under `--strict`), and `2` on usage or fatal API/command errors.
+
+The doctor also supports an onboarding mode (`--init`) that plans (and with `--apply`,
+executes) the repo-side setup — repo settings, labels, Actions variables, and the
+scaffolding caller workflows + policy JSON under `--write-workflows-dir`:
+
+```bash
+agentrunner-doctor --init --repo owner/name                # dry-run: zero mutations
+agentrunner-doctor --init --apply --write-workflows-dir .  # apply + scaffold
+```
+
+The generated caller workflows embed `--workflow-ref` (default `v0`) in their `uses:`
+lines and carry the same trigger/job guards described in this document.
