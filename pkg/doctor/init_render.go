@@ -121,6 +121,7 @@ func renderSolveIssueWorkflow(opts InitOptions) string {
 	b.WriteString(fmt.Sprintf("      runner: %s\n", opts.AuthorRunner))
 	b.WriteString("      issue-number: ${{ inputs.issue_number || github.event.issue.number }}\n")
 	b.WriteString("      event-name: ${{ github.event_name }}\n")
+	b.WriteString("      comment-body: ${{ github.event.comment.body }}\n")
 	return b.String()
 }
 
@@ -185,6 +186,11 @@ func renderFixPrWorkflow(opts InitOptions) string {
 	b.WriteString(fmt.Sprintf("      runner: %s\n", opts.AuthorRunner))
 	b.WriteString("      pr-number: ${{ inputs.pr_number || github.event.pull_request.number || github.event.issue.number }}\n")
 	b.WriteString("      event-name: ${{ github.event_name }}\n")
+	b.WriteString("      review-id: ${{ github.event.review.id }}\n")
+	b.WriteString("      review-state: ${{ github.event.review.state }}\n")
+	b.WriteString("      review-user: ${{ github.event.review.user.login }}\n")
+	b.WriteString("      review-body: ${{ github.event.review.body }}\n")
+	b.WriteString("      comment-body: ${{ github.event.comment.body }}\n")
 	return b.String()
 }
 

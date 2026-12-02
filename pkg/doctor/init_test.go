@@ -441,6 +441,48 @@ func TestInitReportFormats(t *testing.T) {
 	}
 }
 
+func TestGeneratedSolveIssueWorkflowInputs(t *testing.T) {
+	opts := InitOptions{
+		Repo:         "acme/demo",
+		WorkflowRef:  "v0",
+		ReviewRunner: "demo-review",
+		AuthorRunner: "demo-author",
+	}
+	raw := renderSolveIssueWorkflow(opts)
+	for _, want := range []string{
+		"issue-number: ${{ inputs.issue_number || github.event.issue.number }}",
+		"event-name: ${{ github.event_name }}",
+		"comment-body: ${{ github.event.comment.body }}",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("agent-solve-issue.yml missing input line %q", want)
+		}
+	}
+}
+
+func TestGeneratedFixPrWorkflowInputs(t *testing.T) {
+	opts := InitOptions{
+		Repo:         "acme/demo",
+		WorkflowRef:  "v0",
+		ReviewRunner: "demo-review",
+		AuthorRunner: "demo-author",
+	}
+	raw := renderFixPrWorkflow(opts)
+	for _, want := range []string{
+		"pr-number: ${{ inputs.pr_number || github.event.pull_request.number || github.event.issue.number }}",
+		"event-name: ${{ github.event_name }}",
+		"review-id: ${{ github.event.review.id }}",
+		"review-state: ${{ github.event.review.state }}",
+		"review-user: ${{ github.event.review.user.login }}",
+		"review-body: ${{ github.event.review.body }}",
+		"comment-body: ${{ github.event.comment.body }}",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("agent-fix-pr.yml missing input line %q", want)
+		}
+	}
+}
+
 func TestGeneratedAutomergeWorkflowInputs(t *testing.T) {
 	opts := InitOptions{
 		Repo:         "acme/demo",
