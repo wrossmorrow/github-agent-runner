@@ -67,6 +67,19 @@ func main() {
 			Force:             *force,
 		})
 		if err != nil {
+			// Print the plan even on hard failure so partial apply state and
+			// the verification error are both visible to the operator.
+			if result != nil {
+				if *jsonOut {
+					if err := result.FormatJSON(os.Stdout); err != nil {
+						fmt.Fprintf(os.Stderr, "format json: %v\n", err)
+					}
+				} else {
+					if err := result.FormatText(os.Stdout); err != nil {
+						fmt.Fprintf(os.Stderr, "format text: %v\n", err)
+					}
+				}
+			}
 			fmt.Fprintf(os.Stderr, "agentrunner-doctor: %v\n", err)
 			os.Exit(2)
 		}

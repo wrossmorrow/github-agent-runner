@@ -12,10 +12,6 @@ import (
 	"strings"
 )
 
-// DefaultWorkflowRef is the reusable-workflow ref used when --workflow-ref is
-// not provided.
-const DefaultWorkflowRef = "v0"
-
 // loopLabels are the labels the autonomous loop expects to exist on the repo.
 var loopLabels = []string{
 	"automerge",
@@ -88,6 +84,14 @@ func ValidateWorkflowRef(ref string) error {
 	if strings.HasPrefix(ref, ".") || strings.HasSuffix(ref, ".lock") {
 		return fmt.Errorf("workflow ref %q has an invalid prefix/suffix", ref)
 	}
+	if strings.HasSuffix(ref, ".") {
+		return fmt.Errorf("workflow ref %q must not end with '.'", ref)
+	}
+	for _, component := range strings.Split(ref, "/") {
+		if component == "." || component == ".." || strings.HasPrefix(component, ".") || strings.HasSuffix(component, ".") {
+			return fmt.Errorf("workflow ref %q contains an invalid '.' component", ref)
+		}
+	}
 	if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`).MatchString(ref) {
 		return fmt.Errorf("workflow ref %q contains unsafe characters (allowed: [A-Za-z0-9._/-])", ref)
 	}
@@ -137,9 +141,6 @@ func RunInit(ctx context.Context, runner CmdRunner, opts InitOptions) (*InitResu
 	}
 
 	opts.WorkflowRef = strings.TrimSpace(opts.WorkflowRef)
-	if opts.WorkflowRef == "" {
-		opts.WorkflowRef = DefaultWorkflowRef
-	}
 
 	repo := strings.TrimSpace(opts.Repo)
 	if repo == "" {

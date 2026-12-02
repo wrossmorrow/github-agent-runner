@@ -35,7 +35,7 @@ func TestValidateWorkflowRef(t *testing.T) {
 			t.Errorf("expected %q to be valid: %v", v, err)
 		}
 	}
-	invalid := []string{"", "../bad", "a..b", "refs/heads/.lock", "bad ref", "v0@{ref}", "@v0", "/leading", "trailing/", "double//slash", strings.Repeat("a", 129)}
+	invalid := []string{"", "../bad", "a..b", "refs/heads/.lock", "bad ref", "v0@{ref}", "@v0", "/leading", "trailing/", "double//slash", strings.Repeat("a", 129), "refs/heads/branch.", "refs/heads/.v0", "refs/heads/.lock.v1", "ref.", "head..side", "foo/./bar", "a/b../c"}
 	for _, v := range invalid {
 		if err := ValidateWorkflowRef(v); err == nil {
 			t.Errorf("expected %q to be rejected", v)
@@ -438,5 +438,77 @@ func TestInitReportFormats(t *testing.T) {
 	}
 	if decoded["repo"] != "acme/demo" {
 		t.Fatalf("JSON repo = %v", decoded["repo"])
+	}
+}
+
+func TestGeneratedAutomergeWorkflowInputs(t *testing.T) {
+	opts := InitOptions{
+		Repo:         "acme/demo",
+		WorkflowRef:  "v0",
+		ReviewRunner: "demo-review",
+		AuthorRunner: "demo-author",
+	}
+	raw := renderAutomergeWorkflow(opts)
+	for _, want := range []string{
+		"review-login: ${{ github.event.review.user.login }}",
+		"review-commit-id: ${{ github.event.review.commit_id }}",
+		"review-bot-login: ${{ vars.AGENT_REVIEW_BOT_LOGIN }}",
+		"event-name: ${{ github.event_name }}",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("agent-automerge.yml missing input line %q", want)
+		}
+	}
+}
+
+func TestGeneratedWorkflowsHaveTriggerGuards(t *testing.T) {
+	opts := InitOptions{
+		Repo:         "acme/demo",
+		WorkflowRef:  "v0",
+		ReviewRunner: "demo-review",
+		AuthorRunner: "demo-author",
+	}
+	guards := map[string][]string{
+		"agent-review.yml": {
+			"paths-ignore:",
+			"if: >-",
+			"!github.event.pull_request.draft",
+			"dependabot[bot]",
+			"renovate[bot]",
+			"skip-agent-review",
+			"[skip review]",
+		},
+		"agent-solve-issue.yml": {
+			"if: >-",
+			"github.event_name == 'issue_comment'",
+			"!github.event.issue.pull_request",
+			"startsWith(github.event.comment.body, '/solve')",
+			"OWNER",
+		},
+		"agent-fix-pr.yml": {
+			"if: >-",
+			"github.event_name == 'issue_comment'",
+			"startsWith(github.event.comment.body, '/fix')",
+			"github.event_name == 'pull_request_review'",
+			"needs-human",
+			"skip-agent-fix",
+			"'changes_requested'",
+		},
+		"agent-automerge.yml": {
+			"if: >-",
+			"github.event.review.state == 'approved'",
+			"!github.event.pull_request.draft",
+			"Approved by merge-bot:",
+			"OWNER",
+		},
+	}
+	files := renderWorkflowScaffolds(opts)
+	for name, wants := range guards {
+		raw := files[".github/workflows/"+name]
+		for _, want := range wants {
+			if !strings.Contains(raw, want) {
+				t.Errorf("%s missing guard marker %q", name, want)
+			}
+		}
 	}
 }

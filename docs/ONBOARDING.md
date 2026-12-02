@@ -219,6 +219,28 @@ warnings under `--strict`; exit 2 = usage/fatal errors):
 
 Optional flags: `--branch` (default repo default branch), `--namespace` (default all), `--kube-context`, `--timeout` (default 60s), `--json`, `--strict`.
 
+## 7a. Scaffold via `--init`
+
+Use the onboarding mode to plan (and optionally apply) the GitHub-side setup in one pass:
+
+```sh
+# dry-run (default): print the plan; zero mutations, no files written
+agentrunner-doctor --init --repo <org>/<repo> --skip-k8s
+
+# review-only values that can also be set
+agentrunner-doctor --init --repo <org>/<repo> --review-bot-login 'review-bot[bot]' --merge-bot-app-id <app-id>
+
+# apply: execute the planned repo settings, labels and Actions variables, and
+# write the scaffolding files (skip-safe; --force overwrites)
+agentrunner-doctor --init --apply --write-workflows-dir . \
+  --workflow-ref v0 --review-bot-login 'review-bot[bot]'
+```
+
+`--init` writes the four caller workflows (`agent-review.yml`, `agent-solve-issue.yml`,
+`agent-fix-pr.yml`, `agent-automerge.yml`) and `.github/automerge-policy.json` (dryRun: true,
+`allowedBranchPrefixes: ["bot/"]`) into the target directory — nothing is mutated remotely
+without `--apply`. Dry-run is the default and performs zero remote or local mutations.
+
 > Tune `agentrunner-doctor`'s expected-workflow list in the binary if your repo adds a fifth caller — today it checks the four `agent-*.yml` callers.
 
 ## 8. Automerge ramp-up (staging, then prod)
