@@ -7,6 +7,8 @@ every referenced path must exist, every flag/field/input must exist in the
 repo, and every internal Markdown link must resolve.
 """
 
+from __future__ import annotations
+
 import os
 import re
 import unittest
@@ -88,7 +90,7 @@ POLICY_KEYS = [
 ]
 
 
-def doc_text():
+def doc_text() -> dict[str, str]:
     out = {}
     for path in DOCS:
         with open(path, encoding="utf-8") as fh:
@@ -96,7 +98,7 @@ def doc_text():
     return out
 
 
-def doc_refs(path):
+def doc_refs(path: str) -> list[str]:
     """All file references used inside docs (relative to repo root)."""
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
@@ -110,11 +112,11 @@ def doc_refs(path):
 
 
 class DocsAccuracyTest(unittest.TestCase):
-    def test_docs_exist(self):
+    def test_docs_exist(self) -> None:
         for path in DOCS:
             self.assertTrue(os.path.exists(path), path)
 
-    def test_internal_markdown_links_resolve(self):
+    def test_internal_markdown_links_resolve(self) -> None:
         for path in DOCS:
             for ref in doc_refs(path):
                 self.assertTrue(
@@ -122,17 +124,17 @@ class DocsAccuracyTest(unittest.TestCase):
                     f"{os.path.relpath(path, REPO_ROOT)} links to missing {ref}",
                 )
 
-    def test_readme_links_new_docs(self):
+    def test_readme_links_new_docs(self) -> None:
         with open(README, encoding="utf-8") as fh:
             text = fh.read()
         self.assertIn("docs/ONBOARDING.md", text)
         self.assertIn("docs/ARCHITECTURE.md", text)
 
-    def test_referenced_paths_exist(self):
+    def test_referenced_paths_exist(self) -> None:
         for rel in REFERENCED_PATHS:
             self.assertTrue(os.path.exists(os.path.join(REPO_ROOT, rel)), rel)
 
-    def test_crd_fields_exist(self):
+    def test_crd_fields_exist(self) -> None:
         for fname, fields in CRD_FIELDS.items():
             with open(os.path.join(REPO_ROOT, "config", "crd", fname), encoding="utf-8") as fh:
                 text = fh.read()
@@ -143,14 +145,14 @@ class DocsAccuracyTest(unittest.TestCase):
                     f"{fname} missing field {field}",
                 )
 
-    def test_doctor_flags_exist(self):
+    def test_doctor_flags_exist(self) -> None:
         with open(os.path.join(REPO_ROOT, "cmd", "agentrunner-doctor", "main.go"), encoding="utf-8") as fh:
             text = fh.read()
         for flag in DOCTOR_FLAGS:
             name = flag.lstrip("-")
             self.assertIn(f'"{name}"', text, f"agentrunner-doctor missing flag {flag}")
 
-    def test_workflow_inputs_exist(self):
+    def test_workflow_inputs_exist(self) -> None:
         workflow_dir = os.path.join(REPO_ROOT, ".github", "workflows")
         combined = ""
         for wf in ("reusable-review.yml", "reusable-solve-issue.yml", "reusable-fix-pr.yml", "reusable-automerge.yml"):
@@ -160,13 +162,13 @@ class DocsAccuracyTest(unittest.TestCase):
             pattern = re.compile(r'^      ' + re.escape(name) + r':', re.MULTILINE)
             self.assertTrue(pattern.search(combined), f"reusable workflows missing input {name}")
 
-    def test_policy_keys_exist(self):
+    def test_policy_keys_exist(self) -> None:
         with open(os.path.join(REPO_ROOT, ".github", "automerge-policy.json"), encoding="utf-8") as fh:
             text = fh.read()
         for key in POLICY_KEYS:
             self.assertIn(f'"{key}"', text, f".github/automerge-policy.json missing key {key}")
 
-    def test_docs_mention_platform_pieces(self):
+    def test_docs_mention_platform_pieces(self) -> None:
         docs = doc_text()
         readme = docs[README]
         onboarding = docs[ONBOARDING]
@@ -184,7 +186,7 @@ class DocsAccuracyTest(unittest.TestCase):
             self.assertIn(wf, onboarding)
         self.assertIn(".github/automerge-policy.json", onboarding)
 
-    def test_onboarding_example_agent_review_grants_write_permissions(self):
+    def test_onboarding_example_agent_review_grants_write_permissions(self) -> None:
         with open(ONBOARDING, encoding="utf-8") as fh:
             text = fh.read()
         fence = re.findall(r"```yaml(.*?)```", text, re.DOTALL)
@@ -194,14 +196,14 @@ class DocsAccuracyTest(unittest.TestCase):
         self.assertIn("pull-requests: write", example,
                       "agent-review.yml example must grant pull-requests: write (sticky status comments)")
 
-    def test_onboarding_bot_login_example_uses_bot_suffix(self):
+    def test_onboarding_bot_login_example_uses_bot_suffix(self) -> None:
         with open(ONBOARDING, encoding="utf-8") as fh:
             text = fh.read()
         self.assertIn("review-bot[bot]", text)
         # the prior bare example (e.g. `review-bot`) must be gone
         self.assertNotIn("`review-bot`)", text)
 
-    def test_onboarding_documents_sticky_status_comments_and_session_hub_url(self):
+    def test_onboarding_documents_sticky_status_comments_and_session_hub_url(self) -> None:
         with open(ONBOARDING, encoding="utf-8") as fh:
             text = fh.read()
         self.assertIn("status-comments", text)
@@ -209,26 +211,26 @@ class DocsAccuracyTest(unittest.TestCase):
         self.assertIn("pull-requests: write", text)
         self.assertIn("issues: write", text)
 
-    def test_onboarding_recommends_ci_gate_aggregator(self):
+    def test_onboarding_recommends_ci_gate_aggregator(self) -> None:
         with open(ONBOARDING, encoding="utf-8") as fh:
             text = fh.read()
         self.assertIn("CI Gate", text)
         self.assertIn(".github/workflows/ci.yml", text)
 
-    def test_onboarding_keeps_max_duration_below_timeout_minutes(self):
+    def test_onboarding_keeps_max_duration_below_timeout_minutes(self) -> None:
         with open(ONBOARDING, encoding="utf-8") as fh:
             text = fh.read()
         for item in ("maxDuration", "timeout-minutes", "save-dirty-workdir", "[WIP patch]"):
             self.assertIn(item, text)
 
-    def test_onboarding_mentions_resolve_threads_path_b(self):
+    def test_onboarding_mentions_resolve_threads_path_b(self) -> None:
         with open(ONBOARDING, encoding="utf-8") as fh:
             text = fh.read()
         self.assertIn("resolve_threads", text)
         self.assertIn("pending-resolved-thread-ids", text)
         self.assertIn("REUSABLE_WORKFLOWS.md", text)
 
-    def test_quickstart_review_example_grants_permissions(self):
+    def test_quickstart_review_example_grants_permissions(self) -> None:
         with open(QUICKSTART, encoding="utf-8") as fh:
             text = fh.read()
         fence = re.findall(r"```yaml(.*?)```", text, re.DOTALL)
@@ -238,7 +240,7 @@ class DocsAccuracyTest(unittest.TestCase):
         self.assertIn("contents: read", example)
         self.assertIn("pull-requests: write", example)
 
-    def test_onboarding_covers_sized_requirements(self):
+    def test_onboarding_covers_sized_requirements(self) -> None:
         with open(ONBOARDING, encoding="utf-8") as fh:
             text = fh.read()
         # sizing notes from the issue
@@ -263,7 +265,7 @@ class DocsAccuracyTest(unittest.TestCase):
             self.assertIn(app, text)
 
 
-    def test_readme_solve_stage_never_reopens_pr(self):
+    def test_readme_solve_stage_never_reopens_pr(self) -> None:
         # /fix pushes to the existing PR branch (open-pr: "false" in
         # reusable-fix-pr.yml); nothing re-opens the PR.
         with open(README, encoding="utf-8") as fh:
@@ -271,14 +273,14 @@ class DocsAccuracyTest(unittest.TestCase):
         self.assertNotIn("re-opens the original PR", text)
         self.assertIn("opens a PR", text)
 
-    def test_architecture_clusterrole_bullet_matches_chart_rbac(self):
+    def test_architecture_clusterrole_bullet_matches_chart_rbac(self) -> None:
         with open(
             os.path.join(REPO_ROOT, "charts", "agentrunner-controller", "templates", "rbac.yaml"),
             encoding="utf-8",
         ) as fh:
             rbac = fh.read()
 
-        def verbs_for(resource):
+        def verbs_for(resource: str) -> list[str]:
             m = re.search(
                 r'resources: \["' + re.escape(resource) + r'"\]\s*\n\s*verbs: \[([^\]]*)\]',
                 rbac,
@@ -298,7 +300,7 @@ class DocsAccuracyTest(unittest.TestCase):
         self.assertIn("create/delete/get/list/patch/update on secrets", text)
         self.assertIn("create/delete/get/patch/update on serviceaccounts", text)
 
-    def test_architecture_diagram_proxy_annotations(self):
+    def test_architecture_diagram_proxy_annotations(self) -> None:
         with open(ARCHITECTURE, encoding="utf-8") as fh:
             lines = fh.read().splitlines()
         egress_lines = [l for l in lines if l.lstrip().startswith("|  egress-proxy")]
@@ -311,7 +313,7 @@ class DocsAccuracyTest(unittest.TestCase):
         joined = "\n".join(lines)
         self.assertIn("gateway/session-sink endpoint hosts", joined)
 
-    def test_onboarding_egress_note_no_instead(self):
+    def test_onboarding_egress_note_no_instead(self) -> None:
         # addEndpoint adds the host to the Squid allowlist whether or not the
         # endpoint is in-cluster; NO_PROXY is only the *additional* in-cluster handling.
         with open(ONBOARDING, encoding="utf-8") as fh:

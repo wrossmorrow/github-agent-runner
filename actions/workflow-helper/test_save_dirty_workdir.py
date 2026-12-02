@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for the workflow-helper save-dirty-workdir helper."""
 
+from __future__ import annotations
+
 import io
 import json
 import os
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from typing import Any
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -19,7 +22,7 @@ import save_dirty_workdir
 MAX_BYTES = 5 * 1024 * 1024
 
 
-def git_cmd(repo, *args, env=None):
+def git_cmd(repo: str, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "-c", f"safe.directory={repo}", *args],
         cwd=repo,
@@ -29,7 +32,7 @@ def git_cmd(repo, *args, env=None):
     )
 
 
-def make_repo(tmp, commit_all=True):
+def make_repo(tmp: str, commit_all: bool = True) -> str:
     """Create a temp git repo with one commit (a tracked file + readme)."""
     repo = os.path.join(tmp, "repo")
     os.mkdir(repo)
@@ -45,7 +48,7 @@ def make_repo(tmp, commit_all=True):
     return repo
 
 
-def capture_main(argv, env_overrides=None):
+def capture_main(argv: list[str], env_overrides: dict[str, str] | None = None) -> tuple[int, str]:
     """Run main() capturing exit code, stdout and stderr."""
     out = io.StringIO()
     env_overrides = env_overrides or {}
@@ -66,7 +69,7 @@ def capture_main(argv, env_overrides=None):
                 os.environ[k] = v
 
 
-def run_helper(repo, out_dir, max_bytes=MAX_BYTES, env_overrides=None, argv_extra=None):
+def run_helper(repo: str, out_dir: str, max_bytes: int = MAX_BYTES, env_overrides: dict[str, str] | None = None, argv_extra: list[str] | None = None) -> tuple[int, str]:
     """Run the helper through main() and return (exit_code, stdout, result_from_outputs)."""
     argv = ["--workdir", repo, "--out-dir", out_dir, "--max-patch-bytes", str(max_bytes)]
     if argv_extra:
@@ -76,16 +79,16 @@ def run_helper(repo, out_dir, max_bytes=MAX_BYTES, env_overrides=None, argv_extr
 
 
 class TestHelpers(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="save-dirty-workdir-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def repo_path(self):
+    def repo_path(self) -> str:
         return os.path.join(self.tmp, "repo")
 
 
 class TestCleanWorkdir(TestHelpers):
-    def test_clean_workdir_has_no_changes(self):
+    def test_clean_workdir_has_no_changes(self) -> None:
         repo = make_repo(self.tmp)
         out_dir = os.path.join(self.tmp, "out")
         code, stdout = run_helper(repo, out_dir)
@@ -100,7 +103,7 @@ class TestCleanWorkdir(TestHelpers):
 
 
 class TestPatchContent(TestHelpers):
-    def test_modified_tracked_file_present_in_patch(self):
+    def test_modified_tracked_file_present_in_patch(self) -> None:
         repo = make_repo(self.tmp)
         out_dir = os.path.join(self.tmp, "out")
         with open(os.path.join(repo, "file.txt"), "w") as fh:
@@ -117,7 +120,7 @@ class TestPatchContent(TestHelpers):
         self.assertEqual(manifest["base_ref"], "HEAD")
         self.assertTrue(manifest["head_short_sha"])
 
-    def test_staged_only_change_present_in_patch(self):
+    def test_staged_only_change_present_in_patch(self) -> None:
         repo = make_repo(self.tmp)
         out_dir = os.path.join(self.tmp, "out")
         with open(os.path.join(repo, "file.txt"), "w") as fh:
@@ -128,7 +131,7 @@ class TestPatchContent(TestHelpers):
         with open(os.path.join(out_dir, "wip.patch"), "rb") as fh: patch = fh.read()
         self.assertIn(b"hello staged", patch)
 
-    def test_untracked_file_present_in_patch_and_applies_cleanly(self):
+    def test_untracked_file_present_in_patch_and_applies_cleanly(self) -> None:
         repo = make_repo(self.tmp)
         out_dir = os.path.join(self.tmp, "out")
         with open(os.path.join(repo, "newfile.txt"), "w") as fh:
@@ -144,7 +147,7 @@ class TestPatchContent(TestHelpers):
         apply_check = git_cmd(clone, "apply", "--check", patch_path)
         self.assertEqual(apply_check.returncode, 0, apply_check.stderr)
 
-    def test_deleted_file_present_in_patch(self):
+    def test_deleted_file_present_in_patch(self) -> None:
         repo = make_repo(self.tmp)
         out_dir = os.path.join(self.tmp, "out")
         os.remove(os.path.join(repo, "file.txt"))
@@ -154,7 +157,7 @@ class TestPatchContent(TestHelpers):
         self.assertIn(b"file.txt", patch)
         self.assertIn(b"hello world", patch)
 
-    def test_gitignored_untracked_file_excluded(self):
+    def test_gitignored_untracked_file_excluded(self) -> None:
         repo = make_repo(self.tmp)
         out_dir = os.path.join(self.tmp, "out")
         with open(os.path.join(repo, ".gitignore"), "w") as fh:
@@ -169,7 +172,7 @@ class TestPatchContent(TestHelpers):
         with open(os.path.join(out_dir, "manifest.json")) as fh: manifest = json.load(fh)
         self.assertEqual(manifest["status"], "clean")
 
-    def test_binary_file_round_trips(self):
+    def test_binary_file_round_trips(self) -> None:
         repo = make_repo(self.tmp)
         out_dir = os.path.join(self.tmp, "out")
         binary_payload = bytes(range(256)) * 4
@@ -192,7 +195,7 @@ class TestPatchContent(TestHelpers):
 
 
 class TestCapExceeded(TestHelpers):
-    def test_over_cap_fails_open_and_still_writes_manifest(self):
+    def test_over_cap_fails_open_and_still_writes_manifest(self) -> None:
         repo = make_repo(self.tmp)
         out_dir = os.path.join(self.tmp, "out")
         with open(os.path.join(repo, "file.txt"), "w") as fh:
@@ -210,7 +213,7 @@ class TestCapExceeded(TestHelpers):
 
 
 class TestOutputCaptureFailOpen(TestHelpers):
-    def test_unwritable_github_output_fails_open(self):
+    def test_unwritable_github_output_fails_open(self) -> None:
         repo = make_repo(self.tmp)
         with open(os.path.join(repo, "file.txt"), "w") as fh:
             fh.write("dirty\n")
@@ -226,14 +229,14 @@ class TestOutputCaptureFailOpen(TestHelpers):
 
 
 class TestFailOpen(TestHelpers):
-    def test_missing_workdir_fails_open(self):
+    def test_missing_workdir_fails_open(self) -> None:
         out_dir = os.path.join(self.tmp, "out")
         missing = os.path.join(self.tmp, "does-not-exist")
         code, stdout = run_helper(missing, out_dir)
         self.assertEqual(code, 0)
         self.assertIn("::warning::", stdout)
 
-    def test_non_git_workdir_fails_open(self):
+    def test_non_git_workdir_fails_open(self) -> None:
         out_dir = os.path.join(self.tmp, "out")
         workdir = os.path.join(self.tmp, "not-a-repo")
         os.mkdir(workdir)
@@ -244,7 +247,7 @@ class TestFailOpen(TestHelpers):
         self.assertEqual(manifest["status"], "error")
         self.assertFalse(manifest["has_changes"])
 
-    def test_empty_workdir_fails_open(self):
+    def test_empty_workdir_fails_open(self) -> None:
         out_dir = os.path.join(self.tmp, "out")
         code, stdout = capture_main(["--workdir", "", "--out-dir", out_dir])
         self.assertEqual(code, 0)
@@ -252,7 +255,7 @@ class TestFailOpen(TestHelpers):
 
 
 class TestSafetyFlag(TestHelpers):
-    def test_every_git_call_passes_safe_directory(self):
+    def test_every_git_call_passes_safe_directory(self) -> None:
         repo = make_repo(self.tmp)
         out_dir = os.path.join(self.tmp, "out")
         with open(os.path.join(repo, "file.txt"), "w") as fh:
@@ -260,7 +263,7 @@ class TestSafetyFlag(TestHelpers):
         calls = []
         real_run = subprocess.run
 
-        def spy(cmd, *args, **kwargs):
+        def spy(cmd: Any, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess:
             calls.append(list(cmd))
             return real_run(cmd, *args, **kwargs)
 
@@ -273,7 +276,7 @@ class TestSafetyFlag(TestHelpers):
             self.assertEqual(cmd[1], "-c")
             self.assertEqual(cmd[2], f"safe.directory={os.path.abspath(repo)}")
 
-    def test_workdir_owned_by_different_uid_succeeds(self):
+    def test_workdir_owned_by_different_uid_succeeds(self) -> None:
         if os.geteuid() != 0:
             self.skipTest("requires root to chown the workdir to another UID")
         repo = make_repo(self.tmp)
@@ -300,7 +303,7 @@ class TestSafetyFlag(TestHelpers):
         self.assertEqual(result["status"], "ok")
         self.assertTrue(result["has_changes"])
 
-    def test_read_only_git_dir_succeeds(self):
+    def test_read_only_git_dir_succeeds(self) -> None:
         repo = make_repo(self.tmp)
         with open(os.path.join(repo, "file.txt"), "w") as fh:
             fh.write("dirty\n")
@@ -326,7 +329,7 @@ class TestSafetyFlag(TestHelpers):
 
 
 class TestUnbornHead(TestHelpers):
-    def test_unborn_head_is_captured_against_empty_tree(self):
+    def test_unborn_head_is_captured_against_empty_tree(self) -> None:
         repo = make_repo(self.tmp, commit_all=False)
         with open(os.path.join(repo, "newfile.txt"), "w") as fh:
             fh.write("fresh wip\n")
@@ -347,7 +350,7 @@ class TestUnbornHead(TestHelpers):
         apply_check = git_cmd(clone, "apply", "--check", os.path.join(out_dir, "wip.patch"))
         self.assertEqual(apply_check.returncode, 0, apply_check.stderr)
 
-    def test_unborn_head_without_real_index_succeeds(self):
+    def test_unborn_head_without_real_index_succeeds(self) -> None:
         repo = make_repo(self.tmp, commit_all=False)
         # Fresh repo: .git/index does not exist yet.
         self.assertFalse(os.path.exists(os.path.join(repo, ".git", "index")))
@@ -362,7 +365,7 @@ class TestUnbornHead(TestHelpers):
 
 
 class TestStalePatchRemoval(TestHelpers):
-    def test_clean_run_removes_stale_wip_patch(self):
+    def test_clean_run_removes_stale_wip_patch(self) -> None:
         repo = make_repo(self.tmp)
         out_dir = os.path.join(self.tmp, "out")
         os.makedirs(out_dir)
@@ -374,7 +377,7 @@ class TestStalePatchRemoval(TestHelpers):
         with open(os.path.join(out_dir, "manifest.json")) as fh: manifest = json.load(fh)
         self.assertEqual(manifest["status"], "clean")
 
-    def test_cap_exceeded_run_removes_stale_wip_patch(self):
+    def test_cap_exceeded_run_removes_stale_wip_patch(self) -> None:
         repo = make_repo(self.tmp)
         with open(os.path.join(repo, "file.txt"), "w") as fh:
             fh.write("x" * 4096)
@@ -388,7 +391,7 @@ class TestStalePatchRemoval(TestHelpers):
         with open(os.path.join(out_dir, "manifest.json")) as fh: manifest = json.load(fh)
         self.assertEqual(manifest["status"], "cap_exceeded")
 
-    def test_ok_run_overwrites_stale_wip_patch(self):
+    def test_ok_run_overwrites_stale_wip_patch(self) -> None:
         repo = make_repo(self.tmp)
         with open(os.path.join(repo, "file.txt"), "w") as fh:
             fh.write("brand new content\n")
@@ -404,7 +407,7 @@ class TestStalePatchRemoval(TestHelpers):
 
 
 class TestQuotedPaths(TestHelpers):
-    def test_porcelain_paths_with_spaces_and_non_ascii_are_unquoted(self):
+    def test_porcelain_paths_with_spaces_and_non_ascii_are_unquoted(self) -> None:
         repo = make_repo(self.tmp)
         with open(os.path.join(repo, "my file.txt"), "w") as fh:
             fh.write("spaced\n")
@@ -423,7 +426,7 @@ class TestQuotedPaths(TestHelpers):
 
 
 class TestGitAddErrorMessage(TestHelpers):
-    def test_git_add_failure_message_has_no_bytes_repr(self):
+    def test_git_add_failure_message_has_no_bytes_repr(self) -> None:
         repo = make_repo(self.tmp)
         # Corrupt the real index (0-byte file) so git add -A fails.
         index_path = os.path.join(repo, ".git", "index")
@@ -438,7 +441,7 @@ class TestGitAddErrorMessage(TestHelpers):
 
 
 class TestGitOutput(TestHelpers):
-    def test_github_output_capture(self):
+    def test_github_output_capture(self) -> None:
         repo = make_repo(self.tmp)
         with open(os.path.join(repo, "file.txt"), "w") as fh:
             fh.write("dirty\n")

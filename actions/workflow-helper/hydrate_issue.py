@@ -19,11 +19,14 @@ Artifact discovery fails open (HTTP 403 / no matches): warnings are printed and 
 run continues with clean-slate, empty resume outputs.
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import re
 import sys
 import urllib.error
+from typing import Any
 
 from gh_api import GhClient, write_github_output
 
@@ -35,7 +38,7 @@ _WIP_ARTIFACT_NAME_RE = re.compile(r"^agent-wip-issue-(\d+)-(\d+)-(\d+)$")
 MAX_ARTIFACT_PAGES = 10  # up to 300 recent artifacts scanned
 
 
-def validate_branch(branch):
+def validate_branch(branch: str) -> str:
     """Validate a target branch/ref name. Raises ``ValueError`` on any violation."""
     if _UNSAFE_REF_RE.match(branch):
         raise ValueError(f"invalid target branch: {branch}")
@@ -46,7 +49,7 @@ def validate_branch(branch):
     return branch
 
 
-def parse_trigger(comment_body, command):
+def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | None] | None:
     """Extract extra guidance and resume intent from a ``/<command>`` trigger comment.
 
     Returns ``(guidance, resume_run_id)`` where ``resume_run_id`` is ``None`` when the
@@ -78,7 +81,7 @@ def parse_trigger(comment_body, command):
     return rest, resume_run_id
 
 
-def _format_artifact_error(exc):
+def _format_artifact_error(exc: Exception) -> str:
     """Format a fail-open artifact-discovery error line (mentions actions: read on 403)."""
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code == 403:
@@ -91,7 +94,7 @@ def _format_artifact_error(exc):
     return f"could not list WIP artifacts: {msg}"
 
 
-def discover_resume_artifact(client, repo, *, kind, number, run_id=""):
+def discover_resume_artifact(client: Any, repo: str, *, kind: str, number: str, run_id: str = "") -> tuple[dict[str, Any] | None, str]:
     """Find the latest non-expired WIP artifact for ``kind`` / ``number``.
 
     Queries ``GET /repos/{repo}/actions/artifacts?per_page=30&page=<N>``,
@@ -141,7 +144,7 @@ def discover_resume_artifact(client, repo, *, kind, number, run_id=""):
     return candidates[0], ""
 
 
-def _resume_run_id_from_artifact(artifact, fallback=""):
+def _resume_run_id_from_artifact(artifact: dict[str, Any], fallback: str = "") -> str:
     name = str(artifact.get("name") or "")
     m = _WIP_ARTIFACT_NAME_RE.match(name)
     if m:
@@ -151,14 +154,14 @@ def _resume_run_id_from_artifact(artifact, fallback=""):
     return wid or fallback
 
 
-def fetch_issue(client, repo, issue_number):
+def fetch_issue(client: Any, repo: str, issue_number: str | int) -> dict[str, Any]:
     """Fetch issue metadata via ``gh_api``. Expected to return issue fields."""
     api_base = f"https://api.github.com/repos/{repo}"
     return client.request(f"{api_base}/issues/{issue_number}")
 
 
-def build_prompt(*, issue_number, issue_title, issue_body, issue_url, extra, verify_command,
-                 resume_section=""):
+def build_prompt(*, issue_number: str | int, issue_title: str, issue_body: str, issue_url: str, extra: str, verify_command: str,
+                 resume_section: str = "") -> str:
     """Build the formatted hydration prompt for the issue agent."""
     lines = [
         f"Implement the changes requested in GitHub Issue #{issue_number} ({issue_url}).",
@@ -184,7 +187,7 @@ def build_prompt(*, issue_number, issue_title, issue_body, issue_url, extra, ver
     return "\n".join(lines)
 
 
-def _resume_section(artifact_name, run_id):
+def _resume_section(artifact_name: str, run_id: str) -> str:
     """Concise resume notice appended to the hydrated instructions."""
     return (
         f"Resume: a WIP artifact from a prior failed run exists for this issue (WIP artifact {artifact_name}, "
@@ -194,9 +197,9 @@ def _resume_section(artifact_name, run_id):
     )
 
 
-def hydrate_issue(*, repo, issue_number, event_name="workflow_dispatch", comment_body="",
-                  extra_instructions="", target_branch="", verify_command=DEFAULT_VERIFY_COMMAND,
-                  token="", gh=None, resume_run_id=""):
+def hydrate_issue(*, repo: str, issue_number: str | int, event_name: str = "workflow_dispatch", comment_body: str = "",
+                  extra_instructions: str = "", target_branch: str = "", verify_command: str = DEFAULT_VERIFY_COMMAND,
+                  token: str = "", gh: Any = None, resume_run_id: str = "") -> dict[str, Any]:
     """Hydrate the issue for the agent.
 
     Returns the outputs dict (``skip``, ``branch``, ``instructions``, plus an
@@ -283,7 +286,7 @@ def hydrate_issue(*, repo, issue_number, event_name="workflow_dispatch", comment
     return vals
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Hydrate the issue for the agent.")
     parser.parse_args(argv)
 

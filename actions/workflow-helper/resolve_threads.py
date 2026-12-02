@@ -18,12 +18,15 @@ are reported as ``::warning::`` lines and exit 0, so a permissions or network
 failure never blocks the workflow — the agent simply leaves the threads pending.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import re
 import sys
 import urllib.error
+from typing import Any
 
 from gh_api import GhClient, write_github_output
 
@@ -73,7 +76,7 @@ class GraphQLError(Exception):
     """Raised when a GraphQL response is malformed or carries an errors list."""
 
 
-def normalize_bot_login(typename, login):
+def normalize_bot_login(typename: str | None, login: str | None) -> str:
     """Normalize a root-comment author login for bot comparison.
 
     Matches pkg/review/threads.go: a ``Bot`` ``__typename`` with a login that
@@ -86,7 +89,7 @@ def normalize_bot_login(typename, login):
     return login.lower()
 
 
-def bot_login_variants(bot_login):
+def bot_login_variants(bot_login: str | None) -> frozenset[str]:
     """Case-insensitive variants of ``bot_login`` with/without the ``[bot]`` suffix.
 
     Matches automerge_policy.py: ``review-bot`` and ``review-bot[bot]`` both
@@ -103,7 +106,7 @@ def bot_login_variants(bot_login):
     return frozenset(variants)
 
 
-def _author_is_bot(node_author, bot_login):
+def _author_is_bot(node_author: dict[str, Any] | None, bot_login: str) -> bool:
     variants = bot_login_variants(bot_login)
     if not variants:
         return False
@@ -113,7 +116,7 @@ def _author_is_bot(node_author, bot_login):
     ) in variants
 
 
-def fetch_unresolved_bot_thread_ids(client, repo, pr_number, bot_login, max_pages=_MAX_PAGES):
+def fetch_unresolved_bot_thread_ids(client: Any, repo: str, pr_number: int | str, bot_login: str, max_pages: int = _MAX_PAGES) -> dict[str, bool]:
     """Return the set of unresolved review-thread IDs on the PR authored by the bot.
 
     Pages ``reviewThreads`` via GraphQL until ``pageInfo.hasNextPage`` is false.
@@ -164,7 +167,7 @@ def fetch_unresolved_bot_thread_ids(client, repo, pr_number, bot_login, max_page
     return verified
 
 
-def resolve_thread(client, thread_id):
+def resolve_thread(client: Any, thread_id: str) -> bool:
     """Resolve a single thread. Raises on GraphQL errors or HTTP/URL failures."""
     gql = client.request(
         GRAPHQL_URL,
@@ -180,7 +183,7 @@ def resolve_thread(client, thread_id):
     return True
 
 
-def _format_warning(exc, context):
+def _format_warning(exc: Exception, context: str) -> str:
     """Format a fail-open warning line, mentioning write permissions on 403."""
     if isinstance(exc, urllib.error.HTTPError):
         code = exc.code
@@ -200,8 +203,8 @@ def _format_warning(exc, context):
     return f"{msg}: {context} failed"
 
 
-def resolve_threads(*, repo, pr_number, bot_login, thread_ids=None, resolve_all=False,
-                    token="", gh=None):
+def resolve_threads(*, repo: str, pr_number: int | str, bot_login: str, thread_ids: str | None = None, resolve_all: bool = False,
+                    token: str = "", gh: Any = None) -> dict[str, Any]:
     """Resolve allowlisted bot review threads on the PR.
 
     Returns ``{"resolved_count": int, "failed_count": int, "warnings": [str]}``.
@@ -266,7 +269,7 @@ def resolve_threads(*, repo, pr_number, bot_login, thread_ids=None, resolve_all=
     return result
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Resolve allowlisted unresolved bot review threads on a PR (fail-open)."
     )
