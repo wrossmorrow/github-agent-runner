@@ -5,10 +5,13 @@ Ports the inline merge-check logic from .github/workflows/agent-automerge.yml
 into a reusable, unit-tested Python 3 stdlib module.
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import re
 import sys
+from typing import Any
 
 from gh_api import GhClient, write_github_output
 from automerge_policy import count_unresolved_blocking_threads
@@ -17,8 +20,8 @@ TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 MERGE_BOT_APPROVAL_PREFIX = "Approved by merge-bot:"
 
 
-def verify_merge(*, repo, pr_num, expected_sha, expected_base, block_labels,
-                 require_opt_in, bot_login, token, gh=None):
+def verify_merge(*, repo: str, pr_num: int | str, expected_sha: str, expected_base: str, block_labels: set[str] | list[str],
+                 require_opt_in: str, bot_login: str, token: str, gh: Any = None) -> dict[str, Any]:
     """Re-verify a PR is still mergeable for the pending automerge.
 
     Returns a result dict:
@@ -35,7 +38,7 @@ def verify_merge(*, repo, pr_num, expected_sha, expected_base, block_labels,
     api_base = f"https://api.github.com/repos/{repo}"
     pr = client.request(f"{api_base}/pulls/{pr_num}")
 
-    def fail(reason, current_sha=""):
+    def fail(reason: str, current_sha: str = "") -> dict[str, Any]:
         return {
             "ok": False,
             "reason": reason,
@@ -103,7 +106,7 @@ def verify_merge(*, repo, pr_num, expected_sha, expected_base, block_labels,
     }
 
 
-def check_already_merged(repo, pr_num, token, gh=None):
+def check_already_merged(repo: str, pr_num: int | str, token: str, gh: Any = None) -> bool:
     """Return True when the PR has already been merged.
 
     Used so callers can treat an already-merged ``--auto`` race cleanly instead
@@ -116,7 +119,7 @@ def check_already_merged(repo, pr_num, token, gh=None):
     return pr.get("state") == "closed" and merged
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Re-verify a PR before the agent merge step.")
     parser.parse_args(argv)
 

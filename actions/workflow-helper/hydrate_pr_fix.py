@@ -28,11 +28,14 @@ Artifact discovery fails open (HTTP 403 / no matches): warnings are printed and 
 run continues with clean-slate, empty resume outputs.
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import re
 import sys
 import urllib.error
+from typing import Any
 
 from gh_api import GhClient, write_github_output
 
@@ -49,7 +52,7 @@ _REVIEW_COMMENT_MARKER_RE = re.compile(r"\[(?:ERROR|WARNING)\]", re.IGNORECASE)
 _REVIEW_STATE_RE = re.compile(r"^(changes_requested|commented)$", re.IGNORECASE)
 
 
-def validate_ref(ref):
+def validate_ref(ref: str) -> str:
     """Validate a ref name (branch or head ref). Raises ``ValueError`` on any violation."""
     if _UNSAFE_REF_RE.match(ref):
         raise ValueError(f"invalid PR head ref: {ref}")
@@ -60,7 +63,7 @@ def validate_ref(ref):
     return ref
 
 
-def parse_trigger(comment_body, command):
+def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | None] | None:
     """Extract extra guidance and resume intent from a ``/<command>`` trigger comment.
 
     Returns ``(guidance, resume_run_id)`` where ``resume_run_id`` is ``None`` when the
@@ -92,7 +95,7 @@ def parse_trigger(comment_body, command):
     return rest, resume_run_id
 
 
-def _format_artifact_error(exc):
+def _format_artifact_error(exc: Exception) -> str:
     """Format a fail-open artifact-discovery error line (mentions actions: read on 403)."""
     if isinstance(exc, urllib.error.HTTPError):
         if exc.code == 403:
@@ -105,7 +108,7 @@ def _format_artifact_error(exc):
     return f"could not list WIP artifacts: {msg}"
 
 
-def discover_resume_artifact(client, repo, *, kind, number, run_id=""):
+def discover_resume_artifact(client: Any, repo: str, *, kind: str, number: str, run_id: str = "") -> tuple[dict[str, Any] | None, str]:
     """Find the latest non-expired WIP artifact for ``kind`` / ``number``.
 
     Queries ``GET /repos/{repo}/actions/artifacts?per_page=30&page=<N>``,
@@ -155,7 +158,7 @@ def discover_resume_artifact(client, repo, *, kind, number, run_id=""):
     return candidates[0], ""
 
 
-def _resume_run_id_from_artifact(artifact, fallback=""):
+def _resume_run_id_from_artifact(artifact: dict[str, Any], fallback: str = "") -> str:
     name = str(artifact.get("name") or "")
     m = _WIP_ARTIFACT_NAME_RE.match(name)
     if m:
@@ -165,24 +168,24 @@ def _resume_run_id_from_artifact(artifact, fallback=""):
     return wid or fallback
 
 
-def fetch_pr(client, repo, pr_number):
+def fetch_pr(client: Any, repo: str, pr_number: str | int) -> dict[str, Any]:
     api_base = f"https://api.github.com/repos/{repo}"
     return client.request(f"{api_base}/pulls/{pr_number}")
 
 
-def fetch_commits(client, repo, pr_number):
+def fetch_commits(client: Any, repo: str, pr_number: str | int) -> list[dict[str, Any]]:
     """Paginate PR commits (up to 3 pages / 300 commits)."""
     api_base = f"https://api.github.com/repos/{repo}"
     return client.paginate(f"{api_base}/pulls/{pr_number}/commits", page_size=100, max_pages=MAX_COMMITS_PAGES)
 
 
-def commit_email(commit):
+def commit_email(commit: Any) -> str:
     commit_obj = commit.get("commit") if isinstance(commit, dict) else None
     author = (commit_obj or {}).get("author") if isinstance(commit_obj, dict) else None
     return (author or {}).get("email", "") if isinstance(author, dict) else ""
 
 
-def fetch_latest_review(client, repo, pr_number):
+def fetch_latest_review(client: Any, repo: str, pr_number: str | int) -> dict[str, Any]:
     """Return the latest CHANGES_REQUESTED or COMMENTED review as a dict (or ``{}``).
 
     Deliberately fetches a single 100-item page (same as the original shell logic);
@@ -197,7 +200,7 @@ def fetch_latest_review(client, repo, pr_number):
     return matches[-1] if matches else {}
 
 
-def fetch_review_comments(client, repo, pr_number, review_id):
+def fetch_review_comments(client: Any, repo: str, pr_number: str | int, review_id: str) -> list[dict[str, Any]]:
     """Fetch the review's inline comments.
 
     Deliberately fetches a single 100-item page (same as the original shell logic);
@@ -208,7 +211,7 @@ def fetch_review_comments(client, repo, pr_number, review_id):
     return comments if isinstance(comments, list) else []
 
 
-def format_review_comments(comments, max_bytes=MAX_INLINE_COMMENT_BYTES):
+def format_review_comments(comments: list[dict[str, Any]] | None, max_bytes: int = MAX_INLINE_COMMENT_BYTES) -> str:
     """Format inline review comments (``path:line`` + body), capped at ``max_bytes``."""
     out = []
     for c in comments or []:
@@ -229,8 +232,8 @@ def format_review_comments(comments, max_bytes=MAX_INLINE_COMMENT_BYTES):
     return md
 
 
-def build_prompt(*, pr_number, pr_url, pr_title, head_ref, base_ref, review_user, review_state,
-                 review_body, review_comments_md, extra, verify_command, resume_section=""):
+def build_prompt(*, pr_number: str | int, pr_url: str, pr_title: str, head_ref: str, base_ref: str, review_user: str, review_state: str,
+                 review_body: str, review_comments_md: str, extra: str, verify_command: str, resume_section: str = "") -> str:
     """Build the formatted PR-fix prompt for the agent."""
     parts = [
         f"Address the review feedback on Pull Request #{pr_number} ({pr_url}).\n\n",
@@ -259,10 +262,10 @@ def build_prompt(*, pr_number, pr_url, pr_title, head_ref, base_ref, review_user
     return "".join(parts)
 
 
-def hydrate_pr_fix(*, repo, pr_number, max_iterations=3, event_name="workflow_dispatch",
-                   comment_body="", extra_instructions="", review_id="", review_state="",
-                   review_user="", review_body="", verify_command=DEFAULT_VERIFY_COMMAND,
-                   token="", gh=None, resume_run_id=""):
+def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int = 3, event_name: str = "workflow_dispatch",
+                   comment_body: str = "", extra_instructions: str = "", review_id: str = "", review_state: str = "",
+                   review_user: str = "", review_body: str = "", verify_command: str = DEFAULT_VERIFY_COMMAND,
+                   token: str = "", gh: Any = None, resume_run_id: str = "") -> dict[str, Any]:
     """Hydrate the PR-fix context for the agent.
 
     Returns the outputs dict (``skip``, ``head_ref``, ``base_ref``, ``instructions``,
@@ -451,7 +454,7 @@ def hydrate_pr_fix(*, repo, pr_number, max_iterations=3, event_name="workflow_di
     return vals
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Hydrate the PR-fix context for the agent.")
     parser.parse_args(argv)
 

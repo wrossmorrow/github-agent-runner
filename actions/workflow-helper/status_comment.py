@@ -12,6 +12,8 @@ Fail-open: API errors (HTTP/URL errors, timeouts, malformed JSON, unexpected pay
 shapes) print a ``::warning::`` and exit 0 so status reporting never breaks a workflow.
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import re
@@ -19,6 +21,7 @@ import sys
 import urllib.error
 import urllib.parse
 from datetime import datetime, timezone
+from typing import Any
 
 from gh_api import GhClient
 
@@ -30,13 +33,13 @@ _HEADER_LINE = "| Time (UTC) | Stage | Outcome | Details |"
 _SEPARATOR_RE = re.compile(r"^\|[\s:\-|]+\|$")
 
 
-def utc_timestamp(now=None):
+def utc_timestamp(now: datetime | None = None) -> str:
     """Format ``now`` (or the current UTC time) as ``YYYY-MM-DD HH:MM:SSZ``."""
     now = now or datetime.now(timezone.utc)
     return now.strftime("%Y-%m-%d %H:%M:%S") + "Z"
 
 
-def sanitize_cell(text):
+def sanitize_cell(text: Any) -> str:
     """Sanitize cell text so a single table row can never break."""
     s = str(text or "")
     s = s.replace("|", "\\|")
@@ -44,7 +47,7 @@ def sanitize_cell(text):
     return s
 
 
-def render_row(timestamp, stage, outcome, details):
+def render_row(timestamp: str, stage: str, outcome: str, details: str) -> str:
     """Render a single timeline table row."""
     return (
         f"| `{sanitize_cell(timestamp)}` | `{sanitize_cell(stage)}` | "
@@ -52,7 +55,7 @@ def render_row(timestamp, stage, outcome, details):
     )
 
 
-def build_body(stage, outcome, rows):
+def build_body(stage: str, outcome: str, rows: list[str]) -> str:
     """Render the sticky comment body (marker + header + timeline table)."""
     lines = [
         MARKER,
@@ -65,7 +68,7 @@ def build_body(stage, outcome, rows):
     return "\n".join(lines) + "\n"
 
 
-def parse_rows(body):
+def parse_rows(body: str | None) -> list[str]:
     """Extract existing timeline rows from a sticky comment body."""
     rows = []
     for line in (body or "").splitlines():
@@ -80,7 +83,7 @@ def parse_rows(body):
     return rows
 
 
-def build_details(details, run_url="", session_url=""):
+def build_details(details: str, run_url: str = "", session_url: str = "") -> str:
     """Build the details cell (optionally suffixed with run/session links)."""
     parts = []
     if (details or "").strip():
@@ -92,12 +95,12 @@ def build_details(details, run_url="", session_url=""):
     return " ".join(parts)
 
 
-def split_csv(value):
+def split_csv(value: str | None) -> list[str]:
     """Split a comma-separated list, dropping empty entries."""
     return [item.strip() for item in (value or "").split(",") if item.strip()]
 
 
-def apply_label_changes(client, api_base, issue_number, add_labels="", remove_labels=""):
+def apply_label_changes(client: Any, api_base: str, issue_number: str | int, add_labels: str = "", remove_labels: str = "") -> None:
     """Apply label additions/removals. Failures propagate to the caller."""
     for label in split_csv(add_labels):
         client.request(
@@ -112,9 +115,9 @@ def apply_label_changes(client, api_base, issue_number, add_labels="", remove_la
         )
 
 
-def update_status(*, repo, issue_number, stage, outcome, details="", run_url="",
-                  session_url="", add_labels="", remove_labels="", token="", gh=None,
-                  now=None):
+def update_status(*, repo: str, issue_number: str | int, stage: str, outcome: str, details: str = "", run_url: str = "",
+                  session_url: str = "", add_labels: str = "", remove_labels: str = "", token: str = "", gh: Any = None,
+                  now: datetime | None = None) -> dict[str, Any]:
     """Update the sticky status comment (and optional labels).
 
     Returns a result dict with keys ``action`` (``created``/``updated``/``skipped``),
@@ -175,7 +178,7 @@ def update_status(*, repo, issue_number, stage, outcome, details="", run_url="",
         }
 
 
-def format_warning(exc):
+def format_warning(exc: Exception) -> str:
     """Format a fail-open warning line for an API error."""
     if isinstance(exc, urllib.error.HTTPError):
         code = exc.code
@@ -190,7 +193,7 @@ def format_warning(exc):
     return f"{msg}: status comment update failed"
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Update the sticky status comment.")
     parser.parse_args(argv)
 

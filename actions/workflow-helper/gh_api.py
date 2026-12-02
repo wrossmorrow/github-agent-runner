@@ -4,14 +4,17 @@
 Stdlib-only (urllib/json/os). No external dependencies.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import urllib.request
+from typing import Any
 
 DEFAULT_TIMEOUT = 20
 
 
-def gh_request(url, token, data=None, method=None):
+def gh_request(url: str, token: str, data: dict | None = None, method: str | None = None) -> Any:
     """Make a GitHub REST/GraphQL JSON request.
 
     Sets ``X-GitHub-Api-Version: 2022-11-28``, an ``Accept: application/vnd.github+json``
@@ -42,7 +45,7 @@ def gh_request(url, token, data=None, method=None):
         return json.loads(raw)
 
 
-def gh_paginate(url, token, page_size=100, max_pages=None):
+def gh_paginate(url: str, token: str, page_size: int = 100, max_pages: int | None = None) -> list[Any]:
     """Paginate a REST list endpoint and return the combined items.
 
     Fetches pages of ``page_size`` (default 100) until a page returns fewer than
@@ -64,7 +67,7 @@ def gh_paginate(url, token, page_size=100, max_pages=None):
     return results
 
 
-def write_github_output(values, output_path=None):
+def write_github_output(values: dict[str, Any], output_path: str | None = None) -> None:
     """Write key/value pairs to $GITHUB_OUTPUT (heredoc-safe).
 
     ``output_path`` defaults to the ``GITHUB_OUTPUT`` environment variable. If no
@@ -84,7 +87,7 @@ def write_github_output(values, output_path=None):
                 fh.write(f"{key}={s}\n")
 
 
-def append_step_summary(markdown, summary_path=None):
+def append_step_summary(markdown: str, summary_path: str | None = None) -> None:
     """Append markdown to the GitHub step summary.
 
     ``summary_path`` defaults to the ``GITHUB_STEP_SUMMARY`` environment variable.
@@ -104,11 +107,11 @@ class GhClient:
     interface instead of a token.
     """
 
-    def __init__(self, token):
+    def __init__(self, token: str) -> None:
         self.token = token
 
-    def request(self, url, data=None, method=None):
+    def request(self, url: str, data: dict | None = None, method: str | None = None) -> Any:
         return gh_request(url, self.token, data=data, method=method)
 
-    def paginate(self, url, page_size=100, max_pages=None):
+    def paginate(self, url: str, page_size: int = 100, max_pages: int | None = None) -> list[Any]:
         return gh_paginate(url, self.token, page_size=page_size, max_pages=max_pages)

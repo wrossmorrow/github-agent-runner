@@ -24,6 +24,8 @@ or an error), any pre-existing ``wip.patch`` left in the out dir by an earlier
 run is removed so consumers never apply stale content.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -32,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Any
 
 from gh_api import write_github_output, append_step_summary
 
@@ -46,11 +49,11 @@ class SnapshotError(Exception):
     """Raised internally when a run cannot be completed; fail-open."""
 
 
-def _git_cmd(workdir, *args):
+def _git_cmd(workdir: str, *args: str) -> list[str]:
     return ["git", "-c", f"safe.directory={workdir}", *args]
 
 
-def _git_env(workdir, index_file=None, object_dir=None, alt_object_dir=None):
+def _git_env(workdir: str, index_file: str | None = None, object_dir: str | None = None, alt_object_dir: str | None = None) -> dict[str, str]:
     env = dict(os.environ)
     env["LC_ALL"] = "C"
     if index_file:
@@ -65,7 +68,7 @@ def _git_env(workdir, index_file=None, object_dir=None, alt_object_dir=None):
     return env
 
 
-def _git(workdir, args, env=None, text=True):
+def _git(workdir: str, args: list[str], env: dict[str, str] | None = None, text: bool = True) -> subprocess.CompletedProcess[Any]:
     proc = subprocess.run(
         _git_cmd(workdir, *args),
         cwd=workdir,
@@ -76,7 +79,7 @@ def _git(workdir, args, env=None, text=True):
     return proc
 
 
-def _git_stdout(workdir, args, env=None):
+def _git_stdout(workdir: str, args: list[str], env: dict[str, str] | None = None) -> str:
     proc = _git(workdir, args, env=env, text=True)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
@@ -86,14 +89,14 @@ def _git_stdout(workdir, args, env=None):
     return proc.stdout.strip()
 
 
-def _resolve_path(workdir, path):
+def _resolve_path(workdir: str, path: str) -> str:
     """Resolve a possibly relative path against the workdir."""
     if not os.path.isabs(path):
         path = os.path.join(workdir, path)
     return os.path.normpath(path)
 
 
-def _result():
+def _result() -> dict[str, Any]:
     return {
         "status": "error",  # error | clean | cap_exceeded | ok
         "has_changes": False,
@@ -115,7 +118,7 @@ def _result():
     }
 
 
-def _unquote_path(path):
+def _unquote_path(path: str) -> str:
     """Decode a C-quoted porcelain path into a plain string."""
     if len(path) < 2 or path[0] != '"' or path[-1] != '"':
         return path
@@ -139,7 +142,7 @@ def _unquote_path(path):
     return data.decode('utf-8', 'replace')
 
 
-def _remove_stale_patch(out_dir_abs):
+def _remove_stale_patch(out_dir_abs: str) -> None:
     """Remove a pre-existing wip.patch left in the out dir (best-effort)."""
     try:
         stale = os.path.join(out_dir_abs, WIP_PATCH_NAME)
@@ -149,7 +152,7 @@ def _remove_stale_patch(out_dir_abs):
         pass
 
 
-def _porcelain_paths(lines):
+def _porcelain_paths(lines: list[str]) -> list[str]:
     paths = []
     for line in lines:
         if len(line) < 3:
@@ -163,14 +166,14 @@ def _porcelain_paths(lines):
     return paths
 
 
-def _default_out_dir():
+def _default_out_dir() -> str:
     runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
     if runner_temp:
         return os.path.join(runner_temp, "agent-dirty-workdir")
     return os.path.join(tempfile.gettempdir(), "agent-dirty-workdir")
 
 
-def _write_manifest(result, out_dir):
+def _write_manifest(result: dict[str, Any], out_dir: str) -> None:
     manifest_path = os.path.join(out_dir, MANIFEST_NAME)
     manifest = {
         "workdir": result["workdir"],
@@ -198,7 +201,7 @@ def _write_manifest(result, out_dir):
     result["manifest_path"] = manifest_path
 
 
-def _append_summary(result):
+def _append_summary(result: dict[str, Any]) -> None:
     if result["status"] == "ok":
         stat = result.get("diff_stat", "").strip()
         lines = ["### Dirty workdir captured", ""]
@@ -220,7 +223,7 @@ def _append_summary(result):
         )
 
 
-def snapshot(workdir, out_dir, max_patch_bytes=DEFAULT_MAX_PATCH_BYTES):
+def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATCH_BYTES) -> dict[str, Any]:
     """Snapshot the dirty workdir. Always returns a result dict.
 
     Never raises for git/IO/permission failures; those are reported via
@@ -424,7 +427,7 @@ def snapshot(workdir, out_dir, max_patch_bytes=DEFAULT_MAX_PATCH_BYTES):
     return result
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Snapshot the dirty workdir as a git apply patch + sibling manifest (fail-open)."
     )

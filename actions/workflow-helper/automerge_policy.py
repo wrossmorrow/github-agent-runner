@@ -5,11 +5,14 @@ Ports the inline policy-gate logic from .github/workflows/agent-automerge.yml
 into a reusable, unit-tested Python 3 stdlib module.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import re
 import sys
+from typing import Any
 
 from gh_api import GhClient, append_step_summary, write_github_output
 
@@ -50,7 +53,7 @@ query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
 """
 
 
-def match_glob(pattern, path):
+def match_glob(pattern: str, path: str) -> bool:
     """Match ``path`` against ``pattern`` supporting ``**/``, ``**``, ``*``, ``?``."""
     pat = pattern.strip().lstrip("/")
     i = 0
@@ -75,13 +78,13 @@ def match_glob(pattern, path):
     return re.match("".join(out), path) is not None
 
 
-def extract_linked_issue(pr_body):
+def extract_linked_issue(pr_body: str | None) -> str:
     """Extract the linked issue number from a PR body (empty string if none)."""
     m = _LINKED_ISSUE_RE.search(pr_body or "")
     return m.group(1) if m else ""
 
 
-def load_policy(policy_path=DEFAULT_POLICY_PATH):
+def load_policy(policy_path: str = DEFAULT_POLICY_PATH) -> dict[str, Any]:
     with open(policy_path, "r", encoding="utf-8") as fh:
         policy = json.load(fh)
     merged = dict(DEFAULT_POLICY)
@@ -89,7 +92,7 @@ def load_policy(policy_path=DEFAULT_POLICY_PATH):
     return merged
 
 
-def count_unresolved_blocking_threads(client, repo, pr_num, bot_login, bot_approved_head):
+def count_unresolved_blocking_threads(client: Any, repo: str, pr_num: int | str, bot_login: str, bot_approved_head: bool) -> tuple[int, str]:
     """Count unresolved blocking review threads on a PR via GraphQL (paginated).
 
     Returns a ``(unresolved, error)`` tuple: on success ``error`` is ``""`` and
@@ -135,9 +138,9 @@ def count_unresolved_blocking_threads(client, repo, pr_num, bot_login, bot_appro
     return unresolved, ""
 
 
-def evaluate_policy(*, repo, pr_num, event_name, token, policy=None, policy_path=None,
-                    default_branch="main", bot_login="", review_login="",
-                    review_commit_id="", gh=None):
+def evaluate_policy(*, repo: str, pr_num: int | str, event_name: str, token: str, policy: dict[str, Any] | None = None, policy_path: str | None = None,
+                    default_branch: str = "main", bot_login: str = "", review_login: str = "",
+                    review_commit_id: str = "", gh: Any = None) -> dict[str, Any]:
     """Evaluate a PR against the automerge policy.
 
     Returns the outputs dict (always, on decline via the same shape) with keys:
@@ -175,7 +178,7 @@ def evaluate_policy(*, repo, pr_num, event_name, token, policy=None, policy_path
     block_labels_csv = ",".join(sorted(block_labels))
     require_opt_in_label = ""
 
-    def fail(reason):
+    def fail(reason: str) -> dict[str, Any]:
         return {
             "eligible": "false",
             "dry_run": str(dry_run).lower(),
@@ -285,7 +288,7 @@ def evaluate_policy(*, repo, pr_num, event_name, token, policy=None, policy_path
     }
 
 
-def build_summary(vals):
+def build_summary(vals: dict[str, Any]) -> str:
     lines = [
         "### Agent Automerge Policy Gate\n\n",
         f"- **PR:** #{vals['pr_number']}\n",
@@ -299,12 +302,12 @@ def build_summary(vals):
     return "".join(lines)
 
 
-def write_outputs(vals, output_path=None, summary_path=None):
+def write_outputs(vals: dict[str, Any], output_path: str | None = None, summary_path: str | None = None) -> None:
     write_github_output(vals, output_path=output_path)
     append_step_summary(build_summary(vals), summary_path=summary_path)
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Evaluate a PR against the automerge policy gate.")
     parser.add_argument("--policy", default=DEFAULT_POLICY_PATH,
                         help="path to the automerge policy JSON file")

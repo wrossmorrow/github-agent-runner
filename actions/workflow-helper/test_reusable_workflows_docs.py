@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Docs-accuracy tests for docs/REUSABLE_WORKFLOWS.md."""
 
+from __future__ import annotations
+
 import json
 import os
 import re
@@ -31,7 +33,7 @@ POLICY_SCHEMA = {
 }
 
 
-def workflow_block(filename, key):
+def workflow_block(filename: str, key: str) -> list[str]:
     """Return the keys declared under `    <key>:` in a workflow_call block."""
     with open(os.path.join(WORKFLOW_DIR, filename), encoding="utf-8") as fh:
         lines = fh.read().splitlines()
@@ -54,18 +56,18 @@ def workflow_block(filename, key):
     return keys
 
 
-def docs_text():
+def docs_text() -> str:
     with open(DOC, encoding="utf-8") as fh:
         return fh.read()
 
 
 class ReusableWorkflowsDocsTest(unittest.TestCase):
-    def test_doc_covers_all_reusable_workflows(self):
+    def test_doc_covers_all_reusable_workflows(self) -> None:
         doc = docs_text()
         for wf in REUSABLE:
             self.assertIn(wf, doc)
 
-    def test_documented_inputs_match_workflow_definitions(self):
+    def test_documented_inputs_match_workflow_definitions(self) -> None:
         doc = docs_text()
         for wf in REUSABLE:
             for name in workflow_block(wf, "inputs"):
@@ -73,19 +75,19 @@ class ReusableWorkflowsDocsTest(unittest.TestCase):
         for name in workflow_block("reusable-automerge.yml", "secrets"):
             self.assertIn(f"`{name}`", doc, f"missing secret {name} in doc")
 
-    def test_required_variables_and_secret_documented(self):
+    def test_required_variables_and_secret_documented(self) -> None:
         doc = docs_text()
         for name in ("AGENT_REVIEW_BOT_LOGIN", "MERGE_BOT_APP_ID", "MERGE_BOT_PRIVATE_KEY"):
             self.assertIn(f"`{name}`", doc)
 
-    def test_permissions_documented(self):
+    def test_permissions_documented(self) -> None:
         doc = docs_text()
         for perm in ("contents: read", "contents: write",
                      "pull-requests: read", "pull-requests: write",
                      "issues: read"):
             self.assertIn(f"`{perm}`", doc)
 
-    def test_policy_schema_documented_and_repo_policy_valid(self):
+    def test_policy_schema_documented_and_repo_policy_valid(self) -> None:
         doc = docs_text()
         for key in POLICY_SCHEMA:
             self.assertIn(f"`{key}`", doc, f"missing policy key {key} in doc")
@@ -107,7 +109,7 @@ class ReusableWorkflowsDocsTest(unittest.TestCase):
                 self.assertIsInstance(value, list, key)
                 self.assertTrue(all(isinstance(x, str) for x in value), key)
 
-    def test_readme_links_doc(self):
+    def test_readme_links_doc(self) -> None:
         with open(README, encoding="utf-8") as fh:
             self.assertIn("docs/REUSABLE_WORKFLOWS.md", fh.read())
 

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for the workflow-helper resolve-threads helper."""
 
+from __future__ import annotations
+
 import io
 import json
 import os
@@ -9,6 +11,7 @@ import tempfile
 import unittest
 import urllib.error
 from contextlib import redirect_stdout
+from typing import Any
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -21,7 +24,7 @@ BOT_LOGIN = "review-bot[bot]"
 BOT_LOGIN_PLAIN = "review-bot"
 
 
-def thread_node(thread_id, *, resolved=False, login="review-bot[bot]", typename="Bot"):
+def thread_node(thread_id: str, *, resolved: bool = False, login: str = "review-bot[bot]", typename: str = "Bot") -> dict[str, Any]:
     return {
         "id": thread_id,
         "isResolved": resolved,
@@ -29,11 +32,11 @@ def thread_node(thread_id, *, resolved=False, login="review-bot[bot]", typename=
     }
 
 
-def human_thread_node(thread_id, *, resolved=False, login="human1"):
+def human_thread_node(thread_id: str, *, resolved: bool = False, login: str = "human1") -> dict[str, Any]:
     return thread_node(thread_id, resolved=resolved, login=login, typename="User")
 
 
-def threads_page(nodes, has_next=False, end_cursor=None):
+def threads_page(nodes: list[dict[str, Any]], has_next: bool = False, end_cursor: str | None = None) -> dict[str, Any]:
     return {
         "data": {
             "repository": {
@@ -48,13 +51,13 @@ def threads_page(nodes, has_next=False, end_cursor=None):
     }
 
 
-def http_error(code):
+def http_error(code: int) -> urllib.error.HTTPError:
     return urllib.error.HTTPError(
         "https://api.github.com/graphql", code, "reason", {}, None,
     )
 
 
-def forbidden_errors(message="Resource not accessible by integration"):
+def forbidden_errors(message: str = "Resource not accessible by integration") -> dict[str, list[dict[str, str]]]:
     return {"errors": [{"message": message}]}
 
 
@@ -69,8 +72,9 @@ class FakeGh:
     only mutations for those thread IDs fail (the rest succeed).
     """
 
-    def __init__(self, pages=None, fail_with=None, resolve_fail_with=None, resolve_errors=None,
-                 resolve_fail_ids=None):
+    def __init__(self, pages: list[dict[str, Any]] | None = None, fail_with: Exception | None = None,
+                 resolve_fail_with: Exception | None = None, resolve_errors: dict[str, Any] | None = None,
+                 resolve_fail_ids: list[str] | set[str] | None = None) -> None:
         self.pages = list(pages if pages is not None else [threads_page([])])
         self.fail_with = fail_with
         self.resolve_fail_with = resolve_fail_with
@@ -80,7 +84,7 @@ class FakeGh:
         self.graphql_requests = []
         self._page = 0
 
-    def request(self, url, data=None, method=None):
+    def request(self, url: str, data: dict[str, Any] | None = None, method: str | None = None) -> Any:
         query = (data or {}).get("query", "")
         if "resolveReviewThread" in query:
             thread_id = (data or {}).get("variables", {}).get("id")
@@ -98,11 +102,11 @@ class FakeGh:
         self._page += 1
         return page
 
-    def paginate(self, url, page_size=100, max_pages=None):  # unused
+    def paginate(self, url: str, page_size: int = 100, max_pages: int | None = None) -> list[Any]:  # unused
         return []
 
 
-def call_resolve(fake, **overrides):
+def call_resolve(fake: FakeGh, **overrides: Any) -> dict[str, Any]:
     kwargs = dict(
         repo=REPO,
         pr_number=PR_NUMBER,
@@ -116,7 +120,7 @@ def call_resolve(fake, **overrides):
 
 
 class TestExplicitThreadIds(unittest.TestCase):
-    def test_resolves_only_allowlisted_unresolved_bot_threads(self):
+    def test_resolves_only_allowlisted_unresolved_bot_threads(self) -> None:
         page = threads_page([
             thread_node("t1"),                       # bot, unresolved -> resolve
             human_thread_node("t2"),                 # human -> skip
@@ -130,14 +134,14 @@ class TestExplicitThreadIds(unittest.TestCase):
         self.assertEqual(result["failed_count"], 0)
         self.assertEqual(result["warnings"], [])
 
-    def test_duplicates_are_deduplicated(self):
+    def test_duplicates_are_deduplicated(self) -> None:
         page = threads_page([thread_node("t1")])
         fake = FakeGh(pages=[page])
         result = call_resolve(fake, thread_ids=json.dumps(["t1", "t1", "t1"]))
         self.assertEqual(fake.resolved, ["t1"])
         self.assertEqual(result["resolved_count"], 1)
 
-    def test_malformed_thread_ids_json_resolves_nothing(self):
+    def test_malformed_thread_ids_json_resolves_nothing(self) -> None:
         page = threads_page([thread_node("t1")])
         fake = FakeGh(pages=[page])
         result = call_resolve(fake, thread_ids="not json")
@@ -146,14 +150,14 @@ class TestExplicitThreadIds(unittest.TestCase):
         self.assertEqual(result["failed_count"], 0)
         self.assertTrue(any("THREAD_IDS" in w for w in result["warnings"]))
 
-    def test_non_list_thread_ids_resolves_nothing(self):
+    def test_non_list_thread_ids_resolves_nothing(self) -> None:
         page = threads_page([thread_node("t1")])
         fake = FakeGh(pages=[page])
         result = call_resolve(fake, thread_ids=json.dumps({"thread_id": "t1"}))
         self.assertEqual(fake.resolved, [])
         self.assertEqual(result["resolved_count"], 0)
 
-    def test_empty_thread_ids_resolves_nothing(self):
+    def test_empty_thread_ids_resolves_nothing(self) -> None:
         page = threads_page([thread_node("t1")])
         fake = FakeGh(pages=[page])
         result = call_resolve(fake, thread_ids="")
@@ -164,7 +168,7 @@ class TestExplicitThreadIds(unittest.TestCase):
 
 
 class TestPaginationAndNormalization(unittest.TestCase):
-    def test_paginates_review_threads_and_normalizes_bot_typename(self):
+    def test_paginates_review_threads_and_normalizes_bot_typename(self) -> None:
         page1 = threads_page(
             [thread_node("t1", login="review-bot", typename="Bot")],
             has_next=True, end_cursor="cursor-1",
@@ -180,13 +184,13 @@ class TestPaginationAndNormalization(unittest.TestCase):
         # The second page was requested with the endCursor from page 1.
         self.assertEqual(fake.graphql_requests[1]["variables"]["cursor"], "cursor-1")
 
-    def test_bot_login_without_suffix_matches_suffixed_author(self):
+    def test_bot_login_without_suffix_matches_suffixed_author(self) -> None:
         page = threads_page([thread_node("t1", login="review-bot[bot]", typename="Bot")])
         fake = FakeGh(pages=[page])
         result = call_resolve(fake, bot_login=BOT_LOGIN_PLAIN, thread_ids=json.dumps(["t1"]))
         self.assertEqual(fake.resolved, ["t1"])
 
-    def test_human_typename_login_with_bot_suffix_is_not_treated_as_bot_when_login_differs(self):
+    def test_human_typename_login_with_bot_suffix_is_not_treated_as_bot_when_login_differs(self) -> None:
         # A User-typename author whose login happens to carry the [bot] suffix
         # still resolves only when the pinned bot login matches exactly; a
         # *different* bot login must not match at all.
@@ -198,7 +202,7 @@ class TestPaginationAndNormalization(unittest.TestCase):
 
 
 class TestResolveAllBotThreads(unittest.TestCase):
-    def test_resolves_all_unresolved_bot_threads_and_ignores_human_threads(self):
+    def test_resolves_all_unresolved_bot_threads_and_ignores_human_threads(self) -> None:
         page = threads_page([
             thread_node("t1"),
             thread_node("t2", login="review-bot", typename="Bot"),
@@ -213,7 +217,7 @@ class TestResolveAllBotThreads(unittest.TestCase):
 
 
 class TestEmptyInputs(unittest.TestCase):
-    def test_missing_bot_login_refuses_and_exits_zero(self):
+    def test_missing_bot_login_refuses_and_exits_zero(self) -> None:
         page = threads_page([thread_node("t1")])
         fake = FakeGh(pages=[page])
         result = call_resolve(fake, bot_login="", thread_ids=json.dumps(["t1"]))
@@ -222,14 +226,14 @@ class TestEmptyInputs(unittest.TestCase):
         self.assertEqual(result["failed_count"], 0)
         self.assertTrue(any("BOT_LOGIN" in w for w in result["warnings"]))
 
-    def test_whitespace_bot_login_refuses(self):
+    def test_whitespace_bot_login_refuses(self) -> None:
         page = threads_page([thread_node("t1")])
         fake = FakeGh(pages=[page])
         result = call_resolve(fake, bot_login="   ", thread_ids=json.dumps(["t1"]))
         self.assertEqual(fake.resolved, [])
         self.assertEqual(result["resolved_count"], 0)
 
-    def test_empty_thread_ids_with_resolve_all_false_resolves_nothing(self):
+    def test_empty_thread_ids_with_resolve_all_false_resolves_nothing(self) -> None:
         page = threads_page([thread_node("t1")])
         fake = FakeGh(pages=[page])
         result = call_resolve(fake, thread_ids="", resolve_all=False)
@@ -239,7 +243,7 @@ class TestEmptyInputs(unittest.TestCase):
 
 
 class TestFailOpen(unittest.TestCase):
-    def test_graphql_forbidden_on_resolve_fails_open(self):
+    def test_graphql_forbidden_on_resolve_fails_open(self) -> None:
         page = threads_page([thread_node("t1")])
         fake = FakeGh(pages=[page], resolve_errors=forbidden_errors(), resolve_fail_ids={"t1"})
         result = call_resolve(fake, thread_ids=json.dumps(["t1"]))
@@ -248,7 +252,7 @@ class TestFailOpen(unittest.TestCase):
         self.assertTrue(any("contents: write" in w and "pull-requests: write" in w
                             for w in result["warnings"]))
 
-    def test_http_403_on_resolve_fails_open(self):
+    def test_http_403_on_resolve_fails_open(self) -> None:
         page = threads_page([thread_node("t1")])
         fake = FakeGh(pages=[page], resolve_fail_with=http_error(403), resolve_fail_ids={"t1"})
         result = call_resolve(fake, thread_ids=json.dumps(["t1"]))
@@ -257,7 +261,7 @@ class TestFailOpen(unittest.TestCase):
         self.assertTrue(any("contents: write" in w and "pull-requests: write" in w
                             for w in result["warnings"]))
 
-    def test_http_403_on_verification_fails_open_with_zero_mutations(self):
+    def test_http_403_on_verification_fails_open_with_zero_mutations(self) -> None:
         fake = FakeGh(fail_with=http_error(403))
         result = call_resolve(fake, thread_ids=json.dumps(["t1"]))
         self.assertEqual(fake.resolved, [])
@@ -266,7 +270,7 @@ class TestFailOpen(unittest.TestCase):
         self.assertTrue(any("contents: write" in w and "pull-requests: write" in w
                             for w in result["warnings"]))
 
-    def test_graphql_error_on_verification_fails_open_with_zero_mutations(self):
+    def test_graphql_error_on_verification_fails_open_with_zero_mutations(self) -> None:
         page = forbidden_errors()
         fake = FakeGh(pages=[page])
         result = call_resolve(fake, thread_ids=json.dumps(["t1"]))
@@ -276,14 +280,14 @@ class TestFailOpen(unittest.TestCase):
         self.assertTrue(any("contents: write" in w and "pull-requests: write" in w
                             for w in result["warnings"]))
 
-    def test_url_error_on_verification_fails_open(self):
+    def test_url_error_on_verification_fails_open(self) -> None:
         fake = FakeGh(fail_with=urllib.error.URLError("connection refused"))
         result = call_resolve(fake, thread_ids=json.dumps(["t1"]))
         self.assertEqual(fake.resolved, [])
         self.assertEqual(result["resolved_count"], 0)
         self.assertEqual(result["failed_count"], 0)
 
-    def test_url_error_on_resolve_fails_open_per_thread(self):
+    def test_url_error_on_resolve_fails_open_per_thread(self) -> None:
         page = threads_page([thread_node("t1"), thread_node("t2")])
         fake = FakeGh(
             pages=[page],
@@ -294,7 +298,7 @@ class TestFailOpen(unittest.TestCase):
         self.assertEqual(result["resolved_count"], 0)
         self.assertEqual(result["failed_count"], 2)
 
-    def test_mixed_success_and_failure_counts_accurate(self):
+    def test_mixed_success_and_failure_counts_accurate(self) -> None:
         page = threads_page([thread_node("t1"), thread_node("t2")])
         fake = FakeGh(
             pages=[page],
@@ -308,7 +312,7 @@ class TestFailOpen(unittest.TestCase):
 
 
 class TestCliMain(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.output = os.path.join(self.tmp.name, "gh_output.txt")
         self.env_keys = ["REPO", "GH_TOKEN", "PR_NUMBER", "BOT_LOGIN", "THREAD_IDS",
@@ -324,7 +328,7 @@ class TestCliMain(unittest.TestCase):
         os.environ["RESOLVE_ALL_BOT_THREADS"] = "false"
         os.environ["GITHUB_OUTPUT"] = self.output
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         for key, value in self._saved.items():
             if value is None:
                 os.environ.pop(key, None)
@@ -332,16 +336,16 @@ class TestCliMain(unittest.TestCase):
                 os.environ[key] = value
         self.tmp.cleanup()
 
-    def _capture(self, argv=None):
+    def _capture(self, argv: list[str] | None = None) -> tuple[int, str]:
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             code = resolve_threads.main(list(argv or []))
         return code, stdout.getvalue()
 
-    def _fake_client(self, fake):
+    def _fake_client(self, fake: FakeGh) -> Any:
         return patch.object(resolve_threads, "GhClient", lambda token: fake)
 
-    def test_main_writes_outputs_and_exits_zero(self):
+    def test_main_writes_outputs_and_exits_zero(self) -> None:
         page = threads_page([thread_node("t1")])
         fake = FakeGh(pages=[page])
         os.environ["THREAD_IDS"] = json.dumps(["t1"])
@@ -355,7 +359,7 @@ class TestCliMain(unittest.TestCase):
         self.assertIn("resolved_count=1", content)
         self.assertIn("failed_count=0", content)
 
-    def test_main_empty_thread_ids_exits_zero_with_zero_counts(self):
+    def test_main_empty_thread_ids_exits_zero_with_zero_counts(self) -> None:
         page = threads_page([thread_node("t1")])
         fake = FakeGh(pages=[page])
         with self._fake_client(fake):
@@ -367,7 +371,7 @@ class TestCliMain(unittest.TestCase):
         self.assertIn("resolved_count=0", content)
         self.assertIn("failed_count=0", content)
 
-    def test_main_missing_bot_login_exits_zero_with_warning(self):
+    def test_main_missing_bot_login_exits_zero_with_warning(self) -> None:
         os.environ["BOT_LOGIN"] = ""
         os.environ["THREAD_IDS"] = json.dumps(["t1"])
         fake = FakeGh(pages=[threads_page([thread_node("t1")])])
@@ -378,7 +382,7 @@ class TestCliMain(unittest.TestCase):
         self.assertIn("::warning::", out)
         self.assertIn("BOT_LOGIN", out)
 
-    def test_main_resolve_all_bot_threads_env_true(self):
+    def test_main_resolve_all_bot_threads_env_true(self) -> None:
         page = threads_page([
             thread_node("t1"),
             human_thread_node("t2"),
@@ -390,7 +394,7 @@ class TestCliMain(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(fake.resolved, ["t1"])
 
-    def test_main_http_403_fail_open_exits_zero(self):
+    def test_main_http_403_fail_open_exits_zero(self) -> None:
         fake = FakeGh(fail_with=http_error(403))
         os.environ["THREAD_IDS"] = json.dumps(["t1"])
         with self._fake_client(fake):
@@ -403,14 +407,14 @@ class TestCliMain(unittest.TestCase):
         self.assertIn("resolved_count=0", content)
         self.assertIn("failed_count=0", content)
 
-    def test_main_invalid_repo_fails_fast(self):
+    def test_main_invalid_repo_fails_fast(self) -> None:
         os.environ["REPO"] = "not-a-repo"
         with self._fake_client(FakeGh([])):
             code, out = self._capture()
         self.assertEqual(code, 1)
         self.assertIn("::error::", out)
 
-    def test_main_invalid_pr_number_fails_fast(self):
+    def test_main_invalid_pr_number_fails_fast(self) -> None:
         os.environ["PR_NUMBER"] = "abc"
         with self._fake_client(FakeGh([])):
             code, out = self._capture()
