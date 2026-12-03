@@ -161,6 +161,8 @@ jobs:
               printf '%s\n\n' "--- END UNTRUSTED ISSUE DATA (#${LINKED_ISSUE}) ---"
             fi
             cat <<'AUDIT_EOF'
+          Do NOT run builds, linters, or test suites (CI status checks already gate merge separately). Perform a fast static audit using read and git tools only.
+
           Audit this change before unattended merge. Return `APPROVE` only if ALL of the following hold; emit `REQUEST_CHANGES` (or `COMMENT` with `warning`/`error`) if any fail:
           1. Changes are strictly scoped to the linked issue / PR title, with no unrelated edits, debug leftovers, or widened permissions/secrets.
           2. New or modified behavior has corresponding unit test coverage and no skipped or weakened assertions.
