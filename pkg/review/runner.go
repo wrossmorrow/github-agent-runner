@@ -50,6 +50,14 @@ Do not run any more tools. Respond with ONLY a single valid JSON object matching
 	formatWriteBranchContinuePrompt = `You have not made any workspace edits yet.
 Use your file and bash tools to implement the requested changes in the workspace, run the repository's validation/test commands, and then end your final response with a single valid JSON object matching:
 {"verdict":"APPROVE","title":"concise commit/PR title","summary":"concise summary of changes made and checks run","comments":[]}`
+
+	formatWriteBranchForbiddenPathsNudgePrompt = `You have modified files that are out of scope for this bot branch:
+%s
+
+.github/workflows/** and CODEOWNERS files must never be edited by a bot branch. Revert exactly those files using your git tools (e.g. git checkout -- <path> for tracked files, or git rm / rm for files you added) and leave every other workspace change intact.
+Then document the workflow/CODEOWNERS change you needed in the "summary" field of your final JSON object instead of making the edit — the PR summary will carry that note.
+End your final response with a single valid JSON object matching:
+{"verdict":"APPROVE","title":"concise commit/PR title","summary":"concise summary of changes made and checks run, including the workflow/CODEOWNERS change you documented instead of making","comments":[]}`
 )
 
 // Config holds runtime settings loaded by agentrunnerd from /etc/agentrunner/config.json.
@@ -448,6 +456,38 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 		}
 		_, _ = fmt.Fprintf(logOut, "pi final assistant text: %s\n", preview)
 		return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, err
+	}
+
+	if IsWriteOutput(req.Output) {
+		// Pre-check forbidden paths (CI workflows / CODEOWNERS) before the
+		// poster is invoked: if dirty, send at most one corrective nudge turn
+		// and refresh the result from the nudge response. Fall through to the
+		// existing poster behavior when the nudge is skipped or fails — the
+		// poster's own blocked-path validation is the final safety net.
+		var forbidden []string
+		if changed, statusErr := listChangedPaths(ctx, req.Workspace); statusErr != nil {
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not list workspace changes before posting: %v\n", statusErr)
+		} else {
+			forbidden = forbiddenChangedPaths(changed)
+		}
+		if len(forbidden) > 0 && ctx.Err() == nil && (r.Config.Limits.MaxTurns <= 0 || int(turns.Load()) < r.Config.Limits.MaxTurns) {
+			pathsList := strings.Join(forbidden, ", ")
+			nudgePrompt := fmt.Sprintf(formatWriteBranchForbiddenPathsNudgePrompt, pathsList)
+			_, _ = fmt.Fprintf(logOut, "agentrunner: forbidden path(s) modified (%s); nudging once to revert...\n", pathsList)
+			nudgeText, nudgeErr := sendPromptWithTransportRetries(
+				ctx, client, events, nudgePrompt, nudgePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
+			)
+			if nudgeErr != nil {
+				_, _ = fmt.Fprintf(logOut, "agentrunner: forbidden path nudge did not complete (%v); falling through to commit attempt\n", nudgeErr)
+			} else {
+				finalText = nudgeText
+				if refreshed, extractErr := ExtractReviewResult(nudgeText); extractErr != nil {
+					_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not extract final JSON from forbidden-path nudge response (%v); keeping prior result\n", extractErr)
+				} else {
+					reviewRes = refreshed
+				}
+			}
+		}
 	}
 
 	if r.Poster != nil {
