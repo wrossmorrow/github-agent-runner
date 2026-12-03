@@ -488,3 +488,81 @@ func TestParsePRNumberFromURL(t *testing.T) {
 		}
 	}
 }
+
+func TestFilterCollectorArtifacts(t *testing.T) {
+	got := filterCollectorArtifacts([]string{"app.go", "metrics.jsonl", "sub/metrics.jsonl", "metrics.jsonl/"})
+	want := []string{"app.go", "sub/metrics.jsonl"}
+	if len(got) != len(want) {
+		t.Fatalf("filterCollectorArtifacts() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("filterCollectorArtifacts()[%d] = %q, want %q (all: %v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestGhPosterBranchCommitExcludesCollectorArtifact(t *testing.T) {
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Untracked collector artifact alongside a tracked edit.
+	if err := os.WriteFile(filepath.Join(workDir, "metrics.jsonl"), []byte("{\"v\":1,\"ts\":\"2026-01-01T00:00:00Z\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Fixed() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: "bot/fix-metrics",
+	}, &Result{
+		Verdict: "APPROVE",
+		Title:   "fix: keep collector artifact unstaged",
+		Summary: "metrics.jsonl must not be committed.",
+	})
+	if err != nil {
+		t.Fatalf("PostReview branch-commit failed: %v", err)
+	}
+
+	treeOut, err := exec.Command("git", "-C", bareDir, "ls-tree", "--name-only", "refs/heads/bot/fix-metrics").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git ls-tree failed: %v (%s)", err, string(treeOut))
+	}
+	tree := string(treeOut)
+	if strings.Contains(tree, "metrics.jsonl") {
+		t.Fatalf("metrics.jsonl must never be committed:\n%s", tree)
+	}
+	if !strings.Contains(tree, "app.go") {
+		t.Fatalf("expected app.go in committed tree:\n%s", tree)
+	}
+}
+
+func TestGhPosterBranchCommitCollectorArtifactOnlyRejected(t *testing.T) {
+	_, workDir := initTestRepoWithBareRemote(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "metrics.jsonl"), []byte("{\"v\":1}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: "bot/only-metrics",
+	}, &Result{Verdict: "APPROVE", Summary: "Collector artifact only"})
+	if err == nil || !strings.Contains(err.Error(), "no workspace changes") {
+		t.Fatalf("expected 'no workspace changes' error for collector-only workspace, got %v", err)
+	}
+}

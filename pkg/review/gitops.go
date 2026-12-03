@@ -174,6 +174,10 @@ func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, re
 	if err != nil {
 		return err
 	}
+	// The metrics collector writes metrics.jsonl into the workspace as a
+	// non-edit artifact; it must never be validated, staged, or committed.
+	changed = filterCollectorArtifacts(changed)
+	toStage = filterCollectorArtifacts(toStage)
 	if err := validateChangedPaths(changed); err != nil {
 		return err
 	}
