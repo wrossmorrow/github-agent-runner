@@ -29,7 +29,16 @@ type Request struct {
 	// AllowDirty opts in to accepting pre-existing uncommitted changes in the
 	// workspace before a write-branch run (e.g. a WIP patch restored from a
 	// resumed run). Default false preserves the strict pre-run dirty guard.
-	AllowDirty     bool   `json:"allowDirty,omitempty"`
+	AllowDirty bool `json:"allowDirty,omitempty"`
+	// ForceWithLease opts the post-run push into a `--force-with-lease` push.
+	// It is required after a `git rebase origin/<base_ref>` (used to resolve
+	// merge conflicts against the base branch), since rebased history cannot be
+	// reached by a plain fast-forward push. Default false preserves the
+	// non-force push and the dirty-worktree requirement.
+	// When true, BaseRef must be set: the rebased commits are validated
+	// against `<baseRef>...HEAD`, and an empty or unresolvable base fails
+	// closed rather than pushing unvalidated rebased commits.
+	ForceWithLease bool   `json:"forceWithLease,omitempty"`
 	Tag            string `json:"tag,omitempty"`
 	Environment    string `json:"environment,omitempty"`
 	EnvironmentURL string `json:"environmentUrl,omitempty"`
