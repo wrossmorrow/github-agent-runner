@@ -61,9 +61,27 @@ func validateChangedPaths(paths []string) error {
 	return nil
 }
 
+// collectorArtifactName is the metrics file agentrunnerd writes into the job
+// workspace; it is a collector artifact, never a workspace edit.
+const collectorArtifactName = "metrics.jsonl"
+
 func listChangedPaths(ctx context.Context, workspace string) ([]string, error) {
 	allPaths, _, err := inspectWorkspaceChanges(ctx, workspace)
-	return allPaths, err
+	if err != nil {
+		return nil, err
+	}
+	return filterCollectorArtifacts(allPaths), nil
+}
+
+func filterCollectorArtifacts(allPaths []string) []string {
+	out := make([]string, 0, len(allPaths))
+	for _, p := range allPaths {
+		if strings.TrimSuffix(strings.ReplaceAll(p, "\\", "/"), "/") == collectorArtifactName {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 func inspectWorkspaceChanges(ctx context.Context, workspace string) (allPaths, stagePaths []string, err error) {
