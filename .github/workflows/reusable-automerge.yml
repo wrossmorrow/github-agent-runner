@@ -94,7 +94,7 @@ jobs:
           persist-credentials: false
 
       - id: eval
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.1.9
         with:
           mode: automerge-policy
           repo: ${{ github.repository }}
@@ -172,7 +172,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - id: audit
-        uses: wrossmorrow/github-agent-runner/action@main
+        uses: wrossmorrow/github-agent-runner/action@v0.1.9
         with:
           instructions: ${{ steps.prompt.outputs.instructions }}
           model: ${{ inputs.audit-model }}
@@ -209,7 +209,7 @@ jobs:
           permission-pull-requests: write
 
       - id: merge_check
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.1.9
         with:
           mode: automerge-merge
           repo: ${{ github.repository }}
@@ -223,7 +223,7 @@ jobs:
 
       - id: resolve_bot_threads
         if: needs.policy.outputs.dry_run != 'true' && inputs.review-bot-login != ''
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.1.9
         with:
           mode: resolve-threads
           repo: ${{ github.repository }}
@@ -339,7 +339,7 @@ jobs:
             printf 'session_url=%s\n' "$session_url"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.1.9
         with:
           mode: status-comment
           repo: ${{ github.repository }}
