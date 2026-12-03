@@ -93,9 +93,13 @@ class FakeGh:
     def __init__(self, issue: dict[str, Any] | None = None, pr: dict[str, Any] | None = None,
                  commits: list[dict[str, Any]] | None = None, reviews: list[dict[str, Any]] | None = None,
                  review_comments: dict[str, list[dict[str, Any]]] | None = None,
-                 artifacts: list[dict[str, Any]] | None = None) -> None:
+                 artifacts: list[dict[str, Any]] | None = None,
+                 pr_sequence: list[dict[str, Any]] | None = None,
+                 issue_comments: list[dict[str, Any]] | None = None) -> None:
         self.issue = issue if issue is not None else make_issue()
         self.pr = pr if pr is not None else make_pr()
+        self.pr_sequence = list(pr_sequence) if pr_sequence else None
+        self.issue_comments = list(issue_comments or [])
         self.commits = list(commits or [])
         self.reviews = list(reviews or [])
         self.review_comments = dict(review_comments or {})
@@ -111,6 +115,10 @@ class FakeGh:
             start = (page - 1) * per_page
             return {"total_count": len(self.artifacts),
                     "artifacts": self.artifacts[start:start + per_page]}
+        if "/issues/" in url and "/comments" in url:
+            per_page, page = self._parse_page(url)
+            start = (page - 1) * per_page
+            return list(self.issue_comments[start:start + per_page])
         if "/issues/" in url:
             return self.issue
         if "/comments" in url:
@@ -123,6 +131,10 @@ class FakeGh:
             per_page, page = self._parse_page(url)
             start = (page - 1) * per_page
             return list(self.commits[start:start + per_page])
+        if self.pr_sequence:
+            if len(self.pr_sequence) > 1:
+                return self.pr_sequence.pop(0)
+            return self.pr_sequence[0]
         return self.pr
 
     def paginate(self, url: str, page_size: int = 100, max_pages: int | None = None) -> list[Any]:
@@ -894,6 +906,265 @@ class TestCliMain(unittest.TestCase):
         self.assertIn("skip=true", content)
         self.assertIn("/fix", out)
 
+
+class TestConflictsTrigger(unittest.TestCase):
+    def test_fix_sync_enters_conflict_mode_with_guidance(self) -> None:
+        from hydrate_pr_fix import parse_trigger
+        parsed = parse_trigger("/fix sync resolve the conflict in main.go", "fix")
+        self.assertIsNotNone(parsed)
+        guidance, run_id, subcommand = parsed
+        self.assertEqual(subcommand, "sync")
+        self.assertIsNone(run_id)
+        self.assertEqual(guidance, "resolve the conflict in main.go")
+
+    def test_fix_conflicts_enters_conflict_mode_with_guidance(self) -> None:
+        from hydrate_pr_fix import parse_trigger
+        parsed = parse_trigger("/fix conflicts keep both sides", "fix")
+        self.assertIsNotNone(parsed)
+        guidance, run_id, subcommand = parsed
+        self.assertEqual(subcommand, "conflicts")
+        self.assertIsNone(run_id)
+        self.assertEqual(guidance, "keep both sides")
+
+    def test_fix_sync_without_guidance(self) -> None:
+        from hydrate_pr_fix import parse_trigger
+        parsed = parse_trigger("/fix sync", "fix")
+        self.assertIsNotNone(parsed)
+        guidance, run_id, subcommand = parsed
+        self.assertEqual(subcommand, "sync")
+        self.assertIsNone(run_id)
+        self.assertEqual(guidance, "")
+
+    def test_plain_fix_unaffected(self) -> None:
+        from hydrate_pr_fix import parse_trigger
+        parsed = parse_trigger("/fix do the thing", "fix")
+        self.assertIsNotNone(parsed)
+        guidance, run_id, subcommand = parsed
+        self.assertIsNone(subcommand)
+        self.assertIsNone(run_id)
+        self.assertEqual(guidance, "do the thing")
+
+    def test_fix_resume_unaffected(self) -> None:
+        from hydrate_pr_fix import parse_trigger
+        parsed = parse_trigger("/fix resume 42 then fix", "fix")
+        self.assertIsNotNone(parsed)
+        guidance, run_id, subcommand = parsed
+        self.assertIsNone(subcommand)
+        self.assertEqual(run_id, "42")
+        self.assertEqual(guidance, "then fix")
+
+    def test_sync_takes_precedence_over_resume_fallback_guidance(self) -> None:
+        # /fix sync without any guidance parses the sync subcommand, not as guidance.
+        from hydrate_pr_fix import parse_trigger
+        parsed = parse_trigger("/fix sync", "fix")
+        self.assertEqual(parsed[2], "sync")
+
+
+class TestConflictsMode(unittest.TestCase):
+    def _hydrate(self, fake, comment_body="/fix sync", **kwargs):
+        kwargs.setdefault("event_name", "issue_comment")
+        kwargs["comment_body"] = kwargs.pop("comment_body", comment_body)
+        kwargs.setdefault("gh", fake)
+        return strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", **kwargs
+        ))
+
+    def test_dirty_pr_proceeds_with_force_with_lease(self) -> None:
+        fake = make_fake(pr=make_pr(mergeable_state="dirty"))
+        vals, notice = self._hydrate(fake, comment_body="/fix conflicts keep both sides")
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(vals["force_with_lease"], "true")
+        self.assertEqual(vals["base_ref"], "main")
+        self.assertEqual(vals["head_ref"], "bot/fix-flaky-test")
+        self.assertNotIn("notice", vals)
+        instructions = vals["instructions"]
+        self.assertIn("Resolve merge conflicts", instructions)
+        self.assertIn("git fetch origin main && git rebase origin/main", instructions)
+        self.assertIn("Resolve ONLY the merge conflicts", instructions)
+        self.assertIn("Run `just check`", instructions.replace("run `just check`", "Run `just check`"))
+        self.assertIn("--force-with-lease", instructions)
+        self.assertIn("keep both sides", instructions)
+
+    def test_workflow_dispatch_conflicts_mode_proceeds(self) -> None:
+        fake = make_fake(pr=make_pr(mergeable_state="dirty"))
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", fix_mode="conflicts",
+            event_name="workflow_dispatch", gh=fake,
+        ))
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(vals["force_with_lease"], "true")
+
+    def test_workflow_dispatch_review_mode_unchanged(self) -> None:
+        fake = make_fake(pr=make_pr(mergeable_state="dirty"))
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", fix_mode="review",
+            event_name="workflow_dispatch", gh=fake,
+        ))
+        self.assertEqual(vals["force_with_lease"], "false")
+
+    def test_clean_mergeable_state_skips_cleanly(self) -> None:
+        fake = make_fake(pr=make_pr(mergeable_state="clean"))
+        vals, notice = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "true")
+        self.assertEqual(vals["force_with_lease"], "false")
+        self.assertIn("clean", notice)
+
+    def test_behind_mergeable_state_skips_cleanly(self) -> None:
+        fake = make_fake(pr=make_pr(mergeable_state="behind"))
+        vals, notice = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("behind", notice)
+
+    def test_retries_unknown_then_settles_dirty(self) -> None:
+        pr_seq = [make_pr(mergeable_state=None), make_pr(mergeable_state="unknown"),
+                  make_pr(mergeable_state="dirty")]
+        fake = make_fake(pr_sequence=pr_seq)
+        with patch.object(hydrate_pr_fix.time, "sleep") as sleep:
+            vals, notice = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(vals["force_with_lease"], "true")
+        # initial fetch + 2 fetches inside fetch_pr_with_retries (sleep after unknown).
+        self.assertEqual(sleep.call_count, 1)
+        self.assertEqual(len(fake.requests) >= 3, True)
+
+    def test_retries_unknown_then_settles_clean_and_skips(self) -> None:
+        pr_seq = [make_pr(mergeable_state="unknown"), make_pr(mergeable_state="clean")]
+        fake = make_fake(pr_sequence=pr_seq)
+        with patch.object(hydrate_pr_fix.time, "sleep"):
+            vals, notice = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("clean", notice)
+
+    def test_retries_exhausted_still_unknown_skips(self) -> None:
+        pr_seq = [make_pr(mergeable_state=None), make_pr(mergeable_state="unknown"),
+                  make_pr(mergeable_state="unknown"), make_pr(mergeable_state=None),
+                  make_pr(mergeable_state="unknown")]
+        fake = make_fake(pr_sequence=pr_seq)
+        with patch.object(hydrate_pr_fix.time, "sleep"):
+            vals, notice = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("unknown after", notice)
+
+    def test_needs_human_label_skips(self) -> None:
+        pr = make_pr(mergeable_state="dirty", labels=[{"name": "needs-human"}])
+        fake = make_fake(pr=pr)
+        vals, notice = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("needs-human", notice)
+
+    def test_do_not_merge_label_skips(self) -> None:
+        pr = make_pr(mergeable_state="dirty", labels=[{"name": "do-not-merge"}])
+        fake = make_fake(pr=pr)
+        vals, notice = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("do-not-merge", notice)
+
+    def test_closed_pr_skips(self) -> None:
+        fake = make_fake(pr=make_pr(state="closed", mergeable_state="dirty"))
+        vals, notice = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("closed", notice)
+
+    def test_protected_head_branch_skips_with_notice(self) -> None:
+        pr = make_pr(mergeable_state="dirty")
+        pr["head"]["ref"] = "main"
+        fake = make_fake(pr=pr)
+        vals, notice = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("protected", notice)
+
+    def test_fork_pr_skips(self) -> None:
+        pr = make_pr(mergeable_state="dirty")
+        pr["head"]["repo"]["full_name"] = "someone/else-repo"
+        fake = make_fake(pr=pr)
+        vals, notice = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("fork", notice)
+
+    def test_cap_reached_skips(self) -> None:
+        body = "<!-- agentrunner:status -->\n| Time (UTC) | Stage | Outcome | Details |\n" \
+               "| :--- | :--- | :--- | :--- |\n" \
+               "| `2024-01-01 00:00:00Z` | `conflict-fix` | `completed` | x |\n" \
+               "| `2024-01-02 00:00:00Z` | `sync` | `completed` | x |\n"
+        fake = make_fake(pr=make_pr(mergeable_state="dirty"),
+                         issue_comments=[{"id": 1, "body": body}])
+        vals, notice = self._hydrate(fake, max_conflict_rounds="2")
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("cap", notice)
+
+    def test_cap_not_reached_proceeds(self) -> None:
+        body = "<!-- agentrunner:status -->\n| Time (UTC) | Stage | Outcome | Details |\n" \
+               "| :--- | :--- | :--- | :--- |\n" \
+               "| `2024-01-01 00:00:00Z` | `conflict-fix` | `completed` | x |\n"
+        fake = make_fake(pr=make_pr(mergeable_state="dirty"),
+                         issue_comments=[{"id": 1, "body": body}])
+        vals, _ = self._hydrate(fake, max_conflict_rounds="2")
+        self.assertEqual(vals["skip"], "false")
+
+    def test_no_status_comment_proceeds(self) -> None:
+        fake = make_fake(pr=make_pr(mergeable_state="dirty"))
+        vals, _ = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "false")
+
+    def test_extra_guidance_in_prompt(self) -> None:
+        fake = make_fake(pr=make_pr(mergeable_state="dirty"))
+        vals, _ = self._hydrate(fake, comment_body="/fix conflicts keep both sides")
+        self.assertIn("keep both sides", vals["instructions"])
+
+
+class TestConflictsMain(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.output = os.path.join(self.tmp.name, "gh_output.txt")
+        self.env = {
+            "REPO": REPO,
+            "GH_TOKEN": "token",
+            "GITHUB_OUTPUT": self.output,
+            "COMMENT_BODY": "",
+            "EXTRA_INSTRUCTIONS": "",
+            "EVENT_NAME": "workflow_dispatch",
+            "FIX_MODE": "conflicts",
+            "MAX_CONFLICT_ROUNDS": "3",
+            "PR_NUMBER": "7",
+        }
+        self._saved = {}
+        for k, v in self.env.items():
+            self._saved[k] = os.environ.get(k)
+            os.environ[k] = v
+
+    def tearDown(self) -> None:
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def _capture(self, module: Any, argv: list[str] | None = None) -> tuple[int, str]:
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = module.main(list(argv or []))
+        return code, stdout.getvalue()
+
+    def test_main_conflicts_mode_writes_force_with_lease(self) -> None:
+        fake = make_fake(pr=make_pr(mergeable_state="dirty"))
+        with patch.object(hydrate_pr_fix, "GhClient") as fake_client_cls:
+            fake_client_cls.side_effect = lambda token: fake
+            code, _ = self._capture(hydrate_pr_fix)
+        self.assertEqual(code, 0)
+        with open(self.output, encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertIn("force_with_lease=true", content)
+        self.assertIn("skip=false", content)
+
+    def test_main_invalid_fix_mode_errors(self) -> None:
+        os.environ["FIX_MODE"] = "bogus"
+        fake = make_fake(pr=make_pr(mergeable_state="dirty"))
+        with patch.object(hydrate_pr_fix, "GhClient") as fake_client_cls:
+            fake_client_cls.side_effect = lambda token: fake
+            code, out = self._capture(hydrate_pr_fix)
+        self.assertEqual(code, 1)
+        self.assertIn("fix_mode", out)
 
 if __name__ == "__main__":
     unittest.main()

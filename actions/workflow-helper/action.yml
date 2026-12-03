@@ -37,6 +37,14 @@ inputs:
     description: "Hydrate-pr-fix: maximum autonomous fix rounds on this PR (default: 3)."
     required: false
     default: "3"
+  fix-mode:
+    description: "Hydrate-pr-fix: hydration mode (review | conflicts; default: review)."
+    required: false
+    default: "review"
+  max-conflict-rounds:
+    description: "Hydrate-pr-fix (conflicts mode): maximum prior conflict-fix rounds before skipping (default: 2)."
+    required: false
+    default: "2"
   target-branch:
     description: "Hydrate-issue: target branch name (defaults to bot/issue-<issue_number>)."
     required: false
@@ -190,6 +198,9 @@ outputs:
   instructions:
     description: "Formatted agent prompt (hydrate-issue, hydrate-pr-fix)"
     value: ${{ steps.helper.outputs.instructions }}
+  force_with_lease:
+    description: "true when the PR-fix hydration is in conflict-resolution mode (force-with-lease push allowed); otherwise false"
+    value: ${{ steps.helper.outputs.force_with_lease }}
   resume_artifact_id:
     description: "Resume: id of the matched WIP artifact (hydrate-issue, hydrate-pr-fix; empty when not resuming or no match)"
     value: ${{ steps.helper.outputs.resume_artifact_id }}
@@ -271,6 +282,8 @@ runs:
         ISSUE_NUMBER: ${{ inputs['issue-number'] }}
         PR_NUMBER: ${{ inputs['pr-number'] }}
         MAX_ITERATIONS: ${{ inputs['max-iterations'] }}
+        FIX_MODE: ${{ inputs['fix-mode'] }}
+        MAX_CONFLICT_ROUNDS: ${{ inputs['max-conflict-rounds'] }}
         TARGET_BRANCH: ${{ inputs['target-branch'] }}
         EXTRA_INSTRUCTIONS: ${{ inputs['extra-instructions'] }}
         COMMENT_BODY: ${{ inputs['comment-body'] }}

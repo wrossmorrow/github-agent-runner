@@ -2,7 +2,8 @@
 """PR-fix hydration helper.
 
 Ports the PR-fix hydration/loop-guard logic from .github/workflows/agent-fix-pr.yml
-into a standalone, unit-tested Python 3 stdlib module (reusing ``gh_api``).
+into a standalone, unit-tested Python 3 stdlib module (reusing ``gh_api`` and
+``status_comment``).
 
 Validates numeric ``pr_number`` and ``max_iterations``, parses ``/fix`` comment
 triggers (skipping cleanly with ``skip=true`` on comments that do not start with
@@ -17,7 +18,18 @@ The triggering or latest review body plus up to 16 KB of inline review comments
 (``path:line`` + body) are hydrated into the prompt; on ``commented`` reviews the
 helper emits ``skip=true`` unless ``[ERROR]`` or ``[WARNING]`` appears in the
 combined feedback. The formatted prompt is emitted to ``$GITHUB_OUTPUT`` together
-with ``skip``, ``head_ref`` and ``base_ref``.
+with ``skip``, ``head_ref``, ``base_ref`` and ``force_with_lease``.
+
+Supports a dedicated conflict-resolution mode (``fix-mode: conflicts`` for
+``workflow_dispatch`` or the ``/fix sync`` / ``/fix conflicts`` subcommands on
+``issue_comment`` triggers): skips closed PRs, fork PRs, protected head branches
+and PRs carrying ``needs-human`` / ``do-not-merge`` labels, inspects PR
+``mergeable_state`` (retrying up to 3 times with short backoff while GitHub
+computes mergeability), skips when the PR is not ``dirty``, enforces a
+conflict-fix cap (counted from sticky status rows with stage ``sync`` or
+``conflict-fix``; dedicated ``max-conflict-rounds`` input, default 2) and emits
+``force_with_lease="true"`` with a focused rebase/conflict-resolution prompt
+(the agent must not push manually; ``agentrunnerd`` pushes with --force-with-lease).
 
 Supports the ``/fix resume [run-id] [extra guidance]`` subcommand (and an optional
 ``resume-run-id`` input on ``workflow_dispatch``): when resume is requested it queries
@@ -34,10 +46,13 @@ import argparse
 import os
 import re
 import sys
+import time
 import urllib.error
 from typing import Any
 
 from gh_api import GhClient, write_github_output
+from status_comment import MARKER as STATUS_MARKER
+from status_comment import parse_rows as parse_status_rows
 
 DEFAULT_VERIFY_COMMAND = "just check"
 PROTECTED_BRANCHES = frozenset({"main", "master", "head"})
@@ -50,6 +65,12 @@ MAX_COMMITS_PAGES = 3
 MAX_INLINE_COMMENT_BYTES = 16000
 _REVIEW_COMMENT_MARKER_RE = re.compile(r"\[(?:ERROR|WARNING)\]", re.IGNORECASE)
 _REVIEW_STATE_RE = re.compile(r"^(changes_requested|commented)$", re.IGNORECASE)
+FIX_MODES = frozenset({"review", "conflicts"})
+CONFLICT_STAGES = frozenset({"sync", "conflict-fix"})
+SKIP_LABELS = frozenset({"needs-human", "do-not-merge"})
+MAX_MERGEABLE_RETRIES = 3
+MERGEABLE_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
+_CONFLICT_STAGE_RE = re.compile(r"^\s*`([^`]+)`\s*$")
 
 
 def validate_ref(ref: str) -> str:
@@ -63,15 +84,17 @@ def validate_ref(ref: str) -> str:
     return ref
 
 
-def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | None] | None:
-    """Extract extra guidance and resume intent from a ``/<command>`` trigger comment.
+def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | None, str | None] | None:
+    """Extract extra guidance, resume intent and the fix subcommand from a trigger comment.
 
-    Returns ``(guidance, resume_run_id)`` where ``resume_run_id`` is ``None`` when the
-    trigger carries no ``resume`` subcommand, else the pinned numeric run id (or ""
-    when no run id was given). Returns ``None`` when the comment does not start with
-    ``/<command>`` followed by a space, tab, newline or end of body (skip cleanly).
-    The trigger must appear at the very start of the body, mirroring the
-    workflow-level \`startsWith\` gate, so a trigger later in the body is not
+    Returns ``(guidance, resume_run_id, subcommand)`` where ``resume_run_id`` is
+    ``None`` when the trigger carries no ``resume`` subcommand, else the pinned numeric
+    run id (or "" when no run id was given), and ``subcommand`` is ``"sync"`` /
+    ``"conflicts"`` when the trigger opens with one of those subcommands (selecting the
+    conflict-resolution mode), else ``None``. Returns ``None`` when the comment does
+    not start with ``/<command>`` followed by a space, tab, newline or end of body
+    (skip cleanly). The trigger must appear at the very start of the body, mirroring
+    the workflow-level \`startsWith\` gate, so a trigger later in the body is not
     hydrated. Guidance can still carry a multi-line remainder.
     """
     body = comment_body or ""
@@ -82,6 +105,11 @@ def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | No
     lines = body.split("\n")
     lines[0] = re.sub(rf"^/{command}[ \t]*", "", lines[0])
     rest = "\n".join(lines).strip()
+    subcommand = None
+    sm = re.match(r"^(sync|conflicts)(?=[ \t\r\n]|$)", rest)
+    if sm:
+        subcommand = sm.group(1)
+        rest = rest[sm.end():].lstrip(" \t\r\n")
     resume_run_id = None
     rm = re.match(r"^resume(?=[ \t\r\n]|$)", rest)
     if rm:
@@ -92,7 +120,7 @@ def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | No
             rest = rest[rid_m.end():].lstrip(" \t\r\n")
         else:
             resume_run_id = ""
-    return rest, resume_run_id
+    return rest, resume_run_id, subcommand
 
 
 def _format_artifact_error(exc: Exception) -> str:
@@ -185,6 +213,54 @@ def commit_email(commit: Any) -> str:
     return (author or {}).get("email", "") if isinstance(author, dict) else ""
 
 
+def _status_row_stage(row: str) -> str:
+    """Extract the stage cell from a sticky status-comment row line."""
+    cells = [c.strip() for c in row.split("|")]
+    if len(cells) >= 4:
+        stage = cells[2]
+        m = _CONFLICT_STAGE_RE.match(stage)
+        if m:
+            return m.group(1).strip()
+        return stage.strip("`").strip()
+    return ""
+
+
+def count_conflict_rounds(comments: Any) -> int:
+    """Count sticky status rows with stage ``sync``/``conflict-fix``.
+
+    Prior conflict-resolution rounds are recorded by the status-comment helper as
+    rows in the PR's sticky comment (identified by the ``<!-- agentrunner:status -->``
+    marker). Returns 0 when no sticky comment exists or it has no conflict rows.
+    """
+    for comment in comments or []:
+        if not isinstance(comment, dict):
+            continue
+        body = comment.get("body") or ""
+        if STATUS_MARKER not in body:
+            continue
+        rows = parse_status_rows(body)
+        return sum(1 for row in rows if _status_row_stage(row) in CONFLICT_STAGES)
+    return 0
+
+
+def fetch_pr_with_retries(client: Any, repo: str, pr_number: str | int, *,
+                         max_retries: int = MAX_MERGEABLE_RETRIES,
+                         backoff: tuple[float, ...] = MERGEABLE_BACKOFF_SECONDS) -> dict[str, Any]:
+    """Fetch the PR, retrying up to ``max_retries`` times while mergeability is unknown.
+
+    GitHub computes mergeability asynchronously, so ``mergeable_state`` starts as
+    ``None``/``unknown``; re-fetch with a short backoff to let it settle. The final
+    (still unknown) PR is returned unchanged so the caller can skip with a notice.
+    """
+    pr = fetch_pr(client, repo, pr_number)
+    for attempt in range(max_retries):
+        if (pr.get("mergeable_state") or "") not in ("", "unknown"):
+            return pr
+        time.sleep(backoff[min(attempt, len(backoff) - 1)])
+        pr = fetch_pr(client, repo, pr_number)
+    return pr
+
+
 def fetch_latest_review(client: Any, repo: str, pr_number: str | int) -> dict[str, Any]:
     """Return the latest CHANGES_REQUESTED or COMMENTED review as a dict (or ``{}``).
 
@@ -262,17 +338,97 @@ def build_prompt(*, pr_number: str | int, pr_url: str, pr_title: str, head_ref: 
     return "".join(parts)
 
 
+def build_conflict_prompt(*, pr_number: str | int, pr_url: str, pr_title: str, head_ref: str, base_ref: str,
+                         extra: str, verify_command: str, resume_section: str = "") -> str:
+    """Build the focused conflict-resolution prompt for the agent."""
+    parts = [
+        f"Resolve merge conflicts on Pull Request #{pr_number} ({pr_url}).\n\n",
+        f"Title: {pr_title}\n",
+        f"Target branch: {head_ref} (base: {base_ref})\n\n",
+    ]
+    if resume_section:
+        parts.append(f"{resume_section}\n\n")
+    parts.append(
+        "This PR is in a conflicted (`dirty`) state against `origin/" + base_ref + "`.\n\n"
+    )
+    if extra:
+        parts.append(f"Additional maintainer guidance:\n{extra}\n\n")
+    parts.append(
+        "Requirements:\n"
+        f"- Fetch and rebase the head branch onto the base branch: `git fetch origin {base_ref} && git rebase origin/{base_ref}`.\n"
+        "- Resolve ONLY the merge conflicts, preserving the intent of both sides; do not make unrelated edits or refactors.\n"
+        "- If the `session-history` MCP server is available, call `list_sessions` and `get_session_summary` "
+        "for this repo/PR so you have context on earlier attempts before making edits.\n"
+        f"- After the rebase completes, run `{verify_command}`.\n"
+        "- Do NOT commit, push, or open a PR manually; `agentrunnerd` validates the diff and pushes with `--force-with-lease`.\n"
+    )
+    return "".join(parts)
+
+
+def _skip_vals(notice: str, force_with_lease: str = "false") -> dict[str, Any]:
+    """Build the standard skip-output dict (with no head/base/instructions)."""
+    return {
+        "skip": "true",
+        "head_ref": "",
+        "base_ref": "",
+        "instructions": "",
+        "resume_artifact_id": "",
+        "resume_artifact_name": "",
+        "resume_run_id": "",
+        "force_with_lease": force_with_lease,
+        "notice": notice,
+    }
+
+
+def _resume_artifacts(client: Any, repo: str, pr_raw: str, resume_requested: bool,
+                      pinned_run_id: str) -> tuple[str, str, str, str, str]:
+    """Resolve the optional resume-artifact section for a fix run.
+
+    Returns ``(artifact_id, artifact_name, run_id_out, section, notice)``; the resume
+    section is empty when not resuming. Artifact discovery fails open.
+    """
+    if not resume_requested:
+        return "", "", "", "", ""
+    artifact, err = discover_resume_artifact(
+        client, repo, kind="pr", number=pr_raw, run_id=pinned_run_id
+    )
+    if artifact is None:
+        if err:
+            return "", "", "", "", f"::warning::{err}; continuing without resume (clean-slate run)."
+        return "", "", "", "", (
+            f"::warning::No matching WIP artifact found for PR #{pr_raw}"
+            + (f" (run-id {pinned_run_id})" if pinned_run_id else "")
+            + "; continuing without resume (clean-slate run)."
+        )
+    artifact_id = str(artifact.get("id") or "")
+    artifact_name = str(artifact.get("name") or "")
+    run_id_out = _resume_run_id_from_artifact(artifact, pinned_run_id)
+    section = (
+        f"Resume: a WIP artifact from a prior failed run exists for this PR (WIP artifact {artifact_name}, "
+        f"run {run_id_out or 'unknown'}). Inspect `git status` / `git diff` (and the `session-history` "
+        "MCP server if available) before finishing, then run the verification command. If prior partial "
+        "edits are not present in the tree, re-do the work rather than assuming they exist."
+    )
+    return artifact_id, artifact_name, run_id_out, section, ""
+
+
 def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int = 3, event_name: str = "workflow_dispatch",
                    comment_body: str = "", extra_instructions: str = "", review_id: str = "", review_state: str = "",
                    review_user: str = "", review_body: str = "", verify_command: str = DEFAULT_VERIFY_COMMAND,
-                   token: str = "", gh: Any = None, resume_run_id: str = "") -> dict[str, Any]:
+                   token: str = "", gh: Any = None, resume_run_id: str = "",
+                   fix_mode: str = "review", max_conflict_rounds: str | int = "2") -> dict[str, Any]:
     """Hydrate the PR-fix context for the agent.
 
     Returns the outputs dict (``skip``, ``head_ref``, ``base_ref``, ``instructions``,
-    plus an optional ``notice``) — ``skip`` is always "true"/"false". Raises
-    ``ValueError`` for non-numeric ``pr_number``/``max_iterations`` or an invalid
-    head ref. ``notice`` is a printed-ready GitHub annotation line.
+    ``force_with_lease``, plus an optional ``notice``) — ``skip`` is always
+    "true"/"false". Raises ``ValueError`` for non-numeric ``pr_number``/``max_iterations``/
+    ``max_conflict_rounds``, an unknown ``fix_mode``, or an invalid protected head ref.
+    ``notice`` is a printed-ready GitHub annotation line.
     """
+    fix_mode = (fix_mode or "review").strip().lower() or "review"
+    if fix_mode not in FIX_MODES:
+        raise ValueError(f"fix_mode must be 'review' or 'conflicts', got: {fix_mode!r}")
+
     pr_raw = str(pr_number or "").strip()
     if not re.fullmatch(r"[0-9]+", pr_raw):
         raise ValueError(f"pr_number must be numeric, got: {pr_raw!r}")
@@ -280,6 +436,10 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
     if not re.fullmatch(r"[0-9]+", max_raw):
         raise ValueError(f"max_iterations must be numeric, got: {max_raw!r}")
     max_iter = int(max_raw)
+    max_conflict_raw = str(max_conflict_rounds or "").strip()
+    if not re.fullmatch(r"[0-9]+", max_conflict_raw):
+        raise ValueError(f"max_conflict_rounds must be numeric, got: {max_conflict_raw!r}")
+    max_conflict = int(max_conflict_raw)
 
     extra = (extra_instructions or "").strip()
     resume_requested = False
@@ -287,17 +447,10 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
     if event_name == "issue_comment":
         parsed = parse_trigger(comment_body, "fix")
         if parsed is None:
-            return {
-                "skip": "true",
-                "head_ref": "",
-                "base_ref": "",
-                "instructions": "",
-                "resume_artifact_id": "",
-                "resume_artifact_name": "",
-                "resume_run_id": "",
-                "notice": "::notice::Skipping comment that does not start with /fix.",
-            }
-        extra, parsed_run_id = parsed
+            return _skip_vals("::notice::Skipping comment that does not start with /fix.")
+        extra, parsed_run_id, subcommand = parsed
+        if subcommand in ("sync", "conflicts"):
+            fix_mode = "conflicts"
         if parsed_run_id is not None:
             resume_requested = True
             pinned_run_id = parsed_run_id
@@ -312,35 +465,25 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
 
     state = pr.get("state")
     if state != "open":
-        return {
-            "skip": "true",
-            "head_ref": "",
-            "base_ref": "",
-            "instructions": "",
-            "resume_artifact_id": "",
-            "resume_artifact_name": "",
-            "resume_run_id": "",
-            "notice": f"::notice::Skipping PR #{pr_raw} because state is {state}.",
-        }
+        return _skip_vals(f"::notice::Skipping PR #{pr_raw} because state is {state}.")
 
     head = pr.get("head") or {}
     head_repo = (head.get("repo") or {}).get("full_name", "")
     if head_repo != repo:
-        return {
-            "skip": "true",
-            "head_ref": "",
-            "base_ref": "",
-            "instructions": "",
-            "resume_artifact_id": "",
-            "resume_artifact_name": "",
-            "resume_run_id": "",
-            "notice": f"::warning::Refusing to push to fork PR head repository: {head_repo}",
-        }
+        return _skip_vals(f"::warning::Refusing to push to fork PR head repository: {head_repo}")
 
     head_ref = head.get("ref", "")
     base_ref = (pr.get("base") or {}).get("ref") or "main"
     pr_title = pr.get("title", "")
     pr_url = pr.get("html_url", "")
+
+    if fix_mode == "conflicts":
+        return _hydrate_conflicts(
+            client=client, repo=repo, pr=pr, pr_raw=pr_raw, head_ref=head_ref, base_ref=base_ref,
+            pr_title=pr_title, pr_url=pr_url, extra=extra, verify_command=verify_command,
+            max_conflict_rounds_raw=max_conflict_raw, max_conflict=max_conflict,
+            resume_requested=resume_requested, pinned_run_id=pinned_run_id,
+        )
 
     validate_ref(head_ref)
 
@@ -357,17 +500,8 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
         if first_email == BOT_EMAIL and bot_count > 0:
             fix_rounds = bot_count - 1
         if fix_rounds >= max_iter:
-            return {
-                "skip": "true",
-                "head_ref": "",
-                "base_ref": "",
-                "instructions": "",
-                "resume_artifact_id": "",
-                "resume_artifact_name": "",
-                "resume_run_id": "",
-                "notice": f"::warning::PR #{pr_raw} reached autonomous fix cap "
-                          f"({fix_rounds}/{max_raw}); add /fix manually or assign needs-human.",
-            }
+            return _skip_vals(f"::warning::PR #{pr_raw} reached autonomous fix cap "
+                              f"({fix_rounds}/{max_raw}); add /fix manually or assign needs-human.")
 
     review_id = (review_id or "").strip()
     review_state = (review_state or "").strip()
@@ -391,45 +525,11 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
     if event_name == "pull_request_review" and (review_state or "").lower() == "commented":
         combined_feedback = f"{review_body}\n{review_comments_md}"
         if not _REVIEW_COMMENT_MARKER_RE.search(combined_feedback):
-            return {
-                "skip": "true",
-                "head_ref": "",
-                "base_ref": "",
-                "instructions": "",
-                "resume_artifact_id": "",
-                "resume_artifact_name": "",
-                "resume_run_id": "",
-                "notice": "::notice::Skipping commented review without [ERROR] or [WARNING] findings.",
-            }
+            return _skip_vals("::notice::Skipping commented review without [ERROR] or [WARNING] findings.")
 
-    resume_artifact_id = ""
-    resume_artifact_name = ""
-    resume_run_id_out = ""
-    resume_section = ""
-    notice = ""
-    if resume_requested:
-        artifact, err = discover_resume_artifact(
-            client, repo, kind="pr", number=pr_raw, run_id=pinned_run_id
-        )
-        if artifact is not None:
-            resume_artifact_id = str(artifact.get("id") or "")
-            resume_artifact_name = str(artifact.get("name") or "")
-            resume_run_id_out = _resume_run_id_from_artifact(artifact, pinned_run_id)
-            resume_section = (
-                f"Resume: a WIP artifact from a prior failed run exists for this PR (WIP artifact {resume_artifact_name}, "
-                f"run {resume_run_id_out or 'unknown'}). Inspect `git status` / `git diff` (and the `session-history` "
-                "MCP server if available) before finishing, then run the verification command. If prior partial "
-                "edits are not present in the tree, re-do the work rather than assuming they exist."
-            )
-        else:
-            if err:
-                notice = f"::warning::{err}; continuing without resume (clean-slate run)."
-            else:
-                notice = (
-                    f"::warning::No matching WIP artifact found for PR #{pr_raw}"
-                    + (f" (run-id {pinned_run_id})" if pinned_run_id else "")
-                    + "; continuing without resume (clean-slate run)."
-                )
+    resume_artifact_id, resume_artifact_name, resume_run_id_out, resume_section, notice = _resume_artifacts(
+        client, repo, pr_raw, resume_requested, pinned_run_id
+    )
 
     prompt = build_prompt(
         pr_number=pr_raw,
@@ -448,7 +548,84 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
     vals = {"skip": "false", "head_ref": head_ref, "base_ref": base_ref, "instructions": prompt,
             "resume_artifact_id": resume_artifact_id,
             "resume_artifact_name": resume_artifact_name,
-            "resume_run_id": resume_run_id_out}
+            "resume_run_id": resume_run_id_out,
+            "force_with_lease": "false"}
+    if notice:
+        vals["notice"] = notice
+    return vals
+
+
+def _hydrate_conflicts(*, client: Any, repo: str, pr: dict[str, Any], pr_raw: str,
+                       head_ref: str, base_ref: str, pr_title: str, pr_url: str,
+                       extra: str, verify_command: str, max_conflict_rounds_raw: str,
+                       max_conflict: int, resume_requested: bool,
+                       pinned_run_id: str) -> dict[str, Any]:
+    """Hydrate the conflict-resolution prompt for a dirty PR (fix-mode: conflicts).
+
+    Skips (skip=true with a clear notice) closed PRs, fork PRs, protected head branches
+    and PRs carrying ``needs-human`` / ``do-not-merge`` labels, retries while
+    ``mergeable_state`` is still computing (max 3 retries with short backoff), skips
+    when the PR is not ``dirty``, and enforces the conflict-fix cap (counted from
+    sticky status rows with stage ``sync``/``conflict-fix``). Emits
+    ``force_with_lease="true"`` with a focused rebase/conflict-resolution prompt.
+    """
+    try:
+        validate_ref(head_ref)
+    except ValueError as exc:
+        return _skip_vals(f"::warning::Skipping PR #{pr_raw}: {exc}")
+
+    labels = {
+        (lb or {}).get("name", "")
+        for lb in (pr.get("labels") or [])
+        if isinstance(lb, dict)
+    }
+    blocked = sorted(labels & SKIP_LABELS)
+    if blocked:
+        return _skip_vals(f"::notice::Skipping PR #{pr_raw}: carrying blocking label(s): "
+                          f"{', '.join(blocked)}.")
+
+    pr = fetch_pr_with_retries(client, repo, pr_raw)
+    mergeable_state = str(pr.get("mergeable_state") or "")
+    if mergeable_state in ("", "unknown"):
+        return _skip_vals(f"::notice::Skipping PR #{pr_raw}: mergeable_state is still "
+                          f"unknown after {MAX_MERGEABLE_RETRIES} retries; not proceeding.")
+    if mergeable_state != "dirty":
+        return _skip_vals(f"::notice::Skipping PR #{pr_raw}: mergeable_state is "
+                          f"'{mergeable_state}' (nothing for the conflict fixer to do).")
+
+    prior_rounds = 0
+    try:
+        issue_comments = client.paginate(
+            f"https://api.github.com/repos/{repo}/issues/{pr_raw}/comments", max_pages=5
+        )
+        prior_rounds = count_conflict_rounds(issue_comments)
+    except Exception:
+        prior_rounds = 0  # fail open on status-comment counting errors
+
+    if prior_rounds >= max_conflict:
+        return _skip_vals(f"::warning::PR #{pr_raw} reached conflict-fix cap "
+                          f"({prior_rounds}/{max_conflict_rounds_raw}); add needs-human or "
+                          "handle the conflict manually.")
+
+    resume_artifact_id, resume_artifact_name, resume_run_id_out, resume_section, notice = _resume_artifacts(
+        client, repo, pr_raw, resume_requested, pinned_run_id
+    )
+
+    prompt = build_conflict_prompt(
+        pr_number=pr_raw,
+        pr_url=pr_url,
+        pr_title=pr_title,
+        head_ref=head_ref,
+        base_ref=base_ref,
+        extra=extra,
+        verify_command=(verify_command or DEFAULT_VERIFY_COMMAND).strip() or DEFAULT_VERIFY_COMMAND,
+        resume_section=resume_section,
+    )
+    vals = {"skip": "false", "head_ref": head_ref, "base_ref": base_ref, "instructions": prompt,
+            "resume_artifact_id": resume_artifact_id,
+            "resume_artifact_name": resume_artifact_name,
+            "resume_run_id": resume_run_id_out,
+            "force_with_lease": "true"}
     if notice:
         vals["notice"] = notice
     return vals
@@ -471,6 +648,8 @@ def main(argv: list[str] | None = None) -> int:
     review_body = os.environ.get("REVIEW_BODY", "")
     verify_command = os.environ.get("VERIFY_COMMAND", "").strip() or DEFAULT_VERIFY_COMMAND
     resume_run_id = os.environ.get("RESUME_RUN_ID", "").strip()
+    fix_mode = os.environ.get("FIX_MODE", "").strip() or "review"
+    max_conflict_rounds = os.environ.get("MAX_CONFLICT_ROUNDS", "").strip() or "2"
 
     try:
         vals = hydrate_pr_fix(
@@ -487,6 +666,8 @@ def main(argv: list[str] | None = None) -> int:
             verify_command=verify_command,
             token=token,
             resume_run_id=resume_run_id,
+            fix_mode=fix_mode,
+            max_conflict_rounds=max_conflict_rounds,
         )
     except ValueError as exc:
         print(f"::error::{exc}")
