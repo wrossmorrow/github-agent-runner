@@ -165,6 +165,11 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 
 	sinkEndpoint := strings.TrimSpace(r.Config.SessionSinkEndpoint)
 	sinkToken := os.Getenv("SESSION_SINK_TOKEN")
+
+	telemetryCollector := newTelemetryCollector(req.Workspace)
+	if telemetryCollector != nil {
+		telemetryCollector.Start(ctx)
+	}
 	var turns atomic.Int64
 	var sinkWg sync.WaitGroup
 	var sinkCancel context.CancelFunc
@@ -262,6 +267,12 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	// with an open run.
 	var outcome *Outcome
 	defer func() {
+		var resourceSummary *ResourceSummary
+		if telemetryCollector != nil {
+			ctx2, cancel2 := context.WithTimeout(context.Background(), metricsUploadTimeout)
+			resourceSummary = finalizeMetrics(ctx2, telemetryCollector, hubBaseFromSinkEndpoint(sinkEndpoint), sessionID, sinkToken, r.SessionSinkClient, logOut)
+			cancel2()
+		}
 		if sinkCancel != nil {
 			sinkCancel()
 			sinkWg.Wait()
@@ -327,6 +338,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 				meta.HasWIPPatch = true
 				meta.WIPPatchBaseSHA = wipPatchBaseSHA
 			}
+			meta.ResourceSummary = resourceSummary
 			uploadCtx, uploadCancel := context.WithTimeout(context.Background(), 15*time.Second)
 			if uerr := uploadSessionArchive(uploadCtx, r.SessionSinkClient, sinkEndpoint, os.Getenv("SESSION_SINK_TOKEN"), meta, sessionFile, wipPatch); uerr != nil {
 				_, _ = fmt.Fprintf(logOut, "agentrunner: warning: session archive upload failed: %v\n", uerr)

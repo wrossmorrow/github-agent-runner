@@ -59,6 +59,9 @@ type SessionArchiveMetadata struct {
 	Stats           map[string]any `json:"stats,omitempty"`
 	HasWIPPatch     bool           `json:"has_wip_patch,omitempty"`
 	WIPPatchBaseSHA string         `json:"wip_patch_base_sha,omitempty"`
+	// ResourceSummary carries the delta-folded resource roll-up for the run
+	// (CPU/throttle totals + peak mem/disk/pids/threads).
+	ResourceSummary *ResourceSummary `json:"resource_summary,omitempty"`
 }
 
 func generateUUIDv4() string {
@@ -163,12 +166,13 @@ func captureDirtyWorkdirPatch(ctx context.Context, workspace string, maxBytes in
 	}
 	indexFile := filepath.Join(tmpDir, "index")
 
-	// Stage everything into the temp index without touching the real one.
+	// Stage everything into the temp index without touching the real one,
+	// excluding the telemetry collector's metrics.jsonl artifact.
 	if _, err := runPatchGitWithEnv(ctx, workspace, []string{
 		"GIT_INDEX_FILE=" + indexFile,
 		"GIT_OBJECT_DIRECTORY=" + objectDir,
 		"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + objectsDir,
-	}, "add", "-A"); err != nil {
+	}, "add", "-A", "--", ".", ":(exclude)metrics.jsonl"); err != nil {
 		warn(fmt.Errorf("staging changes: %w", err))
 		return nil, ""
 	}
