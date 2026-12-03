@@ -540,23 +540,25 @@ func workflowFileList(repo string, opts InitOptions) []string {
 		".github/workflows/agent-solve-issue.yml",
 		".github/workflows/agent-fix-pr.yml",
 		".github/workflows/agent-automerge.yml",
+		".github/workflows/agent-sync-prs.yml",
 		".github/automerge-policy.json",
 	}
 }
 
-// renderWorkflowScaffolds renders the five scaffolding files for the repo.
+// renderWorkflowScaffolds renders the six scaffolding files for the repo.
 func renderWorkflowScaffolds(opts InitOptions) map[string]string {
 	files := map[string]string{}
 	files[".github/workflows/agent-review.yml"] = renderReviewWorkflow(opts)
 	files[".github/workflows/agent-solve-issue.yml"] = renderSolveIssueWorkflow(opts)
 	files[".github/workflows/agent-fix-pr.yml"] = renderFixPrWorkflow(opts)
 	files[".github/workflows/agent-automerge.yml"] = renderAutomergeWorkflow(opts)
+	files[".github/workflows/agent-sync-prs.yml"] = renderSyncPrsWorkflow(opts)
 	files[".github/automerge-policy.json"] = renderAutomergePolicy()
 	return files
 }
 
-// applyWorkflowScaffold writes the five files. Returns "applied" when any file
-// was written or overwritten, "skipped" when nothing was written (existing
+// applyWorkflowScaffold writes the scaffolded files. Returns "applied" when any
+// file was written or overwritten, "skipped" when nothing was written (existing
 // files without --force).
 func applyWorkflowScaffold(opts InitOptions, action *InitAction) (string, error) {
 	rendered := renderWorkflowScaffolds(opts)
@@ -565,13 +567,7 @@ func applyWorkflowScaffold(opts InitOptions, action *InitAction) (string, error)
 		kind string // "wrote" | "skipped" | "overwrote"
 	}
 	var outcomes []outcome
-	for _, rel := range []string{
-		".github/workflows/agent-review.yml",
-		".github/workflows/agent-solve-issue.yml",
-		".github/workflows/agent-fix-pr.yml",
-		".github/workflows/agent-automerge.yml",
-		".github/automerge-policy.json",
-	} {
+	for _, rel := range workflowFileList(opts.Repo, opts) {
 		full := filepath.Join(opts.WriteWorkflowsDir, rel)
 		content := rendered[rel]
 		_, statErr := os.Stat(full)

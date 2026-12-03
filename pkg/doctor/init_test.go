@@ -208,6 +208,7 @@ func TestInitApply(t *testing.T) {
 		".github/workflows/agent-solve-issue.yml",
 		".github/workflows/agent-fix-pr.yml",
 		".github/workflows/agent-automerge.yml",
+		".github/workflows/agent-sync-prs.yml",
 		".github/automerge-policy.json",
 	} {
 		if _, err := os.Stat(filepath.Join(dir, rel)); err != nil {
@@ -305,10 +306,11 @@ func TestGeneratedWorkflowsPassDoctorChecks(t *testing.T) {
 			WriteWorkflowsDir: t.TempDir(),
 		}
 		files := renderWorkflowScaffolds(opts)
-		if len(files) != 5 {
-			t.Fatalf("expected 5 scaffold files, got %d", len(files))
+		if len(files) != 6 {
+			t.Fatalf("expected 6 scaffold files, got %d", len(files))
 		}
-		for _, name := range expectedWorkflows {
+		allCallers := append(append([]string{}, expectedWorkflows...), "agent-sync-prs.yml")
+		for _, name := range allCallers {
 			raw, ok := files[".github/workflows/"+name]
 			if !ok {
 				t.Fatalf("missing scaffold for %s", name)
@@ -453,6 +455,7 @@ func TestGeneratedSolveIssueWorkflowInputs(t *testing.T) {
 		"issue-number: ${{ inputs.issue_number || github.event.issue.number }}",
 		"event-name: ${{ github.event_name }}",
 		"comment-body: ${{ github.event.comment.body }}",
+		"resume-run-id: ${{ inputs.resume_run_id }}",
 	} {
 		if !strings.Contains(raw, want) {
 			t.Errorf("agent-solve-issue.yml missing input line %q", want)
@@ -476,6 +479,9 @@ func TestGeneratedFixPrWorkflowInputs(t *testing.T) {
 		"review-user: ${{ github.event.review.user.login }}",
 		"review-body: ${{ github.event.review.body }}",
 		"comment-body: ${{ github.event.comment.body }}",
+		"resume-run-id: ${{ inputs.resume_run_id }}",
+		"fix-mode: ${{ inputs.fix_mode || 'review' }}",
+		"max-conflict-rounds: ${{ inputs.max_conflict_rounds || '2' }}",
 	} {
 		if !strings.Contains(raw, want) {
 			t.Errorf("agent-fix-pr.yml missing input line %q", want)
@@ -552,5 +558,43 @@ func TestGeneratedWorkflowsHaveTriggerGuards(t *testing.T) {
 				t.Errorf("%s missing guard marker %q", name, want)
 			}
 		}
+	}
+}
+
+func TestGeneratedSyncPrsWorkflowInputs(t *testing.T) {
+	opts := InitOptions{
+		Repo:         "acme/demo",
+		WorkflowRef:  "v0",
+		ReviewRunner: "demo-review",
+		AuthorRunner: "demo-author",
+	}
+	raw := renderSyncPrsWorkflow(opts)
+	for _, want := range []string{
+		"reusable-sync-prs.yml@v0",
+		"author-runner: demo-author",
+		"merge-bot-app-id: ${{ vars.MERGE_BOT_APP_ID }}",
+		"dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}",
+		"auto-conflict-fix: ${{ github.event_name != 'workflow_dispatch' || inputs.auto_conflict_fix }}",
+		"MERGE_BOT_PRIVATE_KEY: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("agent-sync-prs.yml missing expected line %q", want)
+		}
+	}
+	mode, refs, _, err := inspectWorkflowYAML("agent-sync-prs.yml", []byte(raw))
+	if err != nil {
+		t.Fatalf("inspectWorkflowYAML failed: %v", err)
+	}
+	if mode != "reusable" {
+		t.Fatalf("mode = %q (want reusable)", mode)
+	}
+	foundAuthor := false
+	for _, ref := range refs {
+		if ref.Name == "demo-author" && ref.Role == "author" {
+			foundAuthor = true
+		}
+	}
+	if !foundAuthor {
+		t.Fatalf("expected demo-author (author) ref in %+v", refs)
 	}
 }

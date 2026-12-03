@@ -379,51 +379,11 @@ func checkWorkflowsAndPolicy(ctx context.Context, runner CmdRunner, ownerRepo, b
 			info.hasAutomerge = true
 		}
 
-		raw, err := fetchRepoFileContent(ctx, runner, ownerRepo, ".github/workflows/"+wfName, branch)
-		if err != nil {
-			report.Add(Check{
-				Category: CategoryWorkflows,
-				ID:       "workflow." + wfName,
-				Status:   StatusWarn,
-				Message:  fmt.Sprintf("present on %s but failed to read content: %v", branch, err),
-			})
-			continue
-		}
+		checkRepoWorkflowFile(ctx, runner, ownerRepo, branch, wfName, runnerMap, report)
+	}
 
-		mode, refs, parsed, parseErr := inspectWorkflowYAML(wfName, raw)
-		if parseErr != nil {
-			report.Add(Check{
-				Category: CategoryWorkflows,
-				ID:       "workflow." + wfName,
-				Status:   StatusWarn,
-				Message:  fmt.Sprintf("present on %s but YAML parse failed: %v", branch, parseErr),
-			})
-			continue
-		}
-
-		checkCallerWorkflowPermissions(wfName, parsed, report)
-		checkResolveThreadsJob(wfName, parsed, report)
-
-		var refSummaries []string
-		for _, ref := range refs {
-			key := ref.Name + "|" + ref.Role
-			if _, exists := runnerMap[key]; !exists {
-				runnerMap[key] = ref
-			}
-			refSummaries = append(refSummaries, fmt.Sprintf("%s (%s)", ref.Name, ref.Role))
-		}
-		sort.Strings(refSummaries)
-		runnerDesc := "no self-hosted runner input detected"
-		if len(refSummaries) > 0 {
-			runnerDesc = "runners: " + strings.Join(refSummaries, ", ")
-		}
-
-		report.Add(Check{
-			Category: CategoryWorkflows,
-			ID:       "workflow." + wfName,
-			Status:   StatusPass,
-			Message:  fmt.Sprintf("present on %s (%s; %s)", branch, mode, runnerDesc),
-		})
+	if presentFiles["agent-sync-prs.yml"] {
+		checkRepoWorkflowFile(ctx, runner, ownerRepo, branch, "agent-sync-prs.yml", runnerMap, report)
 	}
 
 	var keys []string
@@ -475,6 +435,54 @@ func checkWorkflowsAndPolicy(ctx context.Context, runner CmdRunner, ownerRepo, b
 	}
 	checkAutomergePolicy(ctx, runner, ownerRepo, policyBranch, info.hasAutomerge, report)
 	return info
+}
+
+func checkRepoWorkflowFile(ctx context.Context, runner CmdRunner, ownerRepo, branch, wfName string, runnerMap map[string]runnerRef, report *Report) {
+	raw, err := fetchRepoFileContent(ctx, runner, ownerRepo, ".github/workflows/"+wfName, branch)
+	if err != nil {
+		report.Add(Check{
+			Category: CategoryWorkflows,
+			ID:       "workflow." + wfName,
+			Status:   StatusWarn,
+			Message:  fmt.Sprintf("present on %s but failed to read content: %v", branch, err),
+		})
+		return
+	}
+
+	mode, refs, parsed, parseErr := inspectWorkflowYAML(wfName, raw)
+	if parseErr != nil {
+		report.Add(Check{
+			Category: CategoryWorkflows,
+			ID:       "workflow." + wfName,
+			Status:   StatusWarn,
+			Message:  fmt.Sprintf("present on %s but YAML parse failed: %v", branch, parseErr),
+		})
+		return
+	}
+
+	checkCallerWorkflowPermissions(wfName, parsed, report)
+	checkResolveThreadsJob(wfName, parsed, report)
+
+	var refSummaries []string
+	for _, ref := range refs {
+		key := ref.Name + "|" + ref.Role
+		if _, exists := runnerMap[key]; !exists {
+			runnerMap[key] = ref
+		}
+		refSummaries = append(refSummaries, fmt.Sprintf("%s (%s)", ref.Name, ref.Role))
+	}
+	sort.Strings(refSummaries)
+	runnerDesc := "no self-hosted runner input detected"
+	if len(refSummaries) > 0 {
+		runnerDesc = "runners: " + strings.Join(refSummaries, ", ")
+	}
+
+	report.Add(Check{
+		Category: CategoryWorkflows,
+		ID:       "workflow." + wfName,
+		Status:   StatusPass,
+		Message:  fmt.Sprintf("present on %s (%s; %s)", branch, mode, runnerDesc),
+	})
 }
 
 func fetchRepoFileContent(ctx context.Context, runner CmdRunner, ownerRepo, path, branch string) ([]byte, error) {
@@ -545,6 +553,9 @@ func inspectWorkflowYAML(wfName string, raw []byte) (string, []runnerRef, *parse
 				role = "review"
 			}
 			refs = append(refs, runnerRef{Name: r, Role: role, From: wfName})
+		}
+		if r, ok := stringVal(job.With["author-runner"]); ok {
+			refs = append(refs, runnerRef{Name: r, Role: "author", From: wfName})
 		}
 		if r, ok := stringVal(job.With["review-runner"]); ok {
 			refs = append(refs, runnerRef{Name: r, Role: "review", From: wfName})
@@ -661,6 +672,8 @@ func reusableCallerKind(uses string) string {
 		return "fix-pr"
 	case strings.Contains(uses, "reusable-automerge.yml"):
 		return "automerge"
+	case strings.Contains(uses, "reusable-sync-prs.yml"):
+		return "sync-prs"
 	}
 	return ""
 }
@@ -726,15 +739,19 @@ func checkCallerWorkflowPermissions(wfName string, wf *parsedWorkflow, report *R
 					})
 				}
 			}
-		case "automerge":
+		case "automerge", "sync-prs":
+			reusableName := "reusable-automerge"
+			if kind == "sync-prs" {
+				reusableName = "reusable-sync-prs"
+			}
 			for _, scope := range []string{"contents", "pull-requests"} {
 				if level, declared := effectiveScopePermission(job.Permissions, wf.Permissions, scope); declared && level != "write" {
 					report.Add(Check{
 						Category: CategoryWorkflows,
 						ID:       baseID + "." + scope,
 						Status:   StatusWarn,
-						Message:  fmt.Sprintf("job %q (reusable-automerge.yml) grants %s: %s (<write)", jobID, scope, level),
-						Hint:     "reusable-automerge requires contents: write and pull-requests: write; grant both via the job or workflow permissions ceiling.",
+						Message:  fmt.Sprintf("job %q (%s.yml) grants %s: %s (<write)", jobID, reusableName, scope, level),
+						Hint:     fmt.Sprintf("%s requires contents: write and pull-requests: write; grant both via the job or workflow permissions ceiling.", reusableName),
 					})
 				}
 			}
