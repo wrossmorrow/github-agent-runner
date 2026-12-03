@@ -150,7 +150,11 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(sync_prs.select_candidates(prs), [])
 
     def test_empty_prefix_matches_nothing_but_opt_in_still_works(self):
-        prs = [make_pr(2, head="nope", labels=["automerge"], mergeable_state="behind")]
+        prs = [
+            make_pr(2, head="nope", labels=["automerge"], mergeable_state="behind"),
+            make_pr(3, head="nope", labels=[], mergeable_state="behind"),
+            make_pr(4, head="bot/feat-x", labels=[], mergeable_state="behind"),
+        ]
         out = sync_prs.select_candidates(prs, allowed_branch_prefix="")
         self.assertEqual([p["number"] for p in out], [2])
 
@@ -211,7 +215,7 @@ class TestPerPRAction(unittest.TestCase):
 
         def fake_update(*, repo, issue_number, stage, outcome, details, token, gh):
             status_calls.append({"issue_number": issue_number, "token": token})
-            return {"ok": True}
+            return {"action": "created", "detail": "created new sticky comment"}
 
         original = sync_prs.status_comment.update_status
         sync_prs.status_comment.update_status = fake_update
@@ -226,6 +230,26 @@ class TestPerPRAction(unittest.TestCase):
         self.assertEqual(len(gh.calls(method="POST")), 1)
         self.assertEqual(status_calls[0]["token"], "merge-bot-token")
         self.assertEqual(status_calls[0]["issue_number"], 4)
+        self.assertIn("status row", result["rows"][0]["note"])
+
+    def test_dirty_pr_status_row_note_absent_when_status_comment_skips(self):
+        def fake_update(*, repo, issue_number, stage, outcome, details, token, gh):
+            return {"action": "skipped", "detail": "403 Forbidden"}
+
+        original = sync_prs.status_comment.update_status
+        sync_prs.status_comment.update_status = fake_update
+        try:
+            gh = FakeGh()
+            result = call(gh, dirty_status_comment=True,
+                          prs=[make_pr(4, mergeable_state="dirty")])
+        finally:
+            sync_prs.status_comment.update_status = original
+        note = result["rows"][0]["note"]
+        self.assertNotIn("status row;", note)
+        self.assertNotIn("status row,", note)
+        self.assertNotEqual(note, "status row")
+        self.assertIn("status row skipped", note)
+        self.assertIn("403 Forbidden", note)
 
     def test_other_mergeable_state_is_counted_skipped(self):
         gh = FakeGh()

@@ -109,7 +109,8 @@ def select_candidates(prs: list[dict[str, Any]] | None, *, default_branch: str =
         if labels & blocked:
             continue
         head_ref = ((pr.get("head") or {}).get("ref")) or ""
-        if not head_ref.startswith(allowed_branch_prefix or "") and (not opt_in_label or opt_in_label not in labels):
+        prefix = allowed_branch_prefix or ""
+        if (not prefix or not head_ref.startswith(prefix)) and (not opt_in_label or opt_in_label not in labels):
             continue
         if pr.get("mergeable") is None:
             continue
@@ -229,7 +230,7 @@ def process_pr(client: Any, repo: str, pr: dict[str, Any], *, dry_run: bool, dir
             )
             notes.append(f"label {dirty_label!r}")
         if dirty_status_comment:
-            status_comment.update_status(
+            status_result = status_comment.update_status(
                 repo=repo,
                 issue_number=number,
                 stage="sync-prs",
@@ -238,7 +239,11 @@ def process_pr(client: Any, repo: str, pr: dict[str, Any], *, dry_run: bool, dir
                 token=token,
                 gh=client,
             )
-            notes.append("status row")
+            if isinstance(status_result, dict) and status_result.get("action") in {"created", "updated"}:
+                notes.append("status row")
+            elif isinstance(status_result, dict) and status_result.get("action") == "skipped":
+                detail = status_result.get("detail") or "status row skipped"
+                notes.append(f"status row skipped: {detail}")
         return {
             "number": number,
             "title": pr.get("title") or "",
