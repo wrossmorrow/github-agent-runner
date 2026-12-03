@@ -5,12 +5,13 @@ description: >-
   (PR-fix hydration / loop guard), automerge-policy (policy gate),
   automerge-merge (merge-time re-verification), status-comment
   (fail-open sticky status comment for auditable loop updates), resolve-threads
-  (fail-open bot review-thread resolution) and
-  save-dirty-workdir (fail-open dirty-workdir patch snapshot).
+  (fail-open bot review-thread resolution), save-dirty-workdir
+  (fail-open dirty-workdir patch snapshot) and
+  sync-prs (behind PR branch sync via server-side update-branch; dirty PR flagging).
 
 inputs:
   mode:
-    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir"
+    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs"
     required: true
   repo:
     description: "GitHub repository (owner/name). Defaults to the repository running the workflow."
@@ -93,7 +94,7 @@ inputs:
     required: false
     default: ""
   default-branch:
-    description: "Automerge modes: default branch to enforce (default: main)."
+    description: "Automerge / sync-prs modes: default branch to enforce (default: main)."
     required: false
     default: ""
   expected-sha:
@@ -101,7 +102,7 @@ inputs:
     required: false
     default: ""
   block-labels:
-    description: "Automerge-merge: comma-separated blocking labels."
+    description: "Automerge-merge / sync-prs: comma-separated blocking labels (sync-prs default: needs-human,do-not-merge,skip-automerge)."
     required: false
     default: ""
   require-opt-in-label:
@@ -152,6 +153,26 @@ inputs:
     description: "Save-dirty-workdir: maximum wip.patch size in bytes (default: 5242880, 5 MiB). A patch exceeding the cap fails open with has-changes=false."
     required: false
     default: "5242880"
+  allowed-branch-prefix:
+    description: "Sync-prs: only manage PRs whose head branch starts with this prefix (default: bot/)."
+    required: false
+    default: "bot/"
+  opt-in-label:
+    description: "Sync-prs: label that opts a PR in when the head branch does not match the prefix (default: automerge)."
+    required: false
+    default: "automerge"
+  dry-run:
+    description: "Sync-prs: log the intended mutations without calling any write endpoints (default: true)."
+    required: false
+    default: "true"
+  dirty-label:
+    description: "Sync-prs: label to add to dirty (conflicted) PRs (default: empty = none)."
+    required: false
+    default: ""
+  dirty-status-comment:
+    description: "Sync-prs: post a sticky status row noting dirty-PR conflicts via the status-comment mode (default: true)."
+    required: false
+    default: "true"
 
 outputs:
   skip:
@@ -223,6 +244,18 @@ outputs:
   manifest_path:
     description: "Absolute path to the manifest.json written (save-dirty-workdir)"
     value: ${{ steps.helper.outputs.manifest_path }}
+  synced:
+    description: "Number of behind PRs synced via update-branch (sync-prs)"
+    value: ${{ steps.helper.outputs.synced }}
+  dirty:
+    description: "Number of dirty PRs flagged (sync-prs)"
+    value: ${{ steps.helper.outputs.dirty }}
+  skipped:
+    description: "Number of candidate PRs skipped (sync-prs)"
+    value: ${{ steps.helper.outputs.skipped }}
+  failed:
+    description: "Number of PRs that failed during sync (sync-prs)"
+    value: ${{ steps.helper.outputs.failed }}
 
 runs:
   using: composite
@@ -267,6 +300,11 @@ runs:
         WORKDIR: ${{ inputs.workdir }}
         OUT_DIR: ${{ inputs['out-dir'] }}
         MAX_PATCH_BYTES: ${{ inputs['max-patch-bytes'] }}
+        ALLOWED_BRANCH_PREFIX: ${{ inputs['allowed-branch-prefix'] }}
+        OPT_IN_LABEL: ${{ inputs['opt-in-label'] }}
+        DRY_RUN: ${{ inputs['dry-run'] }}
+        DIRTY_LABEL: ${{ inputs['dirty-label'] }}
+        DIRTY_STATUS_COMMENT: ${{ inputs['dirty-status-comment'] }}
       run: |
         set -euo pipefail
         case "$MODE" in
@@ -292,8 +330,11 @@ runs:
           save-dirty-workdir)
             python3 "$ACTION_PATH/save_dirty_workdir.py"
             ;;
+          sync-prs)
+            python3 "$ACTION_PATH/sync_prs.py"
+            ;;
           *)
-            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir)"
+            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs)"
             exit 1
             ;;
         esac

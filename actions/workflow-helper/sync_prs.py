@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""sync-prs: server-side branch sync for behind agent PRs.
+
+Stdlib-only. Follows the same GhClient/gh_request pattern as the other
+workflow-helper modules.
+
+Behaviour (driven by env inputs — see action.yml):
+  * list open, non-draft PRs targeting the default branch whose head branch
+    starts with the allowed prefix OR carries the opt-in label, and that
+    carry no blocking label;
+  * skip PRs still computing mergeability (``mergeable: null``) and PRs with
+    ``mergeable_state == "clean"``;
+  * for each ``behind`` PR, call server-side
+    ``PUT /repos/{owner}/{repo}/pulls/{n}/update-branch`` with the provided
+    token (never ``github.token``). PRs that already carry an APPROVED review
+    on the current head SHA or a queued auto-merge are processed first;
+  * for each ``dirty`` PR, do NOT attempt an update; log the PR number and
+    optionally add a configurable label and/or post a sticky status row via
+    the existing status-comment helper noting the conflict;
+  * fail open per PR (one failure never aborts the loop) and write ``synced``,
+    ``dirty``, ``skipped`` and ``failed`` counts to GITHUB_OUTPUT plus a
+    summary table in GITHUB_STEP_SUMMARY;
+  * in dry-run, log the intended calls and exit 0 without mutating anything.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from typing import Any
+
+import status_comment
+from gh_api import GhClient, append_step_summary, write_github_output
+
+DEFAULT_DEFAULT_BRANCH = "main"
+DEFAULT_ALLOWED_PREFIX = "bot/"
+DEFAULT_OPT_IN_LABEL = "automerge"
+DEFAULT_BLOCK_LABELS = "needs-human,do-not-merge,skip-automerge"
+GRAPHQL_URL = "https://api.github.com/graphql"
+
+AUTO_MERGE_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      autoMerge { enabledAt }
+    }
+  }
+}
+"""
+
+
+def parse_bool(value: Any, default: bool = False) -> bool:
+    """Parse a truthy/falsey string; fall back to ``default`` when unset."""
+    s = str(value or "").strip().lower()
+    if not s:
+        return default
+    return s in {"1", "true", "yes", "y", "on"}
+
+
+def split_csv(value: Any) -> list[str]:
+    return [item.strip() for item in str(value or "").split(",") if item.strip()]
+
+
+def resolve_options(env: dict[str, Any] | None = None) -> dict[str, Any]:
+    env = env if env is not None else os.environ
+    return {
+        "repo": str(env.get("REPO", "")).strip(),
+        "token": str(env.get("GH_TOKEN", "") or ""),
+        "default_branch": str(env.get("DEFAULT_BRANCH", "")).strip() or DEFAULT_DEFAULT_BRANCH,
+        "allowed_branch_prefix": str(env.get("ALLOWED_BRANCH_PREFIX", "")).strip() or DEFAULT_ALLOWED_PREFIX,
+        "opt_in_label": str(env.get("OPT_IN_LABEL", "")).strip() or DEFAULT_OPT_IN_LABEL,
+        "block_labels": split_csv(env.get("BLOCK_LABELS", "")) or split_csv(DEFAULT_BLOCK_LABELS),
+        "dry_run": parse_bool(env.get("DRY_RUN", ""), default=True),
+        "dirty_label": str(env.get("DIRTY_LABEL", "")).strip(),
+        "dirty_status_comment": parse_bool(env.get("DIRTY_STATUS_COMMENT", ""), default=True),
+    }
+
+
+def select_candidates(prs: list[dict[str, Any]] | None, *, default_branch: str = "main",
+                      allowed_branch_prefix: str = "bot/", opt_in_label: str = "automerge",
+                      block_labels: list[str] | set[str] | None = None) -> list[dict[str, Any]]:
+    """Filter PR list down to the PRs this mode should consider.
+
+    A candidate is: open, non-draft, targeting ``default_branch``, head branch
+    starts with ``allowed_branch_prefix`` OR carries ``opt_in_label``, carrying
+    NO blocking label, and not still computing (``mergeable`` not null).
+    ``mergeable_state == "clean"`` is excluded here; callers decide what to do
+    with the rest (behind / dirty / anything else).
+    """
+    if block_labels is None:
+        block_labels = split_csv(DEFAULT_BLOCK_LABELS)
+    blocked = set(block_labels)
+    candidates: list[dict[str, Any]] = []
+    for pr in prs or []:
+        if not isinstance(pr, dict):
+            continue
+        if pr.get("state") != "open":
+            continue
+        if pr.get("draft"):
+            continue
+        if ((pr.get("base") or {}).get("ref") or "") != default_branch:
+            continue
+        labels = {
+            (lb or {}).get("name", "")
+            for lb in (pr.get("labels") or [])
+            if isinstance(lb, dict)
+        }
+        if labels & blocked:
+            continue
+        head_ref = ((pr.get("head") or {}).get("ref")) or ""
+        prefix = allowed_branch_prefix or ""
+        if (not prefix or not head_ref.startswith(prefix)) and (not opt_in_label or opt_in_label not in labels):
+            continue
+        if pr.get("mergeable") is None:
+            continue
+        state = pr.get("mergeable_state") or ""
+        if state == "clean":
+            continue
+        candidates.append(pr)
+    return candidates
+
+
+def pr_has_approved_review_on_head(pr: dict[str, Any], client: Any, api_base: str) -> bool:
+    """True when an APPROVED review exists on the PR's current head SHA."""
+    head_sha = ((pr.get("head") or {}).get("sha")) or ""
+    reviews = client.paginate(f"{api_base}/pulls/{pr.get('number')}/reviews")
+    return any(
+        r.get("state") == "APPROVED" and (r.get("commit_id") == head_sha)
+        for r in reviews
+    )
+
+
+def pr_auto_merge_queued(client: Any, repo: str, pr_number: int | str) -> bool:
+    """True when the PR has native auto-merge queued. Fail-open on any error."""
+    owner, _, name = str(repo).partition("/")
+    if not owner or not name:
+        return False
+    try:
+        data = client.request(
+            GRAPHQL_URL,
+            data={
+                "query": AUTO_MERGE_QUERY,
+                "variables": {"owner": owner, "name": name, "number": pr_number},
+            },
+        )
+    except Exception:
+        return False
+    node = ((data or {}).get("data") or {}).get("repository") or {}
+    pull_request = node.get("pullRequest") or {}
+    return bool(pull_request.get("autoMerge"))
+
+
+def is_priority_pr(client: Any, repo: str, pr: dict[str, Any]) -> bool:
+    """True when the PR should be processed before others (approved or queued)."""
+    api_base = f"https://api.github.com/repos/{repo}"
+    try:
+        if pr_has_approved_review_on_head(pr, client, api_base):
+            return True
+    except Exception:
+        pass
+    return pr_auto_merge_queued(client, repo, pr.get("number"))
+
+
+def order_candidates(client: Any, repo: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Stable partition: priority PRs (approved on head / queued auto-merge) first."""
+    priority: list[dict[str, Any]] = []
+    rest: list[dict[str, Any]] = []
+    for pr in candidates:
+        try:
+            is_priority = is_priority_pr(client, repo, pr)
+        except Exception:
+            is_priority = False
+        (priority if is_priority else rest).append(pr)
+    return priority + rest
+
+
+def list_pull_requests(client: Any, repo: str, default_branch: str) -> list[dict[str, Any]]:
+    """Fetch open PRs targeting the default branch (paginated)."""
+    api_base = f"https://api.github.com/repos/{repo}"
+    return client.paginate(f"{api_base}/pulls?state=open&base={default_branch}")
+
+
+def process_pr(client: Any, repo: str, pr: dict[str, Any], *, dry_run: bool, dirty_label: str,
+               dirty_status_comment: bool, token: str, default_branch: str) -> dict[str, Any]:
+    """Act (or dry-run-log) on a single candidate PR. Failures propagate."""
+    api_base = f"https://api.github.com/repos/{repo}"
+    number = pr.get("number")
+    state = pr.get("mergeable_state") or ""
+
+    if state == "behind":
+        if dry_run:
+            return {
+                "number": number,
+                "title": pr.get("title") or "",
+                "state": state,
+                "action": "synced",
+                "note": "dry-run: would PUT update-branch",
+            }
+        client.request(f"{api_base}/pulls/{number}/update-branch", method="PUT")
+        return {
+            "number": number,
+            "title": pr.get("title") or "",
+            "state": state,
+            "action": "synced",
+            "note": "update-branch",
+        }
+
+    if state == "dirty":
+        notes: list[str] = []
+        if dry_run:
+            if dirty_label:
+                notes.append(f"dry-run: would add label {dirty_label!r}")
+            if dirty_status_comment:
+                notes.append("dry-run: would post sticky status row")
+            if not notes:
+                notes.append("dry-run: would not update (no dirty actions configured)")
+            return {
+                "number": number,
+                "title": pr.get("title") or "",
+                "state": state,
+                "action": "dirty",
+                "note": "; ".join(notes),
+            }
+        if dirty_label:
+            client.request(
+                f"{api_base}/issues/{number}/labels",
+                data={"labels": [dirty_label]},
+                method="POST",
+            )
+            notes.append(f"label {dirty_label!r}")
+        if dirty_status_comment:
+            status_result = status_comment.update_status(
+                repo=repo,
+                issue_number=number,
+                stage="sync-prs",
+                outcome="dirty",
+                details=f"PR #{number} has conflicts with `{default_branch}`; update-branch not attempted",
+                token=token,
+                gh=client,
+            )
+            if isinstance(status_result, dict) and status_result.get("action") in {"created", "updated"}:
+                notes.append("status row")
+            elif isinstance(status_result, dict) and status_result.get("action") == "skipped":
+                detail = status_result.get("detail") or "status row skipped"
+                notes.append(f"status row skipped: {detail}")
+        return {
+            "number": number,
+            "title": pr.get("title") or "",
+            "state": state,
+            "action": "dirty",
+            "note": "; ".join(notes) if notes else "not attempted (no dirty actions configured)",
+        }
+
+    return {
+        "number": number,
+        "title": pr.get("title") or "",
+        "state": state or "unknown",
+        "action": "skipped",
+        "note": f"mergeable_state={state or 'unknown'}",
+    }
+
+
+def sync_prs(*, repo: str, token: str = "", default_branch: str = "main",
+             allowed_branch_prefix: str = "bot/", opt_in_label: str = "automerge",
+             block_labels: list[str] | set[str] | None = None, dry_run: bool = True,
+             dirty_label: str = "", dirty_status_comment: bool = True,
+             gh: Any = None) -> dict[str, Any]:
+    """Run one sync pass. Returns a result dict with per-PR rows and counts.
+
+    ``gh`` is an injectable client exposing ``request(url, data=None,
+    method=None)`` and ``paginate(url, ...)``; defaults to a real client built
+    from ``token``.
+    """
+    client = gh or GhClient(token)
+    if block_labels is None:
+        block_labels = split_csv(DEFAULT_BLOCK_LABELS)
+
+    prs = list_pull_requests(client, repo, default_branch)
+    candidates = order_candidates(
+        client, repo,
+        select_candidates(
+            prs,
+            default_branch=default_branch,
+            allowed_branch_prefix=allowed_branch_prefix,
+            opt_in_label=opt_in_label,
+            block_labels=block_labels,
+        ),
+    )
+
+    rows: list[dict[str, Any]] = []
+    counts = {"synced": 0, "dirty": 0, "skipped": 0, "failed": 0}
+    for pr in candidates:
+        try:
+            row = process_pr(
+                client, repo, pr,
+                dry_run=dry_run,
+                dirty_label=dirty_label,
+                dirty_status_comment=dirty_status_comment,
+                token=token,
+                default_branch=default_branch,
+            )
+        except Exception as exc:
+            row = {
+                "number": pr.get("number"),
+                "title": pr.get("title") or "",
+                "state": pr.get("mergeable_state") or "unknown",
+                "action": "failed",
+                "note": f"{type(exc).__name__}: {exc}"[:300],
+            }
+        if row["action"] == "failed":
+            counts["failed"] += 1
+        elif row["action"] in counts:
+            counts[row["action"]] += 1
+        rows.append(row)
+        if row["action"] == "dirty":
+            try:
+                print(f"::notice::PR #{row['number']} dirty (conflicts with `{default_branch}`): {row['note']}")
+            except Exception:
+                pass
+        elif row["action"] == "failed":
+            try:
+                print(f"::warning::PR #{row['number']} failed: {row['note']}")
+            except Exception:
+                pass
+
+    return {
+        "rows": rows,
+        "counts": counts,
+        "dry_run": bool(dry_run),
+        "default_branch": default_branch,
+        "allowed_branch_prefix": allowed_branch_prefix,
+        "opt_in_label": opt_in_label,
+        "block_labels": list(block_labels) if isinstance(block_labels, (list, tuple)) else sorted(block_labels),
+    }
+
+
+def render_summary(result: dict[str, Any]) -> str:
+    counts = result.get("counts") or {}
+    lines = [
+        "### Agent Sync PRs",
+        "",
+        f"- **Default branch:** `{result.get('default_branch')}`",
+        f"- **Prefix / opt-in label:** `{result.get('allowed_branch_prefix')}` / `{result.get('opt_in_label')}`",
+        "- **Block labels:** " + ("`" + ", ".join(result.get("block_labels") or []) + "`" if result.get("block_labels") else "`none`"),
+        f"- **Mode:** {'dry-run (no mutations)' if result.get('dry_run') else 'live'}",
+        "",
+        "| PR | Title | mergeable_state | Action | Note |",
+        "| :-- | :--- | :--- | :--- | :--- |",
+    ]
+    for row in result.get("rows") or []:
+        note = str(row.get("note") or "").replace("|", "\\|").replace("\n", " ")
+        title = str(row.get("title") or "").replace("|", "\\|").replace("\n", " ")
+        lines.append(
+            f"| #{row.get('number')} | {title} | {row.get('state')} | **{row.get('action')}** | {note} |"
+        )
+    if not result.get("rows"):
+        lines.append("| — | no candidate PRs | — | skipped | no PRs to consider |")
+    lines.extend([
+        "",
+        f"**Results:** {counts.get('synced', 0)} synced · {counts.get('dirty', 0)} dirty · "
+        f"{counts.get('skipped', 0)} skipped · {counts.get('failed', 0)} failed",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Sync behind agent PRs (server-side update-branch).")
+    parser.parse_args(argv)
+
+    options = resolve_options(os.environ)
+    if not options["repo"]:
+        print("::error::repo is required (set the `repo` input)")
+        return 1
+
+    try:
+        result = sync_prs(
+            repo=options["repo"],
+            token=options["token"],
+            default_branch=options["default_branch"],
+            allowed_branch_prefix=options["allowed_branch_prefix"],
+            opt_in_label=options["opt_in_label"],
+            block_labels=options["block_labels"],
+            dry_run=options["dry_run"],
+            dirty_label=options["dirty_label"],
+            dirty_status_comment=options["dirty_status_comment"],
+        )
+    except Exception as exc:
+        print(f"::error::sync-prs failed while loading pull requests: {exc}")
+        return 1
+
+    counts = result["counts"]
+    write_github_output({
+        "synced": counts["synced"],
+        "dirty": counts["dirty"],
+        "skipped": counts["skipped"],
+        "failed": counts["failed"],
+    })
+    append_step_summary(render_summary(result))
+    print(
+        f"sync-prs: {counts['synced']} synced, {counts['dirty']} dirty, "
+        f"{counts['skipped']} skipped, {counts['failed']} failed"
+        + (" (dry-run)" if result["dry_run"] else "")
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -19,6 +19,8 @@ A repository wired through the reusable workflows gets a five-stage loop:
 4. **Automerge gate** — `agent-automerge.yml` → `reusable-automerge.yml@v0` enforces a deterministic policy (`.github/automerge-policy.json`) plus a read-only agent compliance audit before merge.
 5. **Merge** — the reusable-automerge merge job approves via the merge-bot App (when configured) and enables native auto-merge (squash, delete-branch, match-head-commit).
 
+- **Sync repair** — `sync-prs` helper mode: after `main` advances, behind `bot/*` PRs (or PRs carrying the opt-in `automerge` label) can be re-synced server-side via `PUT .../pulls/{n}/update-branch`, so CI and `agent-review` re-run — without a local merge from an egress-restricted runner. Conflicted (`dirty`) PRs are flagged with an optional label and a sticky status row instead of being forced. Live runs must pass the merge-bot App installation token (never `GITHUB_TOKEN`, which would not dispatch `pull_request: synchronize`). See [docs/REUSABLE_WORKFLOWS.md](docs/REUSABLE_WORKFLOWS.md). The thin caller workflow is not part of this change.
+
 The reusable workflows and their published refs are pinned to the `@v0` floating major tag (see [REUSABLE_WORKFLOWS.md](docs/REUSABLE_WORKFLOWS.md)), with immutable `@vX.Y.Z` pins cut by `just release`.
 
 **Platform additions**:

@@ -248,6 +248,58 @@ jobs:
       MERGE_BOT_PRIVATE_KEY: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
 ```
 
+## Agent Sync PRs (`sync-prs` helper mode)
+
+The `sync-prs` mode repairs `behind` PRs server-side after `main` advances,
+instead of doing a local `git merge main` from an egress-restricted runner. It
+is a stdlib-only workflow-helper mode (`actions/workflow-helper/sync_prs.py`),
+not a reusable workflow — a caller is expected to wire it into a thin workflow
+ashore (e.g. `push` to `main` + `workflow_dispatch`).
+
+**Critical token caveat:** `update-branch` called with `GITHUB_TOKEN` does **not**
+dispatch `pull_request: synchronize`, so CI and `agent-review` would not re-run
+on the new HEAD. The merge-bot App installation token **does** dispatch
+`synchronize`. Pass the merge-bot App installation token as `token` (via
+`actions/create-github-app-token@v2` with `permission-pull-requests: write`) —
+never `GITHUB_TOKEN` — for live runs. Dry-run mode (`dry-run: true`) needs no
+real token and performs no mutations.
+
+The helper lists open, non-draft PRs targeting the default branch whose head
+branch starts with `allowed-branch-prefix` **or** carries `opt-in-label`, and
+that carry no blocking label. It skips PRs still computing (`mergeable: null`)
+and `clean` PRs. For each `behind` PR it issues server-side
+`PUT /repos/{owner}/{repo}/pulls/{n}/update-branch`, with PRs that already have
+an APPROVED review on the current head SHA or a queued auto-merge processed
+first (un-stalling queued automerges). For `dirty` PRs it does not attempt an
+update; it logs the PR number, adds the configurable `dirty-label` (if set),
+and posts/updates a sticky status row via the `status-comment` mode noting the
+conflict (unless `dirty-status-comment: false`). Per-PR failures are logged,
+counted, and never abort the loop. Dry-run logs the intended calls and exits 0
+without mutating.
+
+| Input | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `repo` | no | calling repo | `owner/name` |
+| `token` | yes | — | GitHub token for the API — the merge-bot App installation token, **never** `GITHUB_TOKEN` for live runs |
+| `default-branch` | no | `main` | Default branch to target |
+| `allowed-branch-prefix` | no | `bot/` | Only manage PRs whose head branch starts with this prefix |
+| `opt-in-label` | no | `automerge` | Label that opts a PR in when the head branch does not match |
+| `block-labels` | no | `needs-human,do-not-merge,skip-automerge` | Labels that exclude a PR from consideration |
+| `dry-run` | no | `true` | Log intended mutations without calling write endpoints |
+| `dirty-label` | no | `""` | Label to add to dirty (conflicted) PRs |
+| `dirty-status-comment` | no | `true` | Post a sticky status row via `status-comment` for dirty PRs |
+
+Outputs: `synced`, `dirty`, `skipped`, `failed` counts (GITHUB_OUTPUT), plus a
+summary table in GITHUB_STEP_SUMMARY.
+
+Note: this helper and the caller workflow it will be wired into are both under
+`blockedPaths` (helper under `actions/**`; the workflow under `.github/workflows/**`),
+so changes ship as human-reviewed, human-merged PRs. A later PR should supply
+the thin caller workflow in `.github/workflows/` with the official
+App-token wiring and the same concurrency/permissions posture as the other
+`.github/workflows/agent-*.yml` files; that wiring is deliberately out of scope
+here.
+
 ## `.github/automerge-policy.json` schema
 
 The trusted policy file read from the default branch by the `policy` job (see
