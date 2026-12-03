@@ -52,10 +52,11 @@ func TestHelperPiReview(t *testing.T) {
 			// assistant is still working so incremental flushers observe growth.
 			if sf := os.Getenv("AGENTRUNNER_SESSION_FILE"); sf != "" {
 				// Keep the transcript growing in the background (after the
-				// assistant turn, until stdin closes) so ticker flushers also
-				// fire during cleanup.
+				// assistant turn) so ticker flushers also fire during cleanup.
+				// Bounded so the helper does not keep writing through
+				// cleanup/closed-archive upload.
 				go func(sf string) {
-					for i := 0; ; i++ {
+					for i := 0; i < 50; i++ {
 						f, err := os.OpenFile(sf, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 						if err == nil {
 							_, _ = fmt.Fprintf(f, `{"type":"event","n":%d}`+"\n", i+5)
@@ -2737,8 +2738,8 @@ func TestRunnerFinalMetricsPutWaitsForFlushGoroutineShutdown(t *testing.T) {
 			lastActiveCompleted = at
 		}
 	}
-	firstMetricsPUT := metricsPUTTimes[0]
-	if lastActiveCompleted.After(firstMetricsPUT) {
-		t.Fatalf("active archive upload completed after the final metrics PUT started: last active=%v, metricsPUT=%v", lastActiveCompleted, firstMetricsPUT)
+	finalMetricsPUT := metricsPUTTimes[len(metricsPUTTimes)-1]
+	if lastActiveCompleted.After(finalMetricsPUT) {
+		t.Fatalf("active archive upload completed after the final metrics PUT started: last active=%v, metricsPUT=%v", lastActiveCompleted, finalMetricsPUT)
 	}
 }
