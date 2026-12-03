@@ -130,6 +130,110 @@ func parsePorcelainZStatus(raw string) (allPaths, stagePaths []string) {
 	return allPaths, stagePaths
 }
 
+// diffPathsSinceBase returns the paths changed by the PR's commits on the
+// current HEAD, resolved as `git diff --name-only origin/<baseRef>...HEAD`
+// (falling back to `<baseRef>...HEAD`). It returns (nil, nil) when baseRef is
+// empty; when baseRef is set but cannot be resolved it returns the error so
+// callers can fail closed.
+func diffPathsSinceBase(ctx context.Context, workspace, baseRef string) ([]string, error) {
+	ref := strings.TrimSpace(baseRef)
+	if ref == "" {
+		return nil, nil
+	}
+	for _, spec := range []string{"origin/" + ref + "...HEAD", ref + "...HEAD"} {
+		out, err := runGit(ctx, workspace, "", "diff", "--name-only", spec)
+		if err != nil {
+			continue
+		}
+		var paths []string
+		for _, line := range strings.Split(string(out), "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				paths = append(paths, line)
+			}
+		}
+		return paths, nil
+	}
+	return nil, fmt.Errorf("resolving base ref %q for diff validation", ref)
+}
+
+func resolveCommitTitle(res *Result, output string) string {
+	title := strings.TrimSpace(res.Title)
+	if title == "" {
+		title = strings.TrimSpace(res.Summary)
+	}
+	if title == "" {
+		if output == OutputRevertPR {
+			title = "chore: revert failing deployment"
+		} else {
+			title = "chore: apply automated changes"
+		}
+	}
+	if len([]rune(title)) > 120 {
+		title = string([]rune(title)[:117]) + "..."
+	}
+	return title
+}
+
+func (p *GhPoster) checkoutTargetBranch(ctx context.Context, workspace, branch string) error {
+	curBranchOut, err := runGit(ctx, workspace, "", "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return fmt.Errorf("reading current branch: %w", err)
+	}
+	if strings.TrimSpace(string(curBranchOut)) != branch {
+		if _, err := runGit(ctx, workspace, "", "checkout", "-b", branch); err != nil {
+			return fmt.Errorf("switching to target branch %q: %w", branch, err)
+		}
+	}
+	return nil
+}
+
+func (p *GhPoster) pushBranch(ctx context.Context, workspace, token, branch string, forceWithLease bool) error {
+	args := []string{"push"}
+	if forceWithLease {
+		args = append(args, "--force-with-lease")
+	}
+	args = append(args, "origin", "HEAD:refs/heads/"+branch)
+	if _, err := runGit(ctx, workspace, token, args...); err != nil {
+		return fmt.Errorf("pushing branch %q: %w", branch, err)
+	}
+	return nil
+}
+
+func (p *GhPoster) maybeCreatePR(ctx context.Context, ghBin, token string, req Request, res *Result, branch, title string) error {
+	if req.Output != OutputRevertPR && !req.OpenPR {
+		return nil
+	}
+	existingPR, err := findOpenPRNumber(ctx, ghBin, token, req.Repo, branch)
+	if err != nil {
+		return err
+	}
+	if existingPR > 0 {
+		res.OpenedPRNumber = existingPR
+		return nil
+	}
+	base := strings.TrimSpace(req.BaseRef)
+	if base == "" {
+		base = "main"
+	}
+	prBody := formatReviewMarkdown(res)
+	args := []string{
+		"pr", "create",
+		"--repo", req.Repo,
+		"--base", base,
+		"--head", branch,
+		"--title", title,
+		"--body", prBody,
+	}
+	out, err := runGH(ctx, ghBin, token, args, nil)
+	if err != nil {
+		return err
+	}
+	if createdPR := parsePRNumberFromURL(string(out)); createdPR > 0 {
+		res.OpenedPRNumber = createdPR
+	}
+	return nil
+}
+
 func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, req Request, res *Result) error {
 	if strings.TrimSpace(req.Workspace) == "" {
 		return fmt.Errorf("workspace is required for output %q", req.Output)
@@ -178,26 +282,75 @@ func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, re
 	// non-edit artifact; it must never be validated, staged, or committed.
 	changed = filterCollectorArtifacts(changed)
 	toStage = filterCollectorArtifacts(toStage)
+
+	var basePaths []string
+	if req.ForceWithLease {
+		// Rebased branches are validated against the base ref instead of
+		// only the worktree: the rebased commits themselves must not smuggle
+		// CI workflows or CODEOWNERS.
+		var baseErr error
+		basePaths, baseErr = diffPathsSinceBase(ctx, req.Workspace, req.BaseRef)
+		if len(changed) == 0 {
+			// Clean worktree after a rebase: verify HEAD actually advanced
+			// past origin/<branch>, otherwise there is nothing to push.
+			// An unresolvable base ref fails closed rather than pushing
+			// unvalidated rebased commits.
+			if baseErr != nil {
+				return baseErr
+			}
+			headOut, err := runGit(ctx, req.Workspace, "", "rev-parse", "HEAD")
+			if err != nil {
+				return fmt.Errorf("reading HEAD: %w", err)
+			}
+			if originOut, err := runGit(ctx, req.Workspace, "", "rev-parse", "origin/"+branch); err == nil &&
+				strings.TrimSpace(string(originOut)) == strings.TrimSpace(string(headOut)) {
+				return fmt.Errorf("no workspace changes to commit")
+			}
+			if len(basePaths) > 0 {
+				if err := validateChangedPaths(basePaths); err != nil {
+					return err
+				}
+			}
+			if err := p.checkoutTargetBranch(ctx, req.Workspace, branch); err != nil {
+				return err
+			}
+			if err := p.pushBranch(ctx, req.Workspace, token, branch, true); err != nil {
+				return err
+			}
+			return p.maybeCreatePR(ctx, ghBin, token, req, res, branch, resolveCommitTitle(res, req.Output))
+		}
+		// Dirty worktree on top of a rebased branch: validate both the worktree
+		// edits and the rebased diff, commit, then push with lease.
+		if err := validateChangedPaths(changed); err != nil {
+			return err
+		}
+		if baseErr == nil && len(basePaths) > 0 {
+			if err := validateChangedPaths(basePaths); err != nil {
+				return err
+			}
+		}
+		return p.commitAndPush(ctx, ghBin, token, req, res, branch, changed, toStage, true)
+	}
+
 	if err := validateChangedPaths(changed); err != nil {
 		return err
 	}
+	return p.commitAndPush(ctx, ghBin, token, req, res, branch, changed, toStage, false)
+}
 
-	curBranchOut, err := runGit(ctx, req.Workspace, "", "rev-parse", "--abbrev-ref", "HEAD")
-	if err != nil {
-		return fmt.Errorf("reading current branch: %w", err)
-	}
-	if strings.TrimSpace(string(curBranchOut)) != branch {
-		if _, err := runGit(ctx, req.Workspace, "", "checkout", "-b", branch); err != nil {
-			return fmt.Errorf("switching to target branch %q: %w", branch, err)
-		}
+// commitAndPush stages pending worktree changes, commits them, and pushes the
+// branch. When forceWithLease is true the push uses --force-with-lease.
+func (p *GhPoster) commitAndPush(ctx context.Context, ghBin, token string, req Request, res *Result, branch string, changed, toStage []string, forceWithLease bool) error {
+	if err := p.checkoutTargetBranch(ctx, req.Workspace, branch); err != nil {
+		return err
 	}
 
 	seen := make(map[string]struct{}, len(toStage))
 	uniqueStage := make([]string, 0, len(toStage))
-	for _, p := range toStage {
-		if _, ok := seen[p]; !ok {
-			seen[p] = struct{}{}
-			uniqueStage = append(uniqueStage, p)
+	for _, path := range toStage {
+		if _, ok := seen[path]; !ok {
+			seen[path] = struct{}{}
+			uniqueStage = append(uniqueStage, path)
 		}
 	}
 	if len(uniqueStage) > 0 {
@@ -207,21 +360,7 @@ func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, re
 		}
 	}
 
-	title := strings.TrimSpace(res.Title)
-	if title == "" {
-		title = strings.TrimSpace(res.Summary)
-	}
-	if title == "" {
-		if req.Output == OutputRevertPR {
-			title = "chore: revert failing deployment"
-		} else {
-			title = "chore: apply automated changes"
-		}
-	}
-	if len([]rune(title)) > 120 {
-		title = string([]rune(title)[:117]) + "..."
-	}
-
+	title := resolveCommitTitle(res, req.Output)
 	commitMsg := title
 	if summary := strings.TrimSpace(res.Summary); summary != "" && summary != title {
 		commitMsg = title + "\n\n" + summary
@@ -235,41 +374,10 @@ func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, re
 		return fmt.Errorf("committing changes: %w", err)
 	}
 
-	if _, err := runGit(ctx, req.Workspace, token, "push", "origin", "HEAD:refs/heads/"+branch); err != nil {
-		return fmt.Errorf("pushing branch %q: %w", branch, err)
+	if err := p.pushBranch(ctx, req.Workspace, token, branch, forceWithLease); err != nil {
+		return err
 	}
-
-	if req.Output == OutputRevertPR || req.OpenPR {
-		existingPR, err := findOpenPRNumber(ctx, ghBin, token, req.Repo, branch)
-		if err != nil {
-			return err
-		}
-		if existingPR > 0 {
-			res.OpenedPRNumber = existingPR
-			return nil
-		}
-		base := strings.TrimSpace(req.BaseRef)
-		if base == "" {
-			base = "main"
-		}
-		prBody := formatReviewMarkdown(res)
-		args := []string{
-			"pr", "create",
-			"--repo", req.Repo,
-			"--base", base,
-			"--head", branch,
-			"--title", title,
-			"--body", prBody,
-		}
-		out, err := runGH(ctx, ghBin, token, args, nil)
-		if err != nil {
-			return err
-		}
-		if createdPR := parsePRNumberFromURL(string(out)); createdPR > 0 {
-			res.OpenedPRNumber = createdPR
-		}
-	}
-	return nil
+	return p.maybeCreatePR(ctx, ghBin, token, req, res, branch, title)
 }
 
 var prURLNumberRegex = regexp.MustCompile(`/pull/([0-9]+)(?:[^0-9]|$)`)
