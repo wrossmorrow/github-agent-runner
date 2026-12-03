@@ -49,8 +49,30 @@ func TestHydrateFromEventAllShapes(t *testing.T) {
 			"issue": {"number": 55, "pull_request": {"url": "https://api.github.com/repos/org/repo/pulls/55"}}
 		}`)
 		got := HydrateFromEvent(Request{EventPath: ep, EventName: "issue_comment"})
-		if got.IssueNumber != 55 || got.PRNumber != 55 {
-			t.Fatalf("expected PRNumber=55 for PR issue_comment, got %+v", got)
+		if got.PRNumber != 55 || got.IssueNumber != 0 {
+			t.Fatalf("expected PRNumber=55 and IssueNumber=0 for PR issue_comment, got %+v", got)
+		}
+	})
+
+	t.Run("issue_comment on plain issue", func(t *testing.T) {
+		ep := writeEvent(t, `{
+			"repository": {"full_name": "org/repo"},
+			"issue": {"number": 42}
+		}`)
+		got := HydrateFromEvent(Request{EventPath: ep, EventName: "issue_comment"})
+		if got.IssueNumber != 42 || got.PRNumber != 0 {
+			t.Fatalf("expected IssueNumber=42 and PRNumber=0 for issue_comment on plain issue, got %+v", got)
+		}
+	})
+
+	t.Run("issue_comment on plain issue with null pull_request", func(t *testing.T) {
+		ep := writeEvent(t, `{
+			"repository": {"full_name": "org/repo"},
+			"issue": {"number": 43, "pull_request": null}
+		}`)
+		got := HydrateFromEvent(Request{EventPath: ep, EventName: "issue_comment"})
+		if got.IssueNumber != 43 || got.PRNumber != 0 {
+			t.Fatalf("expected IssueNumber=43 and PRNumber=0 for issue_comment with null pull_request, got %+v", got)
 		}
 	})
 
