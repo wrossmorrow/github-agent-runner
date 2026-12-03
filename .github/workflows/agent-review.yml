@@ -36,8 +36,9 @@ jobs:
       output: suggest
       instructions: |
         Review the PR diff against ${{ github.base_ref }}.
-        Deterministic checks (gofmt, go vet, go test -race, helm lint, actionlint, CRD diff)
-        already run in CI—do NOT spend turns repeating style or formatting nits.
+        Deterministic checks (gofmt, go vet, go test -race, helm lint, actionlint, CRD diff, workflow-helper tests)
+        already run in CI—do NOT run full build/test suites or spend turns repeating style/formatting nits
+        (only run a targeted single-test or syntax check if needed to verify a concrete bug hypothesis).
 
         Focus on:
         1. Security & isolation boundaries: ensure secrets/tokens never leak into the stock
@@ -50,7 +51,7 @@ jobs:
            lifecycle, error handling, or missing unit tests for new behavior.
 
         Only emit `error` severity for concrete bugs, security regressions, or broken invariants.
-        For small, locally verified fixes inside a single diff hunk, you may include a
+        For small, high-confidence fixes inside a single diff hunk, you may include a
         "suggestion" (and optional "startLine" < "line") on the inline comment.
 
         Note that `bot/*` PRs cannot modify `.github/workflows/**` or `CODEOWNERS`, so missing
