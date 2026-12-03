@@ -93,12 +93,12 @@ Set these on the repo (Settings → Secrets and variables → Actions → Variab
 |---|---|---|
 | `AGENT_REVIEW_BOT_LOGIN` | Variable | Review-bot login (e.g. `review-bot[bot]` — the `[bot]` suffix is required to match `pull_request_review.user.login`; the doctor warns without it). Used by the policy gate and the bot-thread-resolution steps. Fall back (`""`) if the repo has no review bot — the doctor will warn. |
 | `MERGE_BOT_APP_ID` | Variable | App id of the merge bot (enabled only when `MERGE_BOT_PRIVATE_KEY` is set). |
-| `MERGE_BOT_PRIVATE_KEY` | Secret | PEM key for the merge-bot App; consumed by the reusable-automerge merge job. |
+| `MERGE_BOT_PRIVATE_KEY` | Secret | PEM key for the merge-bot App; consumed by `reusable-automerge.yml` and `reusable-sync-prs.yml` (so `update-branch` dispatches `synchronize`). |
 | (gateway/session-sink/MCP secrets) | Secrets | `agent-gateway-token`, `session-hub-token` (or your sink token), per-MCP-server tokens — created in the runner namespace, not in Actions. |
 
 ## 5. Caller workflows + automerge policy
 
-Drop in the four caller workflows (thin wrappers around the reusable
+Drop in the five caller workflows (thin wrappers around the reusable
 workflows) and a policy file. In your repo, replace `./.github/workflows/reusable-*.yml`
 with the full-path upstream references (`@v0` tracks the latest published major):
 
@@ -106,8 +106,9 @@ with the full-path upstream references (`@v0` tracks the latest published major)
 |---|---|---|
 | `.github/workflows/agent-review.yml` | `pull_request` (paths-ignore non-code changes) | `reusable-review.yml@v0` |
 | `.github/workflows/agent-solve-issue.yml` | `workflow_dispatch` + `issue_comment` (`/solve`) | `reusable-solve-issue.yml@v0` |
-| `.github/workflows/agent-fix-pr.yml` | `pull_request_review` (`changes_requested` / `commented`) + `issue_comment` (`/fix`) + `workflow_dispatch` | `reusable-fix-pr.yml@v0` |
+| `.github/workflows/agent-fix-pr.yml` | `pull_request_review` (`changes_requested` / `commented`) + `issue_comment` (`/fix` / `/fix sync` / `/fix conflicts`) + `workflow_dispatch` | `reusable-fix-pr.yml@v0` |
 | `.github/workflows/agent-automerge.yml` | `pull_request_review` (`submitted`) + `workflow_dispatch` | `reusable-automerge.yml@v0` |
+| `.github/workflows/agent-sync-prs.yml` | `push` to `main` + `workflow_dispatch` | `reusable-sync-prs.yml@v0` |
 
 Example (adapted) `agent-review.yml`:
 
@@ -142,6 +143,7 @@ jobs:
 > | `agent-fix-pr.yml` (`reusable-fix-pr.yml`) | `contents: read` + `pull-requests: write` + `issues: read` |
 > | `agent-solve-issue.yml` (`reusable-solve-issue.yml`) | `contents: read` + `issues: write` |
 > | `agent-automerge.yml` (`reusable-automerge.yml`) | `contents: write` + `pull-requests: write` + `issues: read` |
+> | `agent-sync-prs.yml` (`reusable-sync-prs.yml`) | `contents: write` + `pull-requests: write` + `issues: read` + `actions: read` |
 >
 > Without them, the sticky `<!-- agentrunner:status -->` timeline fails static
 > permission validation at workflow startup. The optional `session-hub-url` input
@@ -156,7 +158,7 @@ jobs:
 > `pull-requests: write`). See [REUSABLE_WORKFLOWS.md](REUSABLE_WORKFLOWS.md#optional-resolving-addressed-bot-review-threads)
 > ("Resolving addressed bot review threads") for the full snippet.
 
-- [ ] Copy the four caller workflow files into `.github/workflows/`, swap in the reusable-workflow refs (`@v0`), and set `runner:` to your own scale-set name (e.g. `<repo>-review`)
+- [ ] Copy the five caller workflow files into `.github/workflows/`, swap in the reusable-workflow refs (`@v0`), and set `runner:` / `author-runner:` to your own scale-set name (e.g. `<repo>-review`) — or scaffold them directly with `agentrunner-doctor --init --apply --write-workflows-dir . --force`
 - [ ] Copy `.github/automerge-policy.json` as-is for now (see ramp-up in §8)
 - [ ] Confirm `inputs.verify-command` / `inputs.timeout-minutes` are appropriate for your repo (defaults: `just check`; timeout-minutes defaults to 15 min review / 20 min solve-issue & fix-pr)
 - [ ] Round-trip: run each caller by hand (workflow_dispatch) before trusting auto-triggers
@@ -236,12 +238,12 @@ agentrunner-doctor --init --apply --write-workflows-dir . \
   --workflow-ref v0 --review-bot-login 'review-bot[bot]'
 ```
 
-`--init` writes the four caller workflows (`agent-review.yml`, `agent-solve-issue.yml`,
-`agent-fix-pr.yml`, `agent-automerge.yml`) and `.github/automerge-policy.json` (dryRun: true,
+`--init` writes the five caller workflows (`agent-review.yml`, `agent-solve-issue.yml`,
+`agent-fix-pr.yml`, `agent-automerge.yml`, `agent-sync-prs.yml`) and `.github/automerge-policy.json` (dryRun: true,
 `allowedBranchPrefixes: ["bot/"]`) into the target directory — nothing is mutated remotely
-without `--apply`. Dry-run is the default and performs zero remote or local mutations.
+without `--apply`. Dry-run is the default and performs zero remote or local mutations. Passing `--force` on an already-onboarded repo refreshes existing caller workflows cleanly (for example to adopt `agent-sync-prs.yml` and updated inputs).
 
-> Tune `agentrunner-doctor`'s expected-workflow list in the binary if your repo adds a fifth caller — today it checks the four `agent-*.yml` callers.
+> `agentrunner-doctor` requires the core four `agent-*.yml` callers and automatically validates `agent-sync-prs.yml` when present (without warning repos that have not enabled sync yet).
 
 ## 8. Automerge ramp-up (staging, then prod)
 
