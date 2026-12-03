@@ -324,3 +324,44 @@ func TestRecordLineIsSingleLine(t *testing.T) {
 		t.Errorf("record line contains newline")
 	}
 }
+
+func TestCollectorSampleCountIsMonotonicBeyondRingCapacity(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "metrics.jsonl")
+	col, err := NewCollector(Options{
+		Path:     path,
+		Interval: time.Hour, // ticker never fires; samples come from SampleOnce/Stop
+		RingSize: 3,
+		Provider: NewLinuxProvider(LinuxOptions{
+			CgroupRoot: filepath.Join(dir, "cgroup"),
+			ProcRoot:   filepath.Join(dir, "proc"),
+			WorkDir:    dir,
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	col.Start(context.Background())
+	defer col.Stop()
+
+	if got := col.SampleCount(); got != 0 {
+		t.Fatalf("SampleCount before any sample = %d, want 0", got)
+	}
+	for i := 0; i < 7; i++ {
+		col.SampleOnce()
+	}
+
+	// Ring is bounded, but the counter must keep growing.
+	if got := len(col.Snapshot()); got != 3 {
+		t.Fatalf("snapshot = %d records, want 3 (ring size)", got)
+	}
+	if got := col.SampleCount(); got != 7 {
+		t.Fatalf("SampleCount = %d, want 7", got)
+	}
+
+	// Stop appends a final sample; the counter must reflect it too.
+	col.Stop()
+	if got := col.SampleCount(); got != 8 {
+		t.Fatalf("SampleCount after Stop = %d, want 8", got)
+	}
+}

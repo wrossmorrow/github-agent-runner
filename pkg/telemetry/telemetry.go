@@ -95,6 +95,7 @@ type Collector struct {
 
 	mu     sync.Mutex
 	ring   []Record
+	total  int
 	file   *os.File
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -224,6 +225,16 @@ func (c *Collector) append(rec Record) {
 	if len(c.ring) > c.ringSize {
 		c.ring = append([]Record(nil), c.ring[len(c.ring)-c.ringSize:]...)
 	}
+	c.total++
+}
+
+// SampleCount returns the total number of samples appended since the collector
+// was created. It is monotonic and never decreases, even once the ring buffer
+// saturates (unlike len(Snapshot()), which is capped at the ring size).
+func (c *Collector) SampleCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.total
 }
 
 // Snapshot returns a copy of the records in the ring buffer (oldest first).

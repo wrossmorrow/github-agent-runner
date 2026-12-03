@@ -1003,13 +1003,15 @@ func buildChildEnv(cfg Config, req Request, piDir string) []string {
 	return env
 }
 
-// sampleCountOf returns the number of telemetry samples in the collector's
-// ring buffer (0 when the collector is disabled/absent).
+// sampleCountOf returns the total number of telemetry samples collected so
+// far (0 when the collector is disabled/absent). The counter is monotonic,
+// unlike the ring length, so it keeps growing once the ring saturates and the
+// quiet-transcript flush ticker keeps firing for the whole run.
 func sampleCountOf(collector *telemetry.Collector) int {
 	if collector == nil {
 		return 0
 	}
-	return len(collector.Snapshot())
+	return collector.SampleCount()
 }
 
 // fileSizeOrZero returns the current size of path, or zero when it does not exist.
