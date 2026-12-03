@@ -287,7 +287,11 @@ func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, re
 	if req.ForceWithLease {
 		// Rebased branches are validated against the base ref instead of
 		// only the worktree: the rebased commits themselves must not smuggle
-		// CI workflows or CODEOWNERS.
+		// CI workflows or CODEOWNERS. BaseRef is required: an empty base ref
+		// would skip that validation entirely, so fail closed.
+		if strings.TrimSpace(req.BaseRef) == "" {
+			return fmt.Errorf("baseRef is required when forceWithLease is true")
+		}
 		var baseErr error
 		basePaths, baseErr = diffPathsSinceBase(ctx, req.Workspace, req.BaseRef)
 		if len(changed) == 0 {
@@ -324,7 +328,12 @@ func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, re
 		if err := validateChangedPaths(changed); err != nil {
 			return err
 		}
-		if baseErr == nil && len(basePaths) > 0 {
+		// Fail closed on an unresolvable base ref (same invariant as the
+		// clean path above): rebased commits must never be pushed unvalidated.
+		if baseErr != nil {
+			return baseErr
+		}
+		if len(basePaths) > 0 {
 			if err := validateChangedPaths(basePaths); err != nil {
 				return err
 			}

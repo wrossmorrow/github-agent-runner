@@ -35,6 +35,9 @@ type Request struct {
 	// merge conflicts against the base branch), since rebased history cannot be
 	// reached by a plain fast-forward push. Default false preserves the
 	// non-force push and the dirty-worktree requirement.
+	// When true, BaseRef must be set: the rebased commits are validated
+	// against `<baseRef>...HEAD`, and an empty or unresolvable base fails
+	// closed rather than pushing unvalidated rebased commits.
 	ForceWithLease bool   `json:"forceWithLease,omitempty"`
 	Tag            string `json:"tag,omitempty"`
 	Environment    string `json:"environment,omitempty"`

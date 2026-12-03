@@ -840,3 +840,65 @@ func TestGhPosterBranchCommitForceWithLeaseDirtyOnRebasedBranch(t *testing.T) {
 		t.Fatalf("expected --force-with-lease push in log, got:\n%s", string(logRaw))
 	}
 }
+
+func TestGhPosterBranchCommitForceWithLeaseEmptyBaseRefRejected(t *testing.T) {
+	_, workDir, branch, _ := setupRebasedBotBranch(t)
+	logPath := installGitShim(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:      workDir,
+		Repo:           "org/repo",
+		Output:         OutputBranchCommit,
+		TargetBranch:   branch,
+		ForceWithLease: true,
+	}, &Result{Verdict: "APPROVE", Title: "rebased"})
+	if err == nil || !strings.Contains(err.Error(), "baseRef is required") {
+		t.Fatalf("expected baseRef-required error, got %v", err)
+	}
+
+	logRaw, _ := os.ReadFile(logPath)
+	if strings.Contains(string(logRaw), "push") {
+		t.Fatalf("no push expected when baseRef is empty, log:\n%s", string(logRaw))
+	}
+}
+
+func TestGhPosterBranchCommitForceWithLeaseDirtyUnresolvableBaseRefRejected(t *testing.T) {
+	bareDir, workDir, branch, oldRemoteSHA := setupRebasedBotBranch(t)
+	logPath := installGitShim(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Fixed() bool { return true }\nfunc Dirty() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:      workDir,
+		Repo:           "org/repo",
+		Output:         OutputBranchCommit,
+		TargetBranch:   branch,
+		BaseRef:        "nonexistent-base",
+		ForceWithLease: true,
+	}, &Result{Verdict: "APPROVE", Title: "dirty on rebased", Summary: "dirty worktree commit"})
+	if err == nil || !strings.Contains(err.Error(), "nonexistent-base") {
+		t.Fatalf("expected unresolvable base ref error, got %v", err)
+	}
+
+	// No push must have occurred and the remote must remain at the pre-rebase SHA.
+	logRaw, _ := os.ReadFile(logPath)
+	if strings.Contains(string(logRaw), "push") {
+		t.Fatalf("no push expected on unresolvable base, log:\n%s", string(logRaw))
+	}
+	remoteSHA := strings.TrimSpace(string(mustExec(t, "git", "-C", bareDir, "rev-parse", "refs/heads/"+branch)))
+	if remoteSHA != oldRemoteSHA {
+		t.Fatalf("remote branch must remain at pre-rebase SHA %s, got %s", oldRemoteSHA, remoteSHA)
+	}
+}
