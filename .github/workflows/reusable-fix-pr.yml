@@ -80,6 +80,16 @@ on:
         required: false
         type: string
         default: ""
+      fix-mode:
+        description: Hydration mode for the PR fix run (review | conflicts)
+        required: false
+        type: string
+        default: "review"
+      max-conflict-rounds:
+        description: Maximum autonomous conflict-resolution rounds on this PR before skipping
+        required: false
+        type: string
+        default: "2"
 
 permissions:
   contents: read
@@ -102,9 +112,9 @@ jobs:
           repo: ${{ github.repository }}
           token: ${{ github.token }}
           pr-number: ${{ inputs.pr-number }}
-          status-stage: fix
+          status-stage: ${{ (inputs.fix-mode == 'conflicts' || startsWith(inputs.comment-body, '/fix sync') || startsWith(inputs.comment-body, '/fix conflicts')) && 'conflict-fix' || 'fix' }}
           status-outcome: started
-          status-details: "Starting PR fix run"
+          status-details: ${{ (inputs.fix-mode == 'conflicts' || startsWith(inputs.comment-body, '/fix sync') || startsWith(inputs.comment-body, '/fix conflicts')) && 'Starting PR conflict resolution' || 'Starting PR fix run' }}
           status-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   fix:
@@ -119,6 +129,9 @@ jobs:
     outputs:
       skipped: ${{ steps.hydrate.outputs.skip }}
       head_ref: ${{ steps.hydrate.outputs.head_ref }}
+      force_with_lease: ${{ steps.hydrate.outputs.force_with_lease }}
+      resolved_fix_mode: ${{ steps.hydrate.outputs.resolved_fix_mode }}
+      cap_reached: ${{ steps.hydrate.outputs.cap_reached }}
       session_id: ${{ steps.run.outputs.session-id }}
       wip_artifact_url: ${{ steps.upload_snapshot.outputs.artifact-url }}
     steps:
@@ -139,6 +152,8 @@ jobs:
           review-body: ${{ inputs.review-body }}
           verify-command: ${{ inputs.verify-command }}
           resume-run-id: ${{ inputs.resume-run-id }}
+          fix-mode: ${{ inputs.fix-mode }}
+          max-conflict-rounds: ${{ inputs.max-conflict-rounds }}
 
       - if: steps.hydrate.outputs.skip != 'true'
         uses: actions/checkout@v7
@@ -185,9 +200,11 @@ jobs:
           fail-on: none
           output: branch-commit
           branch: ${{ steps.hydrate.outputs.head_ref }}
+          base-ref: ${{ steps.hydrate.outputs.base_ref }}
           pr-number: ${{ inputs.pr-number }}
           open-pr: "false"
           allow-dirty: ${{ steps.apply_wip.outputs.applied == 'true' && 'true' || 'false' }}
+          force-with-lease: ${{ steps.hydrate.outputs.force_with_lease == 'true' && 'true' || 'false' }}
 
       - id: snapshot
         if: ${{ always() && steps.hydrate.outputs.skip != 'true' && steps.run.outcome != 'success' && steps.run.outcome != 'skipped' }}
@@ -219,23 +236,44 @@ jobs:
         env:
           FIX_RESULT: ${{ needs.fix.result }}
           SKIPPED: ${{ needs.fix.outputs.skipped }}
+          RESOLVED_FIX_MODE: ${{ needs.fix.outputs.resolved_fix_mode }}
+          INPUT_FIX_MODE: ${{ inputs.fix-mode }}
+          CAP_REACHED: ${{ needs.fix.outputs.cap_reached }}
           HEAD_REF: ${{ needs.fix.outputs.head_ref }}
           SESSION_ID: ${{ needs.fix.outputs.session_id }}
           WIP_ARTIFACT_URL: ${{ needs.fix.outputs.wip_artifact_url }}
           SESSION_HUB_URL: ${{ inputs.session-hub-url }}
         run: |
           set -euo pipefail
+          stage="fix"
+          if [ "$RESOLVED_FIX_MODE" = "conflicts" ] || [ "$INPUT_FIX_MODE" = "conflicts" ]; then
+            stage="conflict-fix"
+          fi
+
           outcome="failed"
           details="Fix run failed (result=${FIX_RESULT}, branch=${HEAD_REF:-unknown})"
+          if [ "$stage" = "conflict-fix" ]; then
+            details="Conflict resolution failed (result=${FIX_RESULT}, branch=${HEAD_REF:-unknown})"
+          fi
           session_url=""
+          add_labels=""
           base_hub="${SESSION_HUB_URL%/}"
 
           if [ "$SKIPPED" = "true" ]; then
             outcome="skipped"
-            details="Skipped by hydration/loop guard"
+            if [ "$CAP_REACHED" = "true" ]; then
+              add_labels="needs-human"
+              details="Reached autonomous ${stage} cap; added needs-human"
+            else
+              details="Skipped by hydration/loop guard"
+            fi
           elif [ "$FIX_RESULT" = "success" ]; then
             outcome="completed"
-            details="Pushed fix update to ${HEAD_REF:-PR branch}"
+            if [ "$stage" = "conflict-fix" ]; then
+              details="Rebased and pushed conflict resolution to ${HEAD_REF:-PR branch}"
+            else
+              details="Pushed fix update to ${HEAD_REF:-PR branch}"
+            fi
           elif [ -n "$WIP_ARTIFACT_URL" ]; then
             details="${details}; [WIP patch](${WIP_ARTIFACT_URL})"
           fi
@@ -244,9 +282,11 @@ jobs:
           fi
 
           {
+            printf 'stage=%s\n' "$stage"
             printf 'outcome=%s\n' "$outcome"
             printf 'details<<AGENTRUNNER_STATUS_EOF\n%s\nAGENTRUNNER_STATUS_EOF\n' "$details"
             printf 'session_url=%s\n' "$session_url"
+            printf 'add_labels=%s\n' "$add_labels"
           } >> "$GITHUB_OUTPUT"
 
       - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
@@ -255,8 +295,9 @@ jobs:
           repo: ${{ github.repository }}
           token: ${{ github.token }}
           pr-number: ${{ inputs.pr-number }}
-          status-stage: fix
+          status-stage: ${{ steps.summary.outputs.stage }}
           status-outcome: ${{ steps.summary.outputs.outcome }}
           status-details: ${{ steps.summary.outputs.details }}
           status-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           status-session-url: ${{ steps.summary.outputs.session_url }}
+          add-labels: ${{ steps.summary.outputs.add_labels }}

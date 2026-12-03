@@ -272,3 +272,132 @@ func TestActionModelForwardedWhenSet(t *testing.T) {
 		t.Fatalf("expected model=claude-opus-4-5 in payload, got %v", payload["model"])
 	}
 }
+
+func runActionWithEnv(t *testing.T, script, workspace string, extraEnv ...string) (payload map[string]any, stdout string, exitCode int) {
+	t.Helper()
+	bin := t.TempDir()
+	wrap := t.TempDir()
+	capture := filepath.Join(wrap, "payload.json")
+	stubCurl(t, bin, capture)
+
+	if workspace == "" {
+		workspace = filepath.Join(wrap, "workspace")
+		if err := os.MkdirAll(workspace, 0o755); err != nil {
+			t.Fatalf("mkdir workspace: %v", err)
+		}
+	}
+	outFile := filepath.Join(wrap, "gh_output")
+	summaryFile := filepath.Join(wrap, "gh_summary")
+	for _, f := range []string{outFile, summaryFile} {
+		if err := os.WriteFile(f, []byte{}, 0o644); err != nil {
+			t.Fatalf("write file %s: %v", f, err)
+		}
+	}
+
+	env := []string{
+		"AGENT_INSTRUCTIONS=test instruction",
+		"AGENT_FAIL_ON=error",
+		"AGENT_OUTPUT=stdout",
+		"AGENT_BRANCH=",
+		"AGENT_OPEN_PR=false",
+		"AGENT_TAG=",
+		"AGENT_PR_NUMBER=",
+		"AGENT_MODEL=",
+		"AGENT_ENDPOINT=http://127.0.0.1:8788/run",
+		"GITHUB_WORKSPACE=" + workspace,
+		"GITHUB_EVENT_PATH=" + filepath.Join(wrap, "event.json"),
+		"GITHUB_EVENT_NAME=workflow_dispatch",
+		"GITHUB_REPOSITORY=octo/repo",
+		"GITHUB_RUN_ID=123",
+		"GITHUB_REF_TYPE=",
+		"GITHUB_OUTPUT=" + outFile,
+		"GITHUB_STEP_SUMMARY=" + summaryFile,
+		"FAKE_CURL_CAPTURE=" + capture,
+		"PATH=" + bin + ":" + os.Getenv("PATH"),
+	}
+	env = append(env, extraEnv...)
+
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Env = env
+	var out strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	if err == nil {
+		exitCode = 0
+	} else {
+		if ee, ok := err.(*exec.ExitError); ok {
+			exitCode = ee.ExitCode()
+		} else {
+			t.Fatalf("run script: %v", err)
+		}
+	}
+
+	raw, _ := os.ReadFile(capture)
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("payload is not valid JSON: %v\n%s", err, raw)
+		}
+	}
+	return payload, out.String(), exitCode
+}
+
+func TestActionBaseRefOmittedWhenEmptyAndForwardedWhenSet(t *testing.T) {
+	script := extractRunScript(t)
+	payload, _, code := runActionWithEnv(t, script, "")
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d", code)
+	}
+	if _, ok := payload["baseRef"]; ok {
+		t.Fatalf("expected baseRef to be omitted when empty, got %v", payload["baseRef"])
+	}
+
+	payload, _, code = runActionWithEnv(t, script, "", "AGENT_BASE_REF=main")
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d", code)
+	}
+	if payload["baseRef"] != "main" {
+		t.Fatalf("expected baseRef=main in payload, got %v", payload["baseRef"])
+	}
+}
+
+func TestActionForceWithLeaseConfiguresGitIdentity(t *testing.T) {
+	script := extractRunScript(t)
+	workspace := t.TempDir()
+	initCmd := exec.Command("git", "init", workspace)
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, out)
+	}
+
+	payload, stdout, code := runActionWithEnv(
+		t, script, workspace,
+		"AGENT_FORCE_WITH_LEASE=true",
+		"AGENT_BASE_REF=main",
+	)
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d\n%s", code, stdout)
+	}
+	if payload["forceWithLease"] != true {
+		t.Fatalf("expected forceWithLease=true, got %v", payload["forceWithLease"])
+	}
+	if payload["baseRef"] != "main" {
+		t.Fatalf("expected baseRef=main, got %v", payload["baseRef"])
+	}
+
+	for _, tc := range []struct {
+		key  string
+		want string
+	}{
+		{"user.name", "agentrunner-bot"},
+		{"user.email", "agentrunner-bot@users.noreply.github.com"},
+		{"core.editor", "true"},
+	} {
+		out, err := exec.Command("git", "-C", workspace, "config", "--get", tc.key).Output()
+		if err != nil {
+			t.Fatalf("git config --get %s failed: %v", tc.key, err)
+		}
+		if got := strings.TrimSpace(string(out)); got != tc.want {
+			t.Fatalf("git config %s = %q, want %q", tc.key, got, tc.want)
+		}
+	}
+}

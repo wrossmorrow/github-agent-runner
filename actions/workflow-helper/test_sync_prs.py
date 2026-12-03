@@ -343,7 +343,11 @@ class TestMain(unittest.TestCase):
             os.environ["REPO"] = "o/r"
             os.environ["GH_TOKEN"] = "t"
             os.environ["DRY_RUN"] = "true"
-            gh = FakeGh(prs=[make_pr(1, mergeable_state="behind")])
+            gh = FakeGh(prs=[
+                make_pr(1, mergeable_state="behind"),
+                make_pr(4, mergeable_state="dirty"),
+                make_pr(7, mergeable_state="dirty"),
+            ])
             synced = {}
 
             original_sync_prs = sync_prs.sync_prs
@@ -359,7 +363,39 @@ class TestMain(unittest.TestCase):
                 with redirect_stdout(buf):
                     code = sync_prs.main([])
                 self.assertEqual(code, 0)
-                self.assertIn("1 synced", buf.getvalue())
+                self.assertIn("1 synced, 2 dirty", buf.getvalue())
+                self.assertEqual(synced["result"]["dirty_prs"], [4, 7])
+                with open(os.environ["GITHUB_OUTPUT"], encoding="utf-8") as fh:
+                    out_text = fh.read()
+                self.assertIn("dirty_prs=[4,7]", out_text)
+            finally:
+                sync_prs.sync_prs = original_sync_prs
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_main_writes_empty_dirty_prs_array_when_none_dirty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            keys = ["GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "REPO", "GH_TOKEN", "DRY_RUN"]
+            old = {k: os.environ.get(k) for k in keys}
+            os.environ["GITHUB_OUTPUT"] = os.path.join(tmp, "out")
+            os.environ["GITHUB_STEP_SUMMARY"] = os.path.join(tmp, "sum")
+            os.environ["REPO"] = "o/r"
+            os.environ["GH_TOKEN"] = "t"
+            os.environ["DRY_RUN"] = "true"
+            gh = FakeGh(prs=[make_pr(1, mergeable_state="behind")])
+            original_sync_prs = sync_prs.sync_prs
+            sync_prs.sync_prs = lambda **kwargs: original_sync_prs(gh=gh, **kwargs)
+            try:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    code = sync_prs.main([])
+                self.assertEqual(code, 0)
+                with open(os.environ["GITHUB_OUTPUT"], encoding="utf-8") as fh:
+                    out_text = fh.read()
+                self.assertIn("dirty_prs=[]", out_text)
             finally:
                 sync_prs.sync_prs = original_sync_prs
                 for k, v in old.items():

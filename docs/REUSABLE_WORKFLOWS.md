@@ -1,6 +1,6 @@
 # Reusable Agent Workflows
 
-The autonomous loop is composed from four reusable workflows in
+The autonomous loop is composed from five reusable workflows in
 [`.github/workflows/`](../.github/workflows/) — no inline scripts are copied into
 caller repositories:
 
@@ -8,15 +8,17 @@ caller repositories:
 | :--- | :--- |
 | [`reusable-review.yml`](../.github/workflows/reusable-review.yml) | Read-only PR review on an ARC review runner |
 | [`reusable-solve-issue.yml`](../.github/workflows/reusable-solve-issue.yml) | Implement an issue, push a branch, open a PR |
-| [`reusable-fix-pr.yml`](../.github/workflows/reusable-fix-pr.yml) | Update a PR in response to review feedback |
+| [`reusable-fix-pr.yml`](../.github/workflows/reusable-fix-pr.yml) | Update a PR in response to review feedback or rebase conflicts |
 | [`reusable-automerge.yml`](../.github/workflows/reusable-automerge.yml) | Policy-gated, agent-audited automerge |
+| [`reusable-sync-prs.yml`](../.github/workflows/reusable-sync-prs.yml) | Sync `behind` PRs server-side and resolve `dirty` PR conflicts |
 
 Callers own trigger gating (a `/solve` comment, an approved review, etc.); the
 reusable workflows own hydration, checkout, the agent run, and publishing. The
 canonical callers are [`agent-review.yml`](../.github/workflows/agent-review.yml),
 [`agent-solve-issue.yml`](../.github/workflows/agent-solve-issue.yml),
-[`agent-fix-pr.yml`](../.github/workflows/agent-fix-pr.yml), and
-[`agent-automerge.yml`](../.github/workflows/agent-automerge.yml).
+[`agent-fix-pr.yml`](../.github/workflows/agent-fix-pr.yml),
+[`agent-automerge.yml`](../.github/workflows/agent-automerge.yml), and
+[`agent-sync-prs.yml`](../.github/workflows/agent-sync-prs.yml).
 
 ## Calling a reusable workflow
 
@@ -42,8 +44,8 @@ jobs:
 | Name | Kind | Required | Used by | Purpose |
 | :--- | :--- | :---: | :--- | :--- |
 | `AGENT_REVIEW_BOT_LOGIN` | variable | Optional | review (optional) / fix-pr / automerge callers | Pinned review-bot login (e.g. `review-bot[bot]`). When set, only reviews by that bot trigger the loop, and thread-resolution steps know which bot threads may be resolved; empty disables bot-only gating. |
-| `MERGE_BOT_APP_ID` | variable | Optional | automerge caller | GitHub App ID of the merge bot. Set it together with the secret below. |
-| `MERGE_BOT_PRIVATE_KEY` | secret | Only when `MERGE_BOT_APP_ID` is set | automerge caller | PEM private key of the merge-bot GitHub App, used by `actions/create-github-app-token` inside the workflow. |
+| `MERGE_BOT_APP_ID` | variable | Optional | automerge / sync-prs callers | GitHub App ID of the merge bot. Set it together with the secret below. |
+| `MERGE_BOT_PRIVATE_KEY` | secret | Only when `MERGE_BOT_APP_ID` is set | automerge / sync-prs callers | PEM private key of the merge-bot GitHub App, used by `actions/create-github-app-token` inside the workflow. |
 
 The repo's `agent-*` callers read these as `${{ vars.AGENT_REVIEW_BOT_LOGIN }}`,
 `${{ vars.MERGE_BOT_APP_ID }}` and `${{ secrets.MERGE_BOT_PRIVATE_KEY }}` and pass
@@ -180,6 +182,8 @@ closed/fork PRs; checkout runs against the PR head ref.
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on PR |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 | `resume-run-id` | no | `""` | Optional workflow run ID whose WIP patch artifact to restore before fixing |
+| `fix-mode` | no | `review` | Hydration mode for the PR fix run (`review` \| `conflicts`) |
+| `max-conflict-rounds` | no | `"2"` | Maximum autonomous conflict-resolution rounds on this PR before skipping |
 
 Secrets: none. Permissions: `contents: read`, `pull-requests: write`, `issues: read`, `actions: read` (`fix` runner job holds `contents: read`, `pull-requests: read`, `issues: read`, `actions: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
 
@@ -201,6 +205,10 @@ If the agent step fails or times out with uncommitted changes in the workspace, 
 ### Resuming a failed run
 
 Comment triggers support `/fix resume [run-id] [extra guidance]` (and `workflow_dispatch` supports `resume-run-id`). When present, hydration lists the repo's WIP artifacts (paginated, `agent-wip-pr-<pr>-*`, non-expired), pins the match to the given run id when provided, downloads and applies `wip.patch` fail-open via `actions/download-artifact` + `git apply`, and passes `allow-dirty: "true"` to the agent step. `actions: read` is required for artifact discovery and download (403 fails open with a warning and falls back to clean-slate).
+
+### Resolving merge conflicts
+
+Conflict-resolution mode is entered automatically on `/fix sync [guidance]` or `/fix conflicts [guidance]` comments, or via `fix-mode: conflicts` on `workflow_dispatch`. Hydration verifies the PR is open, same-repo, not carrying `needs-human`/`do-not-merge`, and in `mergeable_state == "dirty"` (retrying up to 3 times while `unknown`). When prior completed/failed `conflict-fix`/`sync` status rows reach `max-conflict-rounds`, hydration skips with `cap_reached=true` and `status_end` adds `needs-human`. Otherwise, `reusable-fix-pr.yml` passes `base-ref` and `force-with-lease: "true"` to the action step so `agentrunnerd` validates all rebased commits against `base-ref` before pushing with `--force-with-lease`, and records the run under stage `conflict-fix`.
 
 ## 4. Reusable Agent Automerge (`reusable-automerge.yml`)
 
@@ -248,57 +256,72 @@ jobs:
       MERGE_BOT_PRIVATE_KEY: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
 ```
 
-## Agent Sync PRs (`sync-prs` helper mode)
+## 5. Reusable Agent Sync PRs (`reusable-sync-prs.yml`)
 
-The `sync-prs` mode repairs `behind` PRs server-side after `main` advances,
-instead of doing a local `git merge main` from an egress-restricted runner. It
-is a stdlib-only workflow-helper mode (`actions/workflow-helper/sync_prs.py`),
-not a reusable workflow — a caller is expected to wire it into a thin workflow
-ashore (e.g. `push` to `main` + `workflow_dispatch`).
+Keeps eligible open PRs up to date after `main` advances in three coordinated jobs:
+
+1. `sync` (`ubuntu-latest`) calls `sync-prs` in `actions/workflow-helper` to list
+   open, non-draft PRs targeting `default-branch` whose head branch starts with
+   `allowed-branch-prefix` **or** carries `opt-in-label`, and that carry no
+   blocking label (`block-labels`). `behind` PRs are updated server-side via
+   `PUT /repos/{owner}/{repo}/pulls/{n}/update-branch` (prioritizing PRs with a
+   current-HEAD `APPROVED` review or queued auto-merge). `dirty` PRs are never
+   updated via `update-branch`; they are optionally labeled (`dirty-label`),
+   recorded in sticky status comments (when `dirty-status-comment: true`), and
+   emitted in the compact JSON array output `dirty-prs`.
+2. `conflict_fix` (`author-runner`, conditional matrix over `dirty-prs` when
+   `dry-run: false`, `auto-conflict-fix: true`, and `author-runner` is set)
+   hydrates each dirty PR with `fix-mode: conflicts`, rebases onto `base-ref`,
+   runs `verify-command`, pushes via `force-with-lease: "true"`, and snapshots a
+   WIP patch artifact on failure.
+3. `conflict_fix_status` (`ubuntu-latest`, when `status-comments: true`) writes a
+   `conflict-fix` sticky status row for each dirty PR in the matrix and adds the
+   `needs-human` label when `max-conflict-rounds` is exhausted.
 
 **Critical token caveat:** `update-branch` called with `GITHUB_TOKEN` does **not**
-dispatch `pull_request: synchronize`, so CI and `agent-review` would not re-run
-on the new HEAD. The merge-bot App installation token **does** dispatch
-`synchronize`. Pass the merge-bot App installation token as `token` (via
-`actions/create-github-app-token@v2` with `permission-pull-requests: write`) —
-never `GITHUB_TOKEN` — for live runs. Dry-run mode (`dry-run: true`) needs no
-real token and performs no mutations.
-
-The helper lists open, non-draft PRs targeting the default branch whose head
-branch starts with `allowed-branch-prefix` **or** carries `opt-in-label`, and
-that carry no blocking label. It skips PRs still computing (`mergeable: null`)
-and `clean` PRs. For each `behind` PR it issues server-side
-`PUT /repos/{owner}/{repo}/pulls/{n}/update-branch`, with PRs that already have
-an APPROVED review on the current head SHA or a queued auto-merge processed
-first (un-stalling queued automerges). For `dirty` PRs it does not attempt an
-update; it logs the PR number, adds the configurable `dirty-label` (if set),
-and posts/updates a sticky status row via the `status-comment` mode noting the
-conflict (unless `dirty-status-comment: false`). Per-PR failures are logged,
-counted, and never abort the loop. Dry-run logs the intended calls and exits 0
-without mutating.
+dispatch `pull_request: synchronize`, so CI and `agent-review` will not re-run
+on the new HEAD. Pass `merge-bot-app-id` + `MERGE_BOT_PRIVATE_KEY` for live
+runs so `actions/create-github-app-token@v2` mints a merge-bot installation
+token that dispatches `synchronize`. When `merge-bot-app-id` is unset in a live
+run, the workflow logs a warning and falls back to `github.token`.
 
 | Input | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
-| `repo` | no | calling repo | `owner/name` |
-| `token` | yes | — | GitHub token for the API — the merge-bot App installation token, **never** `GITHUB_TOKEN` for live runs |
-| `default-branch` | no | `main` | Default branch to target |
-| `allowed-branch-prefix` | no | `bot/` | Only manage PRs whose head branch starts with this prefix |
-| `opt-in-label` | no | `automerge` | Label that opts a PR in when the head branch does not match |
-| `block-labels` | no | `needs-human,do-not-merge,skip-automerge` | Labels that exclude a PR from consideration |
+| `author-runner` | no | `""` | ARC author runner scale-set label for automatic `dirty` PR conflict resolution (empty disables the agent conflict-fix job) |
+| `merge-bot-app-id` | no | `""` | Merge bot App ID (needs `MERGE_BOT_PRIVATE_KEY` so `update-branch` dispatches `synchronize`) |
+| `default-branch` | no | `main` | Default base branch to target |
+| `allowed-branch-prefix` | no | `bot/` | Manage open PRs whose head branch starts with this prefix |
+| `opt-in-label` | no | `automerge` | Label opting in PRs whose head branch does not match `allowed-branch-prefix` |
+| `block-labels` | no | `needs-human,do-not-merge,skip-automerge` | Comma-separated labels that exclude a PR from sync |
 | `dry-run` | no | `true` | Log intended mutations without calling write endpoints |
 | `dirty-label` | no | `""` | Label to add to dirty (conflicted) PRs |
-| `dirty-status-comment` | no | `true` | Post a sticky status row via `status-comment` for dirty PRs |
+| `dirty-status-comment` | no | `true` | Record dirty conflicts in sticky status comments during `sync` |
+| `auto-conflict-fix` | no | `true` | Automatically run `conflict_fix` on `dirty-prs` after live sync |
+| `max-conflict-rounds` | no | `"2"` | Maximum autonomous conflict-resolution rounds per PR before skipping |
+| `verify-command` | no | `just check` | Validation command the conflict-fix agent runs after rebasing |
+| `model` | no | `""` | Per-run model override for conflict-fix runs |
+| `timeout-minutes` | no | `20` | Job timeout in minutes for each conflict-fix run |
+| `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comments for conflict-fix runs |
+| `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 
-Outputs: `synced`, `dirty`, `skipped`, `failed` counts (GITHUB_OUTPUT), plus a
-summary table in GITHUB_STEP_SUMMARY.
+- Secrets: `MERGE_BOT_PRIVATE_KEY` (optional; required with `merge-bot-app-id`)
+- Permissions: `contents: write`, `pull-requests: write`, `issues: read`, `actions: read`
+  (`sync` writes `contents` + `pull-requests`; `conflict_fix` keeps `contents: read`,
+  `pull-requests: read`, `issues: read`, `actions: read`; `conflict_fix_status` holds
+  `pull-requests: write` + `actions: read`)
+- Outputs: `synced`, `dirty`, `skipped`, `failed`, `dirty-prs`
 
-Note: this helper and the caller workflow it will be wired into are both under
-`blockedPaths` (helper under `actions/**`; the workflow under `.github/workflows/**`),
-so changes ship as human-reviewed, human-merged PRs. A later PR should supply
-the thin caller workflow in `.github/workflows/` with the official
-App-token wiring and the same concurrency/permissions posture as the other
-`.github/workflows/agent-*.yml` files; that wiring is deliberately out of scope
-here.
+```yaml
+jobs:
+  sync:
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-sync-prs.yml@main
+    with:
+      author-runner: github-agent-runner-author
+      merge-bot-app-id: ${{ vars.MERGE_BOT_APP_ID }}
+      dry-run: false
+    secrets:
+      MERGE_BOT_PRIVATE_KEY: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+```
 
 ## `.github/automerge-policy.json` schema
 

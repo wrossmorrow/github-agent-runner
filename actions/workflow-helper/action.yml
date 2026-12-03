@@ -201,6 +201,12 @@ outputs:
   force_with_lease:
     description: "true when the PR-fix hydration is in conflict-resolution mode (force-with-lease push allowed); otherwise false"
     value: ${{ steps.helper.outputs.force_with_lease }}
+  resolved_fix_mode:
+    description: "Hydration fix mode resolved by hydrate-pr-fix (review | conflicts)"
+    value: ${{ steps.helper.outputs.resolved_fix_mode }}
+  cap_reached:
+    description: "true when hydrate-pr-fix skipped because max-iterations or max-conflict-rounds was reached"
+    value: ${{ steps.helper.outputs.cap_reached }}
   resume_artifact_id:
     description: "Resume: id of the matched WIP artifact (hydrate-issue, hydrate-pr-fix; empty when not resuming or no match)"
     value: ${{ steps.helper.outputs.resume_artifact_id }}
@@ -267,6 +273,9 @@ outputs:
   failed:
     description: "Number of PRs that failed during sync (sync-prs)"
     value: ${{ steps.helper.outputs.failed }}
+  dirty_prs:
+    description: "Compact JSON array of dirty PR numbers flagged by sync-prs (e.g. [12,15])"
+    value: ${{ steps.helper.outputs.dirty_prs }}
 
 runs:
   using: composite
