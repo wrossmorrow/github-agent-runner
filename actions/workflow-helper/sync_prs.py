@@ -7,9 +7,11 @@ workflow-helper modules.
 Behaviour (driven by env inputs — see action.yml):
   * list open, non-draft PRs targeting the default branch whose head branch
     starts with the allowed prefix OR carries the opt-in label, and that
-    carry no blocking label;
-  * skip PRs still computing mergeability (``mergeable: null``) and PRs with
-    ``mergeable_state == "clean"``;
+    carry no blocking label (cheap metadata only);
+  * for PRs whose mergeability is missing/unknown (the list endpoint omits
+    ``mergeable``/``mergeable_state``), fetch ``GET /pulls/{number}`` with a
+    short backoff so GitHub has time to compute it, then skip PRs still
+    computing or settling to ``clean``;
   * for each ``behind`` PR, call server-side
     ``PUT /repos/{owner}/{repo}/pulls/{n}/update-branch`` with the provided
     token (never ``github.token``). PRs that already carry an APPROVED review
@@ -29,6 +31,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from typing import Any
 
 import status_comment
@@ -39,6 +42,8 @@ DEFAULT_ALLOWED_PREFIX = "bot/"
 DEFAULT_OPT_IN_LABEL = "automerge"
 DEFAULT_BLOCK_LABELS = "needs-human,do-not-merge,skip-automerge"
 GRAPHQL_URL = "https://api.github.com/graphql"
+MAX_HYDRATE_RETRIES = 3
+HYDRATE_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
 
 AUTO_MERGE_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
@@ -85,8 +90,9 @@ def select_candidates(prs: list[dict[str, Any]] | None, *, default_branch: str =
 
     A candidate is: open, non-draft, targeting ``default_branch``, head branch
     starts with ``allowed_branch_prefix`` OR carries ``opt_in_label``, carrying
-    NO blocking label, and not still computing (``mergeable`` not null).
-    ``mergeable_state == "clean"`` is excluded here; callers decide what to do
+    NO blocking label. Mergeability is deliberately NOT filtered here: the
+    list endpoint omits ``mergeable``/``mergeable_state``, so callers must
+    hydrate eligible PRs via the single-PR endpoint before deciding what to do
     with the rest (behind / dirty / anything else).
     """
     if block_labels is None:
@@ -112,11 +118,6 @@ def select_candidates(prs: list[dict[str, Any]] | None, *, default_branch: str =
         head_ref = ((pr.get("head") or {}).get("ref")) or ""
         prefix = allowed_branch_prefix or ""
         if (not prefix or not head_ref.startswith(prefix)) and (not opt_in_label or opt_in_label not in labels):
-            continue
-        if pr.get("mergeable") is None:
-            continue
-        state = pr.get("mergeable_state") or ""
-        if state == "clean":
             continue
         candidates.append(pr)
     return candidates
@@ -180,6 +181,53 @@ def list_pull_requests(client: Any, repo: str, default_branch: str) -> list[dict
     """Fetch open PRs targeting the default branch (paginated)."""
     api_base = f"https://api.github.com/repos/{repo}"
     return client.paginate(f"{api_base}/pulls?state=open&base={default_branch}")
+
+
+def fetch_pr(client: Any, repo: str, pr_number: str | int) -> dict[str, Any]:
+    """Fetch a single PR via the single-PR endpoint (which computes mergeability)."""
+    api_base = f"https://api.github.com/repos/{repo}"
+    return client.request(f"{api_base}/pulls/{pr_number}")
+
+
+def _mergeable_known(pr: dict[str, Any]) -> bool:
+    """True when ``mergeable`` is resolved and ``mergeable_state`` is known."""
+    return pr.get("mergeable") is not None and (pr.get("mergeable_state") or "") not in ("", "unknown")
+
+
+def fetch_pr_with_retries(client: Any, repo: str, pr_number: str | int, *,
+                         max_retries: int = MAX_HYDRATE_RETRIES,
+                         backoff: tuple[float, ...] = HYDRATE_BACKOFF_SECONDS) -> dict[str, Any]:
+    """Fetch the PR, retrying while mergeability is still computing.
+
+    GitHub computes mergeability asynchronously, so ``mergeable``/``mergeable_state``
+    start as ``None``/``"unknown"`` right after a push to the default branch;
+    re-fetch with a short backoff to let it settle. The final (still unknown)
+    PR is returned unchanged so the caller can exclude it.
+    """
+    pr = fetch_pr(client, repo, pr_number)
+    for attempt in range(max_retries):
+        if _mergeable_known(pr):
+            return pr
+        time.sleep(backoff[min(attempt, len(backoff) - 1)])
+        pr = fetch_pr(client, repo, pr_number)
+    return pr
+
+
+def hydrate_candidate(client: Any, repo: str, pr: dict[str, Any], *,
+                      max_retries: int = MAX_HYDRATE_RETRIES,
+                      backoff: tuple[float, ...] = HYDRATE_BACKOFF_SECONDS) -> dict[str, Any]:
+    """Return ``pr`` with mergeability hydrated from the single-PR endpoint.
+
+    No fetch happens when the list item already carries a resolved mergeable
+    state; otherwise ``GET /pulls/{number}`` is fetched (with retries) and the
+    fetched fields are merged over the list item.
+    """
+    if _mergeable_known(pr):
+        return pr
+    fetched = fetch_pr_with_retries(client, repo, pr.get("number"), max_retries=max_retries, backoff=backoff)
+    if not isinstance(fetched, dict):
+        return pr
+    return {**pr, **fetched}
 
 
 def process_pr(client: Any, repo: str, pr: dict[str, Any], *, dry_run: bool, dirty_label: str,
@@ -278,20 +326,49 @@ def sync_prs(*, repo: str, token: str = "", default_branch: str = "main",
         block_labels = split_csv(DEFAULT_BLOCK_LABELS)
 
     prs = list_pull_requests(client, repo, default_branch)
-    candidates = order_candidates(
-        client, repo,
-        select_candidates(
-            prs,
-            default_branch=default_branch,
-            allowed_branch_prefix=allowed_branch_prefix,
-            opt_in_label=opt_in_label,
-            block_labels=block_labels,
-        ),
+    # Phase 1: cheap metadata-only filter (the list endpoint omits mergeability).
+    candidates = select_candidates(
+        prs,
+        default_branch=default_branch,
+        allowed_branch_prefix=allowed_branch_prefix,
+        opt_in_label=opt_in_label,
+        block_labels=block_labels,
     )
 
     rows: list[dict[str, Any]] = []
     counts = {"synced": 0, "dirty": 0, "skipped": 0, "failed": 0}
+
+    # Phase 2: hydrate mergeability for eligible PRs, then exclude PRs that are
+    # still computing or settled to "clean". One hydration failure must not
+    # abort the remaining PRs.
+    hydrated: list[dict[str, Any]] = []
     for pr in candidates:
+        try:
+            pr = hydrate_candidate(client, repo, pr)
+        except Exception as exc:
+            rows.append({
+                "number": pr.get("number"),
+                "title": pr.get("title") or "",
+                "state": pr.get("mergeable_state") or "unknown",
+                "action": "failed",
+                "note": f"{type(exc).__name__}: {exc}"[:300],
+            })
+            counts["failed"] += 1
+            try:
+                print(f"::warning::PR #{pr.get('number')} failed to load mergeability: {type(exc).__name__}: {exc}")
+            except Exception:
+                pass
+            continue
+        state = pr.get("mergeable_state") or ""
+        if pr.get("mergeable") is None or state in ("", "unknown"):
+            continue
+        if state == "clean":
+            continue
+        hydrated.append(pr)
+
+    hydrated = order_candidates(client, repo, hydrated)
+
+    for pr in hydrated:
         try:
             row = process_pr(
                 client, repo, pr,

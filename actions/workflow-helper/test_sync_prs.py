@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stdout
 
 import sync_prs
@@ -32,6 +34,21 @@ def make_pr(number: int, *, draft: bool = False, state: str = "open",
     }
 
 
+def make_list_pr(number: int, *, draft: bool = False, state: str = "open",
+                 base: str = "main", head: str = "bot/feat-x", head_sha: str = "sha-base",
+                 labels: list[str] | None = None, title: str = "Sample PR") -> dict:
+    """Realistic list-endpoint dict: mergeable/mergeable_state omitted entirely."""
+    return {
+        "number": number,
+        "title": f"{title} #{number}",
+        "draft": draft,
+        "state": state,
+        "base": {"ref": base},
+        "head": {"ref": head, "sha": head_sha},
+        "labels": [{"name": n} for n in (labels or [])],
+    }
+
+
 class FakeGh:
     """Injectable double for GhClient.
 
@@ -39,13 +56,16 @@ class FakeGh:
     ``auto_merge_numbers`` contains PR numbers that have native auto-merge queued.
     """
 
-    def __init__(self, *, prs=None, reviews=None, auto_merge_numbers=None):
+    def __init__(self, *, prs=None, reviews=None, auto_merge_numbers=None,
+                 single_pr_responses=None):
         self.prs = prs or []
         self.reviews = reviews or {}
         self.auto_merge_numbers = set(auto_merge_numbers or ())
+        self.single_pr_responses = single_pr_responses or {}
         self.auto_merge_count = 0
         self.requests: list[dict] = []
         self.pr_numbers_seen: list[int] = []
+        self.single_pr_fetches: list[int] = []
 
     def paginate(self, url, **kwargs):
         if "/pulls?state=open" in url:
@@ -57,6 +77,20 @@ class FakeGh:
     def request(self, url, data=None, method=None):
         method = method or "GET"
         self.requests.append({"url": url, "method": method, "data": data})
+        m = re.search(r"/pulls/([0-9]+)$", url)
+        if m and method == "GET":
+            number = int(m.group(1))
+            self.single_pr_fetches.append(number)
+            response = self.single_pr_responses.get(number)
+            if response is None:
+                raise AssertionError(f"unexpected single-PR fetch: {url}")
+            if isinstance(response, Exception):
+                raise response
+            if isinstance(response, list):
+                if len(response) > 1:
+                    return response.pop(0)
+                return response[0]
+            return response
         if url.endswith("/update-branch"):
             self.pr_numbers_seen.append(url.split("/pulls/")[1].split("/")[0])
             return {"status": "queued"}
@@ -139,7 +173,9 @@ class TestSelection(unittest.TestCase):
             make_pr(9, head="nope", labels=["automerge"], mergeable_state="dirty"),
         ]
         out = sync_prs.select_candidates(prs)
-        self.assertEqual(sorted(pr["number"] for pr in out), [1, 2, 9])
+        # Phase 1 filters on cheap metadata only: mergeability/clean are
+        # excluded later, after hydration.
+        self.assertEqual(sorted(pr["number"] for pr in out), [1, 2, 3, 4, 9])
 
     def test_prefix_opt_out_via_block_label_even_if_prefix_matches(self):
         prs = [make_pr(1, head="bot/feat-a", labels=["do-not-merge"])]
@@ -403,6 +439,107 @@ class TestMain(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+
+
+class TestHydration(unittest.TestCase):
+    """Two-phase candidate filtering for realistic list-endpoint payloads."""
+
+    def setUp(self):
+        # keep retries instant
+        patcher = unittest.mock.patch("sync_prs.time.sleep", lambda *_: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_list_endpoint_payloads_fetch_single_pr_for_eligible_prs(self):
+        gh = FakeGh(
+            prs=[make_list_pr(1, head="bot/feat-a"), make_list_pr(2, head="bot/feat-b")],
+            single_pr_responses={
+                1: make_pr(1, mergeable_state="behind"),
+                2: make_pr(2, mergeable_state="behind"),
+            },
+        )
+        result = call(gh)
+        self.assertEqual(sorted(gh.single_pr_fetches), [1, 2])
+        self.assertEqual(result["counts"]["synced"], 2)
+
+    def test_no_single_pr_fetch_for_draft_blocked_or_non_matching_prs(self):
+        gh = FakeGh(
+            prs=[
+                make_list_pr(1, draft=True),
+                make_list_pr(2, labels=["needs-human"]),
+                make_list_pr(3, head="nope", labels=[]),
+                make_list_pr(4, base="other"),
+                make_list_pr(5, state="closed"),
+            ],
+            single_pr_responses={},
+        )
+        result = call(gh)
+        self.assertEqual(gh.single_pr_fetches, [])
+        self.assertEqual(result["counts"], {"synced": 0, "dirty": 0, "skipped": 0, "failed": 0})
+        self.assertEqual(result["rows"], [])
+
+    def test_no_single_pr_fetch_when_list_item_already_resolved(self):
+        gh = FakeGh(
+            prs=[make_pr(1, mergeable=True, mergeable_state="behind")],
+            single_pr_responses={},
+        )
+        result = call(gh)
+        self.assertEqual(gh.single_pr_fetches, [])
+        self.assertEqual(result["counts"]["synced"], 1)
+
+    def test_retry_backoff_then_settles_behind_dirty_clean(self):
+        gh = FakeGh(
+            prs=[make_list_pr(1), make_list_pr(2), make_list_pr(3)],
+            single_pr_responses={
+                1: [
+                    make_pr(1, mergeable=None, mergeable_state="unknown"),
+                    make_pr(1, mergeable=True, mergeable_state="behind"),
+                ],
+                2: [
+                    make_pr(2, mergeable=None, mergeable_state="unknown"),
+                    make_pr(2, mergeable=True, mergeable_state="dirty"),
+                ],
+                3: [
+                    make_pr(3, mergeable=None, mergeable_state="unknown"),
+                    make_pr(3, mergeable=True, mergeable_state="clean"),
+                ],
+            },
+        )
+        result = call(gh)
+        actions = {r["number"]: r["action"] for r in result["rows"]}
+        self.assertEqual(actions.get(1), "synced")
+        self.assertEqual(actions.get(2), "dirty")
+        # clean-settled PR is excluded after hydration and never processed
+        self.assertNotIn(3, actions)
+        self.assertEqual(sorted(gh.single_pr_fetches), [1, 1, 2, 2, 3, 3])
+
+    def test_retries_exhausted_while_unknown_excludes_pr(self):
+        gh = FakeGh(
+            prs=[make_list_pr(1)],
+            single_pr_responses={
+                1: make_pr(1, mergeable=None, mergeable_state="unknown"),
+            },
+        )
+        result = call(gh)
+        self.assertEqual(gh.single_pr_fetches, [1, 1, 1, 1])  # initial + 3 retries
+        self.assertEqual(result["rows"], [])
+        self.assertEqual(result["counts"], {"synced": 0, "dirty": 0, "skipped": 0, "failed": 0})
+
+    def test_single_pr_fetch_failure_isolated_to_one_pr(self):
+        gh = FakeGh(
+            prs=[make_list_pr(1), make_list_pr(2)],
+            single_pr_responses={
+                1: Exception("boom"),
+                2: make_pr(2, mergeable=True, mergeable_state="behind"),
+            },
+        )
+        result = call(gh)
+        actions = {r["number"]: r["action"] for r in result["rows"]}
+        self.assertEqual(actions[1], "failed")
+        self.assertEqual(actions[2], "synced")
+        self.assertEqual(result["counts"]["failed"], 1)
+        self.assertEqual(result["counts"]["synced"], 1)
 
 
 if __name__ == "__main__":
