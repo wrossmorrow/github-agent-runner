@@ -83,11 +83,14 @@ func HydrateFromEvent(req Request) Request {
 	}
 
 	// issues / issue_comment event
-	if req.IssueNumber == 0 && payload.Issue.Number > 0 {
-		req.IssueNumber = payload.Issue.Number
-	}
-	if req.PRNumber == 0 && payload.Issue.Number > 0 && isPresentJSON(payload.Issue.PullRequest) {
-		req.PRNumber = payload.Issue.Number
+	if payload.Issue.Number > 0 {
+		if isPresentJSON(payload.Issue.PullRequest) {
+			if req.PRNumber == 0 {
+				req.PRNumber = payload.Issue.Number
+			}
+		} else if req.IssueNumber == 0 {
+			req.IssueNumber = payload.Issue.Number
+		}
 	}
 
 	// workflow_run event (uses PullRequests[0] first-PR-wins when multiple PRs are attached)
