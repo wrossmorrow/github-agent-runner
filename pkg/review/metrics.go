@@ -247,23 +247,34 @@ func newMetricsUploader(hubBase, sessionID, token string, client *http.Client) *
 	}
 }
 
-// Upload converts records, deduplicates, thins, and PUTs the gzipped object.
-// It returns the number of successfully uploaded (new) samples. A blank hubBase
-// or empty history is a no-op.
+// Upload converts records, thins, and PUTs the whole gzipped object. The
+// fingerprint cursor is only used to short-circuit the PUT when the history
+// is identical to what was already shipped (an idle re-flush); the object
+// itself always carries the full current history, so the hub's
+// sessions/<id>/metrics.jsonl.gz reflects the whole run, not just the last
+// tick. It returns the number of samples shipped. A blank hubBase or empty
+// history is a no-op.
 func (u *metricsUploader) Upload(ctx context.Context, records []telemetry.Record) (int, error) {
 	if u == nil || u.hubBase == "" || len(records) == 0 {
 		return 0, nil
 	}
 	samples := make([]ResourceSample, 0, len(records))
+	fresh := 0
 	for _, rec := range records {
 		s := resourceSampleFromRecord(rec, u.sessionID)
 		fp := resourceSampleFingerprint(s)
-		if fp == "" || u.shipped[fp] {
+		if fp == "" {
 			continue
 		}
 		samples = append(samples, s)
+		if !u.shipped[fp] {
+			fresh++
+		}
 	}
 	if len(samples) == 0 {
+		return 0, nil
+	}
+	if fresh == 0 {
 		return 0, nil
 	}
 	thinned := thinResourceSamples(samples, maxMetricsSamples)
@@ -292,8 +303,10 @@ func (u *metricsUploader) Upload(ctx context.Context, records []telemetry.Record
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return 0, fmt.Errorf("metrics upload returned HTTP %d", resp.StatusCode)
 	}
-	// Advance the cursor only after a successful upload.
-	for _, s := range thinned {
+	// Advance the cursor only after a successful upload. All converted samples
+	// are marked shipped (even those thinned out of the object) so an idle
+	// re-flush with an unchanged history is a no-op.
+	for _, s := range samples {
 		if fp := resourceSampleFingerprint(s); fp != "" {
 			u.shipped[fp] = true
 		}
