@@ -902,3 +902,43 @@ func TestGhPosterBranchCommitForceWithLeaseDirtyUnresolvableBaseRefRejected(t *t
 		t.Fatalf("remote branch must remain at pre-rebase SHA %s, got %s", oldRemoteSHA, remoteSHA)
 	}
 }
+
+func TestForbiddenChangedPaths(t *testing.T) {
+	for _, bad := range []string{
+		".github/workflows",
+		".github/workflows/ci.yaml",
+		"./.github/WORKFLOWS/deploy.yaml",
+		"codeowners",
+		"CODEOWNERS",
+		".github/CODEOWNERS",
+		"docs/CODEOWNERS",
+		"path\\to\\codeowners",
+	} {
+		if !isForbiddenChangedPath(bad) {
+			t.Errorf("isForbiddenChangedPath(%q) = false, want true", bad)
+		}
+	}
+	for _, safe := range []string{
+		"pkg/review/poster.go",
+		"CODEOWNERS.md",
+		"codeowners.txt",
+		".github/workflowsfoo/ci.yaml",
+		"sub/CODEOWNERS.txt",
+		"docs/CODEOWNERS.md",
+	} {
+		if isForbiddenChangedPath(safe) {
+			t.Errorf("isForbiddenChangedPath(%q) = true, want false", safe)
+		}
+	}
+
+	got := forbiddenChangedPaths([]string{"pkg/a.go", ".github/workflows/ci.yaml", "docs/x.md", "CODEOWNERS"})
+	if len(got) != 2 || got[0] != ".github/workflows/ci.yaml" || got[1] != "CODEOWNERS" {
+		t.Fatalf("forbiddenChangedPaths() = %v, want [.github/workflows/ci.yaml CODEOWNERS]", got)
+	}
+	if got := forbiddenChangedPaths(nil); got != nil {
+		t.Fatalf("forbiddenChangedPaths(nil) = %v, want nil", got)
+	}
+	if got := forbiddenChangedPaths([]string{"pkg/a.go"}); len(got) != 0 {
+		t.Fatalf("forbiddenChangedPaths(safe) = %v, want empty", got)
+	}
+}

@@ -347,6 +347,66 @@ func TestHelperPiReview(t *testing.T) {
 			continue
 		}
 
+		if mode == "forbidden_paths_then_revert" || mode == "forbidden_paths_no_revert" {
+			if promptCount == 1 {
+				// Write-branch agent that edits a pkg file plus a forbidden
+				// workflow file without bothering to mention the workflow edit.
+				_ = os.MkdirAll(filepath.Join("pkg"), 0o755)
+				_ = os.WriteFile(filepath.Join("pkg", "forbidden_edit.txt"), []byte("edit\n"), 0o600)
+				_ = os.MkdirAll(filepath.Join(".github", "workflows"), 0o755)
+				_ = os.WriteFile(filepath.Join(".github", "workflows", "ci.yaml"), []byte("name: ci\n"), 0o600)
+				_ = enc.Encode(map[string]any{"type": "turn_start"})
+				_ = enc.Encode(map[string]any{
+					"type": "agent_end",
+					"messages": []any{
+						map[string]any{
+							"role":    "assistant",
+							"content": `{"verdict":"APPROVE","title":"feat: edit pkg","summary":"Edited pkg/forbidden_edit.txt","comments":[]}`,
+						},
+					},
+				})
+				continue
+			}
+			if promptCount == 2 {
+				msg, _ := cmd["message"].(string)
+				if !strings.Contains(msg, ".github/workflows/ci.yaml") || !strings.Contains(strings.ToLower(msg), "revert") {
+					_ = enc.Encode(map[string]any{
+						"type": "agent_end",
+						"messages": []any{
+							map[string]any{
+								"role":         "assistant",
+								"stopReason":   "error",
+								"errorMessage": "expected forbidden-path nudge prompt listing the forbidden path, got: " + msg,
+								"content":      []any{},
+							},
+						},
+					})
+					continue
+				}
+				if mode == "forbidden_paths_then_revert" {
+					// Revert the forbidden workflow file only; leave the pkg edit.
+					_ = os.Remove(filepath.Join(".github", "workflows", "ci.yaml"))
+				}
+				summary := "Documented workflow change needed: add a CI lint step; workflow file not committed"
+				if mode == "forbidden_paths_no_revert" {
+					summary = "Still wanted the workflow change; leaving the file in place"
+				}
+				_ = enc.Encode(map[string]any{"type": "turn_start"})
+				_ = enc.Encode(map[string]any{
+					"type": "agent_end",
+					"messages": []any{
+						map[string]any{
+							"role":    "assistant",
+							"content": `{"verdict":"APPROVE","title":"feat: edit pkg","summary":"` + summary + `","comments":[]}`,
+						},
+					},
+				})
+				continue
+			}
+			_ = enc.Encode(map[string]any{"type": "agent_end", "messages": []any{map[string]any{"role": "assistant", "stopReason": "error", "errorMessage": "unexpected prompt count", "content": []any{}}}})
+			continue
+		}
+
 		if mode == "release_markdown" {
 			_ = enc.Encode(map[string]any{"type": "turn_start"})
 			_ = enc.Encode(map[string]any{
@@ -2850,5 +2910,248 @@ func TestRunnerFinalMetricsPutWaitsForFlushGoroutineShutdown(t *testing.T) {
 	finalMetricsPUT := metricsPUTTimes[len(metricsPUTTimes)-1]
 	if lastActiveCompleted.After(finalMetricsPUT) {
 		t.Fatalf("active archive upload completed after the final metrics PUT started: last active=%v, metricsPUT=%v", lastActiveCompleted, finalMetricsPUT)
+	}
+}
+
+func TestRunnerWriteBranchForbiddenPathsNudgeRevertsAndSucceeds(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "forbidden_paths_then_revert")
+
+	bareDir, repo := initTestRepoWithBareRemote(t)
+	mainHeadBefore, err := exec.Command("git", "-C", bareDir, "rev-parse", "refs/heads/main").CombinedOutput()
+	if err != nil {
+		t.Fatalf("reading bare main: %v\n%s", err, string(mainHeadBefore))
+	}
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	runner := &Runner{
+		Config: Config{
+			PiBin:  exe,
+			PiArgs: []string{"-test.run=TestHelperPiReview"},
+			Mode:   v1alpha1.AgentModeWriteBranch,
+			Limits: v1alpha1.LimitsSpec{MaxTurns: 5, MaxDuration: "10s"},
+		},
+		Poster: poster,
+	}
+
+	var logs bytes.Buffer
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Implement the requested file",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+		TargetBranch: "bot/fix-42",
+		IssueNumber:  53,
+	}, &logs)
+	if err != nil {
+		t.Fatalf("expected forbidden-path nudge to recover, got %v\nlogs:\n%s", err, logs.String())
+	}
+
+	if outcome.Turns != 2 {
+		t.Fatalf("expected exactly 2 turns (initial + one nudge), got %d\nlogs:\n%s", outcome.Turns, logs.String())
+	}
+	if strings.Count(logs.String(), "nudging once to revert") != 1 {
+		t.Fatalf("expected exactly one forbidden-path nudge, got logs:\n%s", logs.String())
+	}
+	if outcome.Result == nil || !strings.Contains(outcome.Result.Summary, "Documented workflow change needed") {
+		t.Fatalf("expected nudge-extracted summary to carry the documented workflow change, got %+v", outcome.Result)
+	}
+
+	// Remote branch must exist, be ahead of main, and contain the pkg edit
+	// while no CI workflow path is committed.
+	showBranch, err := exec.Command("git", "-C", bareDir, "rev-parse", "--verify", "refs/heads/bot/fix-42").CombinedOutput()
+	if err != nil {
+		t.Fatalf("expected refs/heads/bot/fix-42 on bare remote: %v (%s)", err, string(showBranch))
+	}
+	mainHead, _ := exec.Command("git", "-C", bareDir, "rev-parse", "refs/heads/main").CombinedOutput()
+	if strings.TrimSpace(string(mainHead)) != strings.TrimSpace(string(mainHeadBefore)) {
+		t.Fatal("expected main to be untouched")
+	}
+	overlay, err := exec.Command("git", "-C", bareDir, "ls-tree", "-r", "--name-only", "refs/heads/bot/fix-42").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git ls-tree failed: %v (%s)", err, string(overlay))
+	}
+	tree := string(overlay)
+	if !strings.Contains(tree, "pkg/forbidden_edit.txt") {
+		t.Fatalf("expected pkg/forbidden_edit.txt on bot/fix-42, got:\n%s", tree)
+	}
+	if strings.Contains(tree, ".github/workflows") {
+		t.Fatalf("expected no .github/workflows path on bot/fix-42, got:\n%s", tree)
+	}
+	if _, statErr := os.Stat(filepath.Join(repo, ".github", "workflows", "ci.yaml")); statErr == nil {
+		t.Fatal("expected workflow file to be reverted from the workspace")
+	}
+}
+
+func TestRunnerWriteBranchForbiddenPathsStillDirtyFailsClosed(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "forbidden_paths_no_revert")
+
+	bareDir, repo := initTestRepoWithBareRemote(t)
+	headBefore := headSHAFor(t, repo)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cap := &sinkCapture{}
+	server := httptest.NewServer(cap.handler())
+	defer server.Close()
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	runner := &Runner{
+		Config: Config{
+			PiBin:                       exe,
+			PiArgs:                      []string{"-test.run=TestHelperPiReview"},
+			Mode:                        v1alpha1.AgentModeWriteBranch,
+			SessionSinkEndpoint:         server.URL,
+			SessionSinkAttachDirtyPatch: true,
+			Limits:                      v1alpha1.LimitsSpec{MaxTurns: 5, MaxDuration: "10s"},
+		},
+		Poster: poster,
+	}
+
+	var logs safeBuffer
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Implement the requested file",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+		TargetBranch: "bot/fix-42",
+	}, &logs)
+	if err == nil || !strings.Contains(err.Error(), "blocked path") {
+		t.Fatalf("expected blocked-path failure, got %v\nlogs:\n%s", err, logs.String())
+	}
+	if outcome == nil || outcome.Turns != 2 {
+		t.Fatalf("expected exactly one nudge turn (turns=2), got %+v", outcome)
+	}
+	if strings.Count(logs.String(), "nudging once to revert") != 1 {
+		t.Fatalf("expected exactly one forbidden-path nudge, got logs:\n%s", logs.String())
+	}
+
+	// No commit on the target branch and HEAD unchanged.
+	if out, err2 := exec.Command("git", "-C", bareDir, "rev-parse", "--verify", "refs/heads/bot/fix-42").CombinedOutput(); err2 == nil {
+		t.Fatalf("expected no bot/fix-42 branch on bare remote, got %s", out)
+	}
+	if headSHAFor(t, repo) != headBefore {
+		t.Fatal("expected workspace HEAD to be unchanged")
+	}
+
+	// The WIP-patch rescue must capture the remaining work.
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if len(cap.closedMetas) == 0 {
+		t.Fatal("expected a status=\"closed\" upload")
+	}
+	closed := cap.closedMetas[len(cap.closedMetas)-1]
+	if len(cap.closedPatch) == 0 {
+		t.Fatalf("expected a gzipped patch part on the closed upload, logs:\n%s", logs.String())
+	}
+	if !closed.HasWIPPatch {
+		t.Fatalf("expected has_wip_patch=true in closed metadata, got %+v", closed)
+	}
+	if closed.WIPPatchBaseSHA != headBefore {
+		t.Fatalf("WIPPatchBaseSHA = %q, want %q", closed.WIPPatchBaseSHA, headBefore)
+	}
+	cap.assertPatchAppliesOnCleanClone(t, repo, cap.closedPatch)
+}
+
+func TestRunnerWriteBranchCleanWorkspaceSendsNoForbiddenNudge(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "ok")
+
+	_, repo := initTestRepoWithBareRemote(t)
+	poster := &mockPoster{}
+	runner := &Runner{
+		Config: Config{
+			PiBin:  exe,
+			PiArgs: []string{"-test.run=TestHelperPiReview"},
+			Mode:   v1alpha1.AgentModeWriteBranch,
+			Limits: v1alpha1.LimitsSpec{MaxTurns: 5, MaxDuration: "5s"},
+		},
+		Poster: poster,
+	}
+
+	var logs safeBuffer
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Implement the requested file",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+	}, &logs)
+	if err != nil {
+		t.Fatalf("expected run to succeed, got %v\nlogs:\n%s", err, logs.String())
+	}
+	if outcome == nil || outcome.Turns != 1 {
+		t.Fatalf("expected exactly one turn (no forbidden nudge), got %+v", outcome)
+	}
+	if strings.Contains(logs.String(), "nudging once to revert") {
+		t.Fatalf("expected no forbidden-path nudge for clean workspace, got logs:\n%s", logs.String())
+	}
+	if !poster.called {
+		t.Fatal("expected poster to be called")
+	}
+}
+
+func TestRunnerForbiddenPathsNoNudgeForNonWriteOutput(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "ok")
+
+	_, repo := initTestRepoWithBareRemote(t)
+	if err := os.MkdirAll(filepath.Join(repo, ".github", "workflows"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".github", "workflows", "ci.yaml"), []byte("name: ci\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &mockPoster{}
+	runner := &Runner{
+		Config: Config{
+			PiBin:  exe,
+			PiArgs: []string{"-test.run=TestHelperPiReview"},
+			Limits: v1alpha1.LimitsSpec{MaxTurns: 5, MaxDuration: "5s"},
+		},
+		Poster: poster,
+	}
+
+	var logs safeBuffer
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Check everything",
+		Output:       OutputPRReview,
+		Repo:         "org/repo",
+		PRNumber:     7,
+	}, &logs)
+	if err != nil {
+		t.Fatalf("expected run to succeed, got %v\nlogs:\n%s", err, logs.String())
+	}
+	if outcome == nil || outcome.Turns != 1 {
+		t.Fatalf("expected exactly one turn (no forbidden nudge), got %+v", outcome)
+	}
+	if strings.Contains(logs.String(), "nudging once to revert") {
+		t.Fatalf("expected no forbidden-path nudge for non-write output, got logs:\n%s", logs.String())
+	}
+	if !poster.called {
+		t.Fatal("expected poster to be called")
 	}
 }

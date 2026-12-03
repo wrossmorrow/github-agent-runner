@@ -44,17 +44,37 @@ func validateTargetBranch(branch string, protected []string) (string, error) {
 	return b, nil
 }
 
+// isForbiddenChangedPath reports whether a single workspace-relative path is
+// blocked for bot-branch commits: .github/workflows and everything beneath it,
+// plus any CODEOWNERS file (root, .github/, or nested). Matching is
+// case-insensitive.
+func isForbiddenChangedPath(raw string) bool {
+	cleaned := path.Clean(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	lower := strings.ToLower(cleaned)
+	return lower == ".github/workflows" || strings.HasPrefix(lower, ".github/workflows/") ||
+		lower == "codeowners" || lower == ".github/codeowners" || strings.HasSuffix(lower, "/codeowners")
+}
+
+// forbiddenChangedPaths returns the subset of paths that isForbiddenChangedPath
+// flags, preserving the original path strings.
+func forbiddenChangedPaths(paths []string) []string {
+	var out []string
+	for _, p := range paths {
+		if isForbiddenChangedPath(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // validateChangedPaths rejects empty commits and edits touching CI workflows or CODEOWNERS.
 func validateChangedPaths(paths []string) error {
 	if len(paths) == 0 {
 		return fmt.Errorf("no workspace changes to commit")
 	}
 	for _, p := range paths {
-		cleaned := path.Clean(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
-		cleaned = strings.TrimPrefix(cleaned, "./")
-		lower := strings.ToLower(cleaned)
-		if lower == ".github/workflows" || strings.HasPrefix(lower, ".github/workflows/") ||
-			lower == "codeowners" || lower == ".github/codeowners" || strings.HasSuffix(lower, "/codeowners") {
+		if isForbiddenChangedPath(p) {
 			return fmt.Errorf("blocked path modified in workspace: %q", p)
 		}
 	}
