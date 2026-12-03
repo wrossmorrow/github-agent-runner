@@ -292,15 +292,19 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	// with an open run.
 	var outcome *Outcome
 	defer func() {
+		// Stop the live-flush goroutine and wait for it before finalizeMetrics:
+		// an in-flight live metrics PUT could otherwise land after the final
+		// PUT and overwrite the hub's whole-object with a stale one (missing
+		// Stop's final sample).
+		if sinkCancel != nil {
+			sinkCancel()
+			sinkWg.Wait()
+		}
 		var resourceSummary *ResourceSummary
 		if telemetryCollector != nil {
 			ctx2, cancel2 := context.WithTimeout(context.Background(), metricsUploadTimeout)
 			resourceSummary = finalizeMetrics(ctx2, telemetryCollector, hubBaseFromSinkEndpoint(sinkEndpoint), sessionID, sinkToken, r.SessionSinkClient, logOut)
 			cancel2()
-		}
-		if sinkCancel != nil {
-			sinkCancel()
-			sinkWg.Wait()
 		}
 		var stats map[string]any
 		if sinkEndpoint != "" {

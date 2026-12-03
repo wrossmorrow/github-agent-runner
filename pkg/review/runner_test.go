@@ -1983,6 +1983,86 @@ func TestRunnerLiveMetricsUploadDuringActiveRun(t *testing.T) {
 	}
 }
 
+func TestRunnerFinalMetricsPutNotSupersededByLivePut(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_transcript_slow")
+	t.Setenv("AGENTRUNNER_METRICS_INTERVAL_SECONDS", "1")
+	t.Setenv("SESSION_SINK_TOKEN", "test-live-token")
+
+	// Slow hub: a live metrics PUT can be in flight when the run ends, which
+	// is exactly when finalizeMetrics runs. The final PUT is always the last
+	// object to land -- it contains the final sample appended by
+	// collector.Stop(), so it is strictly larger than any live object.
+	var mu sync.Mutex
+	var metricPUTs [][]ResourceSample
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/objects/metrics.jsonl.gz") {
+			time.Sleep(300 * time.Millisecond)
+			body, _ := io.ReadAll(r.Body)
+			gz, err := gzip.NewReader(bytes.NewReader(body))
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			raw, _ := io.ReadAll(gz)
+			_ = gz.Close()
+			var parsed []ResourceSample
+			for _, ln := range nonEmptyLines(string(raw)) {
+				var sm ResourceSample
+				if err := json.Unmarshal([]byte(ln), &sm); err == nil {
+					parsed = append(parsed, sm)
+				}
+			}
+			mu.Lock()
+			metricPUTs = append(metricPUTs, parsed)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               exe,
+			PiArgs:              []string{"-test.run=TestHelperPiReview"},
+			SessionSinkEndpoint: server.URL,
+		},
+		SessionSinkFlushInterval: 10 * time.Millisecond,
+	}
+
+	_, err = runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+		SessionID:    "test-live-final-ordering",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Runner.Run failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(metricPUTs) < 2 {
+		t.Fatalf("expected at least one live PUT plus the final PUT, got %d", len(metricPUTs))
+	}
+	last := metricPUTs[len(metricPUTs)-1]
+	if len(last) == 0 {
+		t.Fatal("final metric PUT carries zero samples")
+	}
+	for i, pu := range metricPUTs[:len(metricPUTs)-1] {
+		if len(pu) > len(last) {
+			t.Fatalf("metric PUT %d (%d samples) landed before the final PUT (%d samples): a live object overwrote the final one", i, len(pu), len(last))
+		}
+	}
+}
+
 func TestRunnerLiveMetricsUploadFailOpen(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
