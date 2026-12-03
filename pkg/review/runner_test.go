@@ -51,6 +51,20 @@ func TestHelperPiReview(t *testing.T) {
 			// Simulate a live run: grow the pi JSONL transcript while the
 			// assistant is still working so incremental flushers observe growth.
 			if sf := os.Getenv("AGENTRUNNER_SESSION_FILE"); sf != "" {
+				// Keep the transcript growing in the background (after the
+				// assistant turn, until stdin closes) so ticker flushers also
+				// fire during cleanup.
+				go func(sf string) {
+					for i := 0; ; i++ {
+						f, err := os.OpenFile(sf, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+						if err == nil {
+							_, _ = fmt.Fprintf(f, `{"type":"event","n":%d}`+"\n", i+5)
+							_ = f.Sync()
+							_ = f.Close()
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}(sf)
 				if f, err := os.OpenFile(sf, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
 					for i := 0; i < 4; i++ {
 						_, _ = fmt.Fprintf(f, `{"type":"event","n":%d}`+"\n", i+1)
@@ -2632,4 +2646,99 @@ func headSHAFor(t *testing.T, repo string) string {
 		t.Fatalf("rev-parse HEAD: %v\n%s", err, string(out))
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func TestRunnerFinalMetricsPutWaitsForFlushGoroutineShutdown(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_transcript")
+	t.Setenv("AGENTRUNNER_METRICS_ENABLED", "1")
+
+	type requestRecord struct {
+		path string
+		at   time.Time
+	}
+	var mu sync.Mutex
+	var activeArchiveTimes []time.Time
+	var metricsPUTTimes []time.Time
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var meta SessionArchiveMetadata
+		if mr, err := r.MultipartReader(); err == nil {
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				if part.FormName() == "metadata" {
+					raw, err := io.ReadAll(part)
+					if err == nil {
+						_ = json.Unmarshal(raw, &meta)
+					}
+				}
+			}
+		}
+		if strings.HasSuffix(r.URL.Path, "/objects/metrics.jsonl.gz") {
+			mu.Lock()
+			metricsPUTTimes = append(metricsPUTTimes, time.Now())
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		// Slow every archive upload down so anything still in flight at
+		// cleanup time is observable: a live flush in flight while the final
+		// metrics PUT is sent would complete after the metrics PUT starts.
+		time.Sleep(300 * time.Millisecond)
+		if meta.Status == "active" {
+			mu.Lock()
+			activeArchiveTimes = append(activeArchiveTimes, time.Now())
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               exe,
+			PiArgs:              []string{"-test.run=TestHelperPiReview"},
+			SessionSinkEndpoint: server.URL,
+		},
+		SessionSinkFlushInterval: 20 * time.Millisecond,
+	}
+
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+		SessionID:    "test-metrics-after-flush-stop",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Runner.Run failed: %v", err)
+	}
+	if outcome == nil {
+		t.Fatal("expected outcome")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(metricsPUTTimes) == 0 {
+		t.Fatal("expected the final metrics PUT to reach the hub")
+	}
+	// activeArchiveTimes records when the (slow) active archive upload
+	// completed; the metrics PUT must start only after every live flush has
+	// returned.
+	lastActiveCompleted := time.Time{}
+	for _, at := range activeArchiveTimes {
+		if at.After(lastActiveCompleted) {
+			lastActiveCompleted = at
+		}
+	}
+	firstMetricsPUT := metricsPUTTimes[0]
+	if lastActiveCompleted.After(firstMetricsPUT) {
+		t.Fatalf("active archive upload completed after the final metrics PUT started: last active=%v, metricsPUT=%v", lastActiveCompleted, firstMetricsPUT)
+	}
 }
