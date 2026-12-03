@@ -25,6 +25,9 @@ inputs:
   force-with-lease:
     description: "Push rebased history with --force-with-lease on non-protected branches (branch-commit only; requires baseRef; default: false)"
     default: "false"
+  base-ref:
+    description: "Base branch ref name (e.g. main) for diff validation; required when force-with-lease is true on non-pull_request events"
+    default: ""
   tag:
     description: Git tag name for release-draft output (defaults to GITHUB_REF_NAME on tag pushes)
     default: ""
@@ -73,6 +76,7 @@ runs:
         AGENT_OPEN_PR: ${{ inputs.open-pr }}
         AGENT_ALLOW_DIRTY: ${{ inputs['allow-dirty'] }}
         AGENT_FORCE_WITH_LEASE: ${{ inputs['force-with-lease'] }}
+        AGENT_BASE_REF: ${{ inputs['base-ref'] }}
         AGENT_TAG: ${{ inputs.tag }}
         AGENT_PR_NUMBER: ${{ inputs.pr-number }}
         AGENT_ENDPOINT: ${{ inputs.endpoint }}
@@ -117,6 +121,14 @@ runs:
           force_with_lease_bool=true
         fi
 
+        base_ref_val="${AGENT_BASE_REF:-}"
+
+        if [ "$force_with_lease_bool" = "true" ] && [ -d "$GITHUB_WORKSPACE/.git" ]; then
+          git -C "$GITHUB_WORKSPACE" config user.name "agentrunner-bot"
+          git -C "$GITHUB_WORKSPACE" config user.email "agentrunner-bot@users.noreply.github.com"
+          git -C "$GITHUB_WORKSPACE" config core.editor "true"
+        fi
+
         # Grant group-write on the checkout so the agent sidecar (UID 1000) can edit
         # files and write .git state alongside the runner (UID 1001) via SharedFSGroup.
         if [ "$AGENT_OUTPUT" = "branch-commit" ] || [ "$AGENT_OUTPUT" = "revert-pr" ]; then
@@ -135,11 +147,12 @@ runs:
           --argjson openPr "$open_pr_bool" \
           --argjson allowDirty "$allow_dirty_bool" \
           --argjson forceWithLease "$force_with_lease_bool" \
+          --arg baseRef "$base_ref_val" \
           --arg tag "$tag_val" \
           --arg repo "$GITHUB_REPOSITORY" \
           --arg runId "$GITHUB_RUN_ID" \
           --argjson prNumber "${pr_number_json:-null}" \
-          '{workspace:$workspace, eventPath:$eventPath, eventName:$eventName, instructions:$instructions, failOn:$failOn, output:$output, targetBranch:$targetBranch, openPr:$openPr, allowDirty:$allowDirty, forceWithLease:$forceWithLease, tag:$tag, repo:$repo, runId:$runId} + (if $prNumber == null then {} else {prNumber:$prNumber} end) + (if $model == "" then {} else {model:$model} end)' \
+          '{workspace:$workspace, eventPath:$eventPath, eventName:$eventName, instructions:$instructions, failOn:$failOn, output:$output, targetBranch:$targetBranch, openPr:$openPr, allowDirty:$allowDirty, forceWithLease:$forceWithLease, tag:$tag, repo:$repo, runId:$runId} + (if $prNumber == null then {} else {prNumber:$prNumber} end) + (if $model == "" then {} else {model:$model} end) + (if $baseRef == "" then {} else {baseRef:$baseRef} end)' \
         | curl --fail-with-body -sSN -X POST \
             -H 'Content-Type: application/json' \
             --data-binary @- \

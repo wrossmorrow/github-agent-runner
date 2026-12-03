@@ -26,6 +26,7 @@ Behaviour (driven by env inputs — see action.yml):
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from typing import Any
@@ -324,9 +325,15 @@ def sync_prs(*, repo: str, token: str = "", default_branch: str = "main",
             except Exception:
                 pass
 
+    dirty_prs = [
+        int(r["number"]) for r in rows
+        if r.get("action") == "dirty" and r.get("number") is not None
+    ]
+
     return {
         "rows": rows,
         "counts": counts,
+        "dirty_prs": dirty_prs,
         "dry_run": bool(dry_run),
         "default_branch": default_branch,
         "allowed_branch_prefix": allowed_branch_prefix,
@@ -396,6 +403,7 @@ def main(argv: list[str] | None = None) -> int:
         "dirty": counts["dirty"],
         "skipped": counts["skipped"],
         "failed": counts["failed"],
+        "dirty_prs": json.dumps(result["dirty_prs"], separators=(",", ":")),
     })
     append_step_summary(render_summary(result))
     print(

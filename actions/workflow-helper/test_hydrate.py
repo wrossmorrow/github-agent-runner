@@ -1090,7 +1090,48 @@ class TestConflictsMode(unittest.TestCase):
                          issue_comments=[{"id": 1, "body": body}])
         vals, notice = self._hydrate(fake, max_conflict_rounds="2")
         self.assertEqual(vals["skip"], "true")
+        self.assertEqual(vals["resolved_fix_mode"], "conflicts")
+        self.assertEqual(vals["cap_reached"], "true")
         self.assertIn("cap", notice)
+
+    def test_count_conflict_rounds_ignores_started_and_skipped_rows(self) -> None:
+        body = "<!-- agentrunner:status -->\n| Time (UTC) | Stage | Outcome | Details |\n" \
+               "| :--- | :--- | :--- | :--- |\n" \
+               "| `2024-01-01 00:00:00Z` | `conflict-fix` | `started` | Starting |\n" \
+               "| `2024-01-01 00:05:00Z` | `conflict-fix` | `failed` | Failed |\n" \
+               "| `2024-01-02 00:00:00Z` | `conflict-fix` | `skipped` | Still unknown |\n"
+        comments = [{"id": 1, "body": body}]
+        self.assertEqual(hydrate_pr_fix.count_conflict_rounds(comments), 1)
+        fake = make_fake(pr=make_pr(mergeable_state="dirty"), issue_comments=comments)
+        vals, _ = self._hydrate(fake, max_conflict_rounds="2")
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(vals["resolved_fix_mode"], "conflicts")
+        self.assertEqual(vals["cap_reached"], "false")
+
+    def test_resolved_fix_mode_in_review_and_conflicts(self) -> None:
+        fake = make_fake(pr=make_pr(mergeable_state="dirty"))
+        review_vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", fix_mode="review",
+            event_name="workflow_dispatch", gh=fake,
+        ))
+        self.assertEqual(review_vals["resolved_fix_mode"], "review")
+        self.assertEqual(review_vals["cap_reached"], "false")
+
+        sync_vals, _ = self._hydrate(make_fake(pr=make_pr(mergeable_state="clean")), comment_body="/fix sync")
+        self.assertEqual(sync_vals["skip"], "true")
+        self.assertEqual(sync_vals["resolved_fix_mode"], "conflicts")
+        self.assertEqual(sync_vals["cap_reached"], "false")
+
+        commits = [make_commit(HUMAN_EMAIL, "h")] + [make_commit(BOT_EMAIL, f"b{i}") for i in range(3)]
+        cap_vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", max_iterations="3",
+            event_name="pull_request_review", review_id="101", review_state="commented",
+            review_user="reviewer1", review_body="[ERROR] fix",
+            gh=make_fake(commits=commits),
+        ))
+        self.assertEqual(cap_vals["skip"], "true")
+        self.assertEqual(cap_vals["resolved_fix_mode"], "review")
+        self.assertEqual(cap_vals["cap_reached"], "true")
 
     def test_cap_not_reached_proceeds(self) -> None:
         body = "<!-- agentrunner:status -->\n| Time (UTC) | Stage | Outcome | Details |\n" \

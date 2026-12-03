@@ -19,6 +19,7 @@ REUSABLE = [
     "reusable-solve-issue.yml",
     "reusable-fix-pr.yml",
     "reusable-automerge.yml",
+    "reusable-sync-prs.yml",
 ]
 
 POLICY_SCHEMA = {
@@ -72,8 +73,9 @@ class ReusableWorkflowsDocsTest(unittest.TestCase):
         for wf in REUSABLE:
             for name in workflow_block(wf, "inputs"):
                 self.assertIn(f"`{name}`", doc, f"missing input {name} in doc")
-        for name in workflow_block("reusable-automerge.yml", "secrets"):
-            self.assertIn(f"`{name}`", doc, f"missing secret {name} in doc")
+        for wf_with_secrets in ("reusable-automerge.yml", "reusable-sync-prs.yml"):
+            for name in workflow_block(wf_with_secrets, "secrets"):
+                self.assertIn(f"`{name}`", doc, f"missing secret {name} in doc")
 
     def test_required_variables_and_secret_documented(self) -> None:
         doc = docs_text()
