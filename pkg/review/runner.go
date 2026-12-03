@@ -20,6 +20,7 @@ import (
 
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
 	"github.com/wrossmorrow/github-agent-runner/pkg/pirpc"
+	"github.com/wrossmorrow/github-agent-runner/pkg/telemetry"
 )
 
 const (
@@ -197,18 +198,20 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 	liveMetricsUploader := newMetricsUploader(hubBaseFromSinkEndpoint(sinkEndpoint), sessionID, sinkToken, r.SessionSinkClient)
 	// postActive flushes baseMeta (+ current turn count + resource summary)
 	// as a status="active" archive snapshot, then ships the incremental
-	// metrics.jsonl.gz. Live metrics piggyback on the same ticker: the flush
-	// ticker only fires when the transcript file grows, so idle stretches
-	// (no new transcript bytes) skip both the archive and the metrics upload.
-	// Live uploads are fail-open and bounded by the same 5s active-flush budget.
+	// metrics.jsonl.gz. Ticks fire on either transcript growth or new
+	// telemetry samples (metricsUploader.Upload deduplicates unchanged
+	// histories via its fingerprint cursor), so quiet stretches where pi does
+	// not append to the transcript still flush. Live uploads are fail-open
+	// and bounded by the same 5s active-flush budget.
 	postActive := func() {
 		if sinkEndpoint == "" {
 			return
 		}
 		meta := baseMeta
 		meta.Turns = int(turns.Load())
+		var snapshot []telemetry.Record
 		if telemetryCollector != nil {
-			snapshot := telemetryCollector.Snapshot()
+			snapshot = telemetryCollector.Snapshot()
 			if len(snapshot) > 0 {
 				samples := make([]ResourceSample, 0, len(snapshot))
 				for _, rec := range snapshot {
@@ -222,8 +225,8 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 		if uerr := uploadSessionArchive(activeCtx, r.SessionSinkClient, sinkEndpoint, sinkToken, meta, sessionFile, nil); uerr != nil {
 			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: session archive upload failed: %v\n", uerr)
 		}
-		if telemetryCollector != nil {
-			if _, uerr := liveMetricsUploader.Upload(activeCtx, telemetryCollector.Snapshot()); uerr != nil {
+		if telemetryCollector != nil && len(snapshot) > 0 {
+			if _, uerr := liveMetricsUploader.Upload(activeCtx, snapshot); uerr != nil {
 				logMetricsWarning(logOut, uerr)
 			}
 		}
@@ -244,16 +247,19 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			lastSize := fileSizeOrZero(sessionFile)
+			lastSampleCount := sampleCountOf(telemetryCollector)
 			for {
 				select {
 				case <-sinkCtx.Done():
 					return
 				case <-ticker.C:
 					size := fileSizeOrZero(sessionFile)
-					if size <= lastSize {
+					sampleCount := sampleCountOf(telemetryCollector)
+					if size <= lastSize && sampleCount <= lastSampleCount {
 						continue
 					}
 					lastSize = size
+					lastSampleCount = sampleCount
 					postActive()
 				}
 			}
@@ -995,6 +1001,15 @@ func buildChildEnv(cfg Config, req Request, piDir string) []string {
 		add("AGENT_GITHUB_PR", fmt.Sprintf("%d", req.PRNumber))
 	}
 	return env
+}
+
+// sampleCountOf returns the number of telemetry samples in the collector's
+// ring buffer (0 when the collector is disabled/absent).
+func sampleCountOf(collector *telemetry.Collector) int {
+	if collector == nil {
+		return 0
+	}
+	return len(collector.Snapshot())
 }
 
 // fileSizeOrZero returns the current size of path, or zero when it does not exist.

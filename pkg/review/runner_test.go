@@ -47,6 +47,27 @@ func TestHelperPiReview(t *testing.T) {
 			continue
 		}
 		promptCount++
+		if mode == "idle_transcript" {
+			// Simulate a long-running tool call: the session stays open >1s
+			// while the JSONL transcript file is never appended to, so the
+			// 1s metrics sampling ticker must drive the incremental flushes.
+			deadline := time.Now().Add(1300 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				time.Sleep(50 * time.Millisecond)
+			}
+			_ = enc.Encode(map[string]any{"type": "response", "id": cmd["id"], "success": true})
+			_ = enc.Encode(map[string]any{"type": "turn_start"})
+			_ = enc.Encode(map[string]any{
+				"type": "agent_end",
+				"messages": []any{
+					map[string]any{
+						"role":    "assistant",
+						"content": `{"verdict":"APPROVE","summary":"Ran with idle transcript","comments":[]}`,
+					},
+				},
+			})
+			continue
+		}
 		if mode == "write_transcript" || mode == "write_transcript_slow" {
 			// Simulate a live run: grow the pi JSONL transcript while the
 			// assistant is still working so incremental flushers observe growth.
@@ -1980,6 +2001,94 @@ func TestRunnerLiveMetricsUploadDuringActiveRun(t *testing.T) {
 	}
 	if closed.meta.ResourceSummary.PeakMemBytes == 0 && closed.meta.ResourceSummary.CPUSec == 0 {
 		t.Fatalf("closed upload resource_summary all-zero: %+v", closed.meta.ResourceSummary)
+	}
+}
+
+func TestRunnerLiveMetricsFlushDuringIdleTranscript(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "idle_transcript")
+	t.Setenv("AGENTRUNNER_METRICS_INTERVAL_SECONDS", "1")
+	t.Setenv("SESSION_SINK_TOKEN", "test-live-token")
+
+	var mu sync.Mutex
+	var activeMetas []SessionArchiveMetadata
+	var metricPUTs int
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/objects/metrics.jsonl.gz") {
+			_, _ = io.ReadAll(r.Body)
+			mu.Lock()
+			metricPUTs++
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		var meta SessionArchiveMetadata
+		if mr, err := r.MultipartReader(); err == nil {
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				if part.FormName() == "metadata" {
+					_ = json.NewDecoder(part).Decode(&meta)
+				}
+			}
+		}
+		mu.Lock()
+		if meta.Status == "active" {
+			activeMetas = append(activeMetas, meta)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               exe,
+			PiArgs:              []string{"-test.run=TestHelperPiReview"},
+			SessionSinkEndpoint: server.URL,
+		},
+		SessionSinkFlushInterval: 10 * time.Millisecond,
+	}
+
+	_, err = runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+		SessionID:    "test-idle-transcript",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Runner.Run failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	// The transcript never grew, yet the active flushes must still carry a
+	// non-nil resource_summary and the live metrics object must hit the hub.
+	var sawLiveSummary bool
+	for i, m := range activeMetas {
+		if m.ResourceSummary == nil {
+			continue
+		}
+		r := m.ResourceSummary
+		if r.CPUSec == 0 && r.ThrottledSec == 0 && r.PeakMemBytes == 0 && r.PeakDiskBytes == 0 && r.PeakPids == 0 && r.PeakThreads == 0 {
+			t.Fatalf("active flush %d carries all-zero resource_summary: %+v", i, r)
+		}
+		sawLiveSummary = true
+	}
+	if !sawLiveSummary {
+		t.Fatalf("expected at least one active flush with a non-nil resource_summary during idle transcript stretch, got %+v", activeMetas)
+	}
+	// At least one live PUT plus the final closed-run PUT.
+	if metricPUTs < 2 {
+		t.Fatalf("expected at least one live metrics PUT plus the final PUT, got %d", metricPUTs)
 	}
 }
 
