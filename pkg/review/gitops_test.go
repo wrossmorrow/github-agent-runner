@@ -138,6 +138,77 @@ func initTestRepoWithBareRemote(t *testing.T) (bareDir, workDir string) {
 	return bareDir, workDir
 }
 
+func runTestGit(t *testing.T, workDir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", workDir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, workDir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// setupRebasedBotBranch creates a bot/fix-42 branch pushed to the bare remote,
+// then advances main with a .github/workflows commit and rebases the bot
+// branch onto the updated origin/main. It returns the bare remote dir, work
+// dir, branch name, and the pre-rebase remote branch SHA (to prove the push
+// rewrote history).
+func setupRebasedBotBranch(t *testing.T) (bareDir, workDir, branch, oldRemoteSHA string) {
+	t.Helper()
+	bareDir, workDir = initTestRepoWithBareRemote(t)
+	branch = "bot/fix-42"
+
+	runTestGit(t, workDir, "checkout", "-b", branch)
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Fixed() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, workDir, "add", "app.go")
+	runTestGit(t, workDir, "commit", "-m", "feat: add Fixed helper")
+	runTestGit(t, workDir, "push", "-u", "origin", branch)
+	oldRemoteSHA = runTestGit(t, workDir, "rev-parse", "HEAD")
+
+	// Advance main so the branch becomes out of date (as when main touches workflows).
+	runTestGit(t, workDir, "checkout", "main")
+	wfDir := filepath.Join(workDir, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wfDir, "ci.yml"), []byte("name: ci\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, workDir, "add", ".github/workflows/ci.yml")
+	runTestGit(t, workDir, "commit", "-m", "chore: add ci workflow")
+	runTestGit(t, workDir, "push", "origin", "main")
+
+	runTestGit(t, workDir, "checkout", branch)
+	runTestGit(t, workDir, "fetch", "origin", "main")
+	runTestGit(t, workDir, "rebase", "origin/main")
+	return bareDir, workDir, branch, oldRemoteSHA
+}
+
+// installGitShim prepends a "git" shim to PATH that logs every invocation's
+// arguments (for asserting --force-with-lease usage) and then execs the real git.
+func installGitShim(t *testing.T) string {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(t.TempDir(), "git-args.log")
+	shimDir := t.TempDir()
+	shim := filepath.Join(shimDir, "git")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + shellQuote(logPath) + "\nexec " + shellQuote(realGit) + " \"$@\"\n"
+	if err := os.WriteFile(shim, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return logPath
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
 func TestGhPosterBranchCommitEndToEnd(t *testing.T) {
 	bareDir, workDir := initTestRepoWithBareRemote(t)
 	tokenFile := filepath.Join(t.TempDir(), "token")
@@ -564,5 +635,270 @@ func TestGhPosterBranchCommitCollectorArtifactOnlyRejected(t *testing.T) {
 	}, &Result{Verdict: "APPROVE", Summary: "Collector artifact only"})
 	if err == nil || !strings.Contains(err.Error(), "no workspace changes") {
 		t.Fatalf("expected 'no workspace changes' error for collector-only workspace, got %v", err)
+	}
+}
+
+func TestGhPosterBranchCommitForceWithLeaseDefaultCleanWorktreeFails(t *testing.T) {
+	_, workDir, branch, _ := setupRebasedBotBranch(t)
+	logPath := installGitShim(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: branch,
+		BaseRef:      "main",
+	}, &Result{Verdict: "APPROVE", Title: "rebased", Summary: "rebased"})
+	if err == nil || !strings.Contains(err.Error(), "no workspace changes") {
+		t.Fatalf("expected 'no workspace changes to commit' for clean worktree, got %v", err)
+	}
+
+	logRaw, _ := os.ReadFile(logPath)
+	if strings.Contains(string(logRaw), "push") {
+		t.Fatalf("default push path must not attempt a push on clean worktree, log:\n%s", string(logRaw))
+	}
+}
+
+func TestGhPosterBranchCommitForceWithLeaseCleanRebasedPush(t *testing.T) {
+	bareDir, workDir, branch, oldRemoteSHA := setupRebasedBotBranch(t)
+	logPath := installGitShim(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:      workDir,
+		Repo:           "org/repo",
+		Output:         OutputBranchCommit,
+		TargetBranch:   branch,
+		BaseRef:        "main",
+		ForceWithLease: true,
+	}, &Result{Verdict: "APPROVE", Title: "feat: add Fixed helper", Summary: "rebased onto main"})
+	if err != nil {
+		t.Fatalf("PostReview force-with-lease failed: %v", err)
+	}
+
+	wrappedHEAD := runTestGit(t, workDir, "rev-parse", "HEAD")
+	if wrappedHEAD == oldRemoteSHA {
+		t.Fatal("expected rebased branch (HEAD) to differ from pre-rebase remote SHA")
+	}
+	remoteSHA := strings.TrimSpace(string(mustExec(t, "git", "-C", bareDir, "rev-parse", "refs/heads/"+branch)))
+	if remoteSHA != wrappedHEAD {
+		t.Fatalf("remote branch %q = %s, want rebased HEAD %s", branch, remoteSHA, wrappedHEAD)
+	}
+	logRaw, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(logRaw), "push --force-with-lease origin HEAD:refs/heads/"+branch) {
+		t.Fatalf("expected --force-with-lease push in log, got:\n%s", string(logRaw))
+	}
+}
+
+func mustExec(t *testing.T, args ...string) []byte {
+	t.Helper()
+	cmd := exec.Command(args[0], args[1:]...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+	return out
+}
+
+func TestGhPosterBranchCommitForceWithLeaseRejectsWorkflowDiff(t *testing.T) {
+	bareDir, workDir, branch, oldRemoteSHA := setupRebasedBotBranch(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a workflow change to the rebased branch's own commits.
+	wfDir := filepath.Join(workDir, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wfDir, "evil.yml"), []byte("name: evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, workDir, "add", ".github/workflows/evil.yml")
+	runTestGit(t, workDir, "commit", "-m", "chore: sneak workflow")
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:      workDir,
+		Repo:           "org/repo",
+		Output:         OutputBranchCommit,
+		TargetBranch:   branch,
+		BaseRef:        "main",
+		ForceWithLease: true,
+	}, &Result{Verdict: "APPROVE", Title: "sneak"})
+	if err == nil || !strings.Contains(err.Error(), "blocked path") {
+		t.Fatalf("expected blocked path error for rebased workflow diff, got %v", err)
+	}
+
+	// No push must have occurred.
+	remoteSHA := strings.TrimSpace(string(mustExec(t, "git", "-C", bareDir, "rev-parse", "refs/heads/"+branch)))
+	if remoteSHA != oldRemoteSHA {
+		t.Fatalf("remote branch must remain at pre-rebase SHA %s, got %s", oldRemoteSHA, remoteSHA)
+	}
+}
+
+func TestGhPosterBranchCommitForceWithLeaseRejectsProtectedBranch(t *testing.T) {
+	_, workDir, _, _ := setupRebasedBotBranch(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:      workDir,
+		Repo:           "org/repo",
+		Output:         OutputBranchCommit,
+		TargetBranch:   "main",
+		BaseRef:        "main",
+		ForceWithLease: true,
+	}, &Result{Verdict: "APPROVE", Title: "rebased"})
+	if err == nil || !strings.Contains(err.Error(), "protected branch") {
+		t.Fatalf("expected protected branch error, got %v", err)
+	}
+}
+
+func TestGhPosterBranchCommitForceWithLeaseNoOpCleanRebasedPushRejected(t *testing.T) {
+	_, workDir, branch, _ := setupRebasedBotBranch(t)
+	// Undo the rebase: check out and reset branch back to the remote SHA.
+	// Then HEAD == origin/<branch> with a clean worktree.
+	runTestGit(t, workDir, "reset", "--hard", "origin/"+branch)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	logPath := installGitShim(t)
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:      workDir,
+		Repo:           "org/repo",
+		Output:         OutputBranchCommit,
+		TargetBranch:   branch,
+		BaseRef:        "main",
+		ForceWithLease: true,
+	}, &Result{Verdict: "APPROVE", Title: "noop"})
+	if err == nil || !strings.Contains(err.Error(), "no workspace changes") {
+		t.Fatalf("expected no-op rejection, got %v", err)
+	}
+	logRaw, _ := os.ReadFile(logPath)
+	if strings.Contains(string(logRaw), "push") {
+		t.Fatalf("no push expected for no-op, log:\n%s", string(logRaw))
+	}
+}
+
+func TestGhPosterBranchCommitForceWithLeaseDirtyOnRebasedBranch(t *testing.T) {
+	bareDir, workDir, branch, oldRemoteSHA := setupRebasedBotBranch(t)
+	logPath := installGitShim(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dirty worktree on top of the rebased branch.
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\\n\\nfunc Fixed() bool { return true }\\nfunc Dirty() {}\\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:      workDir,
+		Repo:           "org/repo",
+		Output:         OutputBranchCommit,
+		TargetBranch:   branch,
+		BaseRef:        "main",
+		ForceWithLease: true,
+	}, &Result{Verdict: "APPROVE", Title: "feat: add Dirty helper", Summary: "dirty worktree commit"})
+	if err != nil {
+		t.Fatalf("PostReview force-with-lease dirty failed: %v", err)
+	}
+
+	newHEAD := runTestGit(t, workDir, "rev-parse", "HEAD")
+	if newHEAD == oldRemoteSHA {
+		t.Fatal("expected remote branch to move past the pre-rebase SHA")
+	}
+	remoteSHA := strings.TrimSpace(string(mustExec(t, "git", "-C", bareDir, "rev-parse", "refs/heads/"+branch)))
+	if remoteSHA != newHEAD {
+		t.Fatalf("remote branch = %s, want %s", remoteSHA, newHEAD)
+	}
+	content := string(mustExec(t, "git", "-C", bareDir, "show", "refs/heads/"+branch+":app.go"))
+	if !strings.Contains(content, "func Dirty()") {
+		t.Fatalf("expected remote tree to contain dirty worktree edit, got:\n%s", content)
+	}
+	logRaw, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(logRaw), "push --force-with-lease origin HEAD:refs/heads/"+branch) {
+		t.Fatalf("expected --force-with-lease push in log, got:\n%s", string(logRaw))
+	}
+}
+
+func TestGhPosterBranchCommitForceWithLeaseEmptyBaseRefRejected(t *testing.T) {
+	_, workDir, branch, _ := setupRebasedBotBranch(t)
+	logPath := installGitShim(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:      workDir,
+		Repo:           "org/repo",
+		Output:         OutputBranchCommit,
+		TargetBranch:   branch,
+		ForceWithLease: true,
+	}, &Result{Verdict: "APPROVE", Title: "rebased"})
+	if err == nil || !strings.Contains(err.Error(), "baseRef is required") {
+		t.Fatalf("expected baseRef-required error, got %v", err)
+	}
+
+	logRaw, _ := os.ReadFile(logPath)
+	if strings.Contains(string(logRaw), "push") {
+		t.Fatalf("no push expected when baseRef is empty, log:\n%s", string(logRaw))
+	}
+}
+
+func TestGhPosterBranchCommitForceWithLeaseDirtyUnresolvableBaseRefRejected(t *testing.T) {
+	bareDir, workDir, branch, oldRemoteSHA := setupRebasedBotBranch(t)
+	logPath := installGitShim(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Fixed() bool { return true }\nfunc Dirty() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:      workDir,
+		Repo:           "org/repo",
+		Output:         OutputBranchCommit,
+		TargetBranch:   branch,
+		BaseRef:        "nonexistent-base",
+		ForceWithLease: true,
+	}, &Result{Verdict: "APPROVE", Title: "dirty on rebased", Summary: "dirty worktree commit"})
+	if err == nil || !strings.Contains(err.Error(), "nonexistent-base") {
+		t.Fatalf("expected unresolvable base ref error, got %v", err)
+	}
+
+	// No push must have occurred and the remote must remain at the pre-rebase SHA.
+	logRaw, _ := os.ReadFile(logPath)
+	if strings.Contains(string(logRaw), "push") {
+		t.Fatalf("no push expected on unresolvable base, log:\n%s", string(logRaw))
+	}
+	remoteSHA := strings.TrimSpace(string(mustExec(t, "git", "-C", bareDir, "rev-parse", "refs/heads/"+branch)))
+	if remoteSHA != oldRemoteSHA {
+		t.Fatalf("remote branch must remain at pre-rebase SHA %s, got %s", oldRemoteSHA, remoteSHA)
 	}
 }

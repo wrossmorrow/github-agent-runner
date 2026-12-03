@@ -23,7 +23,7 @@ inputs:
     description: "Accept pre-existing uncommitted changes in the workspace before a write-branch run (true | false; default: false)"
     default: "false"
   force-with-lease:
-    description: "Allow git push --force-with-lease on non-protected branches after a rebase (branch-commit only)"
+    description: "Push rebased history with --force-with-lease on non-protected branches (branch-commit only; requires baseRef; default: false)"
     default: "false"
   tag:
     description: Git tag name for release-draft output (defaults to GITHUB_REF_NAME on tag pushes)
