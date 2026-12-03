@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -231,6 +232,108 @@ func TestMetricsUploaderCursorOnlyOnSuccess(t *testing.T) {
 	}
 	if puts != 2 {
 		t.Fatalf("PUT calls = %d, want 2", puts)
+	}
+}
+
+func TestMetricsUploaderWholeObjectOnNewSamples(t *testing.T) {
+	var mu sync.Mutex
+	var bodies [][]byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	u := newMetricsUploader(server.URL, "sess-1", "", nil)
+	rec1 := testRecord("2026-05-06T12:00:01Z", 1_000_000, 250_000, 100, 200, 10, 2, 3, nil)
+	rec2 := testRecord("2026-05-06T12:00:02Z", 2_000_000, 500_000, 200, 400, 20, 4, 5, nil)
+	if _, err := u.Upload(context.Background(), []telemetry.Record{rec1}); err != nil {
+		t.Fatalf("first upload: %v", err)
+	}
+	if _, err := u.Upload(context.Background(), []telemetry.Record{rec1, rec2}); err != nil {
+		t.Fatalf("second upload: %v", err)
+	}
+	if _, err := u.Upload(context.Background(), []telemetry.Record{rec1, rec2}); err != nil {
+		t.Fatalf("third upload: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("PUT calls = %d, want 2 (whole-object re-sends, idle re-flush skipped)", len(bodies))
+	}
+	for i, body := range bodies {
+		gz, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("gzip reader %d: %v", i, err)
+		}
+		raw, err := io.ReadAll(gz)
+		_ = gz.Close()
+		if err != nil {
+			t.Fatalf("read body %d: %v", i, err)
+		}
+		lines := nonEmptyLines(string(raw))
+		if i == 0 && len(lines) != 1 {
+			t.Fatalf("first body has %d lines, want 1", len(lines))
+		}
+		if i == 1 && len(lines) != 2 {
+			t.Fatalf("second body must re-send the whole object (got %d lines); it double-counts if it only carries new samples", len(lines))
+		}
+	}
+}
+
+func TestMetricsUploaderRetriesAfterFailureWithoutDuplicates(t *testing.T) {
+	var mu sync.Mutex
+	var bodies [][]byte
+	var puts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		puts++
+		fail := puts == 1
+		if !fail {
+			bodies = append(bodies, body)
+		}
+		mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	u := newMetricsUploader(server.URL, "sess-1", "", nil)
+	rec := testRecord("2026-05-06T12:00:01Z", 1_000_000, 250_000, 100, 200, 10, 2, 3, nil)
+	if _, err := u.Upload(context.Background(), []telemetry.Record{rec}); err == nil {
+		t.Fatal("first upload should fail (500)")
+	}
+	// A later flush re-sends the full history (not the delta): the failed
+	// sample must not be dropped nor duplicated.
+	n, err := u.Upload(context.Background(), []telemetry.Record{rec})
+	if err != nil {
+		t.Fatalf("second upload: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("re-sent %d samples, want 1", n)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 1 {
+		t.Fatalf("successful bodies = %d, want 1", len(bodies))
+	}
+	// Parse the sent object: exactly one sample line.
+	gz, err := gzip.NewReader(bytes.NewReader(bodies[0]))
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	raw, err := io.ReadAll(gz)
+	_ = gz.Close()
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if lines := nonEmptyLines(string(raw)); len(lines) != 1 {
+		t.Fatalf("final object has %d lines, want 1 (no duplicates)", len(lines))
 	}
 }
 

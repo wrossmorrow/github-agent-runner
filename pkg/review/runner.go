@@ -191,16 +191,41 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 		Output:      req.Output,
 		StartedAt:   startedAt,
 	}
+	// Live metrics uploader reused on every active flush. It is shared across
+	// flushes so an idle re-flush is a no-op; each flush PUTs the whole current
+	// object (idempotent on the hub) so the time series grows monotonically.
+	liveMetricsUploader := newMetricsUploader(hubBaseFromSinkEndpoint(sinkEndpoint), sessionID, sinkToken, r.SessionSinkClient)
+	// postActive flushes baseMeta (+ current turn count + resource summary)
+	// as a status="active" archive snapshot, then ships the incremental
+	// metrics.jsonl.gz. Live metrics piggyback on the same ticker: the flush
+	// ticker only fires when the transcript file grows, so idle stretches
+	// (no new transcript bytes) skip both the archive and the metrics upload.
+	// Live uploads are fail-open and bounded by the same 5s active-flush budget.
 	postActive := func() {
 		if sinkEndpoint == "" {
 			return
 		}
 		meta := baseMeta
 		meta.Turns = int(turns.Load())
+		if telemetryCollector != nil {
+			snapshot := telemetryCollector.Snapshot()
+			if len(snapshot) > 0 {
+				samples := make([]ResourceSample, 0, len(snapshot))
+				for _, rec := range snapshot {
+					samples = append(samples, resourceSampleFromRecord(rec, sessionID))
+				}
+				meta.ResourceSummary = summarizeResourceSamples(samples)
+			}
+		}
 		activeCtx, activeCancel := context.WithTimeout(context.Background(), sessionSinkActiveTimeout)
 		defer activeCancel()
 		if uerr := uploadSessionArchive(activeCtx, r.SessionSinkClient, sinkEndpoint, sinkToken, meta, sessionFile, nil); uerr != nil {
 			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: session archive upload failed: %v\n", uerr)
+		}
+		if telemetryCollector != nil {
+			if _, uerr := liveMetricsUploader.Upload(activeCtx, telemetryCollector.Snapshot()); uerr != nil {
+				logMetricsWarning(logOut, uerr)
+			}
 		}
 	}
 	if sinkEndpoint != "" {

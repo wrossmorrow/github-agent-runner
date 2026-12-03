@@ -47,7 +47,7 @@ func TestHelperPiReview(t *testing.T) {
 			continue
 		}
 		promptCount++
-		if mode == "write_transcript" {
+		if mode == "write_transcript" || mode == "write_transcript_slow" {
 			// Simulate a live run: grow the pi JSONL transcript while the
 			// assistant is still working so incremental flushers observe growth.
 			if sf := os.Getenv("AGENTRUNNER_SESSION_FILE"); sf != "" {
@@ -56,6 +56,17 @@ func TestHelperPiReview(t *testing.T) {
 						_, _ = fmt.Fprintf(f, `{"type":"event","n":%d}`+"\n", i+1)
 						_ = f.Sync()
 						time.Sleep(40 * time.Millisecond)
+					}
+					if mode == "write_transcript_slow" {
+						// Hold the session open >1s with continued transcript
+						// growth so the 1s metrics sampling ticker lands at
+						// samples while the session is still active.
+						deadline := time.Now().Add(1300 * time.Millisecond)
+						for time.Now().Before(deadline) {
+							_, _ = fmt.Fprintf(f, `{"type":"event","n":late}`+"\n")
+							_ = f.Sync()
+							time.Sleep(100 * time.Millisecond)
+						}
 					}
 					_ = f.Close()
 				}
@@ -1803,6 +1814,235 @@ func TestRunnerStreamsIncrementalActiveUploads(t *testing.T) {
 		if am.meta.StartedAt.IsZero() {
 			t.Fatalf("active meta must carry started_at, got %+v", am.meta)
 		}
+	}
+}
+
+func TestRunnerLiveMetricsUploadDuringActiveRun(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_transcript_slow")
+	t.Setenv("AGENTRUNNER_METRICS_INTERVAL_SECONDS", "1")
+	t.Setenv("SESSION_SINK_TOKEN", "test-live-token")
+
+	type receivedArchive struct {
+		meta SessionArchiveMetadata
+		raw  []byte
+	}
+	type metricPut struct {
+		auth string
+		body []byte
+	}
+	var mu sync.Mutex
+	var actives, closes []receivedArchive
+	var metricPUTs []metricPut
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/objects/metrics.jsonl.gz") {
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			metricPUTs = append(metricPUTs, metricPut{auth: r.Header.Get("Authorization"), body: body})
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		var meta SessionArchiveMetadata
+		var raw []byte
+		if mr, err := r.MultipartReader(); err == nil {
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				if part.FormName() == "metadata" {
+					raw, _ = io.ReadAll(part)
+					_ = json.Unmarshal(raw, &meta)
+				}
+			}
+		}
+		mu.Lock()
+		if meta.Status == "active" {
+			actives = append(actives, receivedArchive{meta: meta, raw: raw})
+		} else if meta.Status == "closed" {
+			closes = append(closes, receivedArchive{meta: meta, raw: raw})
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               exe,
+			PiArgs:              []string{"-test.run=TestHelperPiReview"},
+			SessionSinkEndpoint: server.URL,
+		},
+		SessionSinkFlushInterval: 10 * time.Millisecond,
+	}
+
+	_, err = runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+		SessionID:    "test-live-metrics",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Runner.Run failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if len(actives) == 0 {
+		t.Fatal("expected at least one status=\"active\" upload")
+	}
+	// The initial active flush (before any sample exists) must omit
+	// resource_summary entirely (nil pointer, absent JSON field).
+	if actives[0].meta.ResourceSummary != nil {
+		t.Fatalf("initial active flush must omit resource_summary before first sample, got %+v", actives[0].meta.ResourceSummary)
+	}
+	if strings.Contains(string(actives[0].raw), "resource_summary") {
+		t.Fatalf("initial active wire metadata must omit resource_summary, got %s", actives[0].raw)
+	}
+	// Once samples exist, flushes must carry a non-zero summary.
+	var sawLiveSummary bool
+	for i, am := range actives {
+		if am.meta.ResourceSummary == nil {
+			continue
+		}
+		r := am.meta.ResourceSummary
+		if r.CPUSec == 0 && r.ThrottledSec == 0 && r.PeakMemBytes == 0 && r.PeakDiskBytes == 0 && r.PeakPids == 0 && r.PeakThreads == 0 {
+			t.Fatalf("active flush %d carries all-zero resource_summary: %+v", i, r)
+		}
+		sawLiveSummary = true
+	}
+	if !sawLiveSummary {
+		t.Fatalf("expected at least one active flush with a resource_summary, got %+v", actives)
+	}
+
+	// Live metrics PUTs hit the hub with the sink token and re-send the whole
+	// object on every flush (idempotent).
+	if len(metricPUTs) < 2 {
+		t.Fatalf("expected at least one live PUT plus the final PUT, got %d", len(metricPUTs))
+	}
+	for i, p := range metricPUTs {
+		if p.auth != "Bearer test-live-token" {
+			t.Fatalf("PUT %d auth = %q, want bearer sink token", i, p.auth)
+		}
+	}
+	type sampleCount struct{ samples []ResourceSample }
+	decode := func(i int) *sampleCount {
+		t.Helper()
+		gz, err := gzip.NewReader(bytes.NewReader(metricPUTs[i].body))
+		if err != nil {
+			t.Fatalf("PUT %d gzip reader: %v", i, err)
+		}
+		raw, err := io.ReadAll(gz)
+		_ = gz.Close()
+		if err != nil {
+			t.Fatalf("PUT %d read body: %v", i, err)
+		}
+		var parsed []ResourceSample
+		for _, ln := range nonEmptyLines(string(raw)) {
+			var s ResourceSample
+			if err := json.Unmarshal([]byte(ln), &s); err != nil {
+				t.Fatalf("PUT %d line %q: %v", i, ln, err)
+			}
+			parsed = append(parsed, s)
+		}
+		return &sampleCount{samples: parsed}
+	}
+	// The closed (final) metric PUT must supersede the live object: it carries
+	// at least as many samples as the preceding live PUTs.
+	last := decode(len(metricPUTs) - 1)
+	for i := 0; i < len(metricPUTs)-1; i++ {
+		prev := decode(i)
+		if len(last.samples) < len(prev.samples) {
+			t.Fatalf("final PUT (%d samples) does not supersede live PUT %d (%d samples)", len(last.samples), i, len(prev.samples))
+		}
+		if i > 0 && len(prev.samples) < 1 {
+			t.Fatalf("PUT %d carries no samples in the middle of the run", i)
+		}
+	}
+	if len(last.samples) == 0 {
+		t.Fatal("final metrics PUT carries zero samples")
+	}
+
+	// The closed upload still happens at run end with a non-nil summary.
+	if len(closes) == 0 {
+		t.Fatal("expected a final status=\"closed\" upload")
+	}
+	closed := closes[len(closes)-1]
+	if closed.meta.ResourceSummary == nil {
+		t.Fatal("closed upload must carry resource_summary")
+	}
+	if closed.meta.ResourceSummary.PeakMemBytes == 0 && closed.meta.ResourceSummary.CPUSec == 0 {
+		t.Fatalf("closed upload resource_summary all-zero: %+v", closed.meta.ResourceSummary)
+	}
+}
+
+func TestRunnerLiveMetricsUploadFailOpen(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_transcript_slow")
+	t.Setenv("AGENTRUNNER_METRICS_INTERVAL_SECONDS", "1")
+	t.Setenv("SESSION_SINK_TOKEN", "test-live-token")
+
+	var mu sync.Mutex
+	var putAttempts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/objects/metrics.jsonl.gz") {
+			mu.Lock()
+			putAttempts++
+			attempt := putAttempts
+			mu.Unlock()
+			// Fail the first live PUT attempts; later ones succeed.
+			if attempt <= 2 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               exe,
+			PiArgs:              []string{"-test.run=TestHelperPiReview"},
+			SessionSinkEndpoint: server.URL,
+		},
+		SessionSinkFlushInterval: 10 * time.Millisecond,
+	}
+
+	var logs safeBuffer
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+		SessionID:    "test-live-fail-open",
+	}, &logs)
+	if err != nil {
+		t.Fatalf("expected fail-open live metrics errors to not fail the run, got %v", err)
+	}
+	if outcome == nil {
+		t.Fatal("expected outcome")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if putAttempts < 3 {
+		t.Fatalf("expected at least 3 metrics PUT attempts (fail-open retries), got %d", putAttempts)
+	}
+	if !strings.Contains(logs.String(), "metrics upload failed") {
+		t.Fatalf("expected fail-open metrics warnings, got:\n%s", logs.String())
 	}
 }
 
