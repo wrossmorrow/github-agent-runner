@@ -26,6 +26,7 @@ const (
 	DefaultAgentRunnerPort        = 8788
 	DefaultProxyPort              = 3128
 	SharedWorkPath                = "/home/runner/_work"
+	SharedCachePath               = SharedWorkPath + "/_cache"
 	SharedFSGroup                 = 1001
 )
 
@@ -508,6 +509,7 @@ func buildAutoscalingRunnerSet(
 		{"name": "AGENTRUNNER_CONFIG", "value": "/etc/agentrunner/config.json"},
 		{"name": "AGENTRUNNER_MODE", "value": effectiveMode(dep)},
 		{"name": "PI_CODING_AGENT_DIR", "value": "/home/node/.pi/agent"},
+		{"name": "AGENTRUNNER_CACHE_DIR", "value": SharedCachePath},
 	}
 
 	if dep.Spec.Agent.Gateway.AuthSecretRef != nil {
