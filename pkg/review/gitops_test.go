@@ -261,6 +261,38 @@ func TestGhPosterBranchCommitEndToEnd(t *testing.T) {
 	}
 }
 
+func TestGhPosterBranchCommitPostOnFailApproveStillPushes(t *testing.T) {
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Fixed() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: "bot/fix-post-on-fail",
+		PostOnFail:   true,
+	}, &Result{
+		Verdict: "APPROVE",
+		Summary: "approved but must still commit",
+	})
+	if err != nil {
+		t.Fatalf("PostReview branch-commit with post-on-fail APPROVE failed: %v", err)
+	}
+
+	showBranch, err := exec.Command("git", "-C", bareDir, "rev-parse", "--verify", "refs/heads/bot/fix-post-on-fail").CombinedOutput()
+	if err != nil {
+		t.Fatalf("expected refs/heads/bot/fix-post-on-fail on bare remote (post-on-fail must not suppress write outputs): %v (%s)", err, string(showBranch))
+	}
+}
+
 func TestGhPosterBranchCommitStagedGitMvAndRm(t *testing.T) {
 	bareDir, workDir := initTestRepoWithBareRemote(t)
 	tokenFile := filepath.Join(t.TempDir(), "token")

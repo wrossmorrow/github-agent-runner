@@ -71,8 +71,10 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 	}
 	// Fail-only posting: suppress publishing entirely for APPROVE verdicts so
 	// an audit-style caller never posts an approval review (which would
-	// re-trigger automerge). Non-approve verdicts post as usual.
-	if req.PostOnFail && res != nil && strings.EqualFold(strings.TrimSpace(res.Verdict), "APPROVE") {
+	// re-trigger automerge). Non-approve verdicts post as usual. Write
+	// outputs (branch-commit, revert-pr) are exempt: they mutate branches, so
+	// an approved run must still commit and push.
+	if req.PostOnFail && !IsWriteOutput(req.Output) && res != nil && strings.EqualFold(strings.TrimSpace(res.Verdict), "APPROVE") {
 		return nil
 	}
 	if req.Repo == "" {

@@ -14,7 +14,7 @@ inputs:
     description: Output target (pr-review | suggest | comment | issue-comment | release-draft | branch-commit | revert-pr | stdout)
     default: pr-review
   post-on-fail:
-    description: Only post the result when the verdict is not APPROVE (skip posting on approvals, e.g. for pre-merge audits that must not re-trigger automerge)
+    description: Only post the result when the verdict is not APPROVE (skip posting on approvals, e.g. for pre-merge audits that must not re-trigger automerge); applies to non-write outputs only (branch-commit / revert-pr always post)
     default: "false"
   branch:
     description: Target branch for branch-commit / revert-pr (defaults to PR head/current branch for branch-commit, bot/revert-<short-sha> for revert-pr; required in detached-HEAD non-PR runs)

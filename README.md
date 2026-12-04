@@ -184,7 +184,7 @@ jobs:
 | `open-pr` | `"false"` | Open a pull request after pushing for `branch-commit` output (`true` \| `false`; `revert-pr` always opens a PR regardless of `open-pr`) |
 | `tag` | `""` | Git tag name for `release-draft` output (defaults to `GITHUB_REF_NAME` on tag pushes) |
 | `pr-number` | `""` | Optional pull request number to target for non-PR event triggers (e.g. `workflow_dispatch`); must be a positive integer no greater than 9007199254740991 (2^53-1) when set (validated fail-fast with `::error::`) and passed as integer `prNumber` to `agentrunnerd`. When empty, `prNumber` is omitted and hydrated from `GITHUB_EVENT_PATH` |
-| `post-on-fail` | `"false"` | Skip posting the result entirely when the verdict is `APPROVE` (useful for pre-merge audits that must never post an approval review) |
+| `post-on-fail` | `"false"` | Skip posting the result entirely when the verdict is `APPROVE` (useful for pre-merge audits that must never post an approval review); applies to non-write outputs only — `branch-commit` / `revert-pr` always post |
 | `endpoint` | `http://127.0.0.1:8788/run` | Local `agentrunnerd` sidecar HTTP endpoint (`POST /run` and backwards-compatible alias `POST /review`) |
 
 ### Action Outputs
