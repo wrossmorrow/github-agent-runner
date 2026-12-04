@@ -145,7 +145,6 @@ the caller's responsibility (e.g. `/solve` comment from a trusted author).
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on issue |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 | `resume-run-id` | no | `""` | Optional workflow run ID whose WIP patch artifact to restore before solving |
-| `cache` | no | `true` | Restore and save the shared `/home/runner/_work/_cache` build cache via `actions/cache` |
 
 Secrets: none. Permissions: `contents: read`, `issues: write`, `actions: read` (`solve` runner job holds `contents: read`, `issues: read`, `actions: read`; `ubuntu-latest` status jobs hold `issues: write`).
 
@@ -187,7 +186,6 @@ closed/fork PRs; checkout runs against the PR head ref.
 | `resume-run-id` | no | `""` | Optional workflow run ID whose WIP patch artifact to restore before fixing |
 | `fix-mode` | no | `review` | Hydration mode for the PR fix run (`review` \| `conflicts`) |
 | `max-conflict-rounds` | no | `"2"` | Maximum autonomous conflict-resolution rounds on this PR before skipping |
-| `cache` | no | `true` | Restore and save the shared `/home/runner/_work/_cache` build cache via `actions/cache` |
 
 Secrets: none. Permissions: `contents: read`, `pull-requests: write`, `issues: read`, `actions: read` (`fix` runner job holds `contents: read`, `pull-requests: read`, `issues: read`, `actions: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
 
@@ -313,7 +311,6 @@ run, the workflow logs a warning and falls back to `github.token`.
 | `timeout-minutes` | no | `20` | Job timeout in minutes for each conflict-fix run |
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comments for conflict-fix runs |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
-| `cache` | no | `true` | Restore and save the shared `/home/runner/_work/_cache` build cache via `actions/cache` |
 
 - Secrets: `MERGE_BOT_PRIVATE_KEY` (optional; required with `merge-bot-app-id`)
 - Permissions: `contents: write`, `pull-requests: write`, `issues: read`, `actions: read`
@@ -425,18 +422,6 @@ match, base is the default branch, not conflicted, no block labels, branch
 prefix/opt-in-label, current-HEAD approval (bot or trusted maintainer, never the
 PR author), file/line budgets, no blocked paths, and no unresolved blocking
 review threads (threads from the pinning bot's approval are ignored).
-
-## Shared build cache
-
-The write-branch reusable workflows (`reusable-solve-issue.yml`, `reusable-fix-pr.yml`, and `reusable-sync-prs.yml`) restore and save `/home/runner/_work/_cache` via `actions/cache@v4` whenever `cache` is `true` (default). All toolchain stages in `images/toolchains/Dockerfile` point their language package/build caches (`GOCACHE`, `GOMODCACHE`, `CARGO_HOME`, `CARGO_TARGET_DIR`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `npm_config_cache`, `PNPM_STORE_DIR`, `GRADLE_USER_HOME`, `MAVEN_OPTS`) under `/home/runner/_work/_cache`, so a single language-agnostic cache step accelerates Go, Rust, Python, Node/pnpm, and Java runs without workflow customization.
-
-Each run restores from a three-tier prefix cascade and writes back under a unique run-scoped key (`agent-cache-<os>-<lockhash>-<branch>-<run_id>-<run_attempt>`):
-
-1. `agent-cache-<os>-<lockhash>-<branch>-` — reuses compiled artifacts and dependencies from prior `/solve` or `/fix` runs on the same branch/PR with identical lockfiles.
-2. `agent-cache-<os>-<lockhash>-` — warms a new branch from another branch's cache when lockfiles match.
-3. `agent-cache-<os>-` — falls back to the most recent baseline cache on that runner OS after dependency updates.
-
-Because each runner pod mounts its own ephemeral `emptyDir` at `/home/runner/_work` and saves under a write-once `run_id` key (with `continue-on-error: true` and `g+rwX` group permissions shared between the `runner` and `agent` containers), concurrent runs stay isolated and cache service hiccups never fail a workflow. Pass `cache: false` to opt out for clean builds.
 
 ## Pinning & releases
 
