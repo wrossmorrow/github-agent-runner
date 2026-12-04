@@ -401,3 +401,33 @@ func TestActionForceWithLeaseConfiguresGitIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestActionPostOnFailForwardedWhenTrue(t *testing.T) {
+	script := extractRunScript(t)
+	payload, _, code := runActionWithEnv(t, script, "", "AGENT_POST_ON_FAIL=true")
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d", code)
+	}
+	if payload == nil {
+		t.Fatal("expected payload to be captured")
+	}
+	if payload["postOnFail"] != true {
+		t.Fatalf("expected postOnFail=true in payload, got %v", payload["postOnFail"])
+	}
+}
+
+func TestActionPostOnFailOmittedWhenOff(t *testing.T) {
+	script := extractRunScript(t)
+	for _, in := range []string{"AGENT_POST_ON_FAIL=false", "AGENT_POST_ON_FAIL="} {
+		payload, _, code := runActionWithEnv(t, script, "", in)
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d", code)
+		}
+		if payload == nil {
+			t.Fatal("expected payload to be captured")
+		}
+		if _, ok := payload["postOnFail"]; ok {
+			t.Fatalf("expected postOnFail to be omitted when input is %q, got %v", in, payload["postOnFail"])
+		}
+	}
+}

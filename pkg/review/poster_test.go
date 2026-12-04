@@ -429,3 +429,80 @@ func TestToGitHubCommentsSuggestions(t *testing.T) {
 		t.Fatalf("empty session ID should leave body unchanged")
 	}
 }
+
+func TestGhPosterPostOnFailSkipsApprove(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte("ghs_test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	captureFile := filepath.Join(dir, "requests.jsonl")
+	ghScript := filepath.Join(dir, "fake-gh.sh")
+	script := `#!/bin/sh
+payload="$(cat)"
+printf '%s\n' "$payload" >> "` + captureFile + `"
+exit 0
+`
+	if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
+	req := Request{
+		Repo:       "org/repo",
+		PRNumber:   7,
+		Output:     OutputPRReview,
+		PostOnFail: true,
+	}
+
+	// APPROVE: suppressed entirely (no gh invocation).
+	if err := poster.PostReview(context.Background(), req, &Result{
+		Verdict: "APPROVE",
+		Summary: "looks good",
+	}); err != nil {
+		t.Fatalf("post-on-fail APPROVE should not fail, got %v", err)
+	}
+	if raw, _ := os.ReadFile(captureFile); len(raw) > 0 {
+		t.Fatalf("expected APPROVE to be suppressed with no gh invocation, got:\n%s", string(raw))
+	}
+
+	// COMMENT / REQUEST_CHANGES: posted as usual.
+	for _, verdict := range []string{"COMMENT", "REQUEST_CHANGES"} {
+		if err := poster.PostReview(context.Background(), req, &Result{
+			Verdict: verdict,
+			Summary: "needs changes",
+			Comments: []Comment{
+				{Path: "pkg/a.go", Line: 1, Severity: "warning", Body: "issue"},
+			},
+		}); err != nil {
+			t.Fatalf("post-on-fail %s should post, got %v", verdict, err)
+		}
+	}
+
+	raw, err := os.ReadFile(captureFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 gh invocations for COMMENT and REQUEST_CHANGES, got %d:\n%s", len(lines), string(raw))
+	}
+	// Inline comments with severity markers should be forwarded.
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	comments, _ := payload["comments"].([]any)
+	if len(comments) != 1 {
+		t.Fatalf("expected 1 inline comment, got %d", len(comments))
+	}
+	comment, _ := comments[0].(map[string]any)
+	body, _ := comment["body"].(string)
+	if !strings.HasPrefix(body, "[WARNING]") {
+		t.Fatalf("expected severity marker in inline comment body, got: %q", body)
+	}
+	reviewBody, _ := payload["body"].(string)
+	if !strings.Contains(reviewBody, "needs changes") {
+		t.Fatalf("expected findings in posted body, got:\n%s", reviewBody)
+	}
+}

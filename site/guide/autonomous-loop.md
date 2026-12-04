@@ -12,7 +12,7 @@
    Wakes on `pull_request_review` from `vars.AGENT_REVIEW_BOT_LOGIN` (or maintainer `/fix`), enforces `max-iterations`, hydrates inline review comments, pushes fixes to the PR branch, and skips protected branches.
 4. **Policy Gate & Blocking Audit (`agent-automerge.yml` → `reusable-automerge.yml`)**
    - `policy` (`ubuntu-latest`) reads `.github/automerge-policy.json` from the **default branch** only, checking branch prefixes / opt-in label, file & line budgets, `blockedPaths`, current-HEAD approval, and GraphQL `reviewThreads`.
-   - `audit` (optional read-only review runner) acts as a final veto over untrusted issue text — never a weakening of policy rules.
+   - `audit` (optional read-only review runner) acts as a final veto over untrusted issue text — never a weakening of policy rules. On veto (`REQUEST_CHANGES`/`COMMENT`) it posts the findings as a `REQUEST_CHANGES`/`COMMENTED` PR review with inline `[ERROR]`/`[WARNING]` comments and the session footer (fail-only posting), so `/fix` can hydrate and remediate it; on approval nothing is posted (approval would re-trigger automerge).
 5. **Merge (`merge` job)**
    Re-verifies HEAD SHA, state, labels, approval, and `reviewThreads` (closing TOCTOU windows), submits an idempotent commit-pinned `APPROVE` as `merge-bot` (when configured), and enables squash auto-merge (`--squash --auto --delete-branch --match-head-commit`).
 
@@ -21,7 +21,7 @@
 The reusable workflows post/update a **single sticky status comment** per issue/PR (identified by the `<!-- agentrunner:status -->` marker) as the loop runs — a timestamped `| Time (UTC) | Stage | Outcome | Details |` table with one row appended per stage, updated in place rather than re-posted. Status reporting is **fail-open**: API errors are logged and never break a workflow.
 
 - **`status-comments`** (default `true`) toggles the sticky comment on every reusable workflow; **`session-hub-url`** adds clickable `[Session](<url>/s/<id>)` links to stage rows when set (review also accepts `pr-number`). See [Reusable Agent Workflows](/docs/REUSABLE_WORKFLOWS) for the full input tables.
-- The **`report`** job in `reusable-automerge.yml` (when `status-comments: true`) records the final automerge outcome row — `declined` (policy gate ineligible), `audit-vetoed` (read-only audit did not approve), `dry-run` (eligible but `dryRun=true`), `merged` (approved and queued/merged), or `failed` (policy/merge error).
+- The **`report`** job in `reusable-automerge.yml` (when `status-comments: true`) records the final automerge outcome row — `declined` (policy gate ineligible), `audit-vetoed` (read-only audit did not approve; the row links the posted veto review), `dry-run` (eligible but `dryRun=true`), `merged` (approved and queued/merged), or `failed` (policy/merge error).
 - With `spec.agent.sessionSink` configured, each `[Session]` link opens a run that session-hub **streams near-live**: `agentrunnerd` posts an initial `status="active"` snapshot, then incremental gzipped transcript snapshots from a background ticker (default ~5s, `Runner.SessionSinkFlushInterval`) as the pi JSONL session file grows, ending with a final `status="closed"` upload — fail-open, sink errors never fail the run.
 
 ## Separation of Powers

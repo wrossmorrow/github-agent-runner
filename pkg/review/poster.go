@@ -69,6 +69,12 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 	if err := CheckOutputSupport(req.Output); err != nil {
 		return err
 	}
+	// Fail-only posting: suppress publishing entirely for APPROVE verdicts so
+	// an audit-style caller never posts an approval review (which would
+	// re-trigger automerge). Non-approve verdicts post as usual.
+	if req.PostOnFail && res != nil && strings.EqualFold(strings.TrimSpace(res.Verdict), "APPROVE") {
+		return nil
+	}
 	if req.Repo == "" {
 		return fmt.Errorf("repo is required to post output %q", req.Output)
 	}
