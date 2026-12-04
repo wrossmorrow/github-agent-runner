@@ -177,7 +177,9 @@ jobs:
           instructions: ${{ steps.prompt.outputs.instructions }}
           model: ${{ inputs.audit-model }}
           fail-on: warning
-          output: stdout
+          output: pr-review
+          post-on-fail: "true"
+          base-ref: ${{ needs.policy.outputs.base_ref }}
           pr-number: ${{ needs.policy.outputs.pr_number }}
 
   merge:
@@ -292,6 +294,9 @@ jobs:
     steps:
       - id: classify
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr-number }}
           POLICY_RESULT: ${{ needs.policy.result }}
           ELIGIBLE: ${{ needs.policy.outputs.eligible }}
           REASON: ${{ needs.policy.outputs.reason }}
@@ -319,6 +324,29 @@ jobs:
           elif [ "$REQUIRE_AUDIT" = "true" ] && { [ "$AUDIT_RESULT" != "success" ] || [ "$AUDIT_VERDICT" != "APPROVE" ]; }; then
             outcome="audit-vetoed"
             details="Pre-merge audit did not approve (result=${AUDIT_RESULT}, verdict=${AUDIT_VERDICT:-none})"
+            veto_url=""
+            if [ -n "${REPO:-}" ] && [ -n "${PR_NUMBER:-}" ]; then
+              reviews_json="$(curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "https://api.github.com/repos/${REPO}/pulls/${PR_NUMBER}/reviews?per_page=100" 2>/dev/null || true)"
+              if [ -n "$reviews_json" ]; then
+                veto_url="$(printf '%s' "$reviews_json" | jq -r \
+                  --arg sid "$AUDIT_SESSION_ID" \
+                  --arg sha "$HEAD_SHA" \
+                  '
+                    if type == "array" then
+                      (map(select(.state == "CHANGES_REQUESTED" or .state == "COMMENTED"))) as $na |
+                      (if $sid != "" then ($na | map(select((.body // "") | contains($sid))) | last | .html_url // "") else "" end) as $by_sid |
+                      if $by_sid != "" then $by_sid else ($na | map(select(.commit_id == $sha)) | last | .html_url // "") end
+                    else "" end
+                  ' 2>/dev/null || true)"
+              fi
+            fi
+            if [ -n "$veto_url" ]; then
+              details="${details}; [veto review](${veto_url})"
+            fi
           elif [ "$MERGE_RESULT" = "success" ] && [ "$DRY_RUN" = "true" ]; then
             outcome="dry-run"
             details="Eligible for automerge (dryRun=true)"

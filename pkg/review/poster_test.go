@@ -506,3 +506,71 @@ exit 0
 		t.Fatalf("expected findings in posted body, got:\n%s", reviewBody)
 	}
 }
+
+func TestGhPosterPostOnFailPostsApproveWhenShouldFail(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte("ghs_test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	captureFile := filepath.Join(dir, "requests.jsonl")
+	ghScript := filepath.Join(dir, "fake-gh.sh")
+	script := `#!/bin/sh
+payload="$(cat)"
+printf '%s\n' "$payload" >> "` + captureFile + `"
+exit 0
+`
+	if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
+
+	for _, tc := range []struct {
+		name      string
+		failOn    string
+		severity  string
+		wantEvent string
+	}{
+		{name: "warning", failOn: "warning", severity: "warning", wantEvent: "COMMENT"},
+		{name: "error", failOn: "error", severity: "error", wantEvent: "REQUEST_CHANGES"},
+	} {
+		_ = os.Remove(captureFile)
+		origRes := &Result{
+			Verdict: "APPROVE",
+			Summary: tc.severity + " present despite approve verdict",
+			Comments: []Comment{
+				{Path: "pkg/a.go", Line: 2, Severity: tc.severity, Body: "check bounds"},
+			},
+		}
+		err := poster.PostReview(context.Background(), Request{
+			Repo:       "org/repo",
+			PRNumber:   7,
+			Output:     OutputPRReview,
+			FailOn:     tc.failOn,
+			PostOnFail: true,
+		}, origRes)
+		if err != nil {
+			t.Fatalf("%s: post-on-fail APPROVE with failing %s comment should post, got %v", tc.name, tc.severity, err)
+		}
+		if origRes.Verdict != "APPROVE" {
+			t.Fatalf("%s: caller Result.Verdict mutated to %q, want APPROVE", tc.name, origRes.Verdict)
+		}
+
+		raw, err := os.ReadFile(captureFile)
+		if err != nil {
+			t.Fatalf("%s: expected gh invocation to post failing review: %v", tc.name, err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) != 1 {
+			t.Fatalf("%s: expected 1 gh invocation, got %d:\n%s", tc.name, len(lines), string(raw))
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(lines[0]), &payload); err != nil {
+			t.Fatalf("%s: unmarshal payload: %v", tc.name, err)
+		}
+		if got, _ := payload["event"].(string); got != tc.wantEvent {
+			t.Fatalf("%s: payload event = %q, want %q", tc.name, got, tc.wantEvent)
+		}
+	}
+}

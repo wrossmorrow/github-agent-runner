@@ -69,13 +69,24 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 	if err := CheckOutputSupport(req.Output); err != nil {
 		return err
 	}
-	// Fail-only posting: suppress publishing entirely for APPROVE verdicts so
-	// an audit-style caller never posts an approval review (which would
-	// re-trigger automerge). Non-approve verdicts post as usual. Write
-	// outputs (branch-commit, revert-pr) are exempt: they mutate branches, so
-	// an approved run must still commit and push.
+	// Fail-only posting: suppress publishing for clean APPROVE verdicts (no
+	// comments meeting req.FailOn) so an audit-style caller never posts an
+	// approval review (which would re-trigger automerge). If a caller sets
+	// PostOnFail and an APPROVE verdict still carries failing comments, coerce
+	// the posted verdict to REQUEST_CHANGES/COMMENT so an audit veto never posts
+	// event=APPROVE. Write outputs (branch-commit, revert-pr) are exempt: they
+	// mutate branches, so an approved run must still commit and push.
 	if req.PostOnFail && !IsWriteOutput(req.Output) && res != nil && strings.EqualFold(strings.TrimSpace(res.Verdict), "APPROVE") {
-		return nil
+		if !res.ShouldFail(req.FailOn) {
+			return nil
+		}
+		coerced := *res
+		if res.ShouldFail("error") {
+			coerced.Verdict = "REQUEST_CHANGES"
+		} else {
+			coerced.Verdict = "COMMENT"
+		}
+		res = &coerced
 	}
 	if req.Repo == "" {
 		return fmt.Errorf("repo is required to post output %q", req.Output)
