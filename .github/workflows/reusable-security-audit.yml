@@ -1,0 +1,234 @@
+name: Reusable Agent Security Audit
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: ARC read-only runner scale-set label (e.g. github-agent-runner-review)
+        required: true
+        type: string
+      instructions:
+        description: Optional custom audit instructions overriding the built-in generic security and vulnerability audit prompt
+        required: false
+        type: string
+        default: ""
+      extra-instructions:
+        description: Optional repository-specific guidance appended to the audit prompt
+        required: false
+        type: string
+        default: ""
+      fail-on:
+        description: Severity threshold that fails the audit job (none | warning | error)
+        required: false
+        type: string
+        default: "error"
+      model:
+        description: Optional per-run model override (must match spec.agent.allowedModels)
+        required: false
+        type: string
+        default: ""
+      timeout-minutes:
+        description: Audit job timeout in minutes
+        required: false
+        type: number
+        default: 20
+      marker-key:
+        description: Marker key identifying the rolling tracking issue
+        required: false
+        type: string
+        default: "security-audit"
+      issue-title:
+        description: Title of the rolling tracking issue
+        required: false
+        type: string
+        default: "Scheduled Security & Vulnerability Audit"
+      issue-labels:
+        description: Comma-separated labels applied to the rolling tracking issue
+        required: false
+        type: string
+        default: "security-audit"
+      append-comment:
+        description: Post a dated comment on the rolling tracking issue on each findings run
+        required: false
+        type: boolean
+        default: true
+      auto-close-clean:
+        description: Post a dated clean-run comment and close the rolling tracking issue when a run has no findings
+        required: false
+        type: boolean
+        default: true
+      dry-run:
+        description: Run the audit without creating, updating, or closing any GitHub issue
+        required: false
+        type: boolean
+        default: false
+      session-hub-url:
+        description: Optional Session Hub base URL (no trailing slash) for clickable session links
+        required: false
+        type: string
+        default: ""
+    outputs:
+      verdict:
+        description: Structured audit verdict returned by the agent
+        value: ${{ jobs.audit.outputs.verdict }}
+      findings:
+        description: Number of findings emitted by the agent
+        value: ${{ jobs.audit.outputs.findings }}
+      session-id:
+        description: Session UUID for the agent audit run
+        value: ${{ jobs.audit.outputs.session_id }}
+      issue-number:
+        description: Rolling tracking issue number created, updated, or closed (empty on noop/skip)
+        value: ${{ jobs.report.outputs.issue_number }}
+      issue-url:
+        description: Rolling tracking issue URL (empty on noop/skip)
+        value: ${{ jobs.report.outputs.issue_url }}
+      upsert-action:
+        description: Action taken on the rolling tracking issue (created | updated | closed | noop | dry-run | skipped)
+        value: ${{ jobs.report.outputs.upsert_action }}
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  audit:
+    name: Security & Vulnerability Audit
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    outputs:
+      verdict: ${{ steps.run.outputs.verdict }}
+      findings: ${{ steps.run.outputs.findings }}
+      summary: ${{ steps.run.outputs.summary }}
+      session_id: ${{ steps.run.outputs.session-id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - id: prompt
+        shell: bash
+        env:
+          INPUT_INSTRUCTIONS: ${{ inputs.instructions }}
+          EXTRA_INSTRUCTIONS: ${{ inputs.extra-instructions }}
+        run: |
+          set -euo pipefail
+          delim="AGENTRUNNER_AUDIT_PROMPT_EOF_$$_${RANDOM}"
+          {
+            printf 'instructions<<%s\n' "$delim"
+            if [ -n "$INPUT_INSTRUCTIONS" ]; then
+              printf '%s\n' "$INPUT_INSTRUCTIONS"
+            else
+              cat <<'PROMPT_EOF'
+          Perform a read-only security and dependency vulnerability audit of this repository at the checked-out revision.
+
+          1. Dependency & CVE reachability:
+             Inspect dependency manifests/lockfiles present in the repository and run any vulnerability or static security scanners installed in this toolchain (for example govulncheck, npm audit, pip-audit, cargo audit, or osv-scanner if available and reachable under the configured egress policy). If a scanner cannot reach an external vulnerability database due to egress rules, report that clearly as an info/warning note rather than guessing CVE status. Focus on reachable vulnerabilities in shipped/runtime code.
+          2. Static security & isolation audit:
+             Inspect repository code, configuration, and automation definitions (such as GitHub Actions workflows, container/Kubernetes manifests, and auth/input-handling paths) for concrete high-signal issues:
+             - Command, shell, SQL, template, or workflow expression injection from untrusted inputs
+             - Weakened authentication, authorization, RBAC, NetworkPolicy, or workflow permission boundaries
+             - Secret or token exposure across trust boundaries
+             - Unsafe path traversal, deserialization, SSRF, or unpinned third-party execution risks
+          3. Reporting & severity discipline:
+             - Emit `error` findings for confirmed vulnerabilities, reachable critical/high CVEs, or concrete security regressions.
+             - Emit `warning` findings for medium-severity security hygiene gaps or unverified scanner/reachability gaps worth maintainer attention.
+             - Emit `APPROVE` with 0 findings only when no actionable issues are found.
+             - In `summary`, provide a concise, actionable Markdown breakdown grouped by finding/component with file paths, affected symbols/packages, and concrete remediation steps suitable for posting to a rolling tracking issue.
+          PROMPT_EOF
+            fi
+            if [ -n "$EXTRA_INSTRUCTIONS" ]; then
+              printf '\nAdditional repository guidance:\n%s\n' "$EXTRA_INSTRUCTIONS"
+            fi
+            printf '%s\n' "$delim"
+          } >> "$GITHUB_OUTPUT"
+
+      - id: run
+        uses: wrossmorrow/github-agent-runner/action@main
+        with:
+          instructions: ${{ steps.prompt.outputs.instructions }}
+          model: ${{ inputs.model }}
+          fail-on: ${{ inputs.fail-on }}
+          output: stdout
+
+  report:
+    name: Update Security Audit Issue
+    needs: audit
+    if: ${{ always() && !cancelled() && (needs.audit.result == 'success' || needs.audit.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    outputs:
+      issue_number: ${{ steps.upsert.outputs.issue_number }}
+      issue_url: ${{ steps.upsert.outputs.issue_url }}
+      upsert_action: ${{ steps.upsert.outputs.upsert_action }}
+    steps:
+      - id: classify
+        shell: bash
+        env:
+          AUDIT_RESULT: ${{ needs.audit.result }}
+          VERDICT: ${{ needs.audit.outputs.verdict }}
+          FINDINGS: ${{ needs.audit.outputs.findings }}
+          SUMMARY: ${{ needs.audit.outputs.summary }}
+          SESSION_ID: ${{ needs.audit.outputs.session_id }}
+          SESSION_HUB_URL: ${{ inputs.session-hub-url }}
+        run: |
+          set -euo pipefail
+          if [ "$AUDIT_RESULT" != "success" ] && [ -z "$VERDICT" ] && [ -z "$SUMMARY" ]; then
+            echo "::warning::Audit job failed without structured output; skipping rolling issue update to avoid false close or noise."
+            {
+              echo "should_upsert=false"
+              echo "has_findings=false"
+              echo "issue_body="
+              echo "session_url="
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          has_findings="true"
+          if [ "$VERDICT" = "APPROVE" ] && { [ -z "$FINDINGS" ] || [ "$FINDINGS" = "0" ]; }; then
+            has_findings="false"
+          fi
+
+          short_sha="${GITHUB_SHA:0:12}"
+          ref_name="${GITHUB_REF_NAME:-main}"
+          session_url=""
+          base_hub="${SESSION_HUB_URL%/}"
+          if [ -n "$base_hub" ] && [ -n "$SESSION_ID" ]; then
+            session_url="${base_hub}/s/${SESSION_ID}"
+          fi
+
+          delim="AGENTRUNNER_ISSUE_EOF_$$_${RANDOM}"
+          {
+            echo "should_upsert=true"
+            echo "has_findings=${has_findings}"
+            echo "session_url=${session_url}"
+            printf 'issue_body<<%s\n' "$delim"
+            printf -- '- **Revision:** `%s` (`%s`)\n' "$short_sha" "$ref_name"
+            printf -- '- **Verdict:** `%s` · **Findings:** `%s`\n' "${VERDICT:-N/A}" "${FINDINGS:-0}"
+            if [ -n "$SUMMARY" ]; then
+              printf '\n%s\n' "$SUMMARY"
+            fi
+            printf '%s\n' "$delim"
+          } >> "$GITHUB_OUTPUT"
+
+      - id: upsert
+        if: steps.classify.outputs.should_upsert == 'true'
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: upsert-issue
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          marker-key: ${{ inputs.marker-key }}
+          has-findings: ${{ steps.classify.outputs.has_findings }}
+          issue-title: ${{ inputs.issue-title }}
+          issue-body: ${{ steps.classify.outputs.issue_body }}
+          issue-labels: ${{ inputs.issue-labels }}
+          append-comment: ${{ inputs.append-comment && 'true' || 'false' }}
+          auto-close-clean: ${{ inputs.auto-close-clean && 'true' || 'false' }}
+          dry-run: ${{ inputs.dry-run && 'true' || 'false' }}
+          status-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          status-session-url: ${{ steps.classify.outputs.session_url }}

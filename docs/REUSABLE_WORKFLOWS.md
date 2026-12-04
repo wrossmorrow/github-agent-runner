@@ -1,6 +1,6 @@
 # Reusable Agent Workflows
 
-The autonomous loop is composed from five reusable workflows in
+The autonomous loop is composed from six reusable workflows in
 [`.github/workflows/`](../.github/workflows/) — no inline scripts are copied into
 caller repositories:
 
@@ -11,14 +11,16 @@ caller repositories:
 | [`reusable-fix-pr.yml`](../.github/workflows/reusable-fix-pr.yml) | Update a PR in response to review feedback or rebase conflicts |
 | [`reusable-automerge.yml`](../.github/workflows/reusable-automerge.yml) | Policy-gated, agent-audited automerge |
 | [`reusable-sync-prs.yml`](../.github/workflows/reusable-sync-prs.yml) | Sync `behind` PRs server-side and resolve `dirty` PR conflicts |
+| [`reusable-security-audit.yml`](../.github/workflows/reusable-security-audit.yml) | Scheduled read-only security/CVE audit with a rolling tracking issue |
 
 Callers own trigger gating (a `/solve` comment, an approved review, etc.); the
 reusable workflows own hydration, checkout, the agent run, and publishing. The
 canonical callers are [`agent-review.yml`](../.github/workflows/agent-review.yml),
 [`agent-solve-issue.yml`](../.github/workflows/agent-solve-issue.yml),
 [`agent-fix-pr.yml`](../.github/workflows/agent-fix-pr.yml),
-[`agent-automerge.yml`](../.github/workflows/agent-automerge.yml), and
-[`agent-sync-prs.yml`](../.github/workflows/agent-sync-prs.yml).
+[`agent-automerge.yml`](../.github/workflows/agent-automerge.yml),
+[`agent-sync-prs.yml`](../.github/workflows/agent-sync-prs.yml), and
+[`agent-security-audit.yml`](../.github/workflows/agent-security-audit.yml).
 
 ## Calling a reusable workflow
 
@@ -321,6 +323,75 @@ jobs:
       dry-run: false
     secrets:
       MERGE_BOT_PRIVATE_KEY: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
+```
+
+## 6. Reusable Agent Security Audit (`reusable-security-audit.yml`)
+
+Toolchain-agnostic scheduled security and CVE reachability audit in two
+least-privilege jobs:
+
+1. `audit` (`runner`, `contents: read`) checks out the repository and runs a
+   read-only audit prompt (`inputs.instructions` when supplied, otherwise a
+   generic dependency/CVE reachability and static security check across whatever
+   scanners and manifests exist in the runner container). By default
+   (`fail-on: error`), error-level findings fail the `audit` job so scheduled
+   notifications alert maintainers immediately.
+2. `report` (`ubuntu-latest`, `issues: write`, checkout-free) runs under
+   `if: always() && !cancelled()` whenever `audit` finished with `success` or
+   `failure` and structured output (`verdict` or `summary`; if `audit` crashed or
+   timed out before emitting structured output, `report` skips issue mutation so
+   it never falsely closes an open tracking issue). It invokes
+   `actions/workflow-helper`'s `upsert-issue` mode to maintain a single rolling
+   tracking issue keyed by `<!-- agentrunner:upsert-issue:<marker-key> -->`:
+   - **Findings (`verdict != APPROVE` or `findings > 0`):** creates the tracking
+     issue if none is open, or updates its body and appends a dated comment
+     (when `append-comment: true`).
+   - **Clean run (`verdict == APPROVE` and `findings == 0`):** no-op if no
+     tracking issue is open; if one is open and `auto-close-clean: true`, posts
+     a dated clean-run comment and closes the issue.
+
+If your scanner queries external vulnerability databases (such as `vuln.go.dev`
+or `api.osv.dev`), allowlist those hosts on your read-only `AgenticRunnerDeployment`
+via `spec.agent.egressAllowlist` without widening the shared toolchain.
+
+| Input | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `runner` | yes | — | ARC read-only runner scale-set label (e.g. `github-agent-runner-review`) |
+| `instructions` | no | `""` | Custom audit instructions overriding the built-in generic security/CVE prompt |
+| `extra-instructions` | no | `""` | Repository-specific guidance appended to the audit prompt |
+| `fail-on` | no | `error` | Severity threshold that fails the audit job (`none` \| `warning` \| `error`) |
+| `model` | no | `""` | Per-run model override (must match `spec.agent.allowedModels`) |
+| `timeout-minutes` | no | `20` | Audit job timeout in minutes |
+| `marker-key` | no | `security-audit` | Key identifying the rolling tracking issue marker |
+| `issue-title` | no | `Scheduled Security & Vulnerability Audit` | Title for the rolling tracking issue |
+| `issue-labels` | no | `security-audit` | Comma-separated labels applied to the rolling tracking issue |
+| `append-comment` | no | `true` | Post a dated comment on each findings run |
+| `auto-close-clean` | no | `true` | Post a dated clean-run comment and close the rolling issue on clean runs |
+| `dry-run` | no | `false` | Run the audit without creating, updating, or closing any issue |
+| `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
+
+- Secrets: none
+- Permissions: `contents: read`, `issues: write` (`audit` runner job stays
+  `contents: read`; `ubuntu-latest` `report` job holds `issues: write`)
+- Outputs: `verdict`, `findings`, `session-id`, `issue-number`, `issue-url`,
+  `upsert-action`
+
+```yaml
+on:
+  schedule:
+    - cron: '0 14 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  audit:
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-security-audit.yml@main
+    with:
+      runner: <your-review-runner-scale-set-name>
+      fail-on: error
 ```
 
 ## `.github/automerge-policy.json` schema
