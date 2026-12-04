@@ -83,11 +83,6 @@ on:
         required: false
         type: string
         default: ""
-      cache:
-        description: Restore and save the shared /home/runner/_work/_cache build cache via actions/cache
-        required: false
-        type: boolean
-        default: true
     secrets:
       MERGE_BOT_PRIVATE_KEY:
         description: Optional merge-bot GitHub App private key PEM
@@ -193,24 +188,6 @@ jobs:
           ref: ${{ steps.hydrate.outputs.head_ref }}
           fetch-depth: 0
           persist-credentials: false
-
-      - id: cache
-        if: ${{ inputs.cache && steps.hydrate.outputs.skip != 'true' }}
-        continue-on-error: true
-        uses: actions/cache@v4
-        with:
-          path: /home/runner/_work/_cache
-          key: agent-cache-${{ runner.os }}-${{ hashFiles('**/go.sum', '**/Cargo.lock', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock', '**/uv.lock', '**/poetry.lock', '**/requirements*.txt', '**/pyproject.toml', '**/gradle.lockfile', '**/pom.xml') }}-${{ steps.hydrate.outputs.head_ref }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            agent-cache-${{ runner.os }}-${{ hashFiles('**/go.sum', '**/Cargo.lock', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock', '**/uv.lock', '**/poetry.lock', '**/requirements*.txt', '**/pyproject.toml', '**/gradle.lockfile', '**/pom.xml') }}-${{ steps.hydrate.outputs.head_ref }}-
-            agent-cache-${{ runner.os }}-${{ hashFiles('**/go.sum', '**/Cargo.lock', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock', '**/uv.lock', '**/poetry.lock', '**/requirements*.txt', '**/pyproject.toml', '**/gradle.lockfile', '**/pom.xml') }}-
-            agent-cache-${{ runner.os }}-
-
-      - if: ${{ inputs.cache && steps.hydrate.outputs.skip != 'true' }}
-        shell: bash
-        run: |
-          mkdir -p /home/runner/_work/_cache
-          chmod -R g+rwX /home/runner/_work/_cache
 
       - id: run
         if: steps.hydrate.outputs.skip != 'true'
