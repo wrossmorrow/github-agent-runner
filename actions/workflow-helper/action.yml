@@ -365,7 +365,7 @@ runs:
         DRY_RUN: ${{ inputs['dry-run'] }}
         DIRTY_LABEL: ${{ inputs['dirty-label'] }}
         DIRTY_STATUS_COMMENT: ${{ inputs['dirty-status-comment'] }}
-        MARKER_KEY: ${{ inputs['marker-key'] }}
+        UPSERT_MARKER_KEY: ${{ inputs['marker-key'] }}
         HAS_FINDINGS: ${{ inputs['has-findings'] }}
         ISSUE_TITLE: ${{ inputs['issue-title'] }}
         ISSUE_BODY: ${{ inputs['issue-body'] }}

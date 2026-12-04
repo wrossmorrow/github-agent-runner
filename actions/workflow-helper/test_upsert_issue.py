@@ -443,5 +443,16 @@ class TestMainCli(unittest.TestCase):
             self.assertIn("`created`", summary)
 
 
+class TestActionYmlWiring(unittest.TestCase):
+    """action.yml must feed the env var upsert_issue.py reads."""
+
+    def test_action_yml_sets_upsert_marker_key(self) -> None:
+        action_yml = os.path.join(os.path.dirname(os.path.abspath(__file__)), "action.yml")
+        with open(action_yml) as fh:
+            content = fh.read()
+        self.assertIn("UPSERT_MARKER_KEY: ${{ inputs['marker-key'] }}", content)
+        self.assertNotIn("MARKER_KEY: ${{ inputs['marker-key'] }}", content.replace("UPSERT_MARKER_KEY: ${{ inputs['marker-key'] }}", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
