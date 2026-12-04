@@ -6,12 +6,13 @@ description: >-
   automerge-merge (merge-time re-verification), status-comment
   (fail-open sticky status comment for auditable loop updates), resolve-threads
   (fail-open bot review-thread resolution), save-dirty-workdir
-  (fail-open dirty-workdir patch snapshot) and
-  sync-prs (behind PR branch sync via server-side update-branch; dirty PR flagging).
+  (fail-open dirty-workdir patch snapshot), sync-prs (behind PR branch sync via
+  server-side update-branch; dirty PR flagging) and upsert-issue (generic marker-based
+  rolling audit tracking issue).
 
 inputs:
   mode:
-    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs"
+    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | upsert-issue"
     required: true
   repo:
     description: "GitHub repository (owner/name). Defaults to the repository running the workflow."
@@ -134,11 +135,11 @@ inputs:
     required: false
     default: ""
   status-run-url:
-    description: "Status-comment: optional workflow run URL appended to the Details cell as a link."
+    description: "Status-comment / upsert-issue: optional workflow run URL appended as a link."
     required: false
     default: ""
   status-session-url:
-    description: "Status-comment: optional session URL appended to the Details cell as a link."
+    description: "Status-comment / upsert-issue: optional session URL appended as a link."
     required: false
     default: ""
   add-labels:
@@ -170,7 +171,35 @@ inputs:
     required: false
     default: "automerge"
   dry-run:
-    description: "Sync-prs: log the intended mutations without calling any write endpoints (default: true)."
+    description: "Sync-prs / upsert-issue: log the intended mutations without calling any write endpoints (default: true for sync-prs; false for upsert-issue)."
+    required: false
+    default: ""
+  marker-key:
+    description: "Upsert-issue: key identifying the rolling tracking issue (marker: <!-- agentrunner:upsert-issue:<key> -->; allowed: [A-Za-z0-9._-]+)."
+    required: false
+    default: ""
+  has-findings:
+    description: "Upsert-issue: whether this run produced findings (true | false)."
+    required: false
+    default: ""
+  issue-title:
+    description: "Upsert-issue: title of the rolling tracking issue (required when has-findings=true)."
+    required: false
+    default: ""
+  issue-body:
+    description: "Upsert-issue: findings/run-summary body for the tracking issue or the dated comment."
+    required: false
+    default: ""
+  issue-labels:
+    description: "Upsert-issue: comma-separated labels to set on the rolling tracking issue (optional)."
+    required: false
+    default: ""
+  append-comment:
+    description: "Upsert-issue: post a dated comment on each findings run (true | false; default: true)."
+    required: false
+    default: "true"
+  auto-close-clean:
+    description: "Upsert-issue: post a clean-run comment and close the rolling issue on clean runs (true | false; default: true)."
     required: false
     default: "true"
   dirty-label:
@@ -276,6 +305,15 @@ outputs:
   dirty_prs:
     description: "Compact JSON array of dirty PR numbers flagged by sync-prs (e.g. [12,15])"
     value: ${{ steps.helper.outputs.dirty_prs }}
+  issue_number:
+    description: "Upsert-issue: number of the rolling tracking issue (empty when no issue was created/found)"
+    value: ${{ steps.helper.outputs.issue_number }}
+  issue_url:
+    description: "Upsert-issue: URL of the rolling tracking issue (empty when no issue was created/found)"
+    value: ${{ steps.helper.outputs.issue_url }}
+  upsert_action:
+    description: "Upsert-issue: created | updated | closed | noop | dry-run | skipped"
+    value: ${{ steps.helper.outputs.upsert_action }}
 
 runs:
   using: composite
@@ -327,6 +365,13 @@ runs:
         DRY_RUN: ${{ inputs['dry-run'] }}
         DIRTY_LABEL: ${{ inputs['dirty-label'] }}
         DIRTY_STATUS_COMMENT: ${{ inputs['dirty-status-comment'] }}
+        MARKER_KEY: ${{ inputs['marker-key'] }}
+        HAS_FINDINGS: ${{ inputs['has-findings'] }}
+        ISSUE_TITLE: ${{ inputs['issue-title'] }}
+        ISSUE_BODY: ${{ inputs['issue-body'] }}
+        ISSUE_LABELS: ${{ inputs['issue-labels'] }}
+        APPEND_COMMENT: ${{ inputs['append-comment'] }}
+        AUTO_CLOSE_CLEAN: ${{ inputs['auto-close-clean'] }}
       run: |
         set -euo pipefail
         case "$MODE" in
@@ -355,8 +400,11 @@ runs:
           sync-prs)
             python3 "$ACTION_PATH/sync_prs.py"
             ;;
+          upsert-issue)
+            python3 "$ACTION_PATH/upsert_issue.py"
+            ;;
           *)
-            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs)"
+            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | upsert-issue)"
             exit 1
             ;;
         esac
