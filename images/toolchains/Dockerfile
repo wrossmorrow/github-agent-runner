@@ -110,6 +110,11 @@ COPY --chmod=755 images/toolchains/gh-shim.sh /usr/local/bin/gh
 RUN npm install -g "@earendil-works/pi-coding-agent@${PI_VERSION}" \
     && npm cache clean --force
 
+# Shared, pod-scoped cache root (mounted as emptyDir at runtime alongside /home/runner/_work).
+ENV AGENTRUNNER_CACHE_DIR=/home/runner/_work/_cache \
+    npm_config_cache=/home/runner/_work/_cache/npm \
+    PNPM_STORE_DIR=/home/runner/_work/_cache/pnpm
+
 # Allow git inside the node (UID 1000) sidecar to inspect workspaces checked out by ARC's runner (UID 1001).
 RUN git config --system --add safe.directory '*' \
     && mkdir -p /home/node/.pi /opt/agents /home/runner/_work \
@@ -142,6 +147,9 @@ RUN uv python install --managed-python "${PYTHON_VERSION}" \
     && chmod -R a+rX /usr/local/python
 ENV UV_PYTHON_DOWNLOADS=never
 
+ENV PIP_CACHE_DIR=/home/runner/_work/_cache/pip \
+    UV_CACHE_DIR=/home/runner/_work/_cache/uv
+
 USER node
 WORKDIR /home/runner/_work
 
@@ -171,6 +179,9 @@ RUN GOBIN=/usr/local/bin go install "google.golang.org/protobuf/cmd/protoc-gen-g
     && GOBIN=/usr/local/bin go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v${GOLANGCI_LINT_VERSION}" \
     && rm -rf /root/go /root/.cache/go-build
 
+ENV GOCACHE=/home/runner/_work/_cache/go-build \
+    GOMODCACHE=/home/runner/_work/_cache/go-mod
+
 USER node
 WORKDIR /home/runner/_work
 
@@ -190,8 +201,12 @@ ENV RUSTUP_HOME=/usr/local/rustup \
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "${RUST_VERSION}" --profile minimal \
     && rustup component add rustfmt clippy \
     && chown -R node:node /usr/local/cargo /usr/local/rustup \
-    && printf 'export RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo\nexport PATH="/usr/local/cargo/bin:/usr/local/rustup/bin:${PATH}"\n' > /etc/profile.d/rust.sh \
+    && printf 'export RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/home/runner/_work/_cache/cargo\nexport CARGO_TARGET_DIR=/home/runner/_work/_cache/cargo-target\nexport PATH="/usr/local/cargo/bin:/usr/local/rustup/bin:${PATH}"\n' > /etc/profile.d/rust.sh \
     && chmod 644 /etc/profile.d/rust.sh
+
+# Runtime caches under the shared cache root; cargo/rustc binaries stay in /usr/local/cargo/bin (PATH above).
+ENV CARGO_HOME=/home/runner/_work/_cache/cargo \
+    CARGO_TARGET_DIR=/home/runner/_work/_cache/cargo-target
 
 ENV PROTOC=/usr/local/bin/protoc
 
@@ -232,6 +247,9 @@ RUN curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSIO
 
 ENV GRADLE_HOME=/opt/gradle-${GRADLE_VERSION} \
     PATH="/opt/gradle-${GRADLE_VERSION}/bin:${PATH}"
+
+ENV GRADLE_USER_HOME=/home/runner/_work/_cache/gradle \
+    MAVEN_OPTS="-Dmaven.repo.local=/home/runner/_work/_cache/m2"
 
 RUN printf 'export JAVA_HOME=/opt/jdk GRADLE_HOME=/opt/gradle-%s\nexport PATH="/opt/jdk/bin:/opt/gradle-%s/bin:${PATH}"\n' "${GRADLE_VERSION}" "${GRADLE_VERSION}" > /etc/profile.d/java.sh \
     && chmod 644 /etc/profile.d/java.sh

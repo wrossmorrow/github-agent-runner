@@ -164,6 +164,9 @@ func TestRenderARCv2AndSidecars(t *testing.T) {
 	if agentEnv["AGENTRUNNER_MODE"] != v1alpha1.AgentModeReadOnly {
 		t.Fatalf("AGENTRUNNER_MODE = %q, want %q", agentEnv["AGENTRUNNER_MODE"], v1alpha1.AgentModeReadOnly)
 	}
+	if agentEnv["AGENTRUNNER_CACHE_DIR"] != "/home/runner/_work/_cache" {
+		t.Fatalf("AGENTRUNNER_CACHE_DIR = %q, want %q", agentEnv["AGENTRUNNER_CACHE_DIR"], "/home/runner/_work/_cache")
+	}
 	wantNoProxy := "localhost,127.0.0.1,::1,agent-gateway.internal"
 	if agentEnv["NO_PROXY"] != wantNoProxy || agentEnv["no_proxy"] != wantNoProxy {
 		t.Fatalf("expected NO_PROXY/no_proxy=%q, got NO_PROXY=%q no_proxy=%q", wantNoProxy, agentEnv["NO_PROXY"], agentEnv["no_proxy"])
