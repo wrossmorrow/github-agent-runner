@@ -207,8 +207,8 @@ jobs:
             echo "has_findings=${has_findings}"
             echo "session_url=${session_url}"
             printf 'issue_body<<%s\n' "$delim"
-            printf -- '- **Revision:** `%s` (`%s`)\n' "$short_sha" "$ref_name"
-            printf -- '- **Verdict:** `%s` · **Findings:** `%s`\n' "${VERDICT:-N/A}" "${FINDINGS:-0}"
+            printf -- "- **Revision:** \`%s\` (\`%s\`)\n" "$short_sha" "$ref_name"
+            printf -- "- **Verdict:** \`%s\` · **Findings:** \`%s\`\n" "${VERDICT:-N/A}" "${FINDINGS:-0}"
             if [ -n "$SUMMARY" ]; then
               printf '\n%s\n' "$SUMMARY"
             fi
