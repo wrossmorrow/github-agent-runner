@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,6 +44,7 @@ type Options struct {
 	ProxyPort                   int
 	ClusterEgressAllowlist      []string
 	MCPServers                  []*v1alpha1.AgenticRunnerMCPServer
+	BuildCache                  *v1alpha1.AgenticRunnerBuildCache
 }
 
 func (o Options) withDefaults() Options {
@@ -98,6 +100,8 @@ type Bundle struct {
 	// MCPServerNames lists the names of the MCP servers resolved into the bundle
 	// (referenced AgenticRunnerMCPServer manifests plus inline spec.agent.mcpServers).
 	MCPServerNames []string
+	// BuildCacheName is the name of the referenced AgenticRunnerBuildCache, if any.
+	BuildCacheName string
 }
 
 // Objects returns the bundle resources in recommended apply order.
@@ -246,6 +250,19 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	if dep.Spec.ToolchainRef.Name != tc.Metadata.Name {
 		return nil, fmt.Errorf("deployment references toolchain %q, got %q", dep.Spec.ToolchainRef.Name, tc.Metadata.Name)
 	}
+	var buildCacheName string
+	if dep.Spec.BuildCacheRef != nil {
+		if opts.BuildCache == nil {
+			return nil, fmt.Errorf("deployment references buildCache %q, but none was provided", dep.Spec.BuildCacheRef.Name)
+		}
+		if opts.BuildCache.Metadata.Name != dep.Spec.BuildCacheRef.Name {
+			return nil, fmt.Errorf("deployment references buildCache %q, got %q", dep.Spec.BuildCacheRef.Name, opts.BuildCache.Metadata.Name)
+		}
+		if err := opts.BuildCache.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid buildCache %q: %w", opts.BuildCache.Metadata.Name, err)
+		}
+		buildCacheName = dep.Spec.BuildCacheRef.Name
+	}
 
 	mcps, err := resolveMCPServers(dep, opts.MCPServers)
 	if err != nil {
@@ -283,7 +300,50 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 		AutoscalingRunnerSet:     runnerSet,
 		NetworkPolicy:            netPol,
 		MCPServerNames:           mcpNames,
+		BuildCacheName:           buildCacheName,
 	}, nil
+}
+
+// BuildCachePVC renders the Kubernetes PersistentVolumeClaim manifest for a
+// controller-managed AgenticRunnerBuildCache (returns nil for BYO claimName or hostPath).
+func BuildCachePVC(cache *v1alpha1.AgenticRunnerBuildCache, ns string) K8sObject {
+	if cache == nil || !cache.IsManagedPVC() {
+		return nil
+	}
+	if ns == "" {
+		ns = cache.Metadata.Namespace
+	}
+	if ns == "" {
+		ns = "default"
+	}
+	accessModes := cache.Spec.PersistentVolumeClaim.AccessModes
+	if len(accessModes) == 0 {
+		accessModes = []string{"ReadWriteMany"}
+	}
+	pvcSpec := K8sObject{
+		"accessModes": accessModes,
+		"resources": K8sObject{
+			"requests": K8sObject{
+				"storage": cache.Spec.PersistentVolumeClaim.Size,
+			},
+		},
+	}
+	if sc := cache.Spec.PersistentVolumeClaim.StorageClassName; sc != "" {
+		pvcSpec["storageClassName"] = sc
+	}
+	return K8sObject{
+		"apiVersion": "v1",
+		"kind":       "PersistentVolumeClaim",
+		"metadata": K8sObject{
+			"name":      cache.ResolvedClaimName(),
+			"namespace": ns,
+			"labels": map[string]string{
+				"app.kubernetes.io/managed-by":         "agentrunner-controller",
+				"agentrunner.wrossmorrow.org/build-cache": cache.Metadata.Name,
+			},
+		},
+		"spec": pvcSpec,
+	}
 }
 
 func buildAgentConfigMap(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, ns, name string) (K8sObject, error) {
@@ -567,6 +627,64 @@ func buildAutoscalingRunnerSet(
 		{"name": "agent-config", "mountPath": "/etc/agentrunner", "readOnly": true},
 	}
 
+	if dep.Spec.BuildCacheRef != nil && opts.BuildCache != nil {
+		cacheReadOnly := opts.BuildCache.Spec.ReadOnly
+		if dep.Spec.BuildCacheRef.ReadOnly != nil {
+			cacheReadOnly = *dep.Spec.BuildCacheRef.ReadOnly
+		}
+
+		var subParts []string
+		if s := strings.Trim(opts.BuildCache.Spec.SubPath, "/"); s != "" {
+			subParts = append(subParts, s)
+		}
+		if s := strings.Trim(dep.Spec.BuildCacheRef.SubPath, "/"); s != "" {
+			subParts = append(subParts, s)
+		}
+		effectiveSubPath := ""
+		if len(subParts) > 0 {
+			effectiveSubPath = path.Clean(strings.Join(subParts, "/"))
+		}
+
+		const buildCacheVolName = "build-cache"
+		switch {
+		case opts.BuildCache.Spec.PersistentVolumeClaim != nil:
+			pvcSource := K8sObject{
+				"claimName": opts.BuildCache.ResolvedClaimName(),
+			}
+			if cacheReadOnly {
+				pvcSource["readOnly"] = true
+			}
+			volumes = append(volumes, K8sObject{
+				"name":                  buildCacheVolName,
+				"persistentVolumeClaim": pvcSource,
+			})
+		case opts.BuildCache.Spec.HostPath != nil:
+			hpType := opts.BuildCache.Spec.HostPath.Type
+			if hpType == "" {
+				hpType = "DirectoryOrCreate"
+			}
+			volumes = append(volumes, K8sObject{
+				"name": buildCacheVolName,
+				"hostPath": K8sObject{
+					"path": opts.BuildCache.Spec.HostPath.Path,
+					"type": hpType,
+				},
+			})
+		}
+
+		cacheMount := K8sObject{
+			"name":      buildCacheVolName,
+			"mountPath": SharedCachePath,
+		}
+		if effectiveSubPath != "" {
+			cacheMount["subPath"] = effectiveSubPath
+		}
+		if cacheReadOnly {
+			cacheMount["readOnly"] = true
+		}
+		agentMounts = append(agentMounts, cacheMount)
+	}
+
 	if dep.Spec.Agent.SystemPromptRef != nil {
 		volumes = append(volumes, K8sObject{
 			"name":      "system-prompt",
@@ -670,7 +788,8 @@ func buildAutoscalingRunnerSet(
 
 	podSpec := K8sObject{
 		"securityContext": K8sObject{
-			"fsGroup": SharedFSGroup,
+			"fsGroup":             SharedFSGroup,
+			"fsGroupChangePolicy": "OnRootMismatch",
 		},
 		"initContainers": []K8sObject{
 			egressSidecar,

@@ -24,6 +24,7 @@ CRD_FILES = {
     "AgenticRunnerToolchain": os.path.join(REPO_ROOT, "config", "crd", "agenticrunnertoolchains.yaml"),
     "AgenticRunnerDeployment": os.path.join(REPO_ROOT, "config", "crd", "agenticrunnerdeployments.yaml"),
     "AgenticRunnerMCPServer": os.path.join(REPO_ROOT, "config", "crd", "agenticrunnermcpservers.yaml"),
+    "AgenticRunnerBuildCache": os.path.join(REPO_ROOT, "config", "crd", "agenticrunnerbuildcaches.yaml"),
 }
 
 # CRD paths referenced by the docs, mapped to their CRD manifest.
@@ -34,7 +35,7 @@ CRD_FIELDS = {
     "agenticrunnerdeployments.yaml": [
         "githubConfigUrl", "githubConfigSecret", "runnerScaleSetName",
         "minRunners", "maxRunners", "runnerImage", "serviceAccountName",
-        "toolchainRef", "harness", "mode", "provider", "model", "allowedModels",
+        "toolchainRef", "buildCacheRef", "harness", "mode", "provider", "model", "allowedModels",
         "gateway", "limits", "maxTurns", "maxDuration", "maxCostUsd", "maxTokens",
         "contextWindow", "protectedBranches", "mcpServerRefs", "mcpServers",
         "sessionSink", "systemPromptRef", "githubAppSecretRef",
@@ -45,6 +46,10 @@ CRD_FIELDS = {
     "agenticrunnermcpservers.yaml": [
         "url", "command", "args", "headers", "authSecretRef",
         "egressAllowlist", "agentsMd",
+    ],
+    "agenticrunnerbuildcaches.yaml": [
+        "persistentVolumeClaim", "claimName", "storageClassName", "size",
+        "accessModes", "hostPath", "subPath", "readOnly",
     ],
 }
 

@@ -712,3 +712,159 @@ func TestIsInternalHost(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderBuildCacheAndSecurityContext(t *testing.T) {
+	t.Run("fsGroupChangePolicy OnRootMismatch is always set", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+		secCtx := podSpec["securityContext"].(K8sObject)
+		if secCtx["fsGroup"] != SharedFSGroup {
+			t.Fatalf("expected fsGroup=%d, got %v", SharedFSGroup, secCtx["fsGroup"])
+		}
+		if secCtx["fsGroupChangePolicy"] != "OnRootMismatch" {
+			t.Fatalf("expected fsGroupChangePolicy=OnRootMismatch, got %v", secCtx["fsGroupChangePolicy"])
+		}
+	})
+
+	t.Run("BYO PVC mounts on agent sidecar only with composed subPath and readOnly override", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		ro := true
+		dep.Spec.BuildCacheRef = &v1alpha1.BuildCacheRef{
+			Name:     "shared-cache",
+			SubPath:  "my-repo",
+			ReadOnly: &ro,
+		}
+		cache := &v1alpha1.AgenticRunnerBuildCache{
+			Metadata: v1alpha1.ObjectMeta{Name: "shared-cache", Namespace: "actions-runners"},
+			Spec: v1alpha1.AgenticRunnerBuildCacheSpec{
+				PersistentVolumeClaim: &v1alpha1.PVCBuildCacheSpec{ClaimName: "filestore-pvc"},
+				SubPath:               "go",
+			},
+		}
+
+		bundle, err := Render(dep, tc, Options{BuildCache: cache})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		if bundle.BuildCacheName != "shared-cache" {
+			t.Fatalf("expected BuildCacheName=shared-cache, got %q", bundle.BuildCacheName)
+		}
+
+		podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+		vols := podSpec["volumes"].([]K8sObject)
+		var foundVol K8sObject
+		for _, v := range vols {
+			if v["name"] == "build-cache" {
+				foundVol = v
+				break
+			}
+		}
+		if foundVol == nil {
+			t.Fatalf("expected build-cache volume in podSpec.volumes: %#v", vols)
+		}
+		pvc := foundVol["persistentVolumeClaim"].(K8sObject)
+		if pvc["claimName"] != "filestore-pvc" || pvc["readOnly"] != true {
+			t.Fatalf("unexpected PVC volume source: %#v", pvc)
+		}
+
+		inits := podSpec["initContainers"].([]K8sObject)
+		agentMounts := inits[2]["volumeMounts"].([]K8sObject)
+		var foundAgentMount K8sObject
+		for _, m := range agentMounts {
+			if m["name"] == "build-cache" {
+				foundAgentMount = m
+				break
+			}
+		}
+		if foundAgentMount == nil {
+			t.Fatalf("expected build-cache mount on agent sidecar: %#v", agentMounts)
+		}
+		if foundAgentMount["mountPath"] != SharedCachePath || foundAgentMount["subPath"] != "go/my-repo" || foundAgentMount["readOnly"] != true {
+			t.Fatalf("unexpected agent build-cache mount: %#v", foundAgentMount)
+		}
+
+		runnerMounts := podSpec["containers"].([]K8sObject)[0]["volumeMounts"].([]K8sObject)
+		for _, m := range runnerMounts {
+			if m["name"] == "build-cache" {
+				t.Fatalf("did not expect build-cache mount on runner container: %#v", runnerMounts)
+			}
+		}
+	})
+
+	t.Run("hostPath backend and BuildCachePVC helper", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		dep.Spec.BuildCacheRef = &v1alpha1.BuildCacheRef{Name: "node-cache"}
+		hostCache := &v1alpha1.AgenticRunnerBuildCache{
+			Metadata: v1alpha1.ObjectMeta{Name: "node-cache", Namespace: "actions-runners"},
+			Spec: v1alpha1.AgenticRunnerBuildCacheSpec{
+				HostPath: &v1alpha1.HostPathBuildCacheSpec{Path: "/var/lib/agentrunner-cache"},
+			},
+		}
+		bundle, err := Render(dep, tc, Options{BuildCache: hostCache})
+		if err != nil {
+			t.Fatalf("Render hostPath failed: %v", err)
+		}
+		podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+		var foundHost K8sObject
+		for _, v := range podSpec["volumes"].([]K8sObject) {
+			if v["name"] == "build-cache" {
+				foundHost = v["hostPath"].(K8sObject)
+			}
+		}
+		if foundHost["path"] != "/var/lib/agentrunner-cache" || foundHost["type"] != "DirectoryOrCreate" {
+			t.Fatalf("unexpected hostPath volume: %#v", foundHost)
+		}
+		if pvc := BuildCachePVC(hostCache, "actions-runners"); pvc != nil {
+			t.Fatalf("expected BuildCachePVC=nil for hostPath, got %#v", pvc)
+		}
+
+		managed := &v1alpha1.AgenticRunnerBuildCache{
+			Metadata: v1alpha1.ObjectMeta{Name: "shared-rwx", Namespace: "actions-runners"},
+			Spec: v1alpha1.AgenticRunnerBuildCacheSpec{
+				PersistentVolumeClaim: &v1alpha1.PVCBuildCacheSpec{
+					StorageClassName: "standard-rwx",
+					Size:             "25Gi",
+				},
+			},
+		}
+		pvcObj := BuildCachePVC(managed, "actions-runners")
+		if pvcObj == nil {
+			t.Fatal("expected managed PVC manifest")
+		}
+		if pvcObj["metadata"].(K8sObject)["name"] != "shared-rwx" {
+			t.Fatalf("unexpected PVC name: %#v", pvcObj["metadata"])
+		}
+		spec := pvcObj["spec"].(K8sObject)
+		if spec["storageClassName"] != "standard-rwx" {
+			t.Fatalf("unexpected storageClassName: %#v", spec)
+		}
+		modes := spec["accessModes"].([]string)
+		if len(modes) != 1 || modes[0] != "ReadWriteMany" {
+			t.Fatalf("expected default ReadWriteMany accessMode, got %#v", modes)
+		}
+		storage := spec["resources"].(K8sObject)["requests"].(K8sObject)["storage"]
+		if storage != "25Gi" {
+			t.Fatalf("expected storage 25Gi, got %v", storage)
+		}
+	})
+
+	t.Run("missing or mismatched buildCache returns error", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		dep.Spec.BuildCacheRef = &v1alpha1.BuildCacheRef{Name: "shared-cache"}
+		if _, err := Render(dep, tc, Options{}); err == nil || !strings.Contains(err.Error(), "shared-cache") {
+			t.Fatalf("expected missing buildCache error, got %v", err)
+		}
+
+		other := &v1alpha1.AgenticRunnerBuildCache{
+			Metadata: v1alpha1.ObjectMeta{Name: "wrong-name"},
+			Spec:     v1alpha1.AgenticRunnerBuildCacheSpec{HostPath: &v1alpha1.HostPathBuildCacheSpec{Path: "/tmp/c"}},
+		}
+		if _, err := Render(dep, tc, Options{BuildCache: other}); err == nil || !strings.Contains(err.Error(), "wrong-name") {
+			t.Fatalf("expected mismatched buildCache error, got %v", err)
+		}
+	})
+}

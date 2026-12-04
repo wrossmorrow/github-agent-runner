@@ -143,6 +143,8 @@ kubectl -n actions-runners get autoscalingrunnersets
 kubectl -n arc-systems get pods
 ```
 
+*(Optional)* To persist Go/Node/Python build caches across ephemeral `kind` runs, apply [build-cache-hostpath.yaml](../examples/build-cache-hostpath.yaml) (or pass `-build-cache examples/build-cache-hostpath.yaml` to `agentrunner-render`) and reference it from `spec.buildCacheRef.name`.
+
 ---
 
 ## 8. Trigger a Real Workflow Run

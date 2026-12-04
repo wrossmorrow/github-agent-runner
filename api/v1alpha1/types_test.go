@@ -444,3 +444,199 @@ func TestMCPServerValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildCacheValidate(t *testing.T) {
+	byoPVC := &AgenticRunnerBuildCache{
+		Metadata: ObjectMeta{Name: "shared-cache", Namespace: "actions-runners"},
+		Spec: AgenticRunnerBuildCacheSpec{
+			PersistentVolumeClaim: &PVCBuildCacheSpec{ClaimName: "existing-rwx-pvc"},
+			SubPath:               "go-cache",
+		},
+	}
+	if err := byoPVC.Validate(); err != nil {
+		t.Fatalf("expected valid BYO PVC cache, got %v", err)
+	}
+	if byoPVC.IsManagedPVC() {
+		t.Fatal("expected BYO PVC IsManagedPVC=false")
+	}
+	if got := byoPVC.ResolvedClaimName(); got != "existing-rwx-pvc" {
+		t.Fatalf("ResolvedClaimName = %q, want existing-rwx-pvc", got)
+	}
+
+	managedPVC := &AgenticRunnerBuildCache{
+		Metadata: ObjectMeta{Name: "managed-cache", Namespace: "actions-runners"},
+		Spec: AgenticRunnerBuildCacheSpec{
+			PersistentVolumeClaim: &PVCBuildCacheSpec{
+				StorageClassName: "standard-rwx",
+				Size:             "20Gi",
+				AccessModes:      []string{"ReadWriteMany"},
+			},
+		},
+	}
+	if err := managedPVC.Validate(); err != nil {
+		t.Fatalf("expected valid managed PVC cache, got %v", err)
+	}
+	if !managedPVC.IsManagedPVC() {
+		t.Fatal("expected managed PVC IsManagedPVC=true")
+	}
+	if got := managedPVC.ResolvedClaimName(); got != "managed-cache" {
+		t.Fatalf("ResolvedClaimName = %q, want managed-cache", got)
+	}
+
+	hostCache := &AgenticRunnerBuildCache{
+		Metadata: ObjectMeta{Name: "node-nvme", Namespace: "actions-runners"},
+		Spec: AgenticRunnerBuildCacheSpec{
+			HostPath: &HostPathBuildCacheSpec{Path: "/var/lib/agentrunner-cache", Type: "DirectoryOrCreate"},
+			ReadOnly: true,
+		},
+	}
+	if err := hostCache.Validate(); err != nil {
+		t.Fatalf("expected valid hostPath cache, got %v", err)
+	}
+	if hostCache.IsManagedPVC() || hostCache.ResolvedClaimName() != "" {
+		t.Fatal("expected hostPath IsManagedPVC=false and ResolvedClaimName=''")
+	}
+
+	cases := []struct {
+		name    string
+		cache   AgenticRunnerBuildCache
+		wantErr string
+	}{
+		{
+			name:    "invalid metadata.name",
+			cache:   AgenticRunnerBuildCache{Metadata: ObjectMeta{Name: "Bad_Name"}, Spec: AgenticRunnerBuildCacheSpec{HostPath: &HostPathBuildCacheSpec{Path: "/tmp/cache"}}},
+			wantErr: "metadata.name",
+		},
+		{
+			name:    "neither backend set",
+			cache:   AgenticRunnerBuildCache{Metadata: ObjectMeta{Name: "shared-cache"}},
+			wantErr: "exactly one of persistentVolumeClaim or hostPath",
+		},
+		{
+			name: "both backends set",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec: AgenticRunnerBuildCacheSpec{
+					PersistentVolumeClaim: &PVCBuildCacheSpec{ClaimName: "pvc"},
+					HostPath:              &HostPathBuildCacheSpec{Path: "/tmp/cache"},
+				},
+			},
+			wantErr: "exactly one of persistentVolumeClaim or hostPath",
+		},
+		{
+			name: "pvc both claimName and size",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec: AgenticRunnerBuildCacheSpec{
+					PersistentVolumeClaim: &PVCBuildCacheSpec{ClaimName: "pvc", Size: "10Gi"},
+				},
+			},
+			wantErr: "exactly one of claimName or size",
+		},
+		{
+			name: "pvc neither claimName nor size",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec:     AgenticRunnerBuildCacheSpec{PersistentVolumeClaim: &PVCBuildCacheSpec{}},
+			},
+			wantErr: "exactly one of claimName or size",
+		},
+		{
+			name: "pvc claimName with storageClassName",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec: AgenticRunnerBuildCacheSpec{
+					PersistentVolumeClaim: &PVCBuildCacheSpec{ClaimName: "pvc", StorageClassName: "sc"},
+				},
+			},
+			wantErr: "storageClassName and accessModes",
+		},
+		{
+			name: "pvc invalid size",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec: AgenticRunnerBuildCacheSpec{
+					PersistentVolumeClaim: &PVCBuildCacheSpec{Size: "0Gi"},
+				},
+			},
+			wantErr: "size",
+		},
+		{
+			name: "pvc invalid accessMode",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec: AgenticRunnerBuildCacheSpec{
+					PersistentVolumeClaim: &PVCBuildCacheSpec{Size: "10Gi", AccessModes: []string{"ReadWriteAll"}},
+				},
+			},
+			wantErr: "accessModes",
+		},
+		{
+			name: "hostPath relative path",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec:     AgenticRunnerBuildCacheSpec{HostPath: &HostPathBuildCacheSpec{Path: "var/cache"}},
+			},
+			wantErr: "hostPath.path",
+		},
+		{
+			name: "hostPath traversal",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec:     AgenticRunnerBuildCacheSpec{HostPath: &HostPathBuildCacheSpec{Path: "/var/../etc"}},
+			},
+			wantErr: "hostPath.path",
+		},
+		{
+			name: "hostPath invalid type",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec:     AgenticRunnerBuildCacheSpec{HostPath: &HostPathBuildCacheSpec{Path: "/var/cache", Type: "File"}},
+			},
+			wantErr: "hostPath.type",
+		},
+		{
+			name: "subPath traversal",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec:     AgenticRunnerBuildCacheSpec{HostPath: &HostPathBuildCacheSpec{Path: "/var/cache"}, SubPath: "a/../b"},
+			},
+			wantErr: "spec.subPath",
+		},
+		{
+			name: "subPath leading slash",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec:     AgenticRunnerBuildCacheSpec{HostPath: &HostPathBuildCacheSpec{Path: "/var/cache"}, SubPath: "/abs"},
+			},
+			wantErr: "spec.subPath",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.cache.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+
+	// Deployment buildCacheRef validation
+	depOK := validDeployment()
+	depOK.Spec.BuildCacheRef = &BuildCacheRef{Name: "shared-cache", SubPath: "repo-a/go"}
+	if err := depOK.Validate(); err != nil {
+		t.Fatalf("expected valid buildCacheRef, got %v", err)
+	}
+
+	depBadName := validDeployment()
+	depBadName.Spec.BuildCacheRef = &BuildCacheRef{Name: "-bad"}
+	if err := depBadName.Validate(); err == nil || !strings.Contains(err.Error(), "spec.buildCacheRef.name") {
+		t.Fatalf("expected buildCacheRef.name error, got %v", err)
+	}
+
+	depBadSubPath := validDeployment()
+	depBadSubPath.Spec.BuildCacheRef = &BuildCacheRef{Name: "shared-cache", SubPath: "../escape"}
+	if err := depBadSubPath.Validate(); err == nil || !strings.Contains(err.Error(), "spec.buildCacheRef.subPath") {
+		t.Fatalf("expected buildCacheRef.subPath error, got %v", err)
+	}
+}

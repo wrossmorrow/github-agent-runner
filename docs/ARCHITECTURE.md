@@ -1,6 +1,6 @@
 # Architecture & CRDs
 
-This note covers the security/isolation boundary, the three CRD schemas, the
+This note covers the security/isolation boundary, the four CRD schemas, the
 v0.0.x → v0.1.0 CRD migration path, the token/credential separation model, and a
 compact troubleshooting table. See [README.md](../README.md) for the platform
 overview and [ONBOARDING.md](ONBOARDING.md) for the step-by-step checklist.
@@ -56,11 +56,11 @@ Isolation properties:
 - The stock runner container never opens a connection to the model gateway or the session sink — only the `agent` sidecar does (via the proxy).
 - `mcp.json` written into `$PI_CODING_AGENT_DIR` (0600) contains the MCP server URLs and the resolved `Authorization: Bearer <token>` headers (not just the per-server token env-var name) — it is writable only by the process that owns the agent sidecar.
 - The in-namespace `*-arc-manager` Role (rendered by the renderer for the ARC controller's service account) grants: pods create/delete/get, pods/status get, secrets create/delete/get/list/patch/update, serviceaccounts create/delete/get/patch/update, roles/rolebindings create/delete/get/list/patch/update/watch in the runner namespace.
-- The `agentrunner-controller` chart's ClusterRole grants the agentrunner controller: read on the three CRDs, status update, RW on configmaps/networkpolicies/roles/rolebindings/autoscalingrunnersets (create/delete/get/list/patch/update/watch), create/delete/get on pods (plus pods/status get), create/delete/get/list/patch/update on secrets, create/delete/get/patch/update on serviceaccounts, and read-only on Deployments.
+- The `agentrunner-controller` chart's ClusterRole grants the agentrunner controller: read on all four CRDs, status update, RW on configmaps/networkpolicies/roles/rolebindings/autoscalingrunnersets (create/delete/get/list/patch/update/watch), create/get/list/watch on persistentvolumeclaims (for controller-managed build caches), create/delete/get on pods (plus pods/status get), create/delete/get/list/patch/update on secrets, create/delete/get/patch/update on serviceaccounts, and read-only on Deployments.
 
 ## CRD schema summaries
 
-All three CRDs live in group `agentrunner.wrossmorrow.org/v1alpha1` (storage version
+All four CRDs live in group `agentrunner.wrossmorrow.org/v1alpha1` (storage version
 `v1alpha1`) and are declared in [`config/crd/`](../config/crd/). The bundled
 chart CRDs ([`charts/agentrunner-controller/crds/`](../charts/agentrunner-controller/crds/))
 are kept byte-identical to `config/crd/` via `scripts/sync-chart-crds.sh`
@@ -93,6 +93,7 @@ ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
 | `spec.runner.runnerImage` | no | stock `actions-runner` | Override for the stock container; usually left empty. |
 | `spec.runner.serviceAccountName` | no | — | Dedicated SA for the pod. |
 | `spec.toolchainRef.name` | yes | — | Name of an `AgenticRunnerToolchain`. |
+| `spec.buildCacheRef` | no | — | Optional `AgenticRunnerBuildCache` reference (`name`, optional `subPath`, optional `readOnly` override) mounted at `/home/runner/_work/_cache` on `agent`. |
 | `spec.agent.harness` | no | `pi` | Agent harness (pi). |
 | `spec.agent.mode` | no | `read-only` | `read-only` (suggest) or `write-branch` (or unspecified = read-only). |
 | `spec.agent.provider` | no | — | Provider override for harness selection. |
@@ -124,6 +125,29 @@ Deployments either by name (`mcpServerRefs`) or inline (`mcpServers[]`).
 | `spec.authSecretRef` | no | — | Secret carrying the bearer token for the MCP server. |
 | `spec.egressAllowlist` | no | — | Extra egress hosts for Squid/NetworkPolicy (e.g. the MCP host). |
 | `spec.agentsMd` | no | — | MCP-server-specific `18-mcp-<name>.md` prompt guidance. |
+
+### AgenticRunnerBuildCache (namespaced, `arbc`)
+
+Shared Kubernetes build/dependency cache mounted at `/home/runner/_work/_cache`
+inside the `agent` sidecar only (when omitted, `/home/runner/_work/_cache` stays
+on the pod's ephemeral `work` `emptyDir`). Runner pods always set
+`fsGroupChangePolicy: OnRootMismatch` so warm PVCs do not incur recursive
+`chown` overhead on pod startup. Go (`GOCACHE`, `GOMODCACHE`,
+`GOLANGCI_LINT_CACHE`), Python (`PIP_CACHE_DIR`, `UV_CACHE_DIR`), Node
+(`npm_config_cache`, `PNPM_STORE_DIR`), Java (`GRADLE_USER_HOME`,
+`MAVEN_OPTS`), and Cargo registry (`CARGO_HOME`) are concurrent-safe across pods;
+Rust `CARGO_TARGET_DIR` stays pod-local (`/home/runner/_work/_cargo_target`) to
+prevent target lock contention.
+
+| Field | Required | Default | Purpose |
+|---|---|---|---|
+| `spec.persistentVolumeClaim.claimName` | one backend | — | Bind an existing PVC in the same namespace (mutually exclusive with `size`). |
+| `spec.persistentVolumeClaim.size` | one backend | — | Controller-managed PVC size (e.g. `20Gi`, created once and owned by `AgenticRunnerBuildCache`). |
+| `spec.persistentVolumeClaim.storageClassName` | no | cluster default | StorageClass for a controller-managed PVC (`ReadWriteMany` recommended when `maxRunners > 1`). |
+| `spec.persistentVolumeClaim.accessModes` | no | `[ReadWriteMany]` | Access modes for a controller-managed PVC. |
+| `spec.hostPath.path` / `type` | one backend | `DirectoryOrCreate` | Node-local directory backend (for single-node / kind / pinned runner pools). |
+| `spec.subPath` | no | `""` | Optional base relative subPath within the cache volume (joined with `spec.buildCacheRef.subPath`). |
+| `spec.readOnly` | no | `false` | Mount the cache read-only (for example on read-only reviewers sharing an author cache). |
 
 ## v0.0.x → v0.1.0 CRD migration steps
 

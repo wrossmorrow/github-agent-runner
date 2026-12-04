@@ -63,11 +63,12 @@ Create three App registrations for the loop. The ARC registration App (`arc-gith
     --namespace agentrunner-system --create-namespace \
     --version 0.1.0
   ```
-- [ ] Verify all three CRDs are present:
+- [ ] Verify all four CRDs are present:
   ```sh
   kubectl get crd agenticrunnerdeployments.agentrunner.wrossmorrow.org \
     agenticrunnertoolchains.agentrunner.wrossmorrow.org \
-    agenticrunnermcpservers.agentrunner.wrossmorrow.org
+    agenticrunnermcpservers.agentrunner.wrossmorrow.org \
+    agenticrunnerbuildcaches.agentrunner.wrossmorrow.org
   ```
   - Upgrading from `v0.0.x` (`agentic.example.io/v1alpha1`)? Follow the [v0.0.x → v0.1.0 migration steps](ARCHITECTURE.md#v00x--v010-crd-migration-steps) to recreate CRs under `agentrunner.wrossmorrow.org/v1alpha1` and remove the old CRDs.
 - [ ] Fork-only: run `just sync-chart-crds` (`config/crd/` ⇄ `charts/agentrunner-controller/crds/` stay byte-identical)
@@ -191,6 +192,7 @@ Create the toolchain and deployment manifests (namespaced):
   - [ ] **Write-branch author** — `mode: write-branch`, `model: <reasoning-model>`, `limits.maxTokens: 32768`, `limits.maxDuration: 15m`
   - [ ] (Optional) **MCP-bot** — `spec.agent.mcpServerRefs: [name-of-armcp]`
   - [ ] (Optional) **Session-sink** — `spec.agent.sessionSink: {endpoint, authSecretRef}`
+  - [ ] (Optional) **Shared build cache** — create an `AgenticRunnerBuildCache` (examples: [build-cache-pvc.yaml](../examples/build-cache-pvc.yaml) for controller-managed or BYO RWX PVC, [build-cache-hostpath.yaml](../examples/build-cache-hostpath.yaml) for single-node/local disk) and set `spec.buildCacheRef.name` on your `AgenticRunnerDeployment` to persist `/home/runner/_work/_cache` across ephemeral runner pods (without any GitHub Actions cache API calls or `actions: write` grants).
 
 ## 7. Verify with agentrunner-doctor
 
