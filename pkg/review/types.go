@@ -51,6 +51,12 @@ type Request struct {
 	// this run. It is populated by the runner before the prompt is built and is
 	// never deserialized from the wire body.
 	PriorBotThreads []ReviewThread `json:"-"`
+	// PostOnFail suppresses posting entirely when the verdict is APPROVE.
+	// It applies only to non-write outputs (e.g. pr-review, comment); write
+	// outputs (branch-commit, revert-pr) always post so approved runs still
+	// commit and push. When false (default), the result is always posted
+	// (for non-stdout outputs).
+	PostOnFail bool `json:"postOnFail,omitempty"`
 	// LogOut is the run's streamed log writer, populated by the runner before
 	// PostReview is called. It receives fail-open warnings (e.g. thread
 	// resolution failures) and is never deserialized from the wire body.

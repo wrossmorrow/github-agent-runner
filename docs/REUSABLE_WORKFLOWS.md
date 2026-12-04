@@ -222,6 +222,11 @@ Policy-gated automerge in three jobs:
    size budgets, blocked paths, unresolved review threads, current-HEAD approval).
 2. `audit` (`review-runner`, conditional) is a read-only final compliance audit
    over the linked issue's untrusted text — a blocking veto, never a weakening.
+   On a veto (verdict `REQUEST_CHANGES` or `COMMENT`) it posts the findings as a
+   `REQUEST_CHANGES`/`COMMENTED` PR review with diff-anchored inline comments
+   (fail-only posting via `post-on-fail: "true"`) so a `/fix` run can remediate
+   the veto; on an approval the result is **not** posted, so an audit approval
+   never re-triggers `agent-automerge.yml`.
 3. `merge` (`ubuntu-latest`) re-verifies PR state/HEAD/approval/threads (`automerge-merge`), resolves any remaining unresolved bot threads when `dryRun: false` and `review-bot-login` is set (`resolve-threads`, fail-open), approves via the merge bot (when configured), and enables native auto-merge (`--squash --auto --delete-branch --match-head-commit`).
    With `dryRun: true`, it only writes a dry-run summary.
 4. `report` (`ubuntu-latest`, when `status-comments: true`) records the final
@@ -241,6 +246,7 @@ Policy-gated automerge in three jobs:
 - Secrets: `MERGE_BOT_PRIVATE_KEY` (optional; required with `merge-bot-app-id`)
 - Permissions: `contents: write`, `pull-requests: write`, `issues: read`
   (job ceilings: `policy` reads; `audit` reads; `report` writes `pull-requests`; `merge` writes)
+- `audit` posts PR reviews via the review-bot App token (`AGENTRUNNER_GH_TOKEN_FILE`, passed to `agentrunnerd` inside the review scale set), not via `GITHUB_TOKEN`, so it never needs write grants; `report` reads via `GITHUB_TOKEN` and only links the posted veto review in the sticky status row.
 
 ```yaml
 jobs:
