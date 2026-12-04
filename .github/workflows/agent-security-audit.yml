@@ -1,0 +1,37 @@
+name: Agent Security Audit
+
+on:
+  schedule:
+    - cron: '0 14 * * 1'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Run the audit without creating, updating, or closing the tracking issue
+        required: false
+        type: boolean
+        default: false
+      fail_on:
+        description: Severity threshold that fails the workflow (error | warning | none)
+        required: false
+        type: choice
+        options:
+          - error
+          - warning
+          - none
+        default: error
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: agent-security-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    uses: ./.github/workflows/reusable-security-audit.yml
+    with:
+      runner: github-agent-runner-review
+      fail-on: ${{ inputs.fail_on || 'error' }}
+      dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
