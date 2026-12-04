@@ -525,29 +525,52 @@ exit 0
 	}
 
 	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
-	err := poster.PostReview(context.Background(), Request{
-		Repo:       "org/repo",
-		PRNumber:   7,
-		Output:     OutputPRReview,
-		FailOn:     "warning",
-		PostOnFail: true,
-	}, &Result{
-		Verdict: "APPROVE",
-		Summary: "warning present despite approve verdict",
-		Comments: []Comment{
-			{Path: "pkg/a.go", Line: 2, Severity: "warning", Body: "check bounds"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("post-on-fail APPROVE with failing warning comment should post, got %v", err)
-	}
 
-	raw, err := os.ReadFile(captureFile)
-	if err != nil {
-		t.Fatalf("expected gh invocation to post failing warning review: %v", err)
-	}
-	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	if len(lines) != 1 {
-		t.Fatalf("expected 1 gh invocation, got %d:\n%s", len(lines), string(raw))
+	for _, tc := range []struct {
+		name      string
+		failOn    string
+		severity  string
+		wantEvent string
+	}{
+		{name: "warning", failOn: "warning", severity: "warning", wantEvent: "COMMENT"},
+		{name: "error", failOn: "error", severity: "error", wantEvent: "REQUEST_CHANGES"},
+	} {
+		_ = os.Remove(captureFile)
+		origRes := &Result{
+			Verdict: "APPROVE",
+			Summary: tc.severity + " present despite approve verdict",
+			Comments: []Comment{
+				{Path: "pkg/a.go", Line: 2, Severity: tc.severity, Body: "check bounds"},
+			},
+		}
+		err := poster.PostReview(context.Background(), Request{
+			Repo:       "org/repo",
+			PRNumber:   7,
+			Output:     OutputPRReview,
+			FailOn:     tc.failOn,
+			PostOnFail: true,
+		}, origRes)
+		if err != nil {
+			t.Fatalf("%s: post-on-fail APPROVE with failing %s comment should post, got %v", tc.name, tc.severity, err)
+		}
+		if origRes.Verdict != "APPROVE" {
+			t.Fatalf("%s: caller Result.Verdict mutated to %q, want APPROVE", tc.name, origRes.Verdict)
+		}
+
+		raw, err := os.ReadFile(captureFile)
+		if err != nil {
+			t.Fatalf("%s: expected gh invocation to post failing review: %v", tc.name, err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) != 1 {
+			t.Fatalf("%s: expected 1 gh invocation, got %d:\n%s", tc.name, len(lines), string(raw))
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(lines[0]), &payload); err != nil {
+			t.Fatalf("%s: unmarshal payload: %v", tc.name, err)
+		}
+		if got, _ := payload["event"].(string); got != tc.wantEvent {
+			t.Fatalf("%s: payload event = %q, want %q", tc.name, got, tc.wantEvent)
+		}
 	}
 }
