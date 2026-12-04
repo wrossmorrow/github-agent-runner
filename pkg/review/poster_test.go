@@ -506,3 +506,48 @@ exit 0
 		t.Fatalf("expected findings in posted body, got:\n%s", reviewBody)
 	}
 }
+
+func TestGhPosterPostOnFailPostsApproveWhenShouldFail(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte("ghs_test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	captureFile := filepath.Join(dir, "requests.jsonl")
+	ghScript := filepath.Join(dir, "fake-gh.sh")
+	script := `#!/bin/sh
+payload="$(cat)"
+printf '%s\n' "$payload" >> "` + captureFile + `"
+exit 0
+`
+	if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:       "org/repo",
+		PRNumber:   7,
+		Output:     OutputPRReview,
+		FailOn:     "warning",
+		PostOnFail: true,
+	}, &Result{
+		Verdict: "APPROVE",
+		Summary: "warning present despite approve verdict",
+		Comments: []Comment{
+			{Path: "pkg/a.go", Line: 2, Severity: "warning", Body: "check bounds"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("post-on-fail APPROVE with failing warning comment should post, got %v", err)
+	}
+
+	raw, err := os.ReadFile(captureFile)
+	if err != nil {
+		t.Fatalf("expected gh invocation to post failing warning review: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 gh invocation, got %d:\n%s", len(lines), string(raw))
+	}
+}
