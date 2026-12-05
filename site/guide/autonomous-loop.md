@@ -30,7 +30,7 @@ The reusable workflows post/update a **single sticky status comment** per issue/
 | :--- | :--- | :--- | :--- |
 | **Author** | `write-branch` | `Contents: Write`, `Pull requests: Write` | Dedicated author App inside `github-auth` |
 | **Review / Audit** | `read-only` / `suggest` | `Contents: Read`, `Pull requests: Write` | Dedicated review App inside `github-auth` |
-| **Merge** | `ubuntu-latest` | `Contents: Write`, `Pull requests: Write` | Ephemeral `merge-bot` token in isolated job |
+| **Merge** | `ubuntu-latest` | `Contents: Write`, `Pull requests: Write`, `Issues: Write` (App token) | Ephemeral `merge-bot` token in isolated job |
 | **Status / Report** | `ubuntu-latest` | `pull-requests: write` (review / fix / automerge report), `issues: write` (solve) | GitHub-hosted ephemeral job; posts via the caller's `github.token` — no ARC runner, no App key |
 
 ## Live in This Repository
