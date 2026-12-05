@@ -40,6 +40,7 @@ import re
 import sys
 from typing import Any
 from urllib.error import HTTPError
+from urllib.parse import quote
 
 from gh_api import GhClient, append_step_summary, write_github_output
 
@@ -172,7 +173,9 @@ def open_pr_head_refs(client: Any, repo: str) -> set[str]:
 
 def list_queue(client: Any, repo: str, queue_label: str) -> list[dict[str, Any]]:
     api_base = f"https://api.github.com/repos/{repo}"
-    return client.paginate(f"{api_base}/issues?state=open&labels={queue_label}")
+    # URL-encode the label so custom labels with spaces/specials do not
+    # produce a malformed query string.
+    return client.paginate(f"{api_base}/issues?state=open&labels={quote(queue_label, safe='')}")
 
 
 def trigger_is_completed(client: Any, repo: str, issue_number: int | str) -> bool:
@@ -188,7 +191,13 @@ def claim_issue(client: Any, repo: str, number: int | str, queue_label: str) -> 
     failure.
     """
     api_base = f"https://api.github.com/repos/{repo}"
-    client.request(f"{api_base}/issues/{number}/labels/{queue_label}", method="DELETE")
+    # URL-encode the label so the DELETE path is well-formed for custom
+    # labels with spaces/specials (an unencoded 404 would be misreported as
+    # a lost claim race).
+    client.request(
+        f"{api_base}/issues/{number}/labels/{quote(queue_label, safe='')}",
+        method="DELETE",
+    )
     return True
 
 

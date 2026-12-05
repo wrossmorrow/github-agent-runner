@@ -313,6 +313,13 @@ class TestQueueScanning(unittest.TestCase):
         run(gh, queue_label="custom-q")
         self.assertTrue(any("/issues?state=open&labels=custom-q" in u for u in gh.paginate_urls))
 
+    def test_queue_scan_url_encodes_special_label(self):
+        gh = FakeGh(queue=[])
+        run(gh, queue_label="needs solve & review")
+        labels = [u.split("labels=", 1)[1] for u in gh.paginate_urls
+                  if "/issues?state=open&labels=" in u]
+        self.assertEqual(labels, ["needs%20solve%20%26%20review"])
+
 
 class TestClaiming(unittest.TestCase):
     def test_live_claim_uses_exact_delete_url(self):
@@ -326,6 +333,29 @@ class TestClaiming(unittest.TestCase):
         self.assertEqual(deletes[0]["url"], "https://api.github.com/repos/o/r/issues/7/labels/queued-solve")
         self.assertEqual(result["ready_issues"], [7])
         self.assertIn("claimed", result["rows"][0]["note"])
+
+    def test_live_claim_url_encodes_special_label(self):
+        gh = FakeGh(
+            issues={5: make_issue(5)},
+            queue=[make_queue_issue(7, body="Depends on #5")],
+        )
+        result = run(gh, queue_label="needs solve")
+        deletes = gh.calls(method="DELETE")
+        self.assertEqual(len(deletes), 1)
+        self.assertEqual(deletes[0]["url"],
+                         "https://api.github.com/repos/o/r/issues/7/labels/needs%20solve")
+        self.assertEqual(result["ready_issues"], [7])
+
+    def test_404_for_encoded_label_matches_encoded_delete_url(self):
+        encoded = "https://api.github.com/repos/o/r/issues/7/labels/a%26b"
+        gh = FakeGh(
+            issues={5: make_issue(5)},
+            queue=[make_queue_issue(7, body="Depends on #5")],
+            delete_results={encoded: http_404(encoded)},
+        )
+        result = run(gh, queue_label="a&b")
+        self.assertEqual(result["ready_issues"], [])
+        self.assertIn("lost claim race", result["rows"][0]["note"])
 
     def test_404_race_is_skipped_and_excluded_from_ready(self):
         gh = FakeGh(
