@@ -73,7 +73,7 @@ jobs:
     permissions:
       pull-requests: write
     steps:
-      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.2.2
         with:
           mode: status-comment
           repo: ${{ github.repository }}
@@ -115,7 +115,7 @@ jobs:
 
       - id: run
         if: steps.gate.outputs.skip != 'true'
-        uses: wrossmorrow/github-agent-runner/action@main
+        uses: wrossmorrow/github-agent-runner/action@v0.2.2
         with:
           instructions: ${{ inputs.instructions }}
           model: ${{ inputs.model }}
@@ -164,7 +164,7 @@ jobs:
             printf 'session_url=%s\n' "$session_url"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.2.2
         with:
           mode: status-comment
           repo: ${{ github.repository }}
