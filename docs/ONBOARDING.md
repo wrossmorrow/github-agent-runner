@@ -192,7 +192,7 @@ Create the toolchain and deployment manifests (namespaced):
   - [ ] **Write-branch author** — `mode: write-branch`, `model: <reasoning-model>`, `limits.maxTokens: 32768`, `limits.maxDuration: 15m`
   - [ ] (Optional) **MCP-bot** — `spec.agent.mcpServerRefs: [name-of-armcp]`
   - [ ] (Optional) **Session-sink** — `spec.agent.sessionSink: {endpoint, authSecretRef}`
-  - [ ] (Optional) **Shared build cache** — create an `AgenticRunnerBuildCache` (examples: [build-cache-pvc.yaml](../examples/build-cache-pvc.yaml) for controller-managed or BYO RWX PVC, [build-cache-hostpath.yaml](../examples/build-cache-hostpath.yaml) for single-node/local disk) and set `spec.buildCacheRef.name` on your `AgenticRunnerDeployment` to persist `/home/runner/_work/_cache` across ephemeral runner pods (without any GitHub Actions cache API calls or `actions: write` grants).
+  - [ ] (Optional) **Shared build cache** — create an `AgenticRunnerBuildCache` (examples: [build-cache-pvc.yaml](../examples/build-cache-pvc.yaml) for controller-managed or BYO RWX PVC, [build-cache-hostpath.yaml](../examples/build-cache-hostpath.yaml) for dedicated single-tenant/kind node pools) and set `spec.buildCacheRef.name` on your `AgenticRunnerDeployment` to persist `/home/runner/_work/_cache` across ephemeral runner pods (without any GitHub Actions cache API calls or `actions: write` grants; controller-managed PVCs are created once — resize/recreate the PVC directly if growing storage, and avoid `hostPath` in shared multi-tenant clusters).
 
 ## 7. Verify with agentrunner-doctor
 

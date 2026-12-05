@@ -142,12 +142,14 @@ prevent target lock contention.
 | Field | Required | Default | Purpose |
 |---|---|---|---|
 | `spec.persistentVolumeClaim.claimName` | one backend | — | Bind an existing PVC in the same namespace (mutually exclusive with `size`). |
-| `spec.persistentVolumeClaim.size` | one backend | — | Controller-managed PVC size (e.g. `20Gi`, created once and owned by `AgenticRunnerBuildCache`). |
+| `spec.persistentVolumeClaim.size` | one backend | — | Controller-managed PVC size (e.g. `20Gi`, created once and owned by `AgenticRunnerBuildCache`; subsequent edits do not mutate the PVC — resize or recreate the PVC directly). |
 | `spec.persistentVolumeClaim.storageClassName` | no | cluster default | StorageClass for a controller-managed PVC (`ReadWriteMany` recommended when `maxRunners > 1`). |
 | `spec.persistentVolumeClaim.accessModes` | no | `[ReadWriteMany]` | Access modes for a controller-managed PVC. |
-| `spec.hostPath.path` / `type` | one backend | `DirectoryOrCreate` | Node-local directory backend (for single-node / kind / pinned runner pools). |
+| `spec.hostPath.path` / `type` | one backend | `DirectoryOrCreate` | Node-local directory backend (for dedicated single-tenant / kind / pinned runner pools). |
 | `spec.subPath` | no | `""` | Optional base relative subPath within the cache volume (joined with `spec.buildCacheRef.subPath`). |
 | `spec.readOnly` | no | `false` | Mount the cache read-only (for example on read-only reviewers sharing an author cache). |
+
+> **Security & lifecycle notes:** Because `hostPath` grants the `agent` sidecar read/write access to an arbitrary directory on the scheduled node, avoid enabling `hostPath` `AgenticRunnerBuildCache` creation (or restrict `AgenticRunnerBuildCache` RBAC and node pools) in multi-tenant clusters — prefer namespace-scoped RWX PVCs instead. For controller-managed PVCs (`spec.persistentVolumeClaim.size`), the PVC is created once and left untouched so storage changes never loop; patch the PVC spec or recreate it if you need to grow capacity.
 
 ## v0.0.x → v0.1.0 CRD migration steps
 
