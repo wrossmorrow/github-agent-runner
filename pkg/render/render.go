@@ -338,7 +338,7 @@ func BuildCachePVC(cache *v1alpha1.AgenticRunnerBuildCache, ns string) K8sObject
 			"name":      cache.ResolvedClaimName(),
 			"namespace": ns,
 			"labels": map[string]string{
-				"app.kubernetes.io/managed-by":         "agentrunner-controller",
+				"app.kubernetes.io/managed-by":            "agentrunner-controller",
 				"agentrunner.wrossmorrow.org/build-cache": cache.Metadata.Name,
 			},
 		},
