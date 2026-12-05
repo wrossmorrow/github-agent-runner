@@ -93,7 +93,7 @@ jobs:
           queue-label: ${{ inputs.queue-label }}
           block-labels: ${{ inputs.block-labels }}
           max-dispatch: ${{ inputs.max-dispatch }}
-          dry-run: ${{ inputs.dry-run && 'true' || 'false' }}
+          dry-run: ${{ (inputs.dry-run || inputs.author-runner == '') && 'true' || 'false' }}
 
   solve:
     name: "Solve Chained Issue #${{ matrix.issue_number }}"
