@@ -7,12 +7,14 @@ description: >-
   (fail-open sticky status comment for auditable loop updates), resolve-threads
   (fail-open bot review-thread resolution), save-dirty-workdir
   (fail-open dirty-workdir patch snapshot), sync-prs (behind PR branch sync via
-  server-side update-branch; dirty PR flagging) and upsert-issue (generic marker-based
+  server-side update-branch; dirty PR flagging), find-ready-dependents (chained
+  issue solving: claim queued issues whose dependencies are all completed) and
+  upsert-issue (generic marker-based
   rolling audit tracking issue).
 
 inputs:
   mode:
-    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | upsert-issue"
+    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | find-ready-dependents | upsert-issue"
     required: true
   repo:
     description: "GitHub repository (owner/name). Defaults to the repository running the workflow."
@@ -111,9 +113,17 @@ inputs:
     required: false
     default: ""
   block-labels:
-    description: "Automerge-merge / sync-prs: comma-separated blocking labels (sync-prs default: needs-human,do-not-merge,skip-automerge)."
+    description: "Automerge-merge / sync-prs / find-ready-dependents: comma-separated blocking labels (sync-prs default: needs-human,do-not-merge,skip-automerge; find-ready-dependents default: needs-human,do-not-merge,blocked)."
     required: false
     default: ""
+  queue-label:
+    description: "Find-ready-dependents: label marking the queued-solve queue (default: queued-solve)."
+    required: false
+    default: "queued-solve"
+  max-dispatch:
+    description: "Find-ready-dependents: cap on the ready-issues list emitted per run (default: 2)."
+    required: false
+    default: "2"
   require-opt-in-label:
     description: "Automerge-merge: opt-in label required to merge (empty string disables)."
     required: false
@@ -297,14 +307,20 @@ outputs:
     description: "Number of dirty PRs flagged (sync-prs)"
     value: ${{ steps.helper.outputs.dirty }}
   skipped:
-    description: "Number of candidate PRs skipped (sync-prs)"
+    description: "Number of candidate PRs skipped (sync-prs) or queued issues skipped (find-ready-dependents)"
     value: ${{ steps.helper.outputs.skipped }}
   failed:
-    description: "Number of PRs that failed during sync (sync-prs)"
+    description: "Number of PRs that failed during sync (sync-prs) or queued issues that failed (find-ready-dependents)"
     value: ${{ steps.helper.outputs.failed }}
   dirty_prs:
     description: "Compact JSON array of dirty PR numbers flagged by sync-prs (e.g. [12,15])"
     value: ${{ steps.helper.outputs.dirty_prs }}
+  ready:
+    description: "Number of queued issues claimed as ready (find-ready-dependents)"
+    value: ${{ steps.helper.outputs.ready }}
+  ready_issues:
+    description: "Compact JSON array of ready dependents emitted for the downstream solve matrix (find-ready-dependents; e.g. [3,7])"
+    value: ${{ steps.helper.outputs.ready_issues }}
   issue_number:
     description: "Upsert-issue: number of the rolling tracking issue (empty when no issue was created/found)"
     value: ${{ steps.helper.outputs.issue_number }}
@@ -346,6 +362,8 @@ runs:
         DEFAULT_BRANCH: ${{ inputs['default-branch'] }}
         EXPECTED_SHA: ${{ inputs['expected-sha'] }}
         BLOCK_LABELS: ${{ inputs['block-labels'] }}
+        QUEUE_LABEL: ${{ inputs['queue-label'] }}
+        MAX_DISPATCH: ${{ inputs['max-dispatch'] }}
         REQUIRE_OPT_IN_LABEL: ${{ inputs['require-opt-in-label'] }}
         POLICY_PATH: ${{ inputs['policy-path'] }}
         STATUS_STAGE: ${{ inputs['status-stage'] }}
@@ -400,11 +418,14 @@ runs:
           sync-prs)
             python3 "$ACTION_PATH/sync_prs.py"
             ;;
+          find-ready-dependents)
+            python3 "$ACTION_PATH/chain_issues.py"
+            ;;
           upsert-issue)
             python3 "$ACTION_PATH/upsert_issue.py"
             ;;
           *)
-            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | upsert-issue)"
+            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | find-ready-dependents | upsert-issue)"
             exit 1
             ;;
         esac
