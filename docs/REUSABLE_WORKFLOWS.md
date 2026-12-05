@@ -1,6 +1,6 @@
 # Reusable Agent Workflows
 
-The autonomous loop is composed from six reusable workflows in
+The autonomous loop is composed from seven reusable workflows in
 [`.github/workflows/`](../.github/workflows/) — no inline scripts are copied into
 caller repositories:
 
@@ -12,6 +12,7 @@ caller repositories:
 | [`reusable-automerge.yml`](../.github/workflows/reusable-automerge.yml) | Policy-gated, agent-audited automerge |
 | [`reusable-sync-prs.yml`](../.github/workflows/reusable-sync-prs.yml) | Sync `behind` PRs server-side and resolve `dirty` PR conflicts |
 | [`reusable-security-audit.yml`](../.github/workflows/reusable-security-audit.yml) | Scheduled read-only security/CVE audit with a rolling tracking issue |
+| [`reusable-chain-issues.yml`](../.github/workflows/reusable-chain-issues.yml) | Automatically claim and solve queued dependent issues when upstream blockers close |
 
 Callers own trigger gating (a `/solve` comment, an approved review, etc.); the
 reusable workflows own hydration, checkout, the agent run, and publishing. The
@@ -19,8 +20,9 @@ canonical callers are [`agent-review.yml`](../.github/workflows/agent-review.yml
 [`agent-solve-issue.yml`](../.github/workflows/agent-solve-issue.yml),
 [`agent-fix-pr.yml`](../.github/workflows/agent-fix-pr.yml),
 [`agent-automerge.yml`](../.github/workflows/agent-automerge.yml),
-[`agent-sync-prs.yml`](../.github/workflows/agent-sync-prs.yml), and
-[`agent-security-audit.yml`](../.github/workflows/agent-security-audit.yml).
+[`agent-sync-prs.yml`](../.github/workflows/agent-sync-prs.yml),
+[`agent-security-audit.yml`](../.github/workflows/agent-security-audit.yml), and
+[`agent-chain-issues.yml`](../.github/workflows/agent-chain-issues.yml).
 
 ## Calling a reusable workflow
 
@@ -398,6 +400,64 @@ jobs:
     with:
       runner: <your-review-runner-scale-set-name>
       fail-on: error
+```
+
+## 7. Reusable Agent Chain Issues (`reusable-chain-issues.yml`)
+
+Automatically advances dependent issue chains (`1A → 1B → 1C`) when an upstream blocker closes as `completed` in two jobs:
+
+1. `find_ready` (`ubuntu-latest`, `issues: write`, `pull-requests: read`) invokes `find-ready-dependents` in `actions/workflow-helper`:
+   - When `trigger-issue` is set, verifies the closed issue finished with `state == "closed"` and `state_reason == "completed"` (`not_planned` closures never unblock downstream work).
+   - Scans open issues carrying `queue-label` (default `queued-solve`), ignoring pull requests, block labels (`block-labels`, default `needs-human,do-not-merge,blocked`), and issues that already have an open `bot/issue-<N>` PR.
+   - Parses same-repo `Depends on #N` / `Blocked by #N` declarations outside fenced code blocks and confirms **every** listed dependency is `closed` + `completed` (requiring at least one dependency, and including `trigger-issue` when set).
+   - Claims up to `max-dispatch` (default `2`) ready issues atomically by deleting `queued-solve` (`404` = another concurrent close already claimed it, skipped cleanly; `dry-run: true` logs candidates with zero mutations) and outputs `ready-issues`.
+2. `solve` (`author-runner`, conditional matrix over `ready_issues` with `max-parallel: 2` when `!dry-run` and `author-runner` is set) runs the solve directly in-workflow (`hydrate-issue` → checkout → `action@main` → `save-dirty-workdir` snapshot) instead of posting `/solve` comments or triggering `workflow_dispatch` with `GITHUB_TOKEN`, which GitHub Actions suppresses to prevent recursion.
+
+| Input | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `author-runner` | no | `""` | ARC author runner scale-set label for solving ready chained issues (empty disables `solve`) |
+| `trigger-issue` | no | `""` | Closed triggering issue number (empty runs a full queue scan across `queued-solve` issues) |
+| `queue-label` | no | `queued-solve` | Label opting open dependent issues into chained automatic solving |
+| `block-labels` | no | `needs-human,do-not-merge,blocked` | Comma-separated labels excluding a queued issue from chained solving |
+| `max-dispatch` | no | `"2"` | Maximum number of unblocked issues claimed and solved per run |
+| `dry-run` | no | `true` | Log ready dependents without removing labels or starting solves |
+| `verify-command` | no | `just check` | Validation command the agent runs before opening a PR |
+| `model` | no | `""` | Optional per-run model override for chained solve runs |
+| `timeout-minutes` | no | `20` | Job timeout in minutes for each chained solve run |
+
+- Secrets: none
+- Permissions: `contents: read`, `issues: write`, `pull-requests: read`, `actions: read` (`find_ready` holds `issues: write` + `pull-requests: read`; `solve` keeps `contents: read`, `issues: read`, `actions: read`)
+- Outputs: `ready`, `skipped`, `failed`, `ready-issues`
+
+```yaml
+on:
+  issues:
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+  actions: read
+
+jobs:
+  chain:
+    if: >-
+      ${{
+        github.event_name == 'workflow_dispatch' ||
+        (!github.event.issue.pull_request && github.event.issue.state_reason == 'completed')
+      }}
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-chain-issues.yml@main
+    with:
+      author-runner: github-agent-runner-author
+      trigger-issue: ${{ github.event.issue.number }}
+      dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      verify-command: "just check"
 ```
 
 ## `.github/automerge-policy.json` schema
