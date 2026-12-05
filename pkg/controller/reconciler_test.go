@@ -336,3 +336,110 @@ func TestReconcileMCPServerRefsAndFanOut(t *testing.T) {
 		}
 	})
 }
+
+func newUnstructuredManagedBuildCache(ns, name, size string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": v1alpha1.Group + "/" + v1alpha1.Version,
+			"kind":       "AgenticRunnerBuildCache",
+			"metadata": map[string]any{
+				"name":      name,
+				"namespace": ns,
+				"uid":       "cache-uid-456",
+			},
+			"spec": map[string]any{
+				"persistentVolumeClaim": map[string]any{
+					"storageClassName": "standard-rwx",
+					"size":             size,
+				},
+			},
+		},
+	}
+}
+
+func TestReconcileBuildCacheAndFanOut(t *testing.T) {
+	dep := newUnstructuredDeployment("actions-runners", "go-reviewer", "go-1.26")
+	_ = unstructured.SetNestedMap(dep.Object, map[string]any{"name": "shared-cache"}, "spec", "buildCacheRef")
+	depOtherNS := newUnstructuredDeployment("other-ns", "go-reviewer", "go-1.26")
+	_ = unstructured.SetNestedMap(depOtherNS.Object, map[string]any{"name": "shared-cache"}, "spec", "buildCacheRef")
+
+	tc := newUnstructuredToolchain("go-1.26", "agentrunner-golang:latest")
+	cache := newUnstructuredManagedBuildCache("actions-runners", "shared-cache", "20Gi")
+
+	statusTarget := &unstructured.Unstructured{}
+	statusTarget.SetGroupVersionKind(DeploymentGVK)
+
+	t.Run("missing build cache sets BuildCacheNotFound condition", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithObjects(dep.DeepCopy(), tc.DeepCopy()).WithStatusSubresource(statusTarget).Build()
+		r := &DeploymentReconciler{Client: cl}
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{
+			NamespacedName: types.NamespacedName{Namespace: "actions-runners", Name: "go-reviewer"},
+		}); err != nil {
+			t.Fatalf("expected nil error on missing build cache, got %v", err)
+		}
+		got := &unstructured.Unstructured{}
+		got.SetGroupVersionKind(DeploymentGVK)
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "actions-runners", Name: "go-reviewer"}, got); err != nil {
+			t.Fatal(err)
+		}
+		conds, _, _ := unstructured.NestedSlice(got.Object, "status", "conditions")
+		if len(conds) != 1 || conds[0].(map[string]any)["reason"] != "BuildCacheNotFound" {
+			t.Fatalf("expected BuildCacheNotFound condition, got %#v", got.Object["status"])
+		}
+	})
+
+	t.Run("managed PVC is created once owned by build cache and fan-out is namespace-scoped", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithObjects(dep.DeepCopy(), depOtherNS.DeepCopy(), tc.DeepCopy(), cache.DeepCopy()).WithStatusSubresource(statusTarget).Build()
+		r := &DeploymentReconciler{Client: cl}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "actions-runners", Name: "go-reviewer"}}
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("Reconcile failed: %v", err)
+		}
+
+		pvc := &unstructured.Unstructured{}
+		pvc.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"})
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "actions-runners", Name: "shared-cache"}, pvc); err != nil {
+			t.Fatalf("expected managed PVC shared-cache: %v", err)
+		}
+		owners := pvc.GetOwnerReferences()
+		if len(owners) != 1 || owners[0].Kind != "AgenticRunnerBuildCache" || owners[0].UID != "cache-uid-456" {
+			t.Fatalf("expected PVC owned by AgenticRunnerBuildCache, got %#v", owners)
+		}
+		rv := pvc.GetResourceVersion()
+
+		// Second reconcile must leave the existing PVC untouched
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("second Reconcile failed: %v", err)
+		}
+		pvc2 := &unstructured.Unstructured{}
+		pvc2.SetGroupVersionKind(schema.GroupVersionKind{Version: "v1", Kind: "PersistentVolumeClaim"})
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "actions-runners", Name: "shared-cache"}, pvc2); err != nil {
+			t.Fatal(err)
+		}
+		if pvc2.GetResourceVersion() != rv {
+			t.Fatalf("expected second reconcile not to mutate existing PVC (rv %s -> %s)", rv, pvc2.GetResourceVersion())
+		}
+
+		// Verify AutoscalingRunnerSet mounts build-cache
+		ars := &unstructured.Unstructured{}
+		ars.SetGroupVersionKind(schema.GroupVersionKind{Group: "actions.github.com", Version: "v1alpha1", Kind: "AutoscalingRunnerSet"})
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: "actions-runners", Name: "agentic-go-review"}, ars); err != nil {
+			t.Fatal(err)
+		}
+		vols, _, _ := unstructured.NestedSlice(ars.Object, "spec", "template", "spec", "volumes")
+		foundCacheVol := false
+		for _, v := range vols {
+			if vm, ok := v.(map[string]any); ok && vm["name"] == "build-cache" {
+				foundCacheVol = true
+			}
+		}
+		if !foundCacheVol {
+			t.Fatalf("expected build-cache volume in AutoscalingRunnerSet, got %#v", vols)
+		}
+
+		reqs := r.deploymentsForBuildCache(context.Background(), client.Object(cache))
+		if len(reqs) != 1 || reqs[0].Namespace != "actions-runners" || reqs[0].Name != "go-reviewer" {
+			t.Fatalf("expected 1 fan-out request in actions-runners, got %+v", reqs)
+		}
+	})
+}

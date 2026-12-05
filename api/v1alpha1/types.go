@@ -1,11 +1,12 @@
-// Package v1alpha1 defines the Kubernetes CRD schema for AgenticRunnerToolchain
-// and AgenticRunnerDeployment.
+// Package v1alpha1 defines the Kubernetes CRD schema for AgenticRunnerToolchain,
+// AgenticRunnerDeployment, AgenticRunnerMCPServer, and AgenticRunnerBuildCache.
 package v1alpha1
 
 import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -67,9 +68,49 @@ type AgenticRunnerDeployment struct {
 
 // AgenticRunnerDeploymentSpec defines the composed runner and agent settings.
 type AgenticRunnerDeploymentSpec struct {
-	Runner       RunnerSpec `json:"runner"`
-	ToolchainRef LocalRef   `json:"toolchainRef"`
-	Agent        AgentSpec  `json:"agent"`
+	Runner        RunnerSpec     `json:"runner"`
+	ToolchainRef  LocalRef       `json:"toolchainRef"`
+	BuildCacheRef *BuildCacheRef `json:"buildCacheRef,omitempty"`
+	Agent         AgentSpec      `json:"agent"`
+}
+
+// BuildCacheRef references a namespace-scoped AgenticRunnerBuildCache resource
+// and optionally scopes or read-only overrides how it is mounted into this deployment.
+type BuildCacheRef struct {
+	Name     string `json:"name"`
+	SubPath  string `json:"subPath,omitempty"`
+	ReadOnly *bool  `json:"readOnly,omitempty"`
+}
+
+// AgenticRunnerBuildCache is a namespace-scoped resource defining shared build
+// cache storage mounted at /home/runner/_work/_cache inside the agent container.
+type AgenticRunnerBuildCache struct {
+	TypeMeta `json:",inline"`
+	Metadata ObjectMeta                  `json:"metadata"`
+	Spec     AgenticRunnerBuildCacheSpec `json:"spec"`
+}
+
+// AgenticRunnerBuildCacheSpec configures the volume backend for a shared build cache.
+type AgenticRunnerBuildCacheSpec struct {
+	PersistentVolumeClaim *PVCBuildCacheSpec      `json:"persistentVolumeClaim,omitempty"`
+	HostPath              *HostPathBuildCacheSpec `json:"hostPath,omitempty"`
+	SubPath               string                  `json:"subPath,omitempty"`
+	ReadOnly              bool                    `json:"readOnly,omitempty"`
+}
+
+// PVCBuildCacheSpec configures either an existing PVC (ClaimName) or a
+// controller-provisioned PVC (Size + optional StorageClassName and AccessModes).
+type PVCBuildCacheSpec struct {
+	ClaimName        string   `json:"claimName,omitempty"`
+	StorageClassName string   `json:"storageClassName,omitempty"`
+	Size             string   `json:"size,omitempty"`
+	AccessModes      []string `json:"accessModes,omitempty"`
+}
+
+// HostPathBuildCacheSpec configures a node-local hostPath directory backend.
+type HostPathBuildCacheSpec struct {
+	Path string `json:"path"`
+	Type string `json:"type,omitempty"`
 }
 
 // RunnerSpec maps to ARC v2 AutoscalingRunnerSet configuration.
@@ -201,6 +242,7 @@ func validateEgressAllowlist(field string, hosts []string) []error {
 
 var dns1123SubdomainRegex = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
 var mcpServerNameRegex = regexp.MustCompile(`^[a-z0-9]([-a-z0-9_]*[a-z0-9])?$`)
+var resourceQuantityRegex = regexp.MustCompile(`^[1-9][0-9]*([EPTGMK]i?|[eE][+-]?[0-9]+)?$`)
 
 func isDNS1123Subdomain(name string) bool {
 	return len(name) > 0 && len(name) <= 253 && dns1123SubdomainRegex.MatchString(name)
@@ -212,6 +254,110 @@ func isValidMCPServerName(name string) bool {
 
 func normalizeMCPServerKey(name string) string {
 	return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(name), "-", "_"))
+}
+
+func validateRelativeSubPath(field, subPath string) error {
+	if subPath == "" {
+		return nil
+	}
+	if strings.ContainsAny(subPath, " \t\n\r") {
+		return fmt.Errorf("%s must not contain whitespace", field)
+	}
+	if strings.HasPrefix(subPath, "/") {
+		return fmt.Errorf("%s must be a relative path", field)
+	}
+	for _, seg := range strings.Split(subPath, "/") {
+		if seg == ".." {
+			return fmt.Errorf("%s must not contain '..' segments", field)
+		}
+	}
+	cleaned := path.Clean(subPath)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return fmt.Errorf("%s resolves outside cache root: %q", field, subPath)
+	}
+	return nil
+}
+
+// ResolvedClaimName returns the PVC name to mount for PVC-backed caches.
+func (c *AgenticRunnerBuildCache) ResolvedClaimName() string {
+	if c == nil || c.Spec.PersistentVolumeClaim == nil {
+		return ""
+	}
+	if c.Spec.PersistentVolumeClaim.ClaimName != "" {
+		return c.Spec.PersistentVolumeClaim.ClaimName
+	}
+	return c.Metadata.Name
+}
+
+// IsManagedPVC reports whether the controller should create and own the PVC.
+func (c *AgenticRunnerBuildCache) IsManagedPVC() bool {
+	return c != nil &&
+		c.Spec.PersistentVolumeClaim != nil &&
+		c.Spec.PersistentVolumeClaim.ClaimName == "" &&
+		c.Spec.PersistentVolumeClaim.Size != ""
+}
+
+// Validate checks required fields and invariants on AgenticRunnerBuildCache.
+func (c *AgenticRunnerBuildCache) Validate() error {
+	var errs []error
+	if !isDNS1123Subdomain(c.Metadata.Name) {
+		errs = append(errs, fmt.Errorf("invalid metadata.name %q: must be a lowercase RFC 1123 subdomain", c.Metadata.Name))
+	}
+	hasPVC := c.Spec.PersistentVolumeClaim != nil
+	hasHost := c.Spec.HostPath != nil
+	if hasPVC == hasHost {
+		errs = append(errs, errors.New("spec must set exactly one of persistentVolumeClaim or hostPath"))
+	}
+	if hasPVC {
+		pvc := c.Spec.PersistentVolumeClaim
+		hasClaim := pvc.ClaimName != ""
+		hasSize := pvc.Size != ""
+		if hasClaim == hasSize {
+			errs = append(errs, errors.New("spec.persistentVolumeClaim must set exactly one of claimName or size"))
+		}
+		if hasClaim {
+			if !isDNS1123Subdomain(pvc.ClaimName) {
+				errs = append(errs, fmt.Errorf("invalid spec.persistentVolumeClaim.claimName %q: must be a lowercase RFC 1123 subdomain", pvc.ClaimName))
+			}
+			if pvc.StorageClassName != "" || len(pvc.AccessModes) > 0 {
+				errs = append(errs, errors.New("spec.persistentVolumeClaim.storageClassName and accessModes are only valid when size is set instead of claimName"))
+			}
+		}
+		if hasSize {
+			if !resourceQuantityRegex.MatchString(pvc.Size) {
+				errs = append(errs, fmt.Errorf("invalid spec.persistentVolumeClaim.size %q", pvc.Size))
+			}
+			for i, mode := range pvc.AccessModes {
+				switch mode {
+				case "ReadWriteOnce", "ReadOnlyMany", "ReadWriteMany", "ReadWriteOncePod":
+				default:
+					errs = append(errs, fmt.Errorf("invalid spec.persistentVolumeClaim.accessModes[%d] %q", i, mode))
+				}
+			}
+		}
+	}
+	if hasHost {
+		hp := c.Spec.HostPath
+		if strings.TrimSpace(hp.Path) == "" || !strings.HasPrefix(hp.Path, "/") || strings.ContainsAny(hp.Path, " \t\n\r") {
+			errs = append(errs, fmt.Errorf("invalid spec.hostPath.path %q: must be a non-empty absolute path without whitespace", hp.Path))
+		} else {
+			for _, seg := range strings.Split(hp.Path, "/") {
+				if seg == ".." {
+					errs = append(errs, fmt.Errorf("invalid spec.hostPath.path %q: must not contain '..'", hp.Path))
+					break
+				}
+			}
+		}
+		switch hp.Type {
+		case "", "Directory", "DirectoryOrCreate":
+		default:
+			errs = append(errs, fmt.Errorf("invalid spec.hostPath.type %q (supported: Directory, DirectoryOrCreate)", hp.Type))
+		}
+	}
+	if err := validateRelativeSubPath("spec.subPath", c.Spec.SubPath); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // Validate checks required fields and invariants on AgenticRunnerMCPServer.
@@ -277,6 +423,14 @@ func (d *AgenticRunnerDeployment) Validate() error {
 	}
 	if strings.TrimSpace(d.Spec.ToolchainRef.Name) == "" {
 		errs = append(errs, errors.New("spec.toolchainRef.name is required"))
+	}
+	if d.Spec.BuildCacheRef != nil {
+		if !isDNS1123Subdomain(d.Spec.BuildCacheRef.Name) {
+			errs = append(errs, fmt.Errorf("invalid spec.buildCacheRef.name %q: must be a lowercase RFC 1123 subdomain", d.Spec.BuildCacheRef.Name))
+		}
+		if err := validateRelativeSubPath("spec.buildCacheRef.subPath", d.Spec.BuildCacheRef.SubPath); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if h := d.Spec.Agent.Harness; h != "" && h != "pi" {
 		errs = append(errs, fmt.Errorf("unsupported spec.agent.harness %q (only \"pi\" is supported)", h))

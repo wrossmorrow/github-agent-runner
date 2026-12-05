@@ -40,6 +40,7 @@ func main() {
 	deploymentPath := flag.String("deployment", "", "path to AgenticRunnerDeployment JSON")
 	var mcpPaths multiStringFlag
 	flag.Var(&mcpPaths, "mcp", "path to an AgenticRunnerMCPServer YAML manifest (repeatable or comma-separated)")
+	buildCachePath := flag.String("build-cache", "", "path to an AgenticRunnerBuildCache YAML/JSON manifest")
 
 	repoURL := flag.String("repo-url", "", "override spec.runner.githubConfigUrl")
 	gateway := flag.String("gateway", "", "override spec.agent.gateway.endpoint")
@@ -85,6 +86,14 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	var buildCache *v1alpha1.AgenticRunnerBuildCache
+	if *buildCachePath != "" {
+		buildCache, err = loadBuildCache(*buildCachePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loading build cache manifest: %v\n", err)
+			os.Exit(1)
+		}
+	}
 
 	if *repoURL != "" {
 		dep.Spec.Runner.GitHubConfigURL = *repoURL
@@ -114,6 +123,7 @@ func main() {
 		ARCControllerNamespace:      *arcControllerNS,
 		ARCControllerServiceAccount: *arcControllerSA,
 		MCPServers:                  mcpServers,
+		BuildCache:                  buildCache,
 	}
 
 	bundle, err := render.Render(dep, tc, opts)
@@ -227,7 +237,39 @@ func printSummary(w io.Writer, bundle *render.Bundle) error {
 			return err
 		}
 	}
+	if bundle.BuildCacheName != "" {
+		if _, err := fmt.Fprintf(w, "Build cache: %s\n", bundle.BuildCacheName); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func loadBuildCache(path string) (*v1alpha1.AgenticRunnerBuildCache, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	if err := requireSingleDocument(raw, path); err != nil {
+		return nil, err
+	}
+	var header struct {
+		Kind string `json:"kind"`
+	}
+	if err := yaml.Unmarshal(raw, &header); err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", path, err)
+	}
+	if header.Kind != "AgenticRunnerBuildCache" {
+		return nil, fmt.Errorf("unexpected kind %q in %s (expected \"AgenticRunnerBuildCache\")", header.Kind, path)
+	}
+	var bc v1alpha1.AgenticRunnerBuildCache
+	if err := yaml.UnmarshalStrict(raw, &bc); err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", path, err)
+	}
+	if err := bc.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid manifest %s: %w", path, err)
+	}
+	return &bc, nil
 }
 
 func readJSON[T any](path string) (*T, error) {

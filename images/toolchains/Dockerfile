@@ -180,7 +180,8 @@ RUN GOBIN=/usr/local/bin go install "google.golang.org/protobuf/cmd/protoc-gen-g
     && rm -rf /root/go /root/.cache/go-build
 
 ENV GOCACHE=/home/runner/_work/_cache/go-build \
-    GOMODCACHE=/home/runner/_work/_cache/go-mod
+    GOMODCACHE=/home/runner/_work/_cache/go-mod \
+    GOLANGCI_LINT_CACHE=/home/runner/_work/_cache/golangci-lint
 
 USER node
 WORKDIR /home/runner/_work
@@ -201,12 +202,12 @@ ENV RUSTUP_HOME=/usr/local/rustup \
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "${RUST_VERSION}" --profile minimal \
     && rustup component add rustfmt clippy \
     && chown -R node:node /usr/local/cargo /usr/local/rustup \
-    && printf 'export RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/home/runner/_work/_cache/cargo\nexport CARGO_TARGET_DIR=/home/runner/_work/_cache/cargo-target\nexport PATH="/usr/local/cargo/bin:/usr/local/rustup/bin:${PATH}"\n' > /etc/profile.d/rust.sh \
+    && printf 'export RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/home/runner/_work/_cache/cargo\nexport CARGO_TARGET_DIR=/home/runner/_work/_cargo_target\nexport PATH="/usr/local/cargo/bin:/usr/local/rustup/bin:${PATH}"\n' > /etc/profile.d/rust.sh \
     && chmod 644 /etc/profile.d/rust.sh
 
-# Runtime caches under the shared cache root; cargo/rustc binaries stay in /usr/local/cargo/bin (PATH above).
+# Shared crate/index cache under /home/runner/_work/_cache; keep CARGO_TARGET_DIR pod-local so concurrent Rust runners never lock-contend.
 ENV CARGO_HOME=/home/runner/_work/_cache/cargo \
-    CARGO_TARGET_DIR=/home/runner/_work/_cache/cargo-target
+    CARGO_TARGET_DIR=/home/runner/_work/_cargo_target
 
 ENV PROTOC=/usr/local/bin/protoc
 

@@ -1,0 +1,12 @@
+apiVersion: agentrunner.wrossmorrow.org/v1alpha1
+kind: AgenticRunnerBuildCache
+metadata:
+  name: node-local-build-cache
+  namespace: actions-runners
+spec:
+  # Node-local directory mounted at /home/runner/_work/_cache in the agent sidecar.
+  # Ideal for single-node clusters, kind, or pinned NVMe runner node pools.
+  # Ensure the host directory is writable by UID 1000 / GID 1001 (e.g. chown 1000:1001 && chmod 2775).
+  hostPath:
+    path: /var/lib/agentrunner-cache
+    type: DirectoryOrCreate

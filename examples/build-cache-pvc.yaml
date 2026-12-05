@@ -1,0 +1,16 @@
+apiVersion: agentrunner.wrossmorrow.org/v1alpha1
+kind: AgenticRunnerBuildCache
+metadata:
+  name: shared-build-cache
+  namespace: actions-runners
+spec:
+  # Controller-managed RWX PVC (created once and owned by this AgenticRunnerBuildCache).
+  # To bind an existing PVC instead, replace storageClassName/size/accessModes with:
+  #   claimName: my-existing-rwx-pvc
+  persistentVolumeClaim:
+    storageClassName: standard-rwx
+    size: 20Gi
+    accessModes:
+      - ReadWriteMany
+  # Optional subPath isolation within the shared volume:
+  # subPath: default

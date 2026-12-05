@@ -1,0 +1,75 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: agenticrunnerbuildcaches.agentrunner.wrossmorrow.org
+spec:
+  group: agentrunner.wrossmorrow.org
+  names:
+    kind: AgenticRunnerBuildCache
+    listKind: AgenticRunnerBuildCacheList
+    plural: agenticrunnerbuildcaches
+    singular: agenticrunnerbuildcache
+    shortNames:
+      - arbc
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Claim
+          type: string
+          jsonPath: .spec.persistentVolumeClaim.claimName
+        - name: Size
+          type: string
+          jsonPath: .spec.persistentVolumeClaim.size
+        - name: HostPath
+          type: string
+          jsonPath: .spec.hostPath.path
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              properties:
+                persistentVolumeClaim:
+                  type: object
+                  properties:
+                    claimName:
+                      description: Existing PersistentVolumeClaim name in the same namespace (mutually exclusive with size)
+                      type: string
+                    storageClassName:
+                      description: Optional StorageClass name when the controller creates a managed PVC via size
+                      type: string
+                    size:
+                      description: Requested storage size for a controller-managed PVC (e.g. 20Gi; mutually exclusive with claimName)
+                      type: string
+                    accessModes:
+                      description: Access modes for a controller-managed PVC (defaults to [ReadWriteMany])
+                      type: array
+                      items:
+                        type: string
+                        enum: [ReadWriteOnce, ReadOnlyMany, ReadWriteMany, ReadWriteOncePod]
+                hostPath:
+                  type: object
+                  required: [path]
+                  properties:
+                    path:
+                      description: Absolute directory path on the Kubernetes node
+                      type: string
+                    type:
+                      type: string
+                      enum: [Directory, DirectoryOrCreate]
+                      default: DirectoryOrCreate
+                subPath:
+                  description: Optional relative subPath within the volume mounted at /home/runner/_work/_cache
+                  type: string
+                readOnly:
+                  description: Mount the cache volume read-only inside the agent container
+                  type: boolean
+                  default: false

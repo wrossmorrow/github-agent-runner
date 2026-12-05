@@ -15,7 +15,7 @@ metadata:
   name: agentrunner-controller
 rules:
   - apiGroups: ["agentrunner.wrossmorrow.org"]
-    resources: ["agenticrunnertoolchains", "agenticrunnerdeployments", "agenticrunnermcpservers"]
+    resources: ["agenticrunnertoolchains", "agenticrunnerdeployments", "agenticrunnermcpservers", "agenticrunnerbuildcaches"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["agentrunner.wrossmorrow.org"]
     resources: ["agenticrunnerdeployments/status"]
@@ -23,6 +23,9 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["create", "get", "list", "watch"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["create", "delete", "get"]

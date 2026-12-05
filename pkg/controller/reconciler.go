@@ -42,6 +42,12 @@ var (
 		Version: v1alpha1.Version,
 		Kind:    "AgenticRunnerMCPServer",
 	}
+	// BuildCacheGVK is the GroupVersionKind for AgenticRunnerBuildCache.
+	BuildCacheGVK = schema.GroupVersionKind{
+		Group:   v1alpha1.Group,
+		Version: v1alpha1.Version,
+		Kind:    "AgenticRunnerBuildCache",
+	}
 	appsDeploymentListGVK = schema.GroupVersionKind{
 		Group:   "apps",
 		Version: "v1",
@@ -129,6 +135,42 @@ func (r *DeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	opts := r.RenderOptions
 	opts.MCPServers = mcps
+	if dep.Spec.BuildCacheRef != nil {
+		cacheNS := dep.Metadata.Namespace
+		if cacheNS == "" {
+			cacheNS = req.Namespace
+		}
+		if cacheNS == "" {
+			cacheNS = "default"
+		}
+		cacheObj := &unstructured.Unstructured{}
+		cacheObj.SetGroupVersionKind(BuildCacheGVK)
+		if err := r.Client.Get(ctx, types.NamespacedName{Namespace: cacheNS, Name: dep.Spec.BuildCacheRef.Name}, cacheObj); err != nil {
+			if apierrors.IsNotFound(err) {
+				msg := fmt.Sprintf("AgenticRunnerBuildCache %q not found in namespace %q", dep.Spec.BuildCacheRef.Name, cacheNS)
+				logger.Info(msg)
+				_ = r.updateStatus(ctx, depObj, tc.Spec.Image, "", dep.Spec.Runner.RunnerScaleSetName, "False", "BuildCacheNotFound", msg)
+				return ctrl.Result{}, nil
+			}
+			return ctrl.Result{}, err
+		}
+		var cache v1alpha1.AgenticRunnerBuildCache
+		if err := decodeUnstructured(cacheObj, &cache); err != nil {
+			return ctrl.Result{}, fmt.Errorf("decode build cache %q: %w", dep.Spec.BuildCacheRef.Name, err)
+		}
+		if err := cache.Validate(); err != nil {
+			logger.Info("invalid AgenticRunnerBuildCache spec", "buildCache", dep.Spec.BuildCacheRef.Name, "error", err)
+			_ = r.updateStatus(ctx, depObj, tc.Spec.Image, "", dep.Spec.Runner.RunnerScaleSetName, "False", "InvalidBuildCache", err.Error())
+			return ctrl.Result{}, nil
+		}
+		if cache.IsManagedPVC() {
+			if err := r.ensureBuildCachePVC(ctx, cacheObj, &cache, cacheNS); err != nil {
+				_ = r.updateStatus(ctx, depObj, tc.Spec.Image, "", dep.Spec.Runner.RunnerScaleSetName, "False", "BuildCachePVCFailed", err.Error())
+				return ctrl.Result{}, fmt.Errorf("ensuring build cache PVC %q: %w", cache.ResolvedClaimName(), err)
+			}
+		}
+		opts.BuildCache = &cache
+	}
 	if opts.ARCVersion == "" && r.AutoDetectARCVersion {
 		opts.ARCVersion = r.detectARCVersion(ctx, opts.ARCControllerNamespace)
 	}
@@ -192,12 +234,75 @@ func (r *DeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	mcpWatch := &unstructured.Unstructured{}
 	mcpWatch.SetGroupVersionKind(MCPServerGVK)
 
+	cacheWatch := &unstructured.Unstructured{}
+	cacheWatch.SetGroupVersionKind(BuildCacheGVK)
+
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("agenticrunnerdeployment").
 		For(depWatch).
 		Watches(tcWatch, handler.EnqueueRequestsFromMapFunc(r.deploymentsForToolchain)).
 		Watches(mcpWatch, handler.EnqueueRequestsFromMapFunc(r.deploymentsForMCPServer)).
+		Watches(cacheWatch, handler.EnqueueRequestsFromMapFunc(r.deploymentsForBuildCache)).
 		Complete(r)
+}
+
+func (r *DeploymentReconciler) ensureBuildCachePVC(
+	ctx context.Context,
+	cacheObj *unstructured.Unstructured,
+	cache *v1alpha1.AgenticRunnerBuildCache,
+	ns string,
+) error {
+	pvcObj := render.BuildCachePVC(cache, ns)
+	if pvcObj == nil {
+		return nil
+	}
+	desired := &unstructured.Unstructured{Object: deepCopyMap(pvcObj)}
+	existing := &unstructured.Unstructured{}
+	existing.SetGroupVersionKind(desired.GroupVersionKind())
+	err := r.Client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	if err == nil {
+		// PVCs have immutable storageClassName/accessModes after bind; leave existing PVCs untouched.
+		return nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+	desired.SetOwnerReferences([]metav1.OwnerReference{{
+		APIVersion:         BuildCacheGVK.GroupVersion().String(),
+		Kind:               BuildCacheGVK.Kind,
+		Name:               cacheObj.GetName(),
+		UID:                cacheObj.GetUID(),
+		Controller:         boolPtr(true),
+		BlockOwnerDeletion: boolPtr(true),
+	}})
+	return r.Client.Create(ctx, desired)
+}
+
+func (r *DeploymentReconciler) deploymentsForBuildCache(ctx context.Context, obj client.Object) []reconcile.Request {
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(schema.GroupVersionKind{
+		Group:   DeploymentGVK.Group,
+		Version: DeploymentGVK.Version,
+		Kind:    "AgenticRunnerDeploymentList",
+	})
+	if err := r.Client.List(ctx, list, client.InNamespace(obj.GetNamespace())); err != nil {
+		log.FromContext(ctx).Error(err, "listing AgenticRunnerDeployments for build cache", "buildCache", obj.GetName())
+		return nil
+	}
+
+	var reqs []reconcile.Request
+	for _, item := range list.Items {
+		ref, found, _ := unstructured.NestedString(item.Object, "spec", "buildCacheRef", "name")
+		if found && ref == obj.GetName() {
+			reqs = append(reqs, reconcile.Request{
+				NamespacedName: types.NamespacedName{
+					Namespace: item.GetNamespace(),
+					Name:      item.GetName(),
+				},
+			})
+		}
+	}
+	return reqs
 }
 
 func (r *DeploymentReconciler) deploymentsForToolchain(ctx context.Context, obj client.Object) []reconcile.Request {
