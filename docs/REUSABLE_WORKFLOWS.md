@@ -245,7 +245,7 @@ Policy-gated automerge in three jobs:
 
 - Secrets: `MERGE_BOT_PRIVATE_KEY` (optional; required with `merge-bot-app-id`)
 - Permissions: `contents: write`, `pull-requests: write`, `issues: read`
-  (job ceilings: `policy` reads; `audit` reads; `report` writes `pull-requests`; `merge` writes)
+  (job ceilings: `policy` reads; `audit` reads; `report` writes `pull-requests`; `merge` writes via `GITHUB_TOKEN`, while its `merge-bot` App token also requests `issues: write` so `Closes #N` auto-closes linked issues)
 - `audit` posts PR reviews via the review-bot App token (`AGENTRUNNER_GH_TOKEN_FILE`, passed to `agentrunnerd` inside the review scale set), not via `GITHUB_TOKEN`, so it never needs write grants; `report` reads via `GITHUB_TOKEN` and only links the posted veto review in the sticky status row.
 
 ```yaml
