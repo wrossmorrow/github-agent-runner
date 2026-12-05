@@ -21,6 +21,7 @@ REUSABLE = [
     "reusable-automerge.yml",
     "reusable-sync-prs.yml",
     "reusable-security-audit.yml",
+    "reusable-chain-issues.yml",
 ]
 
 POLICY_SCHEMA = {

@@ -1,0 +1,156 @@
+name: Reusable Agent Chain Issues
+
+on:
+  workflow_call:
+    inputs:
+      author-runner:
+        description: ARC author runner scale-set label for solving ready chained issues (empty disables the solve job)
+        required: false
+        type: string
+        default: ""
+      trigger-issue:
+        description: Closed triggering issue number (empty runs a full queue scan across open queued-solve issues)
+        required: false
+        type: string
+        default: ""
+      queue-label:
+        description: Label opting open dependent issues into chained automatic solving
+        required: false
+        type: string
+        default: "queued-solve"
+      block-labels:
+        description: Comma-separated labels that exclude a queued issue from chained solving
+        required: false
+        type: string
+        default: "needs-human,do-not-merge,blocked"
+      max-dispatch:
+        description: Maximum number of unblocked issues to claim and solve per close event
+        required: false
+        type: string
+        default: "2"
+      dry-run:
+        description: Log ready dependents without removing queue labels or starting solves
+        required: false
+        type: boolean
+        default: true
+      verify-command:
+        description: Validation command the agent should run before opening a PR
+        required: false
+        type: string
+        default: "just check"
+      model:
+        description: Optional per-run model override for chained solve runs (must match spec.agent.allowedModels)
+        required: false
+        type: string
+        default: ""
+      timeout-minutes:
+        description: Job timeout in minutes for each chained solve run
+        required: false
+        type: number
+        default: 20
+    outputs:
+      ready:
+        description: Number of unblocked queued issues claimed for solving
+        value: ${{ jobs.find_ready.outputs.ready }}
+      skipped:
+        description: Number of queued issues skipped
+        value: ${{ jobs.find_ready.outputs.skipped }}
+      failed:
+        description: Number of queued issues that failed during evaluation or claiming
+        value: ${{ jobs.find_ready.outputs.failed }}
+      ready-issues:
+        description: Compact JSON array of claimed ready issue numbers
+        value: ${{ jobs.find_ready.outputs.ready_issues }}
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+  actions: read
+
+jobs:
+  find_ready:
+    name: Find Ready Dependent Issues
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    outputs:
+      ready: ${{ steps.find.outputs.ready }}
+      skipped: ${{ steps.find.outputs.skipped }}
+      failed: ${{ steps.find.outputs.failed }}
+      ready_issues: ${{ steps.find.outputs.ready_issues }}
+    steps:
+      - id: find
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: find-ready-dependents
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          issue-number: ${{ inputs.trigger-issue }}
+          queue-label: ${{ inputs.queue-label }}
+          block-labels: ${{ inputs.block-labels }}
+          max-dispatch: ${{ inputs.max-dispatch }}
+          dry-run: ${{ inputs.dry-run && 'true' || 'false' }}
+
+  solve:
+    name: "Solve Chained Issue #${{ matrix.issue_number }}"
+    needs: find_ready
+    if: ${{ !inputs.dry-run && inputs.author-runner != '' && needs.find_ready.outputs.ready_issues != '' && needs.find_ready.outputs.ready_issues != '[]' }}
+    runs-on: ${{ inputs.author-runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      issues: read
+      actions: read
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        issue_number: ${{ fromJSON(needs.find_ready.outputs.ready_issues) }}
+    steps:
+      - id: hydrate
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: hydrate-issue
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          event-name: workflow_dispatch
+          issue-number: ${{ matrix.issue_number }}
+          verify-command: ${{ inputs.verify-command }}
+
+      - if: steps.hydrate.outputs.skip != 'true'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: run
+        if: steps.hydrate.outputs.skip != 'true'
+        uses: wrossmorrow/github-agent-runner/action@main
+        with:
+          instructions: ${{ steps.hydrate.outputs.instructions }}
+          model: ${{ inputs.model }}
+          fail-on: none
+          output: branch-commit
+          branch: ${{ steps.hydrate.outputs.branch }}
+          open-pr: "true"
+
+      - id: snapshot
+        if: ${{ always() && steps.hydrate.outputs.skip != 'true' && steps.run.outcome != 'success' && steps.run.outcome != 'skipped' }}
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: save-dirty-workdir
+          out-dir: ${{ runner.temp }}/agent-dirty-workdir
+
+      - id: upload_snapshot
+        if: ${{ always() && steps.snapshot.outputs.has_changes == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-wip-issue-${{ matrix.issue_number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/agent-dirty-workdir
+          retention-days: 7
+          if-no-files-found: ignore
