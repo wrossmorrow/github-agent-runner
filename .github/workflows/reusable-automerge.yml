@@ -209,6 +209,7 @@ jobs:
           private-key: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
+          permission-issues: write
 
       - id: merge_check
         uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
