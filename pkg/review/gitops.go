@@ -207,14 +207,75 @@ func (p *GhPoster) checkoutTargetBranch(ctx context.Context, workspace, branch s
 	return nil
 }
 
-func (p *GhPoster) pushBranch(ctx context.Context, workspace, token, branch string, forceWithLease bool) error {
+// isNonFastForwardPushError reports whether err is a git push rejection
+// caused by the remote branch having advanced since checkout (stderr carries
+// "[rejected]" plus a fast-forward hint such as "(fetch first)"). Follows the
+// same text-detection pattern as isHTTP422 / isResolveForbiddenError.
+func isNonFastForwardPushError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	if !strings.Contains(s, "[rejected]") {
+		return false
+	}
+	return strings.Contains(s, "fetch first") ||
+		strings.Contains(s, "non-fast-forward") ||
+		strings.Contains(s, "updates were rejected because the remote contains work")
+}
+
+func (p *GhPoster) pushBranch(ctx context.Context, workspace, token, branch string, forceWithLease bool, req Request) error {
 	args := []string{"push"}
 	if forceWithLease {
 		args = append(args, "--force-with-lease")
 	}
 	args = append(args, "origin", "HEAD:refs/heads/"+branch)
-	if _, err := runGit(ctx, workspace, token, args...); err != nil {
+	_, err := runGit(ctx, workspace, token, args...)
+	if err == nil {
+		return nil
+	}
+	// Only plain (non-force) pushes are recovered: a --force-with-lease push
+	// encodes lease semantics the caller must resolve itself, so its rejections
+	// are returned as-is.
+	if forceWithLease || !isNonFastForwardPushError(err) {
 		return fmt.Errorf("pushing branch %q: %w", branch, err)
+	}
+	// The remote branch advanced after checkout (e.g. an earlier run pushed to
+	// the same bot branch). Replay the local commit(s) onto the new remote tip
+	// and retry the push once; never force.
+	return p.rebaseAndRetryPush(ctx, workspace, token, branch, req, err)
+}
+
+// rebaseAndRetryPush recovers a non-fast-forward push rejection: fetch the
+// remote branch, rebase the local HEAD onto FETCH_HEAD, and retry the plain
+// push exactly once (a post-rebase push is a fast-forward). If the rebase hits
+// conflicts, the rebase is aborted best-effort so no half-rebased state is
+// left behind, and a clear error wrapping the original push failure is
+// returned. Push errors that are not non-fast-forward rejections never reach
+// this function.
+func (p *GhPoster) rebaseAndRetryPush(ctx context.Context, workspace, token, branch string, req Request, pushErr error) error {
+	diverged := fmt.Errorf("remote branch %q diverged and could not be auto-rebased; resolve via the PR-fix/rebase flow or a resumed run", branch)
+	if req.LogOut != nil {
+		_, _ = fmt.Fprintf(req.LogOut, "agentrunner: remote branch %s advanced; fetching and rebasing before push retry\n", branch)
+	}
+	if _, err := runGit(ctx, workspace, token, "fetch", "origin", branch); err != nil {
+		return fmt.Errorf("fetching remote branch %q after non-fast-forward push rejection: %w: %w", branch, pushErr, err)
+	}
+	// Set the committer identity inline (mirroring the bot commit) so the
+	// rebase succeeds even in workspaces without git user configuration.
+	if _, err := runGit(ctx, workspace, "",
+		"-c", "user.name=agentrunner-bot",
+		"-c", "user.email=agentrunner-bot@users.noreply.github.com",
+		"rebase", "FETCH_HEAD"); err != nil {
+		// Best-effort cleanup: never leave a rebase in progress.
+		_, _ = runGit(ctx, workspace, "", "rebase", "--abort")
+		return fmt.Errorf("%w (rebase conflicted; original push error: %w): %w", diverged, pushErr, err)
+	}
+	if _, err := runGit(ctx, workspace, token, "push", "origin", "HEAD:refs/heads/"+branch); err != nil {
+		// The rebase itself completed, but the retry was rejected again; abort
+		// is a harmless no-op safeguard here.
+		_, _ = runGit(ctx, workspace, "", "rebase", "--abort")
+		return fmt.Errorf("pushing branch %q after rebase onto updated remote: %w: %w", branch, pushErr, err)
 	}
 	return nil
 }
@@ -338,7 +399,7 @@ func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, re
 			if err := p.checkoutTargetBranch(ctx, req.Workspace, branch); err != nil {
 				return err
 			}
-			if err := p.pushBranch(ctx, req.Workspace, token, branch, true); err != nil {
+			if err := p.pushBranch(ctx, req.Workspace, token, branch, true, req); err != nil {
 				return err
 			}
 			return p.maybeCreatePR(ctx, ghBin, token, req, res, branch, resolveCommitTitle(res, req.Output))
@@ -403,7 +464,7 @@ func (p *GhPoster) commitAndPush(ctx context.Context, ghBin, token string, req R
 		return fmt.Errorf("committing changes: %w", err)
 	}
 
-	if err := p.pushBranch(ctx, req.Workspace, token, branch, forceWithLease); err != nil {
+	if err := p.pushBranch(ctx, req.Workspace, token, branch, forceWithLease, req); err != nil {
 		return err
 	}
 	return p.maybeCreatePR(ctx, ghBin, token, req, res, branch, title)
