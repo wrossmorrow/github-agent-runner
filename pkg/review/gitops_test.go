@@ -1,7 +1,9 @@
 package review
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -932,6 +934,193 @@ func TestGhPosterBranchCommitForceWithLeaseDirtyUnresolvableBaseRefRejected(t *t
 	remoteSHA := strings.TrimSpace(string(mustExec(t, "git", "-C", bareDir, "rev-parse", "refs/heads/"+branch)))
 	if remoteSHA != oldRemoteSHA {
 		t.Fatalf("remote branch must remain at pre-rebase SHA %s, got %s", oldRemoteSHA, remoteSHA)
+	}
+}
+
+func TestIsNonFastForwardPushError(t *testing.T) {
+	positive := []string{
+		`git push origin HEAD:refs/heads/bot/issue-1 failed: exit status 1: To https://github.com/org/repo ! [rejected] HEAD -> bot/issue-1 (fetch first) error: failed to push some refs hint: Updates were rejected because the remote contains work that you do not have locally.`,
+		`! [rejected]        bot/fix-42 -> bot/fix-42 (non-fast-forward)`,
+		`! [rejected] HEAD -> main (fetch first) hint: Updates were rejected because the remote contains work that you do`,
+	}
+	for _, s := range positive {
+		if !isNonFastForwardPushError(errors.New(s)) {
+			t.Errorf("isNonFastForwardPushError(%q) = false, want true", s)
+		}
+	}
+	negative := []string{
+		"authentication failed for 'https://github.com/org/repo'",
+		`git push failed: exit status 128: fatal: 'https://example.invalid/none.git/' does not appear to be a git repository`,
+		"[rejected] unrelated use of the word rejected without push context",
+		"",
+	}
+	for _, s := range negative {
+		if isNonFastForwardPushError(errors.New(s)) {
+			t.Errorf("isNonFastForwardPushError(%q) = true, want false", s)
+		}
+	}
+	if isNonFastForwardPushError(nil) {
+		t.Error("isNonFastForwardPushError(nil) = true, want false")
+	}
+}
+
+// TestGhPosterBranchCommitRecoversFromNonFastForwardPush verifies that when
+// the remote target branch advanced after checkout (simulated by a second
+// clone pushing first), the plain push recovers via fetch + rebase + one
+// retry, and the remote branch ends up containing both the pre-existing and
+// the new commit.
+func TestGhPosterBranchCommitRecoversFromNonFastForwardPush(t *testing.T) {
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	branch := "bot/fix-42"
+
+	// Simulate a prior run: a second clone advances the target branch on the remote.
+	second := filepath.Join(filepath.Dir(workDir), "second")
+	mustExec(t, "git", "clone", bareDir, second)
+	runTestGit(t, second, "checkout", "-b", branch)
+	if err := os.WriteFile(filepath.Join(second, "prior.txt"), []byte("prior run\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, second, "add", "prior.txt")
+	runTestGit(t, second, "commit", "-m", "prior: seed remote branch")
+	runTestGit(t, second, "push", "-u", "origin", branch)
+	priorTip := runTestGit(t, second, "rev-parse", "HEAD")
+
+	// Local work on a main-based checkout, touching a different file than the
+	// remote commit so the rebase replays cleanly.
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Fixed() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: branch,
+		LogOut:       &logBuf,
+	}, &Result{
+		Verdict: "APPROVE",
+		Title:   "fix: add Fixed helper",
+		Summary: "Replayed on top of the advanced remote branch.",
+	})
+	if err != nil {
+		t.Fatalf("PostReview non-fast-forward recovery failed: %v", err)
+	}
+
+	remoteTip := strings.TrimSpace(string(mustExec(t, "git", "-C", bareDir, "rev-parse", "refs/heads/"+branch)))
+	if remoteTip == priorTip {
+		t.Fatal("remote branch did not advance past the pre-existing commit")
+	}
+	// The pre-existing remote commit must remain an ancestor of the new tip.
+	mustExec(t, "git", "-C", bareDir, "merge-base", "--is-ancestor", priorTip, remoteTip)
+
+	tree := string(mustExec(t, "git", "-C", bareDir, "ls-tree", "--name-only", "refs/heads/"+branch))
+	if !strings.Contains(tree, "prior.txt") || !strings.Contains(tree, "app.go") {
+		t.Fatalf("expected remote tree to contain both prior.txt and app.go, got:\n%s", tree)
+	}
+	if !strings.Contains(logBuf.String(), "fetching and rebasing before push retry") {
+		t.Fatalf("expected fetch/rebase recovery line in log, got:\n%s", logBuf.String())
+	}
+}
+
+// TestGhPosterBranchCommitNonFastForwardRebaseConflict verifies that when the
+// fetch + rebase recovery hits a conflict, PostReview fails with a clear
+// error and leaves no half-rebased state behind (clean worktree, no rebase in
+// progress, remote branch untouched).
+func TestGhPosterBranchCommitNonFastForwardRebaseConflict(t *testing.T) {
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	branch := "bot/fix-42"
+
+	// A prior run advanced the target branch by editing app.go.
+	second := filepath.Join(filepath.Dir(workDir), "second")
+	mustExec(t, "git", "clone", bareDir, second)
+	runTestGit(t, second, "checkout", "-b", branch)
+	if err := os.WriteFile(filepath.Join(second, "app.go"), []byte("package app\n\nfunc Prior() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, second, "add", "app.go")
+	runTestGit(t, second, "commit", "-m", "prior: edit app.go")
+	runTestGit(t, second, "push", "-u", "origin", branch)
+	priorTip := runTestGit(t, second, "rev-parse", "HEAD")
+
+	// Local work edits the same lines of app.go, so the rebase will conflict.
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Local() bool { return false }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: branch,
+	}, &Result{Verdict: "APPROVE", Title: "fix: conflicting edit", Summary: "conflicts with remote branch"})
+	if err == nil || !strings.Contains(err.Error(), "auto-rebased") || !strings.Contains(err.Error(), "rebase conflicted") {
+		t.Fatalf("expected clear rebase-conflict error mentioning auto-rebase, got %v", err)
+	}
+
+	// Worktree must be clean and no rebase may be left in progress.
+	if status := runTestGit(t, workDir, "status", "--porcelain"); status != "" {
+		t.Fatalf("worktree not clean after failed rebase recovery:\n%s", status)
+	}
+	for _, dir := range []string{"rebase-merge", "rebase-apply"} {
+		if _, statErr := os.Stat(filepath.Join(workDir, ".git", dir)); !os.IsNotExist(statErr) {
+			t.Fatalf("rebase state %s still present after failed recovery (stat err: %v)", dir, statErr)
+		}
+	}
+
+	// The remote branch must remain at the pre-existing tip.
+	remoteTip := strings.TrimSpace(string(mustExec(t, "git", "-C", bareDir, "rev-parse", "refs/heads/"+branch)))
+	if remoteTip != priorTip {
+		t.Fatalf("remote branch moved to %s, want unchanged %s", remoteTip, priorTip)
+	}
+}
+
+// TestGhPosterBranchCommitNonRejectionPushErrorSkipsRebase verifies that push
+// failures that are not non-fast-forward rejections (e.g. an unreachable or
+// unauthorized remote) do not trigger the fetch/rebase recovery path.
+func TestGhPosterBranchCommitNonRejectionPushErrorSkipsRebase(t *testing.T) {
+	_, workDir := initTestRepoWithBareRemote(t)
+	logPath := installGitShim(t)
+
+	// Point origin at a nonexistent repository so push fails with a
+	// non-rejection error (repository not found, not [rejected]).
+	runTestGit(t, workDir, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
+
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Fixed() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: "bot/fix-42",
+	}, &Result{Verdict: "APPROVE", Title: "fix: add Fixed helper", Summary: "push to unreachable remote"})
+	if err == nil || !strings.Contains(err.Error(), "pushing branch") {
+		t.Fatalf("expected push error, got %v", err)
+	}
+
+	logRaw, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	log := string(logRaw)
+	if strings.Contains(log, "fetch origin ") || strings.Contains(log, "rebase FETCH_HEAD") {
+		t.Fatalf("non-rejection push error must not trigger fetch/rebase recovery, git log:\n%s", log)
 	}
 }
 
