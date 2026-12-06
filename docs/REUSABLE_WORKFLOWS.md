@@ -415,7 +415,7 @@ Automatically advances dependent issue chains (`1A → 1B → 1C`) when an upstr
 3. `solve` (`author-runner`, conditional matrix over `ready_issues` with `max-parallel: 2` when `!dry-run` and `author-runner` is set) runs the solve directly in-workflow (`hydrate-issue` → checkout → `action@main` → `save-dirty-workdir` snapshot) instead of posting `/solve` comments or triggering `workflow_dispatch` with `GITHUB_TOKEN`, which GitHub Actions suppresses to prevent recursion.
 4. `solve_status_end` (`ubuntu-latest`, `issues: write`, `actions: read`, `always()`) updates each claimed issue's sticky status row with `completed` (PR link), `skipped`, `cancelled`, or `failed` (with optional `[Session]` and `[WIP patch]` links).
 
-> **Note:** Claiming an issue removes `queued-solve` when the PR is authored, **not** the open issue itself — the issue remains open until its PR is reviewed and merged (with `Closes #<N>` in the PR body). If the solve fails or is cancelled, `queued-solve` is not re-added automatically (inspect the sticky status comment and re-trigger via `/solve` or `/solve resume [run-id]`).
+> **Note:** Claiming an issue removes `queued-solve` during `find_ready` (before `solve` starts), **not** the open issue itself — the issue remains open until its PR is reviewed and merged (with `Closes #<N>` in the PR body). If the solve fails or is cancelled, `queued-solve` is not re-added automatically (inspect the sticky status comment and re-trigger via `/solve` or `/solve resume [run-id]`).
 
 | Input | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
@@ -432,7 +432,7 @@ Automatically advances dependent issue chains (`1A → 1B → 1C`) when an upstr
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 
 - Secrets: none
-- Permissions: `contents: read`, `issues: write`, `pull-requests: read`, `actions: read` (`find_ready` holds `issues: write` + `pull-requests: read`; `solve` keeps `contents: read`, `issues: read`, `actions: read`; `solve_status_start`/`solve_status_end` hold `issues: write` + `actions: read`)
+- Permissions: `contents: read`, `issues: write`, `pull-requests: read`, `actions: read` (`find_ready` holds `issues: write` + `pull-requests: read`; `solve` keeps `contents: read`, `issues: read`, `actions: read`; `solve_status_start` holds `issues: write`; `solve_status_end` holds `issues: write` + `actions: read`)
 - Outputs: `ready`, `skipped`, `failed`, `ready-issues`
 
 ```yaml
