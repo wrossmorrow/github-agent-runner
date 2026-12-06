@@ -874,6 +874,91 @@ func TestStoreActiveSessionsNotEvicted(t *testing.T) {
 	}
 }
 
+// --- Cumulative per-session transcript cap (issue #162) --------------------------
+
+func TestEventsSessionTranscriptCap(t *testing.T) {
+	ts := newTestServer(t)
+	ts.sink.MaxSessionTranscriptBytes = 64
+	initial := "{\"seed\":true}\n"
+	seedActiveArchive(t, ts, "sess-cap-delta", initial)
+
+	// Appends under the cap are accepted with monotonically increasing
+	// next_offset and never push the stored transcript past the cap.
+	offset := int64(len(initial))
+	var lastOffset int64
+	for i := 0; i < 5; i++ {
+		chunk := fmt.Sprintf("{\"i\":%d}\n", i)
+		resp := ts.postEvents(t, "sess-cap-delta", testToken, eventsBody(t, EventsRequest{Offset: offset, Chunk: chunk}))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("append %d: got %d, want 200", i, resp.StatusCode)
+		}
+		got := decodeEventsResponse(t, resp)
+		offset += int64(len(chunk))
+		if got.NextOffset != offset {
+			t.Fatalf("append %d: next_offset = %d, want %d", i, got.NextOffset, offset)
+		}
+		if got.NextOffset <= lastOffset {
+			t.Fatalf("append %d: next_offset %d not monotonic (prev %d)", i, got.NextOffset, lastOffset)
+		}
+		lastOffset = got.NextOffset
+		if st := ts.sink.Store.State("sess-cap-delta"); int64(len(st.Transcript)) > 64 {
+			t.Fatalf("stored transcript %d bytes exceeds cap after accepted append", len(st.Transcript))
+		}
+	}
+
+	// An append that would push the transcript past the cap is rejected with
+	// 413 and leaves the stored state untouched.
+	oversized := strings.Repeat("{\"x\":1}\n", 64) // 512 bytes
+	resp := ts.postEvents(t, "sess-cap-delta", testToken, eventsBody(t, EventsRequest{Offset: offset, Chunk: oversized}))
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("over-cap append: got %d, want 413", resp.StatusCode)
+	}
+	var errBody map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&errBody); err != nil {
+		t.Fatalf("decode 413 body: %v", err)
+	}
+	if !strings.Contains(errBody["error"], "/internal/archive") {
+		t.Fatalf("413 error should point at the archive fallback: %q", errBody["error"])
+	}
+	st := ts.sink.Store.State("sess-cap-delta")
+	if int64(len(st.Transcript)) != offset {
+		t.Fatalf("rejected append mutated transcript: %d bytes, want %d", len(st.Transcript), offset)
+	}
+
+	// Repeated over-cap attempts keep failing without growing the transcript.
+	for i := 0; i < 3; i++ {
+		resp = ts.postEvents(t, "sess-cap-delta", testToken, eventsBody(t, EventsRequest{Offset: offset, Chunk: oversized}))
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("retry %d: got %d, want 413", i, resp.StatusCode)
+		}
+	}
+	if st := ts.sink.Store.State("sess-cap-delta"); int64(len(st.Transcript)) > 64 {
+		t.Fatalf("transcript grew past cap after rejected appends: %d bytes", len(st.Transcript))
+	}
+
+	// An idempotent replay of an already-stored chunk still succeeds even
+	// though no growth is involved.
+	lastChunk := fmt.Sprintf("{\"i\":%d}\n", 4)
+	resp = ts.postEvents(t, "sess-cap-delta", testToken, eventsBody(t, EventsRequest{Offset: offset - int64(len(lastChunk)), Chunk: lastChunk}))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("idempotent replay at cap: got %d, want 200", resp.StatusCode)
+	}
+
+	// Quiet ticks (empty chunk) are unaffected by the cap.
+	resp = ts.postEvents(t, "sess-cap-delta", testToken, eventsBody(t, EventsRequest{Offset: offset, Turns: intPtr(9)}))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("quiet tick at cap: got %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestEventsSessionTranscriptCapDefault(t *testing.T) {
+	ts := newTestServer(t)
+	// Zero (unset) means the MaxArchiveTranscriptBytes default.
+	if got := ts.sink.sessionTranscriptLimit(); got != int64(MaxArchiveTranscriptBytes) {
+		t.Fatalf("default session cap = %d, want %d", got, MaxArchiveTranscriptBytes)
+	}
+}
+
 // --- Archive transcript size bound ----------------------------------------------
 
 func TestArchiveTranscriptSizeLimit(t *testing.T) {
