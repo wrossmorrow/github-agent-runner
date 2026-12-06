@@ -587,6 +587,12 @@ func buildAutoscalingRunnerSet(
 			},
 		})
 	}
+	if dep.Spec.Agent.SessionSink != nil && dep.Spec.Agent.SessionSink.FlushIntervalSeconds > 0 {
+		agentEnv = append(agentEnv, K8sObject{
+			"name":  "AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS",
+			"value": fmt.Sprintf("%d", dep.Spec.Agent.SessionSink.FlushIntervalSeconds),
+		})
+	}
 	if dep.Spec.Agent.SessionSink != nil && dep.Spec.Agent.SessionSink.AuthSecretRef != nil {
 		key := dep.Spec.Agent.SessionSink.AuthSecretRef.Key
 		if key == "" {

@@ -193,6 +193,11 @@ type SessionSinkSpec struct {
 	// MaxPatchBytes caps the uncompressed patch size in bytes. Zero selects the
 	// default (2 MiB); negative values are rejected by Validate().
 	MaxPatchBytes int `json:"maxPatchBytes,omitempty"`
+	// FlushIntervalSeconds sets the cadence (in seconds) between incremental
+	// status="active" transcript flushes. Zero selects the default (5s); values
+	// outside [1, 60] are rejected by Validate(). Rendered as the agent
+	// container env AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS.
+	FlushIntervalSeconds int `json:"flushIntervalSeconds,omitempty"`
 }
 
 // SecretRef references a Kubernetes Secret.
@@ -465,6 +470,9 @@ func (d *AgenticRunnerDeployment) Validate() error {
 		}
 		if d.Spec.Agent.SessionSink.MaxPatchBytes < 0 {
 			errs = append(errs, errors.New("spec.agent.sessionSink.maxPatchBytes must be >= 0"))
+		}
+		if fi := d.Spec.Agent.SessionSink.FlushIntervalSeconds; fi != 0 && (fi < 1 || fi > 60) {
+			errs = append(errs, fmt.Errorf("spec.agent.sessionSink.flushIntervalSeconds must be 0 (default) or between 1 and 60"))
 		}
 	}
 	normToName := map[string]string{}

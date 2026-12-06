@@ -529,6 +529,56 @@ func TestRenderSessionSinkAttachDirtyPatch(t *testing.T) {
 	}
 }
 
+func TestRenderSessionSinkFlushIntervalSeconds(t *testing.T) {
+	findAgentEnv := func(b *Bundle, name string) (K8sObject, bool) {
+		inits := b.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)["initContainers"].([]K8sObject)
+		for _, ic := range inits {
+			if ic["name"] != "agent" {
+				continue
+			}
+			for _, e := range ic["env"].([]K8sObject) {
+				if e["name"] == name {
+					return e, true
+				}
+			}
+		}
+		return nil, false
+	}
+
+	t.Run("flushIntervalSeconds renders agent env var", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+			Endpoint:             "http://session-hub.session-system.svc.cluster.local:8090/v1/sessions",
+			FlushIntervalSeconds: 30,
+		}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		env, ok := findAgentEnv(bundle, "AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS")
+		if !ok {
+			t.Fatal("missing AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS env var")
+		}
+		if env["value"] != "30" {
+			t.Fatalf("AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS = %v, want 30", env["value"])
+		}
+	})
+
+	t.Run("unset flushIntervalSeconds omits env var", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+			Endpoint: "http://session-hub.session-system.svc.cluster.local:8090/v1/sessions",
+		}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		if _, ok := findAgentEnv(bundle, "AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS"); ok {
+			t.Fatal("expected no AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS env var when unset")
+		}
+	})
+}
+
 func TestRenderMCPServers(t *testing.T) {
 	dep, tc := sampleInputs()
 	dep.Spec.Agent.MCPServerRefs = []v1alpha1.LocalRef{{Name: "internal-docs"}, {Name: "local-mcp"}}

@@ -135,9 +135,10 @@ func TestDeploymentValidate(t *testing.T) {
 
 	withAttachDirtyPatch := validDeployment()
 	withAttachDirtyPatch.Spec.Agent.SessionSink = &SessionSinkSpec{
-		Endpoint:         "http://session-hub.session-system.svc.cluster.local:8080/v1/sessions",
-		AttachDirtyPatch: true,
-		MaxPatchBytes:    1024,
+		Endpoint:             "http://session-hub.session-system.svc.cluster.local:8080/v1/sessions",
+		AttachDirtyPatch:     true,
+		MaxPatchBytes:        1024,
+		FlushIntervalSeconds: 60,
 	}
 	if err := withAttachDirtyPatch.Validate(); err != nil {
 		t.Fatalf("expected sessionSink with attachDirtyPatch and positive maxPatchBytes to pass validation, got %v", err)
@@ -284,6 +285,20 @@ func TestDeploymentValidate(t *testing.T) {
 				d.Spec.Agent.SessionSink = &SessionSinkSpec{Endpoint: "http://session-hub.session-system.svc.cluster.local:8080/v1/sessions", MaxPatchBytes: -1}
 			},
 			wantErr: "maxPatchBytes",
+		},
+		{
+			name: "sessionSink flushIntervalSeconds below range",
+			mutate: func(d *AgenticRunnerDeployment) {
+				d.Spec.Agent.SessionSink = &SessionSinkSpec{Endpoint: "http://session-hub.session-system.svc.cluster.local:8080/v1/sessions", FlushIntervalSeconds: -1}
+			},
+			wantErr: "flushIntervalSeconds",
+		},
+		{
+			name: "sessionSink flushIntervalSeconds above range",
+			mutate: func(d *AgenticRunnerDeployment) {
+				d.Spec.Agent.SessionSink = &SessionSinkSpec{Endpoint: "http://session-hub.session-system.svc.cluster.local:8080/v1/sessions", FlushIntervalSeconds: 61}
+			},
+			wantErr: "flushIntervalSeconds",
 		},
 		{
 			name: "duplicate inline mcpServers name",
