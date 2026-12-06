@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release semver tag to cut (e.g. v0.2.5)
+        required: true
+        type: string
+      dry_run:
+        description: Preview detached release diff and commands without creating tags or pushing
+        required: false
+        type: boolean
+        default: true
+      update_major_tag:
+        description: Move the floating major tag (e.g. v0) to the detached release commit
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: "Release ${{ inputs.version }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Guard ref and resolve auth mode
+        id: auth_check
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          HAS_PAT: ${{ secrets.RELEASE_PAT != '' }}
+          APP_ID: ${{ vars.RELEASE_BOT_APP_ID }}
+          HAS_APP_KEY: ${{ secrets.RELEASE_BOT_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Release workflow must be dispatched from main (got: ${GITHUB_REF})"
+            exit 1
+          fi
+
+          if [ "$HAS_PAT" = "true" ]; then
+            echo "use_app=false" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=pat" >> "$GITHUB_OUTPUT"
+          elif [ -n "$APP_ID" ] && [ "$HAS_APP_KEY" = "true" ]; then
+            echo "use_app=true" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=app" >> "$GITHUB_OUTPUT"
+          elif [ "$DRY_RUN" = "true" ]; then
+            echo "use_app=false" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=dry-run" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Live release requires secrets.RELEASE_PAT or both vars.RELEASE_BOT_APP_ID and secrets.RELEASE_BOT_PRIVATE_KEY (Contents: Read & write + Workflows: Read & write)."
+            exit 1
+          fi
+
+      - name: Mint release-bot App token
+        id: app_token
+        if: steps.auth_check.outputs.use_app == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PAT || steps.app_token.outputs.token || github.token }}
+
+      - name: Run scripts/release.sh
+        env:
+          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          UPDATE_MAJOR_TAG: ${{ inputs.update_major_tag }}
+          AUTH_MODE: ${{ steps.auth_check.outputs.auth_mode }}
+        run: |
+          set -euo pipefail
+          git config user.name "agentrunner-release"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          args=("$VERSION")
+          if [ "$DRY_RUN" != "true" ]; then
+            args+=("--push")
+          fi
+          if [ "$UPDATE_MAJOR_TAG" != "true" ]; then
+            args+=("--no-major-tag")
+          fi
+
+          ./scripts/release.sh "${args[@]}"
+
+          {
+            printf '### Release %s (dry_run=%s)\n\n' "$VERSION" "${DRY_RUN}"
+            printf -- '- **Auth mode:** %s\n' "$AUTH_MODE"
+            printf -- '- **Floating major tag updated:** %s\n' "$UPDATE_MAJOR_TAG"
+            if [ "$DRY_RUN" = "true" ]; then
+              printf -- '- **Result:** Dry-run preview only (no tags pushed)\n'
+            else
+              printf -- '- **Result:** Detached commit tagged and pushed; downstream vX.Y.Z workflows triggered\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
