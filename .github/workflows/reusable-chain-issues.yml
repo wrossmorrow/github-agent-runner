@@ -136,6 +136,7 @@ jobs:
           fail-on: none
           output: branch-commit
           branch: ${{ steps.hydrate.outputs.branch }}
+          issue-number: ${{ matrix.issue_number }}
           open-pr: "true"
 
       - id: snapshot

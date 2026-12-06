@@ -159,6 +159,7 @@ jobs:
           fail-on: none
           output: branch-commit
           branch: ${{ steps.hydrate.outputs.branch }}
+          issue-number: ${{ inputs.issue-number }}
           open-pr: "true"
           allow-dirty: ${{ steps.apply_wip.outputs.applied == 'true' && 'true' || 'false' }}
 

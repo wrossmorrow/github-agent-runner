@@ -431,3 +431,83 @@ func TestActionPostOnFailOmittedWhenOff(t *testing.T) {
 		}
 	}
 }
+
+func TestActionIssueNumberOmittedWhenEmpty(t *testing.T) {
+	script := extractRunScript(t)
+	payload, _, code := runActionWithEnv(t, script, "")
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d", code)
+	}
+	if payload == nil {
+		t.Fatal("expected payload to be captured")
+	}
+	if _, ok := payload["issueNumber"]; ok {
+		t.Fatalf("expected issueNumber to be omitted when issue-number input is empty, got %v", payload["issueNumber"])
+	}
+}
+
+func TestActionIssueNumberForwardedWhenValid(t *testing.T) {
+	script := extractRunScript(t)
+	for _, tc := range []struct {
+		name   string
+		input  string
+		stored float64
+	}{
+		{"plain integer", "248", 248},
+		{"leading zeros", "007", 7},
+		{"2^53-1", "9007199254740991", 9007199254740991},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, _, code := runActionWithEnv(t, script, "", "AGENT_ISSUE_NUMBER="+tc.input)
+			if code != 0 {
+				t.Fatalf("expected exit 0, got %d", code)
+			}
+			if payload == nil {
+				t.Fatal("expected payload to be captured")
+			}
+			got, ok := payload["issueNumber"]
+			if !ok {
+				t.Fatal("expected integer issueNumber in payload")
+			}
+			num, ok := got.(float64)
+			if !ok {
+				t.Fatalf("issueNumber must be an integer, got %T (%v)", got, got)
+			}
+			if num != tc.stored {
+				t.Fatalf("issueNumber = %v, want %v", num, tc.stored)
+			}
+		})
+	}
+}
+
+func TestActionIssueNumberRejectsMalformed(t *testing.T) {
+	script := extractRunScript(t)
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{"zero", "0"},
+		{"negative", "-1"},
+		{"non-numeric", "abc"},
+		{"newline injection", "1\n::warning::fake-annotation\r\n::debug::fake-command"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload, stdout, code := runActionWithEnv(t, script, "", "AGENT_ISSUE_NUMBER="+tc.input)
+			if code == 0 {
+				t.Fatalf("expected non-zero exit for issue-number %q, got 0", tc.input)
+			}
+			if !strings.Contains(stdout, "::error::") {
+				t.Fatalf("expected ::error:: annotation in output, got:\n%s", stdout)
+			}
+			for _, line := range strings.Split(stdout, "\n") {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "::warning::") || strings.HasPrefix(trimmed, "::debug::") {
+					t.Fatalf("newline in issue-number injected a separate ::-command:\n%s", stdout)
+				}
+			}
+			if payload != nil {
+				t.Fatalf("expected payload to be omitted on validation failure, got %v", payload)
+			}
+		})
+	}
+}
