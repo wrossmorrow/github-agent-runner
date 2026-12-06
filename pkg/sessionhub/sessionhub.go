@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // MaxEventsBodyBytes bounds the decoded (post-decompression) request body of
@@ -48,7 +49,10 @@ type ResourceSummary struct {
 
 // ArchiveMetadata is the metadata.json part of a POST /internal/archive
 // multipart upload. Status is "active" for initial and repeated full
-// snapshots and "closed" for the final authoritative archive.
+// snapshots and "closed" for the final authoritative archive. It mirrors the
+// runner client's pkg/review.SessionArchiveMetadata (plus the terminal
+// error/exit_code fields the final closed archive carries), so no shipped
+// metadata field is silently dropped.
 type ArchiveMetadata struct {
 	Status          string           `json:"status,omitempty"`
 	SessionID       string           `json:"session_id"`
@@ -60,13 +64,21 @@ type ArchiveMetadata struct {
 	RunID           string           `json:"run_id,omitempty"`
 	HeadSHA         string           `json:"head_sha,omitempty"`
 	BaseRef         string           `json:"base_ref,omitempty"`
+	Tag             string           `json:"tag,omitempty"`
 	Provider        string           `json:"provider,omitempty"`
 	Model           string           `json:"model,omitempty"`
+	Mode            string           `json:"mode,omitempty"`
 	Output          string           `json:"output,omitempty"`
 	Verdict         string           `json:"verdict,omitempty"`
 	Findings        int              `json:"findings"`
 	Turns           int              `json:"turns"`
 	EndReason       string           `json:"end_reason,omitempty"`
+	Error           string           `json:"error,omitempty"`
+	ExitCode        *int             `json:"exit_code,omitempty"`
+	StartedAt       time.Time        `json:"started_at"`
+	EndedAt         time.Time        `json:"ended_at,omitzero"`
+	HasWIPPatch     bool             `json:"has_wip_patch,omitempty"`
+	WIPPatchBaseSHA string           `json:"wip_patch_base_sha,omitempty"`
 	ResourceSummary *ResourceSummary `json:"resource_summary,omitempty"`
 	Stats           map[string]any   `json:"stats,omitempty"`
 }

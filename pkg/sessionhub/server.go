@@ -4,11 +4,34 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 )
+
+// MaxArchiveTranscriptBytes caps the transcript part of a POST
+// /internal/archive upload (raw part size and post-decompression size), so a
+// single oversized snapshot or a gzip bomb cannot exhaust hub memory. It is
+// the archive-path analogue of MaxEventsBodyBytes.
+const MaxArchiveTranscriptBytes = 64 << 20 // 64 MiB
+
+// errTooLarge is returned by readCapped when the reader exceeds its cap.
+var errTooLarge = errors.New("read exceeds cap")
+
+// readCapped reads from r, failing with errTooLarge if more than cap bytes
+// are available.
+func readCapped(r io.Reader, cap int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, cap+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > cap {
+		return nil, errTooLarge
+	}
+	return b, nil
+}
 
 // Server exposes the session-hub internal API.
 type Server struct {
@@ -17,6 +40,19 @@ type Server struct {
 	Token string
 	// Store holds per-session transcript state.
 	Store *Store
+	// MaxTranscriptBytes caps the transcript part of a POST /internal/archive
+	// upload, both raw and post-decompression. Zero means
+	// MaxArchiveTranscriptBytes.
+	MaxTranscriptBytes int
+}
+
+// transcriptLimit returns the effective transcript size cap for archive
+// uploads.
+func (s *Server) transcriptLimit() int64 {
+	if s.MaxTranscriptBytes > 0 {
+		return int64(s.MaxTranscriptBytes)
+	}
+	return MaxArchiveTranscriptBytes
 }
 
 // Handler builds the internal API mux:
@@ -49,7 +85,7 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("parse multipart form: %v", err))
 		return
 	}
-	defer func() { r.MultipartForm.RemoveAll() }()
+	defer func() { _ = r.MultipartForm.RemoveAll() }()
 
 	metaFile, _, err := r.FormFile("metadata")
 	if err != nil {
@@ -83,8 +119,13 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 		if tfHeader != nil {
 			ct = tfHeader.Header.Get("Content-Type")
 		}
-		raw, rerr := io.ReadAll(tf)
+		limit := s.transcriptLimit()
+		raw, rerr := readCapped(tf, limit)
 		if rerr != nil {
+			if errors.Is(rerr, errTooLarge) {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("transcript part exceeds %d byte limit", limit))
+				return
+			}
 			writeError(w, http.StatusBadRequest, "read transcript part")
 			return
 		}
@@ -95,8 +136,12 @@ func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			defer func() { _ = zr.Close() }()
-			transcript, rerr = io.ReadAll(zr)
+			transcript, rerr = readCapped(zr, limit)
 			if rerr != nil {
+				if errors.Is(rerr, errTooLarge) {
+					writeError(w, http.StatusBadRequest, fmt.Sprintf("decompressed transcript exceeds %d byte limit", limit))
+					return
+				}
 				writeError(w, http.StatusBadRequest, "decompress transcript")
 				return
 			}

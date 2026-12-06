@@ -2,7 +2,14 @@ package sessionhub
 
 import (
 	"sync"
+	"time"
 )
+
+// DefaultClosedRetention is how long a closed session record (and its stored
+// transcript) is kept before eviction: closed archives are immutable and
+// already persisted by the sink's durable store, so in-memory records are
+// only retained briefly to serve late delta no-op responses.
+const DefaultClosedRetention = 1 * time.Hour
 
 // Event kinds delivered to live watchers.
 const (
@@ -38,6 +45,7 @@ type session struct {
 	mu          sync.Mutex
 	initialized bool
 	closed      bool
+	closedAt    time.Time
 	transcript  []byte
 	meta        ArchiveMetadata
 	watchers    map[chan Event]struct{}
@@ -45,9 +53,18 @@ type session struct {
 
 // Store keeps per-session transcript state for the internal API. It is safe
 // for concurrent use.
+//
+// Retention: records are evicted lazily once a session has been closed for
+// longer than Store.ClosedRetention (DefaultClosedRetention when unset), so
+// a long-running hub does not grow without bound. Active sessions are kept
+// indefinitely (they hold their live transcript bytes), and unknown session
+// IDs are never recorded (see lookup).
 type Store struct {
 	mu       sync.RWMutex
 	sessions map[string]*session
+	// ClosedRetention is how long closed session records are retained before
+	// eviction. Zero or negative means DefaultClosedRetention.
+	ClosedRetention time.Duration
 }
 
 // NewStore builds an empty session store.
@@ -55,11 +72,24 @@ func NewStore() *Store {
 	return &Store{sessions: map[string]*session{}}
 }
 
-// get returns the session record for id, creating it on first use.
+// closedRetention returns the effective closed-session retention period.
+func (s *Store) closedRetention() time.Duration {
+	if s.ClosedRetention > 0 {
+		return s.ClosedRetention
+	}
+	return DefaultClosedRetention
+}
+
+// get returns the session record for id, creating it on first use. Closed
+// records older than the retention period are evicted first.
 func (s *Store) get(id string) *session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sess, ok := s.sessions[id]
+	if ok && sess.expired(s.closedRetention()) {
+		delete(s.sessions, id)
+		ok = false
+	}
 	if !ok {
 		sess = &session{watchers: map[chan Event]struct{}{}}
 		s.sessions[id] = sess
@@ -67,22 +97,33 @@ func (s *Store) get(id string) *session {
 	return sess
 }
 
-// lookup returns the session record for id without creating it.
-func (s *Store) lookup(id string) (*session, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	sess, ok := s.sessions[id]
-	return sess, ok
+// expired reports whether the session is closed and its closed record has
+// aged out of the retention window.
+func (sess *session) expired(retention time.Duration) bool {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.closed && !sess.closedAt.IsZero() && time.Since(sess.closedAt) > retention
 }
 
-// ensure returns the session record for id, reporting whether the session was
-// already initialized by a prior archive upload.
-func (s *Store) ensure(id string) (*session, bool) {
-	sess := s.get(id)
-	sess.mu.Lock()
-	init := sess.initialized
-	sess.mu.Unlock()
-	return sess, init
+// lookup returns the session record for id without creating it. Expired
+// closed records are evicted (lazily, on read) rather than returned.
+func (s *Store) lookup(id string) (*session, bool) {
+	retention := s.closedRetention()
+	s.mu.RLock()
+	sess, ok := s.sessions[id]
+	s.mu.RUnlock()
+	if ok && sess.expired(retention) {
+		// Slow path: upgrade to the write lock and evict if it is still the
+		// same expired record.
+		s.mu.Lock()
+		if cur, still := s.sessions[id]; still && cur == sess && sess.expired(retention) {
+			delete(s.sessions, id)
+			s.mu.Unlock()
+			return nil, false
+		}
+		s.mu.Unlock()
+	}
+	return sess, ok
 }
 
 // State snapshots the session state.
@@ -154,5 +195,6 @@ func (s *Store) applyArchive(id string, meta ArchiveMetadata, transcript []byte)
 	sess.meta = meta
 	if meta.Status == "closed" {
 		sess.closed = true
+		sess.closedAt = time.Now()
 	}
 }

@@ -209,6 +209,15 @@ replaces `v0.0.x` and must be recreated under the new group.
 | `SESSION_SINK_TOKEN` | `spec.agent.sessionSink.authSecretRef` → env `SESSION_SINK_TOKEN` (agent sidecar only). The ARC stack filters this from the repo checkout. | Posts session archives (`metadata.json` + gzipped `transcript.jsonl.gz`) to the configured sink endpoint — an initial `status="active"` snapshot, incremental gzipped transcript flushes (default ~5s, `Runner.SessionSinkFlushInterval`) as the pi JSONL session file grows, and a final `status="closed"` upload on completion/error/timeout; fail-open (errors logged, run never loses the result). |
 | Repo-scoped RO MCP token | `spec.agent.mcpServers[]` / `mcpServerRefs[].authSecretRef` → env `AGENTRUNNER_MCP_TOKEN_<NAME>` (agent sidecar only). | Authenticates an MCP server (e.g. read-only issue/PR lookup); no write scope; filtered out of the child env and never widened by the agent. |
 
+## Session hub internal API
+
+The session-hub sink accepts two internal endpoints (both bearer-authenticated with `SESSION_SINK_TOKEN`, see the table above):
+
+| Endpoint | Semantics |
+|---|---|
+| `POST /internal/archive` | Whole-archive multipart upload (`metadata.json` + optional gzipped `transcript.jsonl.gz` + optional patch). The initial `status="active"` snapshot and repeated full active snapshots **replace** the stored transcript; the final `status="closed"` upload is authoritative and never reopened. The transcript part is capped at 64 MiB raw and post-decompression. |
+| `POST /internal/sessions/{sessionID}/events` | Optional incremental transcript delta endpoint. JSON body `{offset, turns?, resource_summary?, chunk}` (optional `Content-Encoding: gzip`, capped at 8 MiB). `offset` is the UTF-8 byte length of the stored transcript the chunk follows: a matching offset appends `chunk` (validated well-formed JSONL/UTF-8) and returns `{"next_offset": size+len(chunk)}`; replaying the same chunk (`offset+len(chunk) == size`) is an idempotent no-op 200; any other offset returns `409 {"expected_offset": size}` so the client can rewind/resync. An empty `chunk` is a quiet telemetry tick that only updates `turns`/`resource_summary`. Sessions never initialized by an active archive return `404` (client falls back to `POST /internal/archive`); deltas against a closed session are clean no-op 200s and never reopen it. Closed session records are evicted from hub memory after a retention window (1 h by default). |
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |

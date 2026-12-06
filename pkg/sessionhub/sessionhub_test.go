@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const testToken = "test-sink-token"
@@ -263,6 +264,10 @@ func TestEventsUninitializedSession404(t *testing.T) {
 	}
 	if st := ts.sink.Store.State("never-seen"); st.Initialized {
 		t.Fatalf("uninitialized session must not report Initialized")
+	}
+	// The 404 path must not leave a stub record behind.
+	if _, ok := ts.sink.Store.lookup("never-seen"); ok {
+		t.Fatal("404 path must not create a session record")
 	}
 }
 
@@ -754,5 +759,152 @@ func TestArchiveBackwardsCompat(t *testing.T) {
 	resp = ts.postArchive(t, testToken, ArchiveMetadata{Status: "active", SessionID: "bad id"}, "", false)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid session id: got %d, want 400", resp.StatusCode)
+	}
+}
+
+// --- Archive metadata completeness ----------------------------------------------
+
+func TestArchiveMetadataFullFieldRoundTrip(t *testing.T) {
+	ts := newTestServer(t)
+	started := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	ended := started.Add(90 * time.Minute)
+	exitCode := 1
+	meta := ArchiveMetadata{
+		Status:          "closed",
+		SessionID:       "sess-meta-full",
+		SessionKind:     "write-branch",
+		SessionName:     "owner/repo#158",
+		Repo:            "owner/repo",
+		PRNumber:        158,
+		RunID:           "run-1",
+		HeadSHA:         "deadbeef",
+		BaseRef:         "main",
+		Tag:             "v1.2.3",
+		Provider:        "anthropic",
+		Model:           "claude-test",
+		Mode:            "write",
+		Output:          "write-branch",
+		Verdict:         "APPROVE",
+		Findings:        0,
+		Turns:           12,
+		EndReason:       "error",
+		Error:           "maxTurns exceeded",
+		ExitCode:        &exitCode,
+		StartedAt:       started,
+		EndedAt:         ended,
+		HasWIPPatch:     true,
+		WIPPatchBaseSHA: "cafebabe",
+		ResourceSummary: &ResourceSummary{CPUSec: 3.5, PeakMemBytes: 4096},
+		Stats:           map[string]any{"k": "v"},
+	}
+	if resp := ts.postArchive(t, testToken, meta, "{\"l\":1}\n", true); resp.StatusCode != http.StatusOK {
+		t.Fatalf("archive: got %d, want 200", resp.StatusCode)
+	}
+	got := ts.sink.Store.State("sess-meta-full").Metadata
+	if got.Error != "maxTurns exceeded" {
+		t.Fatalf("error = %q, want terminal failure detail", got.Error)
+	}
+	if got.ExitCode == nil || *got.ExitCode != 1 {
+		t.Fatalf("exit_code = %v, want 1", got.ExitCode)
+	}
+	if got.Tag != "v1.2.3" || got.Mode != "write" {
+		t.Fatalf("tag/mode dropped: %+v", got)
+	}
+	if !got.StartedAt.Equal(started) || !got.EndedAt.Equal(ended) {
+		t.Fatalf("timestamps dropped: started=%v ended=%v", got.StartedAt, got.EndedAt)
+	}
+	if !got.HasWIPPatch || got.WIPPatchBaseSHA != "cafebabe" {
+		t.Fatalf("wip-patch fields dropped: %+v", got)
+	}
+	if got.Provider != "anthropic" || got.Model != "claude-test" || got.SessionKind != "write-branch" {
+		t.Fatalf("identity fields dropped: %+v", got)
+	}
+	if got.ResourceSummary == nil || got.ResourceSummary.CPUSec != 3.5 {
+		t.Fatalf("resource_summary dropped: %+v", got.ResourceSummary)
+	}
+	if got.Stats["k"] != "v" {
+		t.Fatalf("stats dropped: %+v", got.Stats)
+	}
+}
+
+// --- Closed-session retention/eviction -------------------------------------------
+
+func TestStoreClosedRetentionEviction(t *testing.T) {
+	ts := newTestServer(t)
+	ts.sink.Store.ClosedRetention = 20 * time.Millisecond
+
+	seedActiveArchive(t, ts, "sess-evict", "{\"a\":1}\n")
+	resp := ts.postArchive(t, testToken, ArchiveMetadata{Status: "closed", SessionID: "sess-evict", Turns: 1}, "{\"a\":1}\n", true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("closed archive: got %d, want 200", resp.StatusCode)
+	}
+
+	// Within retention: the closed session still answers delta POSTs with the
+	// clean no-op success.
+	resp = ts.postEvents(t, "sess-evict", testToken, eventsBody(t, EventsRequest{Offset: 0, Chunk: "{\"x\":1}\n"}))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("within retention: got %d, want 200", resp.StatusCode)
+	}
+
+	// After the retention window: the record is evicted, so delta POSTs fall
+	// back to the 404 → archive path, and no stale state is served.
+	time.Sleep(40 * time.Millisecond)
+	resp = ts.postEvents(t, "sess-evict", testToken, eventsBody(t, EventsRequest{Offset: 0, Chunk: "{\"x\":1}\n"}))
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("after retention: got %d, want 404", resp.StatusCode)
+	}
+	if _, ok := ts.sink.Store.lookup("sess-evict"); ok {
+		t.Fatal("expired closed session must be evicted")
+	}
+}
+
+func TestStoreActiveSessionsNotEvicted(t *testing.T) {
+	ts := newTestServer(t)
+	ts.sink.Store.ClosedRetention = time.Nanosecond // retention irrelevant while open
+
+	seedActiveArchive(t, ts, "sess-active-keep", "{\"a\":1}\n")
+	time.Sleep(5 * time.Millisecond)
+	resp := ts.postEvents(t, "sess-active-keep", testToken, eventsBody(t, EventsRequest{Offset: int64(len("{\"a\":1}\n")), Chunk: "{\"b\":2}\n"}))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("active append: got %d, want 200", resp.StatusCode)
+	}
+	st := ts.sink.Store.State("sess-active-keep")
+	if !st.Initialized || string(st.Transcript) != "{\"a\":1}\n{\"b\":2}\n" {
+		t.Fatalf("active session state changed: %+v", st)
+	}
+}
+
+// --- Archive transcript size bound ----------------------------------------------
+
+func TestArchiveTranscriptSizeLimit(t *testing.T) {
+	ts := newTestServer(t)
+	ts.sink.MaxTranscriptBytes = 1024
+
+	// Oversized (decompressed) transcript is rejected without storing state.
+	resp := ts.postArchive(t, testToken, ArchiveMetadata{Status: "active", SessionID: "sess-cap"},
+		strings.Repeat("{\"l\":1}\n", 512), true)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("oversized transcript: got %d, want 400", resp.StatusCode)
+	}
+	if _, ok := ts.sink.Store.lookup("sess-cap"); ok {
+		t.Fatal("oversized transcript must not create session state")
+	}
+
+	// Raw (non-gzipped) transcript over the cap is rejected too.
+	resp = ts.postArchive(t, testToken, ArchiveMetadata{Status: "active", SessionID: "sess-cap-raw"},
+		strings.Repeat("{\"l\":1}\n", 512), false)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("oversized raw transcript: got %d, want 400", resp.StatusCode)
+	}
+
+	// Within the cap: accepted.
+	resp = ts.postArchive(t, testToken, ArchiveMetadata{Status: "active", SessionID: "sess-cap"},
+		"{\"l\":1}\n", true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("within cap: got %d, want 200", resp.StatusCode)
+	}
+	st := ts.sink.Store.State("sess-cap")
+	if string(st.Transcript) != "{\"l\":1}\n" {
+		t.Fatalf("transcript mismatch: %q", st.Transcript)
 	}
 }

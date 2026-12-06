@@ -16,7 +16,8 @@ import (
 // optional incremental transcript delta endpoint (issue #154):
 //
 //   - auth: same bearer token as /internal/archive (401 otherwise).
-//   - 404 when the session was never initialized by an active archive, so
+//   - 404 when the session was never initialized by an active archive (or
+//     its closed record has aged out of the store's retention window), so
 //     clients fall back to POST /internal/archive.
 //   - quiet tick (chunk == ""): update turns/resource_summary, notify live
 //     watchers of the metadata change, return 200 {"next_offset": size}.
@@ -58,7 +59,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sess, initialized := s.Store.ensure(sessionID)
+	sess, ok := s.Store.lookup(sessionID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "session not initialized: post an initial status=\"active\" archive to POST /internal/archive first")
+		return
+	}
+	sess.mu.Lock()
+	initialized := sess.initialized
+	sess.mu.Unlock()
 	if !initialized {
 		writeError(w, http.StatusNotFound, "session not initialized: post an initial status=\"active\" archive to POST /internal/archive first")
 		return
