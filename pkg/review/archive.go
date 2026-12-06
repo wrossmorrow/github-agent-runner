@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var safeSessionIDRegex = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -35,25 +36,33 @@ func resolveSessionID(raw string) (string, error) {
 // SessionArchiveMetadata captures generic run metadata sent alongside a compressed
 // transcript to an optional HTTP sessionSink endpoint.
 type SessionArchiveMetadata struct {
-	Status          string         `json:"status,omitempty"`
-	SessionID       string         `json:"session_id"`
-	SessionKind     string         `json:"session_kind"`
-	SessionName     string         `json:"session_name"`
-	Repo            string         `json:"repo,omitempty"`
-	PRNumber        int            `json:"pr_number,omitempty"`
-	IssueNumber     int            `json:"issue_number,omitempty"`
-	RunID           string         `json:"run_id,omitempty"`
-	HeadSHA         string         `json:"head_sha,omitempty"`
-	BaseRef         string         `json:"base_ref,omitempty"`
-	Tag             string         `json:"tag,omitempty"`
-	Provider        string         `json:"provider,omitempty"`
-	Model           string         `json:"model,omitempty"`
-	Mode            string         `json:"mode,omitempty"`
-	Output          string         `json:"output,omitempty"`
-	Verdict         string         `json:"verdict,omitempty"`
-	Findings        int            `json:"findings"`
-	Turns           int            `json:"turns"`
-	EndReason       string         `json:"end_reason,omitempty"`
+	Status      string `json:"status,omitempty"`
+	SessionID   string `json:"session_id"`
+	SessionKind string `json:"session_kind"`
+	SessionName string `json:"session_name"`
+	Repo        string `json:"repo,omitempty"`
+	PRNumber    int    `json:"pr_number,omitempty"`
+	IssueNumber int    `json:"issue_number,omitempty"`
+	RunID       string `json:"run_id,omitempty"`
+	HeadSHA     string `json:"head_sha,omitempty"`
+	BaseRef     string `json:"base_ref,omitempty"`
+	Tag         string `json:"tag,omitempty"`
+	Provider    string `json:"provider,omitempty"`
+	Model       string `json:"model,omitempty"`
+	Mode        string `json:"mode,omitempty"`
+	Output      string `json:"output,omitempty"`
+	Verdict     string `json:"verdict,omitempty"`
+	Findings    int    `json:"findings"`
+	Turns       int    `json:"turns"`
+	EndReason   string `json:"end_reason,omitempty"`
+	// Error carries the run's terminal error text (bounded to
+	// maxSessionArchiveErrorBytes) on failed runs. Empty on successful runs,
+	// so it is omitted via omitempty.
+	Error string `json:"error,omitempty"`
+	// ExitCode is the run's exit code (0 = clean success, 1 = fail-on tripped
+	// or terminal error). Nil when not computed (e.g. active snapshots), so it
+	// is omitted; 0 is emitted explicitly.
+	ExitCode        *int           `json:"exit_code,omitempty"`
 	StartedAt       time.Time      `json:"started_at"`
 	EndedAt         time.Time      `json:"ended_at,omitzero"`
 	Stats           map[string]any `json:"stats,omitempty"`
@@ -62,6 +71,32 @@ type SessionArchiveMetadata struct {
 	// ResourceSummary carries the delta-folded resource roll-up for the run
 	// (CPU/throttle totals + peak mem/disk/pids/threads).
 	ResourceSummary *ResourceSummary `json:"resource_summary,omitempty"`
+}
+
+// maxSessionArchiveErrorBytes bounds the terminal error text shipped in
+// SessionArchiveMetadata.Error so a pathological error cannot bloat metadata.
+const maxSessionArchiveErrorBytes = 1024
+
+// boundSessionArchiveError renders err as a single line bounded to
+// maxSessionArchiveErrorBytes (byte-truncated on a rune boundary), or "" when
+// err is nil.
+func boundSessionArchiveError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if len(msg) <= maxSessionArchiveErrorBytes {
+		return msg
+	}
+	truncated := msg[:maxSessionArchiveErrorBytes]
+	// Avoid emitting a trailing partial UTF-8 sequence.
+	for len(truncated) > 0 && truncated[len(truncated)-1]&0xC0 == 0x80 {
+		truncated = truncated[:len(truncated)-1]
+	}
+	if r, size := utf8.DecodeLastRuneInString(truncated); r == utf8.RuneError && size > 0 {
+		truncated = truncated[:len(truncated)-size]
+	}
+	return truncated
 }
 
 func generateUUIDv4() string {

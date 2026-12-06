@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
+	"github.com/wrossmorrow/github-agent-runner/pkg/pirpc"
 )
 
 func TestHelperPiReview(t *testing.T) {
@@ -2482,11 +2483,16 @@ type sinkCapture struct {
 	closedPatch   []byte
 	activeMetas   []SessionArchiveMetadata
 	closedMetas   []SessionArchiveMetadata
+	// activeRaw/closedRaw capture the raw metadata JSON bodies so wire-level
+	// field omission (omitempty) can be asserted, not just decoded values.
+	activeRaw []string
+	closedRaw []string
 }
 
 func (c *sinkCapture) handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var meta SessionArchiveMetadata
+		var metaRaw []byte
 		var patch []byte
 		if mr, err := r.MultipartReader(); err == nil {
 			for {
@@ -2496,7 +2502,8 @@ func (c *sinkCapture) handler() http.HandlerFunc {
 				}
 				switch part.FormName() {
 				case "metadata":
-					_ = json.NewDecoder(part).Decode(&meta)
+					metaRaw, _ = io.ReadAll(part)
+					_ = json.Unmarshal(metaRaw, &meta)
 				case "patch":
 					gz, err := gzip.NewReader(part)
 					if err == nil {
@@ -2512,11 +2519,13 @@ func (c *sinkCapture) handler() http.HandlerFunc {
 		c.mu.Lock()
 		if meta.Status == "active" {
 			c.activeMetas = append(c.activeMetas, meta)
+			c.activeRaw = append(c.activeRaw, string(metaRaw))
 			if patch != nil {
 				c.actedHadPatch = true
 			}
 		} else if meta.Status == "closed" {
 			c.closedMetas = append(c.closedMetas, meta)
+			c.closedRaw = append(c.closedRaw, string(metaRaw))
 			c.closedMeta = meta
 			c.closedPatch = patch
 		}
@@ -2595,6 +2604,179 @@ func TestRunnerFailedWriteBranchAttachesDirtyPatch(t *testing.T) {
 		t.Fatalf("WIPPatchBaseSHA = %q, want %q", closed.WIPPatchBaseSHA, headSHA)
 	}
 	cap.assertPatchAppliesOnCleanClone(t, repo, cap.closedPatch)
+}
+
+func TestRunnerClosedUploadCarriesErrorAndExitCode(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name              string
+		helperMode        string
+		failOn            string
+		maxTurns          int
+		maxDuration       string
+		wantErr           bool
+		wantEndReason     string
+		wantExitCode      int
+		wantErrorContains []string
+	}{
+		{
+			name:          "success omits error and emits exit_code 0",
+			helperMode:    "",
+			wantEndReason: "closed",
+			wantExitCode:  0,
+		},
+		{
+			name:          "fail-on tripped emits exit_code 1 without error",
+			helperMode:    "",
+			failOn:        "error",
+			wantEndReason: "closed",
+			wantExitCode:  1,
+		},
+		{
+			name:              "timeout carries error text and exit_code 1",
+			helperMode:        "idle_transcript",
+			maxDuration:       "500ms",
+			wantErr:           true,
+			wantEndReason:     "timeout",
+			wantExitCode:      1,
+			wantErrorContains: []string{"review timed out"},
+		},
+		{
+			name:              "maxTurns carries configured total and exit_code 1",
+			helperMode:        "too_many_turns",
+			maxTurns:          2,
+			wantErr:           true,
+			wantEndReason:     "error",
+			wantExitCode:      1,
+			wantErrorContains: []string{"exceeded maxTurns (2)"},
+		},
+		{
+			name:              "model error carries terminal error text and exit_code 1",
+			helperMode:        "model_error",
+			wantErr:           true,
+			wantEndReason:     "error",
+			wantExitCode:      1,
+			wantErrorContains: []string{"pi model error", "401 Unauthorized"},
+		},
+		{
+			name:          "write_transcript active snapshots omit terminal fields",
+			helperMode:    "write_transcript",
+			wantEndReason: "closed",
+			wantExitCode:  0,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+			t.Setenv("HELPER_MODE", tc.helperMode)
+
+			_, repo := initTestRepoWithBareRemote(t)
+			cap := &sinkCapture{}
+			server := httptest.NewServer(cap.handler())
+			defer server.Close()
+
+			runner := &Runner{
+				Config: Config{
+					PiBin:               exe,
+					PiArgs:              []string{"-test.run=TestHelperPiReview"},
+					SessionSinkEndpoint: server.URL,
+					Limits: v1alpha1.LimitsSpec{
+						MaxTurns:    tc.maxTurns,
+						MaxDuration: tc.maxDuration,
+					},
+				},
+			}
+
+			var logs safeBuffer
+			gotOutcome, runErr := runner.Run(context.Background(), Request{
+				Workspace:    repo,
+				Instructions: "Check tests",
+				Repo:         "org/repo",
+				FailOn:       tc.failOn,
+			}, &logs)
+			if tc.wantErr && runErr == nil {
+				t.Fatalf("expected the run to fail, logs:\n%s", logs.String())
+			}
+			if !tc.wantErr && runErr != nil {
+				t.Fatalf("unexpected run error: %v, logs:\n%s", runErr, logs.String())
+			}
+			if !tc.wantErr && tc.wantExitCode == 1 && (gotOutcome == nil || gotOutcome.ExitCode != 1) {
+				t.Fatalf("fail-on failure outcome = %+v, want ExitCode 1", gotOutcome)
+			}
+
+			cap.mu.Lock()
+			defer cap.mu.Unlock()
+
+			if len(cap.closedMetas) == 0 {
+				t.Fatal("expected a status=\"closed\" upload")
+			}
+			closed := cap.closedMetas[len(cap.closedMetas)-1]
+			closedRaw := cap.closedRaw[len(cap.closedRaw)-1]
+			if closed.EndReason != tc.wantEndReason {
+				t.Fatalf("EndReason = %q, want %q", closed.EndReason, tc.wantEndReason)
+			}
+			if closed.ExitCode == nil {
+				t.Fatalf("ExitCode = nil, want %d", tc.wantExitCode)
+			}
+			if *closed.ExitCode != tc.wantExitCode {
+				t.Fatalf("*ExitCode = %d, want %d", *closed.ExitCode, tc.wantExitCode)
+			}
+			for _, want := range tc.wantErrorContains {
+				if !strings.Contains(closed.Error, want) {
+					t.Fatalf("Error = %q, want it to contain %q", closed.Error, want)
+				}
+			}
+			if len(tc.wantErrorContains) == 0 && closed.Error != "" {
+				t.Fatalf("Error = %q, want empty", closed.Error)
+			}
+			if !strings.Contains(closedRaw, fmt.Sprintf("\"exit_code\":%d", tc.wantExitCode)) {
+				t.Fatalf("closed raw metadata missing exit_code %d: %s", tc.wantExitCode, closedRaw)
+			}
+			if len(tc.wantErrorContains) > 0 {
+				if !strings.Contains(closedRaw, "\"error\":") {
+					t.Fatalf("closed raw metadata missing error key: %s", closedRaw)
+				}
+			} else if strings.Contains(closedRaw, "\"error\":") {
+				t.Fatalf("closed raw metadata unexpectedly carries an error key: %s", closedRaw)
+			}
+
+			// Every captured active snapshot must omit both terminal fields.
+			if len(cap.activeMetas) == 0 {
+				t.Fatal("expected at least one status=\"active\" upload")
+			}
+			for i, active := range cap.activeMetas {
+				if active.Error != "" || active.ExitCode != nil {
+					t.Fatalf("active snapshot #%d carries terminal fields: %+v", i, active)
+				}
+				raw := cap.activeRaw[i]
+				if strings.Contains(raw, "\"error\"") || strings.Contains(raw, "\"exit_code\"") {
+					t.Fatalf("active snapshot #%d raw metadata carries terminal fields: %s", i, raw)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamUntilEndReportsConfiguredMaxTurns(t *testing.T) {
+	events := make(chan pirpc.Event, 2)
+	events <- map[string]any{"type": "turn_start"}
+	events <- map[string]any{"type": "turn_start"}
+	close(events)
+
+	// remainingTurns=1 (leftover budget), configuredMaxTurns=5: the cap must
+	// fire on the budget but report the configured total. Stop is nil-safe on
+	// a client that was never started.
+	client := pirpc.NewClient("true", nil, "", nil)
+	_, turns, err := streamUntilEnd(context.Background(), events, 1, 5, client, io.Discard)
+	if err == nil || err.Error() != "exceeded maxTurns (5)" {
+		t.Fatalf("streamUntilEnd error = %v, want %q", err, "exceeded maxTurns (5)")
+	}
+	if turns != 2 {
+		t.Fatalf("turns = %d, want 2", turns)
+	}
 }
 
 func TestRunnerFailedWriteBranchPatchOmittedWhenDisabled(t *testing.T) {

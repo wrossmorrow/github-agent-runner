@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 type handlerRoundTripper struct {
@@ -24,6 +26,26 @@ func (rt handlerRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	rec := httptest.NewRecorder()
 	rt.handler.ServeHTTP(rec, req)
 	return rec.Result(), nil
+}
+
+func TestBoundSessionArchiveErrorTruncates(t *testing.T) {
+	if got := boundSessionArchiveError(nil); got != "" {
+		t.Fatalf("boundSessionArchiveError(nil) = %q, want empty", got)
+	}
+	short := "pi model error: 401 Unauthorized"
+	if got := boundSessionArchiveError(fmt.Errorf("%s", short)); got != short {
+		t.Fatalf("boundSessionArchiveError(short) = %q, want %q", got, short)
+	}
+	long := strings.Repeat("a", 3*maxSessionArchiveErrorBytes)
+	got := boundSessionArchiveError(fmt.Errorf("%s", long))
+	if len(got) != maxSessionArchiveErrorBytes {
+		t.Fatalf("len(boundSessionArchiveError(long)) = %d, want %d", len(got), maxSessionArchiveErrorBytes)
+	}
+	// Multi-byte safety: truncation must not split a UTF-8 sequence.
+	multibyte := boundSessionArchiveError(fmt.Errorf("%s", strings.Repeat("éx", 1000)))
+	if len(multibyte) > maxSessionArchiveErrorBytes || !utf8.ValidString(multibyte) {
+		t.Fatalf("boundSessionArchiveError(multibyte) len=%d valid=%v", len(multibyte), utf8.ValidString(multibyte))
+	}
 }
 
 func TestUploadSessionArchive(t *testing.T) {
