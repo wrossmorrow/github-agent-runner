@@ -171,7 +171,16 @@ Comment triggers support `/solve resume [run-id] [extra guidance]` (and `workflo
 
 Updates an existing PR in response to feedback (changes requested / comments).
 Hydrates the prompt, caps autonomous fix rounds per PR, skips non-matching or
-closed/fork PRs; checkout runs against the PR head ref.
+closed/fork PRs; checkout runs against the PR head ref. In `review` mode,
+hydration also checks base-branch freshness via the REST Compare API
+(`behind_by`): when the PR is behind `origin/<base_ref>` or `mergeable_state`
+is `dirty`, it emits `force_with_lease="true"` (plus a `behind_by` output) and
+injects a Base Branch Status section telling the agent to rebase onto the base
+before applying review fixes; the workflow then fetches `origin/<base_ref>`
+read-only (transient `extraheader` credentials, no permission escalation) and
+the action step pushes with `--force-with-lease`. Compare API failures fail
+soft with a `::warning::` notice; up-to-date, clean PRs stay on fast-forward
+pushes.
 
 | Input | Required | Default | Description |
 | :--- | :---: | :--- | :--- |

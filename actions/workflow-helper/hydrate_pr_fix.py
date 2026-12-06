@@ -18,7 +18,16 @@ The triggering or latest review body plus up to 16 KB of inline review comments
 (``path:line`` + body) are hydrated into the prompt; on ``commented`` reviews the
 helper emits ``skip=true`` unless ``[ERROR]`` or ``[WARNING]`` appears in the
 combined feedback. The formatted prompt is emitted to ``$GITHUB_OUTPUT`` together
-with ``skip``, ``head_ref``, ``base_ref`` and ``force_with_lease``.
+with ``skip``, ``head_ref``, ``base_ref``, ``behind_by`` and ``force_with_lease``.
+
+In ``review`` mode the helper also verifies base-branch freshness via the REST
+Compare API (``GET /repos/{repo}/compare/{base_ref}...{head_sha}``, consistent
+with the sync-prs pass): when the PR is behind its base (``behind_by > 0``) or
+``mergeable_state == "dirty"``, it emits ``force_with_lease="true"`` and injects
+a Base Branch Status section instructing the agent to ``git rebase origin/
+<base_ref>`` before applying the review fixes (up-to-date, clean PRs stay on
+fast-forward pushes with ``force_with_lease="false"``). Compare API failures
+fail soft with a ``::warning::`` notice and normal review-fix behavior.
 
 Supports a dedicated conflict-resolution mode (``fix-mode: conflicts`` for
 ``workflow_dispatch`` or the ``/fix sync`` / ``/fix conflicts`` subcommands on
@@ -322,14 +331,63 @@ def format_review_comments(comments: list[dict[str, Any]] | None, max_bytes: int
     return md
 
 
+def fetch_base_freshness(client: Any, repo: str, pr: dict[str, Any]) -> tuple[int, str]:
+    """Return ``(behind_by, note)`` from the REST Compare API (fails soft).
+
+    Compares ``base.ref`` against ``head.sha`` — using the SHA avoids ref-name
+    URL-encoding concerns (same approach as the sync-prs pass, #174/#175). On any
+    HTTP/parse error returns ``(0, detail)`` with ``detail`` starting with
+    ``compare check failed`` so the caller can warn and proceed with normal
+    review-fix behavior instead of aborting.
+    """
+    api_base = f"https://api.github.com/repos/{repo}"
+    base_ref = str(((pr.get("base") or {}).get("ref")) or "")
+    head_sha = str(((pr.get("head") or {}).get("sha")) or "")
+    try:
+        data = client.request(f"{api_base}/compare/{base_ref}...{head_sha}")
+    except Exception as exc:
+        return 0, f"compare check failed: {type(exc).__name__}: {exc}"
+    if not isinstance(data, dict):
+        return 0, "compare check failed: unexpected response"
+    behind_by = data.get("behind_by")
+    if not isinstance(behind_by, int) or isinstance(behind_by, bool):
+        return 0, "compare check failed: missing behind_by"
+    return behind_by, f"behind_by={behind_by}"
+
+
+def build_base_status_section(*, base_ref: str, behind_by: int, mergeable_state: str,
+                              verify_command: str) -> str:
+    """Build the Base Branch Status prompt section for behind/dirty review-fix runs."""
+    facts = []
+    if behind_by > 0:
+        facts.append(f"The PR branch is {behind_by} commit(s) behind `origin/{base_ref}`.")
+    if mergeable_state == "dirty":
+        facts.append("The PR has merge conflicts (`mergeable_state=dirty`) against the base branch.")
+    parts = [
+        "Base Branch Status:\n",
+        *facts,
+        "- Before applying the review fixes below, rebase the PR branch onto the latest base: "
+        f"`git rebase origin/{base_ref}` and resolve any conflicts, preserving the intent of "
+        "both sides; do not make unrelated edits.\n",
+        f"- Then apply the requested review fixes and run `{verify_command}`.\n",
+        "- Do not push; leave the review fixes in the working tree (or committed on top of the "
+        "rebase) so `agentrunnerd` validates the combined diff and pushes with "
+        "`--force-with-lease`.\n",
+    ]
+    return "\n".join(parts) + "\n"
+
+
 def build_prompt(*, pr_number: str | int, pr_url: str, pr_title: str, head_ref: str, base_ref: str, review_user: str, review_state: str,
-                 review_body: str, review_comments_md: str, extra: str, verify_command: str, resume_section: str = "") -> str:
+                 review_body: str, review_comments_md: str, extra: str, verify_command: str, resume_section: str = "",
+                 base_status_section: str = "") -> str:
     """Build the formatted PR-fix prompt for the agent."""
     parts = [
         f"Address the review feedback on Pull Request #{pr_number} ({pr_url}).\n\n",
         f"Title: {pr_title}\n",
         f"Target branch: {head_ref} (base: {base_ref})\n\n",
     ]
+    if base_status_section:
+        parts.append(f"{base_status_section}\n")
     if resume_section:
         parts.append(f"{resume_section}\n\n")
     if review_user or review_state:
@@ -392,6 +450,7 @@ def _skip_vals(notice: str, force_with_lease: str = "false", *,
         "resume_artifact_name": "",
         "resume_run_id": "",
         "force_with_lease": force_with_lease,
+        "behind_by": "0",
         "resolved_fix_mode": resolved_fix_mode,
         "cap_reached": cap_reached,
         "notice": notice,
@@ -556,6 +615,28 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
         client, repo, pr_raw, resume_requested, pinned_run_id
     )
 
+    # Base-branch freshness: when the PR is behind its base or dirty, the agent
+    # rebases onto origin/<base_ref> before applying review fixes and the runner
+    # pushes with --force-with-lease. head_ref is guaranteed non-protected here
+    # because validate_ref() above rejects protected refs in review mode.
+    mergeable_state = str(pr.get("mergeable_state") or "")
+    behind_by, compare_note = fetch_base_freshness(client, repo, pr)
+    if compare_note.startswith("compare check failed"):
+        print(f"::warning::PR #{pr_raw} base freshness check skipped ({compare_note}); "
+              "proceeding with normal review-fix behavior.")
+        behind_by = 0
+    is_dirty = mergeable_state == "dirty"
+    needs_rebase = behind_by > 0 or is_dirty
+    force_with_lease = "true" if needs_rebase else "false"
+
+    verify = (verify_command or DEFAULT_VERIFY_COMMAND).strip() or DEFAULT_VERIFY_COMMAND
+    base_status_section = ""
+    if needs_rebase:
+        base_status_section = build_base_status_section(
+            base_ref=base_ref, behind_by=behind_by, mergeable_state=mergeable_state,
+            verify_command=verify,
+        )
+
     prompt = build_prompt(
         pr_number=pr_raw,
         pr_url=pr_url,
@@ -567,14 +648,16 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
         review_body=review_body,
         review_comments_md=review_comments_md,
         extra=extra,
-        verify_command=(verify_command or DEFAULT_VERIFY_COMMAND).strip() or DEFAULT_VERIFY_COMMAND,
+        verify_command=verify,
         resume_section=resume_section,
+        base_status_section=base_status_section,
     )
     vals = {"skip": "false", "head_ref": head_ref, "base_ref": base_ref, "instructions": prompt,
             "resume_artifact_id": resume_artifact_id,
             "resume_artifact_name": resume_artifact_name,
             "resume_run_id": resume_run_id_out,
-            "force_with_lease": "false",
+            "force_with_lease": force_with_lease,
+            "behind_by": str(behind_by),
             "resolved_fix_mode": "review",
             "cap_reached": "false"}
     if notice:
@@ -656,6 +739,7 @@ def _hydrate_conflicts(*, client: Any, repo: str, pr: dict[str, Any], pr_raw: st
             "resume_artifact_name": resume_artifact_name,
             "resume_run_id": resume_run_id_out,
             "force_with_lease": "true",
+            "behind_by": "0",
             "resolved_fix_mode": "conflicts",
             "cap_reached": "false"}
     if notice:

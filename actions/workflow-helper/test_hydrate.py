@@ -995,12 +995,24 @@ class TestConflictsMode(unittest.TestCase):
         self.assertEqual(vals["force_with_lease"], "true")
 
     def test_workflow_dispatch_review_mode_unchanged(self) -> None:
-        fake = make_fake(pr=make_pr(mergeable_state="dirty"))
+        # Clean, up-to-date PRs keep fast-forward pushes (force_with_lease=false).
+        fake = make_fake(pr=make_pr(mergeable_state="clean"))
         vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
             repo=REPO, pr_number="7", fix_mode="review",
             event_name="workflow_dispatch", gh=fake,
         ))
         self.assertEqual(vals["force_with_lease"], "false")
+
+    def test_workflow_dispatch_review_mode_dirty_forces_lease(self) -> None:
+        # Per issue #173, a dirty review-fix PR now emits force_with_lease=true
+        # (even when the Compare API check fails soft, as with the plain fake).
+        fake = make_fake(pr=make_pr(mergeable_state="dirty"))
+        vals, _ = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", fix_mode="review",
+            event_name="workflow_dispatch", gh=fake,
+        ))
+        self.assertEqual(vals["force_with_lease"], "true")
+        self.assertEqual(vals["behind_by"], "0")
 
     def test_clean_mergeable_state_skips_cleanly(self) -> None:
         fake = make_fake(pr=make_pr(mergeable_state="clean"))
