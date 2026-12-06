@@ -11,11 +11,16 @@ Behaviour (driven by env inputs — see action.yml):
   * for PRs whose mergeability is missing/unknown (the list endpoint omits
     ``mergeable``/``mergeable_state``), fetch ``GET /pulls/{number}`` with a
     short backoff so GitHub has time to compute it, then skip PRs still
-    computing or settling to ``clean``;
-  * for each ``behind`` PR, call server-side
+    computing or with mergeability unresolved;
+  * for each PR that is not ``dirty``, call the REST Compare API
+    (``GET /repos/{owner}/{repo}/compare/{base_ref}...{head_sha}``) and,
+    when ``behind_by > 0``, call server-side
     ``PUT /repos/{owner}/{repo}/pulls/{n}/update-branch`` with the provided
-    token (never ``github.token``). PRs that already carry an APPROVED review
-    on the current head SHA or a queued auto-merge are processed first;
+    token (never ``github.token``) regardless of whether the settled
+    ``mergeable_state`` is ``clean``/``has_hooks``/``unstable``/``blocked``
+    (the REST enum has no ``behind`` value). PRs that already carry an
+    APPROVED review on the current head SHA or a queued auto-merge are
+    processed first; a Compare API failure skips the PR (no ``update-branch``).
   * for each ``dirty`` PR, do NOT attempt an update; log the PR number and
     optionally add a configurable label and/or post a sticky status row via
     the existing status-comment helper noting the conflict;
@@ -230,30 +235,35 @@ def hydrate_candidate(client: Any, repo: str, pr: dict[str, Any], *,
     return {**pr, **fetched}
 
 
+def pr_is_behind(client: Any, repo: str, pr: dict[str, Any]) -> tuple[bool, int, str]:
+    """Return ``(behind, behind_by, note)`` from the REST Compare API.
+
+    Compares ``base.ref`` (candidates are already filtered to the default
+    branch) against ``head.sha`` — using the SHA avoids ref-name URL-encoding
+    concerns. On any HTTP/parse error, fails open: ``(False, 0, detail)`` so
+    the caller skips the PR instead of guessing.
+    """
+    api_base = f"https://api.github.com/repos/{repo}"
+    base_ref = ((pr.get("base") or {}).get("ref")) or ""
+    head_sha = ((pr.get("head") or {}).get("sha")) or ""
+    try:
+        data = client.request(f"{api_base}/compare/{base_ref}...{head_sha}")
+    except Exception as exc:
+        return False, 0, f"compare check failed: {type(exc).__name__}: {exc}"
+    if not isinstance(data, dict):
+        return False, 0, "compare check failed: unexpected response"
+    behind_by = data.get("behind_by")
+    if not isinstance(behind_by, int):
+        return False, 0, "compare check failed: missing behind_by"
+    return behind_by > 0, behind_by, f"behind_by={behind_by}"
+
+
 def process_pr(client: Any, repo: str, pr: dict[str, Any], *, dry_run: bool, dirty_label: str,
                dirty_status_comment: bool, token: str, default_branch: str) -> dict[str, Any]:
     """Act (or dry-run-log) on a single candidate PR. Failures propagate."""
     api_base = f"https://api.github.com/repos/{repo}"
     number = pr.get("number")
     state = pr.get("mergeable_state") or ""
-
-    if state == "behind":
-        if dry_run:
-            return {
-                "number": number,
-                "title": pr.get("title") or "",
-                "state": state,
-                "action": "synced",
-                "note": "dry-run: would PUT update-branch",
-            }
-        client.request(f"{api_base}/pulls/{number}/update-branch", method="PUT")
-        return {
-            "number": number,
-            "title": pr.get("title") or "",
-            "state": state,
-            "action": "synced",
-            "note": "update-branch",
-        }
 
     if state == "dirty":
         notes: list[str] = []
@@ -301,12 +311,39 @@ def process_pr(client: Any, repo: str, pr: dict[str, Any], *, dry_run: bool, dir
             "note": "; ".join(notes) if notes else "not attempted (no dirty actions configured)",
         }
 
+    # Not dirty: detect behind-ness via the REST Compare API (the documented
+    # mergeable_state enum has no "behind" value, so a PR that is behind its
+    # base but otherwise mergeable settles to clean/has_hooks/unstable/blocked).
+    behind, _behind_by, compare_note = pr_is_behind(client, repo, pr)
+    if not behind:
+        if compare_note.startswith("compare check failed"):
+            try:
+                print(f"::warning::PR #{number} {compare_note}")
+            except Exception:
+                pass
+        return {
+            "number": number,
+            "title": pr.get("title") or "",
+            "state": state or "unknown",
+            "action": "skipped",
+            "note": compare_note,
+        }
+
+    if dry_run:
+        return {
+            "number": number,
+            "title": pr.get("title") or "",
+            "state": state,
+            "action": "synced",
+            "note": f"dry-run: would PUT update-branch ({compare_note})",
+        }
+    client.request(f"{api_base}/pulls/{number}/update-branch", method="PUT")
     return {
         "number": number,
         "title": pr.get("title") or "",
-        "state": state or "unknown",
-        "action": "skipped",
-        "note": f"mergeable_state={state or 'unknown'}",
+        "state": state,
+        "action": "synced",
+        "note": f"update-branch ({compare_note})",
     }
 
 
@@ -339,8 +376,10 @@ def sync_prs(*, repo: str, token: str = "", default_branch: str = "main",
     counts = {"synced": 0, "dirty": 0, "skipped": 0, "failed": 0}
 
     # Phase 2: hydrate mergeability for eligible PRs, then exclude PRs that are
-    # still computing or settled to "clean". One hydration failure must not
-    # abort the remaining PRs.
+    # still computing (``mergeable``/``mergeable_state`` unknown). Clean-but-behind
+    # PRs are NOT skipped here: the REST mergeable_state enum has no "behind"
+    # value, so behind-ness is detected later via the Compare API. One hydration
+    # failure must not abort the remaining PRs.
     hydrated: list[dict[str, Any]] = []
     for pr in candidates:
         try:
@@ -361,8 +400,6 @@ def sync_prs(*, repo: str, token: str = "", default_branch: str = "main",
             continue
         state = pr.get("mergeable_state") or ""
         if pr.get("mergeable") is None or state in ("", "unknown"):
-            continue
-        if state == "clean":
             continue
         hydrated.append(pr)
 

@@ -18,8 +18,8 @@ import sync_prs
 
 
 def make_pr(number: int, *, draft: bool = False, state: str = "open",
-            base: str = "main", head: str = "bot/feat-x", head_sha: str = "sha-base",
-            mergeable: bool | None = True, mergeable_state: str = "behind",
+            base: str = "main", head: str = "bot/feat-x", head_sha: str | None = None,
+            mergeable: bool | None = True, mergeable_state: str = "clean",
             labels: list[str] | None = None, title: str = "Sample PR") -> dict:
     return {
         "number": number,
@@ -29,13 +29,13 @@ def make_pr(number: int, *, draft: bool = False, state: str = "open",
         "mergeable": mergeable,
         "mergeable_state": mergeable_state,
         "base": {"ref": base},
-        "head": {"ref": head, "sha": head_sha},
+        "head": {"ref": head, "sha": head_sha or f"sha-{number}"},
         "labels": [{"name": n} for n in (labels or [])],
     }
 
 
 def make_list_pr(number: int, *, draft: bool = False, state: str = "open",
-                 base: str = "main", head: str = "bot/feat-x", head_sha: str = "sha-base",
+                 base: str = "main", head: str = "bot/feat-x", head_sha: str | None = None,
                  labels: list[str] | None = None, title: str = "Sample PR") -> dict:
     """Realistic list-endpoint dict: mergeable/mergeable_state omitted entirely."""
     return {
@@ -44,7 +44,7 @@ def make_list_pr(number: int, *, draft: bool = False, state: str = "open",
         "draft": draft,
         "state": state,
         "base": {"ref": base},
-        "head": {"ref": head, "sha": head_sha},
+        "head": {"ref": head, "sha": head_sha or f"sha-{number}"},
         "labels": [{"name": n} for n in (labels or [])],
     }
 
@@ -54,18 +54,24 @@ class FakeGh:
 
     ``reviews_by_url`` maps paginated-reviews URL -> list of review dicts.
     ``auto_merge_numbers`` contains PR numbers that have native auto-merge queued.
+    ``compare_by`` maps PR number -> ``behind_by`` value returned by the REST
+    Compare API (default 0, i.e. current with the base). ``compare_errors``
+    maps PR number -> exception raised by the Compare request.
     """
 
     def __init__(self, *, prs=None, reviews=None, auto_merge_numbers=None,
-                 single_pr_responses=None):
+                 single_pr_responses=None, compare_by=None, compare_errors=None):
         self.prs = prs or []
         self.reviews = reviews or {}
         self.auto_merge_numbers = set(auto_merge_numbers or ())
         self.single_pr_responses = single_pr_responses or {}
+        self.compare_by = dict(compare_by or {})
+        self.compare_errors = dict(compare_errors or {})
         self.auto_merge_count = 0
         self.requests: list[dict] = []
         self.pr_numbers_seen: list[int] = []
         self.single_pr_fetches: list[int] = []
+        self.compare_calls: list[str] = []
 
     def paginate(self, url, **kwargs):
         if "/pulls?state=open" in url:
@@ -74,9 +80,30 @@ class FakeGh:
             return self.reviews.get(url, [])
         raise AssertionError(f"unexpected paginate call: {url}")
 
+    def _pr_number_for_head(self, head_sha: str) -> int | None:
+        for pr in self.prs:
+            if ((pr.get("head") or {}).get("sha") or "") == head_sha:
+                return pr.get("number")
+        return None
+
     def request(self, url, data=None, method=None):
         method = method or "GET"
         self.requests.append({"url": url, "method": method, "data": data})
+        m = re.match(r".*/compare/([^/]+)\.\.\.(.+)$", url)
+        if m and method == "GET":
+            head_sha = m.group(2)
+            self.compare_calls.append(url)
+            number = self._pr_number_for_head(head_sha)
+            if number is not None and number in self.compare_errors:
+                raise self.compare_errors[number]
+            behind_by = self.compare_by.get(number, 0)
+            return {
+                "status": "behind" if behind_by else "identical",
+                "ahead_by": 0,
+                "behind_by": behind_by,
+                "base_sha": "base-sha",
+                "head_sha": head_sha,
+            }
         m = re.search(r"/pulls/([0-9]+)$", url)
         if m and method == "GET":
             number = int(m.group(1))
@@ -122,6 +149,10 @@ def call(gh, prs=None, **kwargs):
     defaults.update(kwargs)
     if prs is not None:
         gh.prs = prs
+    if "compare_by" in defaults:
+        gh.compare_by.update(defaults.pop("compare_by"))
+    if "compare_errors" in defaults:
+        gh.compare_errors.update(defaults.pop("compare_errors"))
     return sync_prs.sync_prs(**defaults)
 
 
@@ -162,14 +193,14 @@ class TestOptions(unittest.TestCase):
 class TestSelection(unittest.TestCase):
     def test_default_selection_rules(self):
         prs = [
-            make_pr(1, head="bot/feat-a", mergeable_state="behind"),
-            make_pr(2, head="nope", labels=["automerge"], mergeable_state="behind"),
-            make_pr(3, head="bot/feat-a", mergeable_state="clean"),
+            make_pr(1, head="bot/feat-a"),
+            make_pr(2, head="nope", labels=["automerge"]),
+            make_pr(3, head="bot/feat-a", mergeable_state="blocked"),
             make_pr(4, head="bot/feat-a", mergeable=None, mergeable_state="clean"),
-            make_pr(5, head="bot/feat-a", labels=["needs-human"], mergeable_state="behind"),
+            make_pr(5, head="bot/feat-a", labels=["needs-human"]),
             make_pr(6, draft=True, head="bot/feat-a", mergeable_state="dirty"),
-            make_pr(7, head="bot/feat-a", state="closed", mergeable_state="behind"),
-            make_pr(8, head="bot/feat-a", base="other", mergeable_state="behind"),
+            make_pr(7, head="bot/feat-a", state="closed"),
+            make_pr(8, head="bot/feat-a", base="other"),
             make_pr(9, head="nope", labels=["automerge"], mergeable_state="dirty"),
         ]
         out = sync_prs.select_candidates(prs)
@@ -182,14 +213,14 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(sync_prs.select_candidates(prs), [])
 
     def test_opt_in_label_absent_rejects_non_prefix(self):
-        prs = [make_pr(2, head="nope", labels=[], mergeable_state="behind")]
+        prs = [make_pr(2, head="nope", labels=[])]
         self.assertEqual(sync_prs.select_candidates(prs), [])
 
     def test_empty_prefix_matches_nothing_but_opt_in_still_works(self):
         prs = [
-            make_pr(2, head="nope", labels=["automerge"], mergeable_state="behind"),
-            make_pr(3, head="nope", labels=[], mergeable_state="behind"),
-            make_pr(4, head="bot/feat-x", labels=[], mergeable_state="behind"),
+            make_pr(2, head="nope", labels=["automerge"]),
+            make_pr(3, head="nope", labels=[]),
+            make_pr(4, head="bot/feat-x", labels=[]),
         ]
         out = sync_prs.select_candidates(prs, allowed_branch_prefix="")
         self.assertEqual([p["number"] for p in out], [2])
@@ -197,9 +228,9 @@ class TestSelection(unittest.TestCase):
 
 class TestOrdering(unittest.TestCase):
     def test_approved_on_head_and_queued_automerge_first(self):
-        approved_pr = make_pr(9, mergeable_state="behind", head_sha="sha-base")
-        queued_pr = make_pr(1, mergeable_state="behind")
-        plain_pr = make_pr(2, mergeable_state="behind")
+        approved_pr = make_pr(9, head_sha="sha-base")
+        queued_pr = make_pr(1)
+        plain_pr = make_pr(2)
 
         reviews = {
             "https://api.github.com/repos/o/r/pulls/9/reviews": [
@@ -211,7 +242,7 @@ class TestOrdering(unittest.TestCase):
         self.assertEqual([p["number"] for p in ordered], [1, 9, 2])
 
     def test_approved_on_stale_head_is_not_priority(self):
-        stale_pr = make_pr(1, mergeable_state="behind", head_sha="sha-new")
+        stale_pr = make_pr(1, head_sha="sha-new")
         reviews = {
             "https://api.github.com/repos/o/r/pulls/1/reviews": [
                 {"state": "APPROVED", "commit_id": "sha-base"},
@@ -224,25 +255,71 @@ class TestOrdering(unittest.TestCase):
 
 class TestPerPRAction(unittest.TestCase):
     def test_behind_pr_triggers_update_branch_with_provided_token(self):
-        gh = FakeGh()
-        result = call(gh, prs=[make_pr(3, mergeable_state="behind")])
+        gh = FakeGh(compare_by={3: 2})
+        result = call(gh, prs=[make_pr(3)])
         self.assertEqual(result["counts"]["synced"], 1)
         put = gh.calls(method="PUT")
         self.assertEqual(len(put), 1)
         self.assertTrue(put[0]["url"].endswith("/pulls/3/update-branch"))
+        self.assertIn("behind_by=2", result["rows"][0]["note"])
+
+    def test_compare_call_uses_base_ref_and_head_sha(self):
+        gh = FakeGh(compare_by={1: 1})
+        call(gh, prs=[make_pr(1, head_sha="abc123")])
+        self.assertEqual(
+            gh.compare_calls,
+            ["https://api.github.com/repos/o/r/compare/main...abc123"],
+        )
+
+    def test_behind_but_clean_pr_is_synced(self):
+        # The documented mergeable_state enum has no "behind" value: a PR that
+        # is behind its base but otherwise mergeable settles to "clean".
+        gh = FakeGh(compare_by={1: 3})
+        result = call(gh, prs=[make_pr(1, mergeable_state="clean")])
+        self.assertEqual(result["counts"]["synced"], 1)
+        self.assertEqual(result["rows"][0]["state"], "clean")
+        self.assertEqual(len(gh.calls(method="PUT")), 1)
+
+    def test_behind_has_hooks_unstable_or_blocked_prs_are_synced(self):
+        gh = FakeGh(compare_by={1: 1, 2: 2, 3: 1})
+        result = call(gh, prs=[
+            make_pr(1, mergeable_state="has_hooks"),
+            make_pr(2, mergeable_state="unstable"),
+            make_pr(3, mergeable_state="blocked"),
+        ])
+        self.assertEqual(result["counts"]["synced"], 3)
+        self.assertEqual(len(gh.calls(method="PUT")), 3)
+
+    def test_clean_and_current_pr_is_skipped(self):
+        gh = FakeGh(compare_by={1: 0})
+        result = call(gh, prs=[make_pr(1, mergeable_state="clean")])
+        self.assertEqual(result["counts"]["skipped"], 1)
+        self.assertEqual(result["rows"][0]["action"], "skipped")
+        self.assertIn("behind_by=0", result["rows"][0]["note"])
+        self.assertEqual(gh.calls(method="PUT"), [])
+
+    def test_compare_failure_skips_pr_without_update_branch(self):
+        gh = FakeGh(compare_errors={1: Exception("404 Not Found")})
+        result = call(gh, prs=[make_pr(1)])
+        self.assertEqual(result["counts"]["skipped"], 1)
+        self.assertEqual(result["counts"]["failed"], 0)
+        self.assertEqual(result["rows"][0]["action"], "skipped")
+        self.assertIn("compare check failed", result["rows"][0]["note"])
+        self.assertIn("404 Not Found", result["rows"][0]["note"])
+        self.assertEqual(gh.calls(method="PUT"), [])
 
     def test_dry_run_is_zero_mutation(self):
-        gh = FakeGh()
+        gh = FakeGh(compare_by={8: 1})
         call(gh, dry_run=True, prs=[
-            make_pr(8, mergeable_state="behind"),
+            make_pr(8),
             make_pr(9, mergeable_state="dirty"),
         ])
         self.assertEqual(gh.calls(method="PUT"), [])
         self.assertEqual(gh.calls(method="POST"), [])
 
     def test_behind_priority_ordering_applies_to_update_branch(self):
-        gh = FakeGh(auto_merge_numbers={1})
-        result = call(gh, prs=[make_pr(2, mergeable_state="behind"), make_pr(1, mergeable_state="behind")])
+        gh = FakeGh(auto_merge_numbers={1}, compare_by={1: 1, 2: 1})
+        result = call(gh, prs=[make_pr(2), make_pr(1)])
         put_numbers = [int(p) for p in gh.pr_numbers_seen]
         self.assertEqual(put_numbers, [1, 2])
 
@@ -288,7 +365,7 @@ class TestPerPRAction(unittest.TestCase):
         self.assertIn("403 Forbidden", note)
 
     def test_other_mergeable_state_is_counted_skipped(self):
-        gh = FakeGh()
+        gh = FakeGh(compare_by={1: 0})
         result = call(gh, dry_run=False, prs=[make_pr(1, mergeable=True, mergeable_state="blocked")])
         self.assertEqual(result["counts"]["skipped"], 1)
         self.assertEqual(result["rows"][0]["action"], "skipped")
@@ -305,9 +382,9 @@ class TestPerPRFailureIsolation(unittest.TestCase):
 
         gh = FlakyGh()
         result = call(gh, prs=[
-            make_pr(1, mergeable_state="behind"),
-            make_pr(2, mergeable_state="behind"),
-        ])
+            make_pr(1),
+            make_pr(2),
+        ], compare_by={1: 1, 2: 1})
         acts = {r["number"]: r["action"] for r in result["rows"]}
         self.assertEqual(acts[1], "failed")
         self.assertEqual(acts[2], "synced")
@@ -325,9 +402,9 @@ class TestCountsAndOutputs(unittest.TestCase):
             os.environ["GITHUB_OUTPUT"] = out
             os.environ["GITHUB_STEP_SUMMARY"] = summary
             try:
-                gh = FakeGh()
+                gh = FakeGh(compare_by={2: 1})
                 result = call(gh, prs=[
-                    make_pr(2, mergeable_state="behind"),
+                    make_pr(2),
                     make_pr(3, mergeable_state="dirty"),
                 ])
                 sync_prs.write_github_output({
@@ -379,8 +456,8 @@ class TestMain(unittest.TestCase):
             os.environ["REPO"] = "o/r"
             os.environ["GH_TOKEN"] = "t"
             os.environ["DRY_RUN"] = "true"
-            gh = FakeGh(prs=[
-                make_pr(1, mergeable_state="behind"),
+            gh = FakeGh(compare_by={1: 1}, prs=[
+                make_pr(1),
                 make_pr(4, mergeable_state="dirty"),
                 make_pr(7, mergeable_state="dirty"),
             ])
@@ -421,7 +498,7 @@ class TestMain(unittest.TestCase):
             os.environ["REPO"] = "o/r"
             os.environ["GH_TOKEN"] = "t"
             os.environ["DRY_RUN"] = "true"
-            gh = FakeGh(prs=[make_pr(1, mergeable_state="behind")])
+            gh = FakeGh(compare_by={1: 1}, prs=[make_pr(1)])
             original_sync_prs = sync_prs.sync_prs
             sync_prs.sync_prs = lambda **kwargs: original_sync_prs(gh=gh, **kwargs)
             try:
@@ -455,9 +532,10 @@ class TestHydration(unittest.TestCase):
         gh = FakeGh(
             prs=[make_list_pr(1, head="bot/feat-a"), make_list_pr(2, head="bot/feat-b")],
             single_pr_responses={
-                1: make_pr(1, mergeable_state="behind"),
-                2: make_pr(2, mergeable_state="behind"),
+                1: make_pr(1, mergeable_state="clean"),
+                2: make_pr(2, mergeable_state="clean"),
             },
+            compare_by={1: 2, 2: 1},
         )
         result = call(gh)
         self.assertEqual(sorted(gh.single_pr_fetches), [1, 2])
@@ -481,20 +559,22 @@ class TestHydration(unittest.TestCase):
 
     def test_no_single_pr_fetch_when_list_item_already_resolved(self):
         gh = FakeGh(
-            prs=[make_pr(1, mergeable=True, mergeable_state="behind")],
+            prs=[make_pr(1, mergeable=True, mergeable_state="clean")],
             single_pr_responses={},
+            compare_by={1: 2},
         )
         result = call(gh)
         self.assertEqual(gh.single_pr_fetches, [])
         self.assertEqual(result["counts"]["synced"], 1)
 
-    def test_retry_backoff_then_settles_behind_dirty_clean(self):
+    def test_retry_backoff_then_settles_clean_dirty_current(self):
         gh = FakeGh(
             prs=[make_list_pr(1), make_list_pr(2), make_list_pr(3)],
+            compare_by={1: 2, 3: 0},
             single_pr_responses={
                 1: [
                     make_pr(1, mergeable=None, mergeable_state="unknown"),
-                    make_pr(1, mergeable=True, mergeable_state="behind"),
+                    make_pr(1, mergeable=True, mergeable_state="clean"),
                 ],
                 2: [
                     make_pr(2, mergeable=None, mergeable_state="unknown"),
@@ -508,10 +588,12 @@ class TestHydration(unittest.TestCase):
         )
         result = call(gh)
         actions = {r["number"]: r["action"] for r in result["rows"]}
+        # clean-but-behind PR now reaches the Compare call and is synced
         self.assertEqual(actions.get(1), "synced")
         self.assertEqual(actions.get(2), "dirty")
-        # clean-settled PR is excluded after hydration and never processed
-        self.assertNotIn(3, actions)
+        # clean and current PR is compared, found up to date, and skipped
+        self.assertEqual(actions.get(3), "skipped")
+        self.assertIn("behind_by=0", next(r["note"] for r in result["rows"] if r["number"] == 3))
         self.assertEqual(sorted(gh.single_pr_fetches), [1, 1, 2, 2, 3, 3])
 
     def test_retries_exhausted_while_unknown_excludes_pr(self):
@@ -529,9 +611,10 @@ class TestHydration(unittest.TestCase):
     def test_single_pr_fetch_failure_isolated_to_one_pr(self):
         gh = FakeGh(
             prs=[make_list_pr(1), make_list_pr(2)],
+            compare_by={2: 1},
             single_pr_responses={
                 1: Exception("boom"),
-                2: make_pr(2, mergeable=True, mergeable_state="behind"),
+                2: make_pr(2, mergeable=True, mergeable_state="clean"),
             },
         )
         result = call(gh)
