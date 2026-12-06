@@ -44,6 +44,13 @@ type Server struct {
 	// upload, both raw and post-decompression. Zero means
 	// MaxArchiveTranscriptBytes.
 	MaxTranscriptBytes int
+	// MaxSessionTranscriptBytes caps the cumulative per-session transcript
+	// size for delta appends via POST /internal/sessions/{sessionID}/events,
+	// so a chatty or long-running session cannot grow hub memory without
+	// bound. Zero means MaxArchiveTranscriptBytes. Delta appends that would
+	// exceed the cap are rejected with 413 so the client can fall back to a
+	// full POST /internal/archive resync.
+	MaxSessionTranscriptBytes int
 }
 
 // transcriptLimit returns the effective transcript size cap for archive
@@ -51,6 +58,15 @@ type Server struct {
 func (s *Server) transcriptLimit() int64 {
 	if s.MaxTranscriptBytes > 0 {
 		return int64(s.MaxTranscriptBytes)
+	}
+	return MaxArchiveTranscriptBytes
+}
+
+// sessionTranscriptLimit returns the effective cumulative per-session
+// transcript cap for delta appends.
+func (s *Server) sessionTranscriptLimit() int64 {
+	if s.MaxSessionTranscriptBytes > 0 {
+		return int64(s.MaxSessionTranscriptBytes)
 	}
 	return MaxArchiveTranscriptBytes
 }

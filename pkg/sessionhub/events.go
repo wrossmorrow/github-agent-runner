@@ -27,6 +27,10 @@ import (
 //   - idempotent retry (req.offset+len(chunk) == size): 200 {"next_offset":
 //     size} without duplicating lines.
 //   - any other offset: 409 {"expected_offset": size}.
+//   - cap exceeded: an append that would push the stored transcript past the
+//     cumulative per-session cap (Server.MaxSessionTranscriptBytes, default
+//     MaxArchiveTranscriptBytes) is rejected with 413 so the client falls
+//     back to POST /internal/archive full-resync semantics.
 //   - closed sessions: clean no-op success; never reopen or modify a closed
 //     archive.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -95,6 +99,16 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Offset == size {
+		// Cumulative per-session cap: reject appends that would grow the
+		// stored transcript past the cap (issue #162) so hub memory stays
+		// bounded; the client should fall back to POST /internal/archive.
+		if chunkLen > 0 {
+			if limit := s.sessionTranscriptLimit(); size+chunkLen > limit {
+				writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf(
+					"append of %d bytes would exceed the %d byte per-session transcript cap; resync via POST /internal/archive", chunkLen, limit))
+				return
+			}
+		}
 		// Fresh append.
 		sess.transcript = append(sess.transcript, req.Chunk...)
 		sess.applyMetaUpdate(&req)
