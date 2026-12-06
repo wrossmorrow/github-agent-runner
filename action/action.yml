@@ -37,6 +37,9 @@ inputs:
   pr-number:
     description: Pull request number to target for non-PR event triggers (e.g. workflow_dispatch); validated as a positive integer (max 9007199254740991, 2^53-1), otherwise validation fails fast with a clear error. When empty, prNumber is omitted so the backend hydrates it from GITHUB_EVENT_PATH
     default: ""
+  issue-number:
+    description: Issue number to target for non-issue or chained event triggers (e.g. workflow_dispatch, issues:closed chaining); validated as a positive integer (max 9007199254740991, 2^53-1), otherwise validation fails fast with a clear error. When empty, issueNumber is omitted so the backend hydrates it from GITHUB_EVENT_PATH
+    default: ""
   endpoint:
     description: Local agentrunnerd HTTP endpoint
     default: http://127.0.0.1:8788/run
@@ -82,6 +85,7 @@ runs:
         AGENT_BASE_REF: ${{ inputs['base-ref'] }}
         AGENT_TAG: ${{ inputs.tag }}
         AGENT_PR_NUMBER: ${{ inputs.pr-number }}
+        AGENT_ISSUE_NUMBER: ${{ inputs['issue-number'] }}
         AGENT_POST_ON_FAIL: ${{ inputs['post-on-fail'] }}
         AGENT_ENDPOINT: ${{ inputs.endpoint }}
       run: |
@@ -100,6 +104,17 @@ runs:
           fi
           # Normalize (e.g. "007" -> "7") so --argjson receives valid JSON.
           pr_number_json="$((10#$pr_number_in))"
+        fi
+
+        # Validate issue-number (when provided) using the same bounds/normalization as pr-number.
+        issue_number_in="${AGENT_ISSUE_NUMBER:-}"
+        issue_number_json=""
+        if [ -n "$issue_number_in" ]; then
+          if ! [[ "$issue_number_in" =~ ^[0-9]{1,16}$ ]] || (( 10#$issue_number_in < 1 )) || (( 10#$issue_number_in > 9007199254740991 )); then
+            echo "::error::issue-number must be a positive integer (e.g. 123), got: '$(tr -d '\r\n' <<< "$issue_number_in")'"
+            exit 1
+          fi
+          issue_number_json="$((10#$issue_number_in))"
         fi
 
         tmp_out="$(mktemp)"
@@ -162,7 +177,8 @@ runs:
           --arg repo "$GITHUB_REPOSITORY" \
           --arg runId "$GITHUB_RUN_ID" \
           --argjson prNumber "${pr_number_json:-null}" \
-          '{workspace:$workspace, eventPath:$eventPath, eventName:$eventName, instructions:$instructions, failOn:$failOn, output:$output, targetBranch:$targetBranch, openPr:$openPr, allowDirty:$allowDirty, forceWithLease:$forceWithLease, tag:$tag, repo:$repo, runId:$runId} + (if $prNumber == null then {} else {prNumber:$prNumber} end) + (if $postOnFail then {postOnFail:true} else {} end) + (if $model == "" then {} else {model:$model} end) + (if $baseRef == "" then {} else {baseRef:$baseRef} end)' \
+          --argjson issueNumber "${issue_number_json:-null}" \
+          '{workspace:$workspace, eventPath:$eventPath, eventName:$eventName, instructions:$instructions, failOn:$failOn, output:$output, targetBranch:$targetBranch, openPr:$openPr, allowDirty:$allowDirty, forceWithLease:$forceWithLease, tag:$tag, repo:$repo, runId:$runId} + (if $prNumber == null then {} else {prNumber:$prNumber} end) + (if $issueNumber == null then {} else {issueNumber:$issueNumber} end) + (if $postOnFail then {postOnFail:true} else {} end) + (if $model == "" then {} else {model:$model} end) + (if $baseRef == "" then {} else {baseRef:$baseRef} end)' \
         | curl --fail-with-body -sSN -X POST \
             -H 'Content-Type: application/json' \
             --data-binary @- \
