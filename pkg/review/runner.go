@@ -103,11 +103,11 @@ type Runner struct {
 
 // Run spawns `pi`, executes the review prompt, streams GitHub Actions log
 // groups to logOut, optionally posts to GitHub, and returns the Outcome.
-// The named `err` return lets the deferred final-upload closure below observe
-// the exact terminal error. The local `outcome` variable (not the named first
-// return) drives the closure's `outcome == nil` ⇔ failed-run logic: it stays
-// nil on every error return, which return literal &Outcome{...} values.
-func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (runOutcome *Outcome, err error) {
+// The named returns let the deferred final-upload closure below observe the
+// exact terminal error and the returned outcome: failure is keyed off `err`,
+// since every return path (including error paths) hands the caller a non-nil
+// *Outcome literal.
+func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (outcome *Outcome, err error) {
 	if logOut == nil {
 		logOut = io.Discard
 	}
@@ -308,7 +308,6 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (runOut
 	// when client.Start() fails: the initial status="active" snapshot is already
 	// posted by then, so returning without a closed one would leave session-hub
 	// with an open run.
-	var outcome *Outcome
 	defer func() {
 		// Stop the live-flush goroutine and wait for it before finalizeMetrics:
 		// an in-flight live metrics PUT could otherwise land after the final
@@ -336,7 +335,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (runOut
 		if sinkEndpoint != "" {
 			endReason := "error"
 			switch {
-			case outcome != nil:
+			case err == nil:
 				endReason = "closed"
 			case ctx.Err() == context.DeadlineExceeded:
 				endReason = "timeout"
@@ -349,7 +348,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (runOut
 			// write-branch runs with the opt-in flag enabled.
 			var wipPatch []byte
 			var wipPatchBaseSHA string
-			if outcome == nil && IsWriteOutput(req.Output) && r.Config.SessionSinkAttachDirtyPatch {
+			if err != nil && IsWriteOutput(req.Output) && r.Config.SessionSinkAttachDirtyPatch {
 				patchCtx, patchCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				wipPatch, wipPatchBaseSHA = captureDirtyWorkdirPatch(patchCtx, req.Workspace, r.Config.SessionSinkMaxPatchBytes, logOut)
 				patchCancel()
