@@ -144,6 +144,15 @@ func TestDeploymentValidate(t *testing.T) {
 		t.Fatalf("expected sessionSink with attachDirtyPatch and positive maxPatchBytes to pass validation, got %v", err)
 	}
 
+	withZeroFlushInterval := validDeployment()
+	withZeroFlushInterval.Spec.Agent.SessionSink = &SessionSinkSpec{
+		Endpoint:             "http://session-hub.session-system.svc.cluster.local:8080/v1/sessions",
+		FlushIntervalSeconds: 0,
+	}
+	if err := withZeroFlushInterval.Validate(); err != nil {
+		t.Fatalf("expected sessionSink with zero flushIntervalSeconds (default) to pass validation, got %v", err)
+	}
+
 	negRetries := -1
 	badProtected := []string{"main", "bad branch"}
 	cases := []struct {
