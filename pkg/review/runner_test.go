@@ -2703,6 +2703,11 @@ func TestRunnerClosedUploadCarriesErrorAndExitCode(t *testing.T) {
 			if !tc.wantErr && runErr != nil {
 				t.Fatalf("unexpected run error: %v, logs:\n%s", runErr, logs.String())
 			}
+			if gotOutcome == nil {
+				// Pin the invariant that every Run return path (including error
+				// paths) hands the caller a non-nil *Outcome.
+				t.Fatalf("expected a non-nil *Outcome on every path, logs:\n%s", logs.String())
+			}
 			if !tc.wantErr && tc.wantExitCode == 1 && (gotOutcome == nil || gotOutcome.ExitCode != 1) {
 				t.Fatalf("fail-on failure outcome = %+v, want ExitCode 1", gotOutcome)
 			}
