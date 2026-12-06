@@ -154,6 +154,10 @@ spec:
                         maxPatchBytes:
                           type: integer
                           minimum: 0
+                        flushIntervalSeconds:
+                          type: integer
+                          minimum: 1
+                          maximum: 60
                         authSecretRef:
                           type: object
                           required: [name]
