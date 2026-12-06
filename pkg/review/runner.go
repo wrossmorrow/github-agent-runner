@@ -44,7 +44,7 @@ Respond with ONLY a single valid JSON object matching:
 Do not run any more tools. Respond with ONLY a single valid JSON object matching:
 {"verdict":"APPROVE","title":"concise commit/PR title","summary":"concise summary of changes made and checks run","comments":[]}`
 
-	defaultSessionSinkFlushInterval = 5 * time.Second
+	defaultSessionSinkFlushInterval = 5 * time.Second // fallback when env unset/unparseable
 	sessionSinkActiveTimeout        = 5 * time.Second
 
 	formatWriteBranchContinuePrompt = `You have not made any workspace edits yet.
@@ -96,9 +96,33 @@ type Runner struct {
 	Poster            Poster
 	RetryBackoff      time.Duration
 	SessionSinkClient *http.Client
-	// SessionSinkFlushInterval overrides the default 5s interval between
-	// incremental status="active" transcript flushes. Zero keeps the default.
+	// SessionSinkFlushInterval overrides the interval between incremental
+	// status="active" transcript flushes. Zero falls back to
+	// AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS, else the 5s default.
 	SessionSinkFlushInterval time.Duration
+}
+
+// sessionSinkFlushIntervalFromEnv parses
+// AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS, the deployment-level knob
+// for the active session-sink flush cadence. Defaults to
+// defaultSessionSinkFlushInterval (5s) when unset/unparseable and clamps into
+// [1s, 60s], mirroring metricsIntervalFromEnv.
+func sessionSinkFlushIntervalFromEnv() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS"))
+	if raw == "" {
+		return defaultSessionSinkFlushInterval
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return defaultSessionSinkFlushInterval
+	}
+	if n < 1 {
+		n = 1
+	}
+	if n > 60 {
+		n = 60
+	}
+	return time.Duration(n) * time.Second
 }
 
 // Run spawns `pi`, executes the review prompt, streams GitHub Actions log
@@ -248,7 +272,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (outcom
 
 		interval := r.SessionSinkFlushInterval
 		if interval <= 0 {
-			interval = defaultSessionSinkFlushInterval
+			interval = sessionSinkFlushIntervalFromEnv()
 		}
 		sinkCtx, cancel := context.WithCancel(context.Background())
 		sinkCancel = cancel

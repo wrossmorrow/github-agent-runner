@@ -3342,3 +3342,38 @@ func TestRunnerForbiddenPathsNoNudgeForNonWriteOutput(t *testing.T) {
 		t.Fatal("expected poster to be called")
 	}
 }
+
+func TestSessionSinkFlushIntervalFromEnv(t *testing.T) {
+	t.Setenv("AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS", "")
+	if got := sessionSinkFlushIntervalFromEnv(); got != 5*time.Second {
+		t.Fatalf("empty = %v, want 5s default", got)
+	}
+	t.Setenv("AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS", "unparseable")
+	if got := sessionSinkFlushIntervalFromEnv(); got != 5*time.Second {
+		t.Fatalf("unparseable = %v, want 5s default", got)
+	}
+	t.Setenv("AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS", "1")
+	if got := sessionSinkFlushIntervalFromEnv(); got != 1*time.Second {
+		t.Fatalf("1 = %v, want 1s", got)
+	}
+	t.Setenv("AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS", "60")
+	if got := sessionSinkFlushIntervalFromEnv(); got != 60*time.Second {
+		t.Fatalf("60 = %v, want 60s", got)
+	}
+	t.Setenv("AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS", "0")
+	if got := sessionSinkFlushIntervalFromEnv(); got != 1*time.Second {
+		t.Fatalf("0 clamps low = %v, want 1s", got)
+	}
+	t.Setenv("AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS", "-5")
+	if got := sessionSinkFlushIntervalFromEnv(); got != 1*time.Second {
+		t.Fatalf("negative clamps low = %v, want 1s", got)
+	}
+	t.Setenv("AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS", "61")
+	if got := sessionSinkFlushIntervalFromEnv(); got != 60*time.Second {
+		t.Fatalf("61 clamps high = %v, want 60s", got)
+	}
+	t.Setenv("AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS", " 30 ")
+	if got := sessionSinkFlushIntervalFromEnv(); got != 30*time.Second {
+		t.Fatalf("trimmed = %v, want 30s", got)
+	}
+}
