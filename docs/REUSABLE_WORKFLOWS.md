@@ -505,14 +505,21 @@ choose the stability/immutability level they want:
   `workflow-helper` refs are pinned to `@vX.Y.Z`.
 - **`@vX.Y.Z` (or its 40-char commit SHA)**: releases cut via
   `just release vX.Y.Z --push` ([`scripts/release.sh`](../scripts/release.sh))
-  create a detached release commit off `main` that rewrites all `action@main`
-  and `actions/workflow-helper@main` refs in `reusable-*.yml` to `@vX.Y.Z`,
-  giving all first-party code (the caller wrapper, `action`, and
+  or via [`.github/workflows/release.yml`](../.github/workflows/release.yml)
+  (`workflow_dispatch`, defaulting to `dry_run: true`) create a detached release
+  commit off `main` that rewrites all `action@main` and
+  `actions/workflow-helper@main` refs in `reusable-*.yml` to `@vX.Y.Z`, giving
+  all first-party code (the caller wrapper, `action`, and
   `actions/workflow-helper`) an immutable pin without adding release-bump
   commits to `main`. Note that third-party actions invoked inside the wrappers
   (such as `actions/checkout@v7` and `actions/create-github-app-token@v2`) still
   reference major tags; byte-for-byte immutability across third-party steps
-  requires vendoring the workflows in your own repository.
+  requires vendoring the workflows in your own repository. When triggering live
+  releases via `release.yml`, configure either `secrets.RELEASE_PAT` or
+  `vars.RELEASE_BOT_APP_ID` + `secrets.RELEASE_BOT_PRIVATE_KEY` (`Contents: Read
+  & write` + `Workflows: Read & write`) so pushing the detached workflow-pinning
+  commit succeeds and triggers the downstream `v*.*.*` build/chart/release-notes
+  workflows.
 
 ## Preflight verification
 
