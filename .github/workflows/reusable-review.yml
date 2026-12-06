@@ -153,6 +153,9 @@ jobs:
           elif [ "$REVIEW_RESULT" = "success" ]; then
             outcome="completed"
             details="Verdict=${VERDICT:-none}, findings=${FINDINGS:-0}"
+          elif [ "$REVIEW_RESULT" = "cancelled" ]; then
+            outcome="cancelled"
+            details="Review run cancelled"
           fi
           if [ -n "$base_hub" ] && [ -n "$SESSION_ID" ]; then
             session_url="${base_hub}/s/${SESSION_ID}"

@@ -48,6 +48,16 @@ on:
         required: false
         type: number
         default: 20
+      status-comments:
+        description: Post/update sticky status timeline comments on claimed issues
+        required: false
+        type: boolean
+        default: true
+      session-hub-url:
+        description: Optional Session Hub base URL (no trailing slash) for clickable session links
+        required: false
+        type: string
+        default: ""
     outputs:
       ready:
         description: Number of unblocked queued issues claimed for solving
@@ -94,6 +104,30 @@ jobs:
           block-labels: ${{ inputs.block-labels }}
           max-dispatch: ${{ inputs.max-dispatch }}
           dry-run: ${{ (inputs.dry-run || inputs.author-runner == '') && 'true' || 'false' }}
+
+  solve_status_start:
+    name: "Status: Chained Solve #${{ matrix.issue_number }}"
+    needs: find_ready
+    if: ${{ inputs.status-comments && !inputs.dry-run && inputs.author-runner != '' && needs.find_ready.outputs.ready_issues != '' && needs.find_ready.outputs.ready_issues != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        issue_number: ${{ fromJSON(needs.find_ready.outputs.ready_issues) }}
+    steps:
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: status-comment
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          issue-number: ${{ matrix.issue_number }}
+          status-stage: solve
+          status-outcome: started
+          status-details: "Starting chained issue solve"
+          status-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   solve:
     name: "Solve Chained Issue #${{ matrix.issue_number }}"
@@ -155,3 +189,128 @@ jobs:
           path: ${{ runner.temp }}/agent-dirty-workdir
           retention-days: 7
           if-no-files-found: ignore
+
+      - id: status_meta
+        if: always()
+        shell: bash
+        env:
+          SKIPPED: ${{ steps.hydrate.outputs.skip }}
+          RUN_OUTCOME: ${{ steps.run.outcome }}
+          BRANCH: ${{ steps.hydrate.outputs.branch }}
+          PR_NUMBER: ${{ steps.run.outputs.pr-number }}
+          SESSION_ID: ${{ steps.run.outputs.session-id }}
+          WIP_ARTIFACT_URL: ${{ steps.upload_snapshot.outputs.artifact-url }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/agent-chain-status"
+          jq -n \
+            --arg skipped "$SKIPPED" \
+            --arg run_outcome "$RUN_OUTCOME" \
+            --arg branch "$BRANCH" \
+            --arg pr_number "$PR_NUMBER" \
+            --arg session_id "$SESSION_ID" \
+            --arg wip_artifact_url "$WIP_ARTIFACT_URL" \
+            '{skipped:$skipped, run_outcome:$run_outcome, branch:$branch, pr_number:$pr_number, session_id:$session_id, wip_artifact_url:$wip_artifact_url}' \
+            > "${RUNNER_TEMP}/agent-chain-status/status.json"
+
+      - if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-chain-status-${{ github.run_id }}-${{ github.run_attempt }}-issue-${{ matrix.issue_number }}
+          path: ${{ runner.temp }}/agent-chain-status
+          retention-days: 1
+          if-no-files-found: ignore
+
+  solve_status_end:
+    name: "Status: Chained Solve Result #${{ matrix.issue_number }}"
+    needs: [find_ready, solve]
+    if: ${{ always() && inputs.status-comments && !inputs.dry-run && inputs.author-runner != '' && needs.find_ready.outputs.ready_issues != '' && needs.find_ready.outputs.ready_issues != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        issue_number: ${{ fromJSON(needs.find_ready.outputs.ready_issues) }}
+    steps:
+      - id: download_meta
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: agent-chain-status-${{ github.run_id }}-${{ github.run_attempt }}-issue-${{ matrix.issue_number }}
+          path: ${{ runner.temp }}/agent-chain-status
+
+      - id: summary
+        shell: bash
+        env:
+          SOLVE_RESULT: ${{ needs.solve.result }}
+          SESSION_HUB_URL: ${{ inputs.session-hub-url }}
+        run: |
+          set -euo pipefail
+          status_file="${RUNNER_TEMP}/agent-chain-status/status.json"
+          outcome="failed"
+          details="Chained solve run failed or timed out (result=${SOLVE_RESULT})"
+          if [ "$SOLVE_RESULT" = "cancelled" ]; then
+            outcome="cancelled"
+            details="Chained solve run cancelled"
+          fi
+          session_url=""
+          base_hub="${SESSION_HUB_URL%/}"
+
+          if [ -f "$status_file" ]; then
+            skipped="$(jq -r '.skipped // ""' "$status_file")"
+            run_outcome="$(jq -r '.run_outcome // ""' "$status_file")"
+            branch="$(jq -r '.branch // ""' "$status_file")"
+            pr_number="$(jq -r '.pr_number // ""' "$status_file")"
+            session_id="$(jq -r '.session_id // ""' "$status_file")"
+            wip_artifact_url="$(jq -r '.wip_artifact_url // ""' "$status_file")"
+
+            if [ "$skipped" = "true" ]; then
+              outcome="skipped"
+              details="Skipped by hydration/loop guard"
+            elif [ "$run_outcome" = "success" ]; then
+              outcome="completed"
+              if [ -n "$pr_number" ]; then
+                details="Opened PR #${pr_number} (branch ${branch})"
+              else
+                details="Updated branch ${branch}"
+              fi
+            elif [ "$run_outcome" = "cancelled" ] || [ "$SOLVE_RESULT" = "cancelled" ]; then
+              outcome="cancelled"
+              details="Chained solve run cancelled"
+              if [ -n "$wip_artifact_url" ]; then
+                details="${details}; [WIP patch](${wip_artifact_url})"
+              fi
+            else
+              outcome="failed"
+              details="Chained solve failed (outcome=${run_outcome:-unknown})"
+              if [ -n "$wip_artifact_url" ]; then
+                details="${details}; [WIP patch](${wip_artifact_url})"
+              fi
+            fi
+
+            if [ -n "$base_hub" ] && [ -n "$session_id" ]; then
+              session_url="${base_hub}/s/${session_id}"
+            fi
+          fi
+
+          {
+            printf 'outcome=%s\n' "$outcome"
+            printf 'details<<AGENTRUNNER_STATUS_EOF\n%s\nAGENTRUNNER_STATUS_EOF\n' "$details"
+            printf 'session_url=%s\n' "$session_url"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: status-comment
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          issue-number: ${{ matrix.issue_number }}
+          status-stage: solve
+          status-outcome: ${{ steps.summary.outputs.outcome }}
+          status-details: ${{ steps.summary.outputs.details }}
+          status-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          status-session-url: ${{ steps.summary.outputs.session_url }}
