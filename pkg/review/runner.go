@@ -103,7 +103,11 @@ type Runner struct {
 
 // Run spawns `pi`, executes the review prompt, streams GitHub Actions log
 // groups to logOut, optionally posts to GitHub, and returns the Outcome.
-func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outcome, error) {
+// The named `err` return lets the deferred final-upload closure below observe
+// the exact terminal error. The local `outcome` variable (not the named first
+// return) drives the closure's `outcome == nil` ⇔ failed-run logic: it stays
+// nil on every error return, which return literal &Outcome{...} values.
+func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (runOutcome *Outcome, err error) {
 	if logOut == nil {
 		logOut = io.Discard
 	}
@@ -377,6 +381,15 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outco
 				meta.Verdict = outcome.Result.Verdict
 				meta.Findings = len(outcome.Result.Comments)
 			}
+			switch {
+			case err != nil:
+				meta.Error = boundSessionArchiveError(err)
+				failedExitCode := 1
+				meta.ExitCode = &failedExitCode
+			case outcome != nil:
+				outcomeExitCode := outcome.ExitCode
+				meta.ExitCode = &outcomeExitCode
+			}
 			if len(wipPatch) > 0 {
 				meta.HasWIPPatch = true
 				meta.WIPPatchBaseSHA = wipPatchBaseSHA
@@ -641,6 +654,12 @@ func sendPromptWithTransportRetries(
 
 			res, err := client.Send(ctx, promptCmd)
 			if err != nil {
+				// Mirror streamUntilEnd's timeout semantics: when the run's
+				// context expired while awaiting the response, report the
+				// timeout itself rather than a generic send failure.
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return "", fmt.Errorf("review timed out or cancelled: %w", ctxErr)
+				}
 				return "", fmt.Errorf("sending prompt: %w", err)
 			}
 			if !res.Success && strings.Contains(strings.ToLower(res.Error), "already processing") {
@@ -665,7 +684,7 @@ func sendPromptWithTransportRetries(
 			}
 		}
 
-		attemptText, attemptTurns, err := streamUntilEnd(ctx, events, remainingTurns, client, logOut)
+		attemptText, attemptTurns, err := streamUntilEnd(ctx, events, remainingTurns, maxTurns, client, logOut)
 		turns.Add(int64(attemptTurns))
 		if err == nil {
 			return attemptText, nil
@@ -725,10 +744,15 @@ func waitForBackoffOrActiveTurn(
 	}
 }
 
+// streamUntilEnd consumes pi RPC events until agent_end or a terminal failure.
+// remainingTurns is the per-attempt turn budget (leftover of the configured
+// total); configuredMaxTurns is the configured total, used only for reporting
+// so mid-run attempts quote the configured limit, not the leftover budget.
 func streamUntilEnd(
 	ctx context.Context,
 	events <-chan pirpc.Event,
-	maxTurns int,
+	remainingTurns int,
+	configuredMaxTurns int,
 	client *pirpc.Client,
 	logOut io.Writer,
 ) (string, int, error) {
@@ -756,9 +780,13 @@ func streamUntilEnd(
 			switch evType {
 			case "turn_start":
 				turns++
-				if maxTurns > 0 && turns > maxTurns {
+				if remainingTurns > 0 && turns > remainingTurns {
 					_ = client.Stop()
-					return "", turns, fmt.Errorf("exceeded maxTurns (%d)", maxTurns)
+					reportedMax := configuredMaxTurns
+					if reportedMax <= 0 {
+						reportedMax = remainingTurns
+					}
+					return "", turns, fmt.Errorf("exceeded maxTurns (%d)", reportedMax)
 				}
 			case "tool_execution_start":
 				closeGroup()
