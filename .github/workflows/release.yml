@@ -45,15 +45,15 @@ jobs:
             exit 1
           fi
 
-          if [ "$HAS_PAT" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "use_app=false" >> "$GITHUB_OUTPUT"
+            echo "auth_mode=dry-run" >> "$GITHUB_OUTPUT"
+          elif [ "$HAS_PAT" = "true" ]; then
             echo "use_app=false" >> "$GITHUB_OUTPUT"
             echo "auth_mode=pat" >> "$GITHUB_OUTPUT"
           elif [ -n "$APP_ID" ] && [ "$HAS_APP_KEY" = "true" ]; then
             echo "use_app=true" >> "$GITHUB_OUTPUT"
             echo "auth_mode=app" >> "$GITHUB_OUTPUT"
-          elif [ "$DRY_RUN" = "true" ]; then
-            echo "use_app=false" >> "$GITHUB_OUTPUT"
-            echo "auth_mode=dry-run" >> "$GITHUB_OUTPUT"
           else
             echo "::error::Live release requires secrets.RELEASE_PAT or both vars.RELEASE_BOT_APP_ID and secrets.RELEASE_BOT_PRIVATE_KEY (Contents: Read & write + Workflows: Read & write)."
             exit 1
@@ -73,7 +73,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.RELEASE_PAT || steps.app_token.outputs.token || github.token }}
+          token: ${{ inputs.dry_run && github.token || secrets.RELEASE_PAT || steps.app_token.outputs.token }}
 
       - name: Run scripts/release.sh
         env:
