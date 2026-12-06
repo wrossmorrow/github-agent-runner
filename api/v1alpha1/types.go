@@ -194,8 +194,8 @@ type SessionSinkSpec struct {
 	// default (2 MiB); negative values are rejected by Validate().
 	MaxPatchBytes int `json:"maxPatchBytes,omitempty"`
 	// FlushIntervalSeconds sets the cadence (in seconds) between incremental
-	// status="active" transcript flushes. Zero selects the default (5s); values
-	// outside [1, 60] are rejected by Validate(). Rendered as the agent
+	// status="active" transcript flushes. Must be zero (default 5s) or within
+	// [1, 60]; values outside that range are rejected by Validate(). Rendered as the agent
 	// container env AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS.
 	FlushIntervalSeconds int `json:"flushIntervalSeconds,omitempty"`
 }
