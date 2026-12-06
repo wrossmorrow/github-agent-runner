@@ -149,7 +149,7 @@ jobs:
 > | `agent-chain-issues.yml` (`reusable-chain-issues.yml`) | `contents: read` + `issues: write` + `pull-requests: read` + `actions: read` |
 >
 > Without them, the sticky `<!-- agentrunner:status -->` timeline fails static
-> permission validation at workflow startup. The optional `session-hub-url` input
+> permission validation at workflow startup (`agent-chain-issues.yml` already grants `issues: write` + `actions: read`, so existing callers need no permission changes for chained solve status rows). The optional `session-hub-url` input
 > (no trailing slash, e.g. `https://session-hub.example.com`) turns the `[Session]`
 > links in the sticky comment into clickable URLs; leave it unset otherwise.
 >

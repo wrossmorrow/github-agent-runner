@@ -404,14 +404,18 @@ jobs:
 
 ## 7. Reusable Agent Chain Issues (`reusable-chain-issues.yml`)
 
-Automatically advances dependent issue chains (`1A → 1B → 1C`) when an upstream blocker closes as `completed` in two jobs:
+Automatically advances dependent issue chains (`1A → 1B → 1C`) when an upstream blocker closes as `completed`:
 
 1. `find_ready` (`ubuntu-latest`, `issues: write`, `pull-requests: read`) invokes `find-ready-dependents` in `actions/workflow-helper`:
    - When `trigger-issue` is set, verifies the closed issue finished with `state == "closed"` and `state_reason == "completed"` (`not_planned` closures never unblock downstream work).
    - Scans open issues carrying `queue-label` (default `queued-solve`), ignoring pull requests, block labels (`block-labels`, default `needs-human,do-not-merge,blocked`), and issues that already have an open `bot/issue-<N>` PR.
    - Parses same-repo `Depends on #N` / `Blocked by #N` declarations outside fenced code blocks and confirms **every** listed dependency is `closed` + `completed` (requiring at least one dependency, and including `trigger-issue` when set).
-   - Claims up to `max-dispatch` (default `2`) ready issues atomically by deleting `queued-solve` (`404` = another concurrent close already claimed it, skipped cleanly; `dry-run: true` logs candidates with zero mutations) and outputs `ready-issues`.
-2. `solve` (`author-runner`, conditional matrix over `ready_issues` with `max-parallel: 2` when `!dry-run` and `author-runner` is set) runs the solve directly in-workflow (`hydrate-issue` → checkout → `action@main` → `save-dirty-workdir` snapshot) instead of posting `/solve` comments or triggering `workflow_dispatch` with `GITHUB_TOKEN`, which GitHub Actions suppresses to prevent recursion.
+   - Claims up to `max-dispatch` (default `2`) ready issues atomically by deleting `queued-solve` (`404` = another concurrent close already claimed it, skipped cleanly; `dry-run: true` logs candidates with zero mutations) and outputs `ready-issues`. When `author-runner` is empty, `find_ready` forces dry-run mode so queue labels are never removed without a downstream `solve` job.
+2. `solve_status_start` (`ubuntu-latest`, `issues: write`, matrix over `ready_issues` when `status-comments: true` and `!dry-run`) writes the sticky `<!-- agentrunner:status -->` `solve — started` row on each claimed issue.
+3. `solve` (`author-runner`, conditional matrix over `ready_issues` with `max-parallel: 2` when `!dry-run` and `author-runner` is set) runs the solve directly in-workflow (`hydrate-issue` → checkout → `action@main` → `save-dirty-workdir` snapshot) instead of posting `/solve` comments or triggering `workflow_dispatch` with `GITHUB_TOKEN`, which GitHub Actions suppresses to prevent recursion.
+4. `solve_status_end` (`ubuntu-latest`, `issues: write`, `actions: read`, `always()`) updates each claimed issue's sticky status row with `completed` (PR link), `skipped`, `cancelled`, or `failed` (with optional `[Session]` and `[WIP patch]` links).
+
+> **Note:** Claiming an issue removes `queued-solve` during `find_ready` (before `solve` starts), **not** the open issue itself — the issue remains open until its PR is reviewed and merged (with `Closes #<N>` in the PR body). If the solve fails or is cancelled, `queued-solve` is not re-added automatically (inspect the sticky status comment and re-trigger via `/solve` or `/solve resume [run-id]`).
 
 | Input | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
@@ -424,9 +428,11 @@ Automatically advances dependent issue chains (`1A → 1B → 1C`) when an upstr
 | `verify-command` | no | `just check` | Validation command the agent runs before opening a PR |
 | `model` | no | `""` | Optional per-run model override for chained solve runs |
 | `timeout-minutes` | no | `20` | Job timeout in minutes for each chained solve run |
+| `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comments on claimed issues |
+| `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 
 - Secrets: none
-- Permissions: `contents: read`, `issues: write`, `pull-requests: read`, `actions: read` (`find_ready` holds `issues: write` + `pull-requests: read`; `solve` keeps `contents: read`, `issues: read`, `actions: read`)
+- Permissions: `contents: read`, `issues: write`, `pull-requests: read`, `actions: read` (`find_ready` holds `issues: write` + `pull-requests: read`; `solve` keeps `contents: read`, `issues: read`, `actions: read`; `solve_status_start` holds `issues: write`; `solve_status_end` holds `issues: write` + `actions: read`)
 - Outputs: `ready`, `skipped`, `failed`, `ready-issues`
 
 ```yaml

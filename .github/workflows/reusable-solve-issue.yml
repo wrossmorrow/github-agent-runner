@@ -215,6 +215,12 @@ jobs:
             else
               details="Updated branch ${BRANCH}"
             fi
+          elif [ "$SOLVE_RESULT" = "cancelled" ]; then
+            outcome="cancelled"
+            details="Solve run cancelled"
+            if [ -n "$WIP_ARTIFACT_URL" ]; then
+              details="${details}; [WIP patch](${WIP_ARTIFACT_URL})"
+            fi
           elif [ -n "$WIP_ARTIFACT_URL" ]; then
             details="${details}; [WIP patch](${WIP_ARTIFACT_URL})"
           fi

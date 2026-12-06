@@ -276,12 +276,17 @@ jobs:
       - id: summary
         shell: bash
         env:
+          CONFLICT_FIX_RESULT: ${{ needs.conflict_fix.result }}
           SESSION_HUB_URL: ${{ inputs.session-hub-url }}
         run: |
           set -euo pipefail
           status_file="${RUNNER_TEMP}/agent-conflict-status/status.json"
           outcome="failed"
           details="Conflict resolution run failed or timed out"
+          if [ "$CONFLICT_FIX_RESULT" = "cancelled" ]; then
+            outcome="cancelled"
+            details="Conflict resolution cancelled"
+          fi
           session_url=""
           add_labels=""
           base_hub="${SESSION_HUB_URL%/}"
@@ -305,6 +310,12 @@ jobs:
             elif [ "$run_outcome" = "success" ]; then
               outcome="completed"
               details="Rebased and pushed conflict resolution to ${head_ref:-PR branch}"
+            elif [ "$run_outcome" = "cancelled" ] || [ "$CONFLICT_FIX_RESULT" = "cancelled" ]; then
+              outcome="cancelled"
+              details="Conflict resolution cancelled (branch=${head_ref:-unknown})"
+              if [ -n "$wip_artifact_url" ]; then
+                details="${details}; [WIP patch](${wip_artifact_url})"
+              fi
             else
               outcome="failed"
               details="Conflict resolution failed (outcome=${run_outcome:-unknown}, branch=${head_ref:-unknown})"
