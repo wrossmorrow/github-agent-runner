@@ -2,6 +2,7 @@ package action
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -512,36 +513,30 @@ func TestActionIssueNumberRejectsMalformed(t *testing.T) {
 	}
 }
 
-// TestActionStatusOutputExposed verifies the composite action parses the
-// trailer's status (daemon-stamped COMPLETED | NOOP | BLOCKED | FAILED for
-// write runs) and exposes it as the step output `status`.
-func TestActionStatusOutputExposed(t *testing.T) {
-	script := extractRunScript(t)
+// runActionWithTrailer runs the composite action script against a stub curl
+// that prints the given AGENTRUNNER_RESULT trailer line, and returns the
+// GITHUB_OUTPUT contents, the GITHUB_STEP_SUMMARY contents, and the step exit
+// code.
+func runActionWithTrailer(t *testing.T, script, outputMode, trailer string, extraEnv ...string) (outputs, summary string, exitCode int) {
+	t.Helper()
 	bin := t.TempDir()
 	wrap := t.TempDir()
-	stub := `#!/bin/bash
-cat > /dev/null
-cat <<'OUT'
-AGENTRUNNER_RESULT={"status":"NOOP","summary":"already in place","findings":0,"turns":1,"exitCode":0,"sessionId":"sess-status"}
-OUT
-`
+	stub := "#!/bin/bash\ncat > /dev/null\ncat <<'OUT'\n" + trailer + "\nOUT\n"
 	if err := os.WriteFile(filepath.Join(bin, "curl"), []byte(stub), 0o755); err != nil {
 		t.Fatalf("write stub curl: %v", err)
 	}
 	outFile := filepath.Join(wrap, "gh_output")
-	if err := os.WriteFile(outFile, []byte{}, 0o644); err != nil {
-		t.Fatalf("write output file: %v", err)
-	}
 	summaryFile := filepath.Join(wrap, "gh_summary")
-	if err := os.WriteFile(summaryFile, []byte{}, 0o644); err != nil {
-		t.Fatalf("write summary file: %v", err)
+	for _, f := range []string{outFile, summaryFile} {
+		if err := os.WriteFile(f, []byte{}, 0o644); err != nil {
+			t.Fatalf("write file %s: %v", f, err)
+		}
 	}
-	cmd := exec.Command("bash", "-c", script)
-	cmd.Env = []string{
+	env := []string{
 		"AGENT_INSTRUCTIONS=test instruction",
 		"AGENT_FAIL_ON=error",
-		"AGENT_OUTPUT=branch-commit",
-		"AGENT_BRANCH=bot/x",
+		"AGENT_OUTPUT=" + outputMode,
+		"AGENT_BRANCH=",
 		"AGENT_OPEN_PR=false",
 		"AGENT_TAG=",
 		"AGENT_PR_NUMBER=",
@@ -557,22 +552,144 @@ OUT
 		"GITHUB_STEP_SUMMARY=" + summaryFile,
 		"PATH=" + bin + ":" + os.Getenv("PATH"),
 	}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("run script: %v\n%s", err, out)
+	env = append(env, extraEnv...)
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Env = env
+	var ee *exec.ExitError
+	combined, err := cmd.CombinedOutput()
+	switch {
+	case err == nil:
+		exitCode = 0
+	case errors.As(err, &ee):
+		exitCode = ee.ExitCode()
+	default:
+		t.Fatalf("run script: %v\n%s", err, combined)
 	}
-	raw, err := os.ReadFile(outFile)
-	if err != nil {
-		t.Fatalf("read output file: %v", err)
+	raw, rerr := os.ReadFile(outFile)
+	if rerr != nil {
+		t.Fatalf("read output file: %v", rerr)
 	}
-	content := string(raw)
-	if !strings.Contains(content, "status=NOOP") {
-		t.Fatalf("expected status=NOOP in step outputs, got:\n%s", content)
+	rawSummary, _ := os.ReadFile(summaryFile)
+	return string(raw), string(rawSummary), exitCode
+}
+
+// outputKeyValue returns the value of a GITHUB_OUTPUT key, handling both the
+// `key=value` form and the heredoc (`key<<EOF ... EOF`) form used for
+// multi-line values such as verdict and summary.
+func outputKeyValue(t *testing.T, outputs, key string) string {
+	t.Helper()
+	lines := strings.Split(outputs, "\n")
+	for i := 0; i < len(lines); i++ {
+		if delim, ok := strings.CutPrefix(lines[i], key+"<<"); ok {
+			for j := i + 1; j < len(lines); j++ {
+				if lines[j] == delim {
+					return strings.Join(lines[i+1:j], "\n")
+				}
+			}
+			t.Fatalf("unterminated heredoc for key %q in outputs:\n%s", key, outputs)
+		}
+		if v, ok := strings.CutPrefix(lines[i], key+"="); ok {
+			return v
+		}
 	}
-	if !strings.Contains(content, "verdict") {
-		t.Fatalf("expected verdict output key (empty for write runs) in step outputs, got:\n%s", content)
+	t.Fatalf("key %q not found in outputs:\n%s", key, outputs)
+	return ""
+}
+
+// TestActionStatusOutputExposed verifies the writer/reviewer consumer surface
+// of the composite action: writer runs (branch-commit / revert-pr) expose the
+// daemon-stamped status (COMPLETED | NOOP | BLOCKED | FAILED) via the `status`
+// output and a `- **Status:**` step-summary line (never a Verdict line),
+// reviewer runs expose `verdict` via the `verdict` output and a
+// `- **Verdict:**` step-summary line (never a Status line), and writer runs
+// against an older daemon that emits no trailer status fall back to
+// COMPLETED on clean exits and FAILED otherwise.
+func TestActionStatusOutputExposed(t *testing.T) {
+	script := extractRunScript(t)
+	writerTrailer := func(status, exitCode string) string {
+		return `AGENTRUNNER_RESULT={"status":"` + status + `","summary":"s","findings":0,"turns":1,"exitCode":` + exitCode + `,"sessionId":"sess-w"}`
 	}
-	summaryRaw, _ := os.ReadFile(summaryFile)
-	if !strings.Contains(string(summaryRaw), "**Status:** `NOOP`") {
-		t.Fatalf("expected Status line in step summary, got:\n%s", string(summaryRaw))
+	tests := []struct {
+		name             string
+		outputMode       string
+		trailer          string
+		wantStatus       string
+		wantVerdict      string
+		wantSummary      string
+		forbidSummaryKey string
+		wantExitCode     int
+	}{
+		{
+			name: "writer completed", outputMode: "branch-commit",
+			trailer:    writerTrailer("COMPLETED", "0"),
+			wantStatus: "COMPLETED", wantVerdict: "",
+			wantSummary: "- **Status:** `COMPLETED`", forbidSummaryKey: "**Verdict:**", wantExitCode: 0,
+		},
+		{
+			name: "writer noop", outputMode: "revert-pr",
+			trailer:    writerTrailer("NOOP", "0"),
+			wantStatus: "NOOP", wantVerdict: "",
+			wantSummary: "- **Status:** `NOOP`", forbidSummaryKey: "**Verdict:**", wantExitCode: 0,
+		},
+		{
+			name: "writer blocked", outputMode: "branch-commit",
+			trailer:    writerTrailer("BLOCKED", "1"),
+			wantStatus: "BLOCKED", wantVerdict: "",
+			wantSummary: "- **Status:** `BLOCKED`", forbidSummaryKey: "**Verdict:**", wantExitCode: 1,
+		},
+		{
+			name: "writer failed", outputMode: "branch-commit",
+			trailer:    writerTrailer("FAILED", "1"),
+			wantStatus: "FAILED", wantVerdict: "",
+			wantSummary: "- **Status:** `FAILED`", forbidSummaryKey: "**Verdict:**", wantExitCode: 1,
+		},
+		{
+			name:       "old daemon writer clean exit falls back to completed",
+			outputMode: "branch-commit",
+			trailer:    `AGENTRUNNER_RESULT={"summary":"s","findings":0,"turns":1,"exitCode":0,"sessionId":"sess-old"}`,
+			wantStatus: "COMPLETED", wantVerdict: "",
+			wantSummary: "- **Status:** `COMPLETED`", forbidSummaryKey: "**Verdict:**", wantExitCode: 0,
+		},
+		{
+			name:       "old daemon writer with error falls back to failed",
+			outputMode: "revert-pr",
+			trailer:    `AGENTRUNNER_RESULT={"summary":"","findings":0,"turns":1,"exitCode":1,"error":"push rejected","sessionId":"sess-old"}`,
+			wantStatus: "FAILED", wantVerdict: "",
+			wantSummary: "- **Status:** `FAILED`", forbidSummaryKey: "**Verdict:**", wantExitCode: 1,
+		},
+		{
+			name:       "reviewer verdict output and summary",
+			outputMode: "stdout",
+			trailer:    `AGENTRUNNER_RESULT={"verdict":"APPROVE","summary":"ok","findings":0,"turns":1,"exitCode":0,"sessionId":"sess-r"}`,
+			wantStatus: "", wantVerdict: "APPROVE",
+			wantSummary: "- **Verdict:** `APPROVE`", forbidSummaryKey: "**Status:**", wantExitCode: 0,
+		},
+		{
+			name:       "old daemon reviewer keeps empty status",
+			outputMode: "pr-review",
+			trailer:    `AGENTRUNNER_RESULT={"verdict":"COMMENT","summary":"ok","findings":2,"turns":1,"exitCode":0,"sessionId":"sess-r"}`,
+			wantStatus: "", wantVerdict: "COMMENT",
+			wantSummary: "- **Verdict:** `COMMENT`", forbidSummaryKey: "**Status:**", wantExitCode: 0,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			outputs, summary, exitCode := runActionWithTrailer(t, script, tc.outputMode, tc.trailer)
+			if got := outputKeyValue(t, outputs, "status"); got != tc.wantStatus {
+				t.Fatalf("status output = %q, want %q\noutputs:\n%s", got, tc.wantStatus, outputs)
+			}
+			if got := outputKeyValue(t, outputs, "verdict"); got != tc.wantVerdict {
+				t.Fatalf("verdict output = %q, want %q\noutputs:\n%s", got, tc.wantVerdict, outputs)
+			}
+			if !strings.Contains(summary, tc.wantSummary) {
+				t.Fatalf("expected %q in step summary, got:\n%s", tc.wantSummary, summary)
+			}
+			if strings.Contains(summary, tc.forbidSummaryKey) {
+				t.Fatalf("step summary must not contain %q, got:\n%s", tc.forbidSummaryKey, summary)
+			}
+			if exitCode != tc.wantExitCode {
+				t.Fatalf("exit code = %d, want %d", exitCode, tc.wantExitCode)
+			}
+		})
 	}
 }

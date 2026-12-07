@@ -178,7 +178,7 @@ jobs:
 ```
 
 ### Thin Composite Action (`my-org/agent-review/action.yml`)
-Because `agentrunnerd` runs inside the `agent` sidecar, the stock `runner` image needs **no custom CLI or toolchain binaries**. A thin composite action posts the job inputs to localhost, streams GitHub Actions log groups back to stdout, and exits with the daemon's verdict status:
+Because `agentrunnerd` runs inside the `agent` sidecar, the stock `runner` image needs **no custom CLI or toolchain binaries**. A thin composite action posts the job inputs to localhost, streams GitHub Actions log groups back to stdout, and exits with the daemon's verdict (reviewer outputs) or run status (write outputs):
 
 ```yaml
 name: Agentic Review
@@ -235,7 +235,7 @@ A numbered `/opt/agents/*.md` → `$PI_CODING_AGENT_DIR/AGENTS.md` cascade clean
 2. **Summarize diff without stuffing context**: Computes `git diff --stat` and changed file paths against the PR base/head SHAs rather than embedding the entire diff into the prompt; `pi` uses its `read` and `git` tools to inspect hunks and files on demand (handling large diffs naturally).
 3. **Spawn `pi` in RPC mode**: Uses a Go `pi --mode rpc` JSONL client configured to talk to the Model Gateway / Agent Router with CI attribution headers (`x-session-id`, `x-github-repo`, `x-github-run-id`, `x-github-pr`), optionally archiving session logs (`parts/*.jsonl.gz`, `metadata.json`, `_closed`) to object storage (e.g., S3).
 4. **Stream & supervise**: Maps streaming RPC events (tool calls, turns) into GitHub Actions log groups (`::group::` / `::endgroup::`) streamed back to the `runner` step stdout while enforcing `maxTurns` and `maxDuration`.
-5. **Collect structured output**: Requires `pi` to emit a structured review payload:
+5. **Collect structured output**: Requires `pi` to emit a structured review payload for reviewer outputs (or a run-status payload for write outputs, where `agentrunnerd` stamps the final `COMPLETED` | `NOOP` | `BLOCKED` | `FAILED` status instead of a verdict):
    ```json
    {
      "verdict": "REQUEST_CHANGES",
@@ -248,6 +248,15 @@ A numbered `/opt/agents/*.md` → `$PI_CODING_AGENT_DIR/AGENTS.md` cascade clean
          "body": "..."
        }
      ]
+   }
+   ```
+   For write-branch outputs (`branch-commit` / `revert-pr`), the agent instead reports whether it completed the requested task:
+   ```json
+   {
+     "status": "COMPLETED",
+     "title": "Add token expiry validation",
+     "summary": "Implemented expiry check; just check passes.",
+     "comments": []
    }
    ```
 6. **Post via GitHub App token & exit**: When `output` is `pr-review` or `comment`, `agentrunnerd` posts the review via `gh` using the App-RBAC-constrained `/tokens/token` from `github-auth`, and returns a non-zero status if any finding meets or exceeds `failOn`.

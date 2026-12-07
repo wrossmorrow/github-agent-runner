@@ -24,6 +24,21 @@ canonical callers are [`agent-review.yml`](../.github/workflows/agent-review.yml
 [`agent-security-audit.yml`](../.github/workflows/agent-security-audit.yml), and
 [`agent-chain-issues.yml`](../.github/workflows/agent-chain-issues.yml).
 
+**Writer run-status contract:** the write-branch workflows (`reusable-solve-issue.yml`,
+`reusable-fix-pr.yml`, `reusable-sync-prs.yml` conflict-fix, `reusable-chain-issues.yml`
+solve) consume the composite action's `status` output instead of `verdict` (which
+stays empty for write runs). `agentrunnerd` stamps one of:
+
+- `COMPLETED` — edits made, local validation passed, and the push succeeded; exit 0.
+- `NOOP` — nothing to do (the change is already in place); a success like
+  `COMPLETED` (exit 0) that skips the commit/PR churn.
+- `BLOCKED` / `FAILED` — guardrail, base-ref validation, or push failure
+  (fail-closed); the action step exits non-zero.
+
+Reviewer workflows (`reusable-review.yml`, `reusable-security-audit.yml`, the
+automerge audit) keep the `verdict` output (`APPROVE` | `COMMENT` |
+`REQUEST_CHANGES`) and an empty `status`.
+
 ## Calling a reusable workflow
 
 ```yaml
@@ -163,6 +178,8 @@ jobs:
 
 If the agent step fails or times out with uncommitted changes in the workspace, `solve` captures `wip.patch` + `manifest.json` (`save-dirty-workdir`, fail-open, 5 MiB cap) and uploads it as a 7-day Actions artifact (`agent-wip-issue-<issue>-<run_id>-<attempt>`), linked as `[WIP patch]` in the sticky status comment's `failed` row.
 
+The solve run reports `status` (see the writer run-status contract above): `COMPLETED` when the branch is pushed and the PR opened, `NOOP` when the issue is already fully implemented (success, no PR churn), or `BLOCKED`/`FAILED` with a non-zero exit when guardrails or the push fail.
+
 ### Resuming a failed run
 
 Comment triggers support `/solve resume [run-id] [extra guidance]` (and `workflow_dispatch` supports `resume-run-id`). When present, hydration lists the repo's WIP artifacts (paginated, `agent-wip-issue-<issue>-*`, non-expired), pins the match to the given run id when provided, downloads and applies `wip.patch` fail-open via `actions/download-artifact` + `git apply`, and passes `allow-dirty: "true"` to the agent step. `actions: read` is required for artifact discovery and download (403 fails open with a warning and falls back to clean-slate).
@@ -214,6 +231,8 @@ jobs:
 ```
 
 If the agent step fails or times out with uncommitted changes in the workspace, `fix` captures `wip.patch` + `manifest.json` (`save-dirty-workdir`, fail-open, 5 MiB cap) and uploads it as a 7-day Actions artifact (`agent-wip-pr-<pr>-<run_id>-<attempt>`), linked as `[WIP patch]` in the sticky status comment's `failed` row.
+
+The fix run reports `status` (see the writer run-status contract above): `COMPLETED` when fixes are pushed, `NOOP` when the PR already satisfies the feedback (success), or `BLOCKED`/`FAILED` (guardrail, base-ref validation, or push failure; non-zero exit).
 
 ### Resuming a failed run
 
@@ -292,7 +311,11 @@ Keeps eligible open PRs up to date after `main` advances in three coordinated jo
    `dry-run: false`, `auto-conflict-fix: true`, and `author-runner` is set)
    hydrates each dirty PR with `fix-mode: conflicts`, rebases onto `base-ref`,
    runs `verify-command`, pushes via `force-with-lease: "true"`, and snapshots a
-   WIP patch artifact on failure.
+   WIP patch artifact on failure. Each conflict-fix run reports `status` (see
+   the writer run-status contract above): `COMPLETED` when the rebased branch is
+   pushed, `NOOP` when the rebase leaves nothing to change (success), or
+   `BLOCKED`/`FAILED` when `base-ref` validation or the push fails (non-zero
+   exit).
 3. `conflict_fix_status` (`ubuntu-latest`, when `status-comments: true`) writes a
    `conflict-fix` sticky status row for each dirty PR in the matrix and adds the
    `needs-human` label when `max-conflict-rounds` is exhausted.
@@ -424,7 +447,7 @@ Automatically advances dependent issue chains (`1A → 1B → 1C`) when an upstr
 3. `solve` (`author-runner`, conditional matrix over `ready_issues` with `max-parallel: 2` when `!dry-run` and `author-runner` is set) runs the solve directly in-workflow (`hydrate-issue` → checkout → `action@main` → `save-dirty-workdir` snapshot) instead of posting `/solve` comments or triggering `workflow_dispatch` with `GITHUB_TOKEN`, which GitHub Actions suppresses to prevent recursion.
 4. `solve_status_end` (`ubuntu-latest`, `issues: write`, `actions: read`, `always()`) updates each claimed issue's sticky status row with `completed` (PR link), `skipped`, `cancelled`, or `failed` (with optional `[Session]` and `[WIP patch]` links).
 
-> **Note:** Claiming an issue removes `queued-solve` during `find_ready` (before `solve` starts), **not** the open issue itself — the issue remains open until its PR is reviewed and merged (with `Closes #<N>` in the PR body). If the solve fails or is cancelled, `queued-solve` is not re-added automatically (inspect the sticky status comment and re-trigger via `/solve` or `/solve resume [run-id]`).
+> **Note:** Claiming an issue removes `queued-solve` during `find_ready` (before `solve` starts), **not** the open issue itself — the issue remains open until its PR is reviewed and merged (with `Closes #<N>` in the PR body). If the solve fails or is cancelled, `queued-solve` is not re-added automatically (inspect the sticky status comment and re-trigger via `/solve` or `/solve resume [run-id]`). Each chained solve run reports `status` (see the writer run-status contract above): `COMPLETED` when the branch is pushed and the PR opened, `NOOP` when the issue is already fully implemented (success), or `BLOCKED`/`FAILED` with a non-zero exit.
 
 | Input | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
