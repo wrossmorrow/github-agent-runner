@@ -141,6 +141,7 @@ class ReusableWorkflowsDocsTest(unittest.TestCase):
         if the job's own result is masked (issue #183).
         """
         conflict_fix = job_block("reusable-sync-prs.yml", "conflict_fix")
+        self.assertRegex(conflict_fix, r"(?m)^    continue-on-error:\s*true\s*$")
         self.assertIn("steps.run.outcome", conflict_fix)
         status = job_block("reusable-sync-prs.yml", "conflict_fix_status")
         self.assertIn("run_outcome", status)

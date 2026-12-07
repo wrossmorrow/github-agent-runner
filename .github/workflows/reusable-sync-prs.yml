@@ -161,6 +161,7 @@ jobs:
     if: ${{ !inputs.dry-run && inputs.auto-conflict-fix && inputs.author-runner != '' && needs.sync.outputs.dirty_prs != '' && needs.sync.outputs.dirty_prs != '[]' }}
     runs-on: ${{ inputs.author-runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
+    continue-on-error: true
     permissions:
       contents: read
       pull-requests: read
