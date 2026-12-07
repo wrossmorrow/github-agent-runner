@@ -254,7 +254,7 @@ func ExtractReleaseResult(text, fallbackTag string) (*Result, error) {
 	if trimmed == "" {
 		return nil, fmt.Errorf("assistant returned empty release notes")
 	}
-	if res, err := ExtractReviewResult(trimmed); err == nil {
+	if res, err := ExtractReviewResult(trimmed, OutputReleaseDraft); err == nil {
 		if strings.TrimSpace(res.Title) == "" {
 			res.Title = fallbackTag
 		}
@@ -292,8 +292,10 @@ func firstMarkdownSummaryLine(md string) string {
 }
 
 // ExtractReviewResult parses a Result from raw JSON or a ```json fenced block
-// within the assistant's final text.
-func ExtractReviewResult(text string) (*Result, error) {
+// within the assistant's final text. Non-write outputs require a non-empty
+// verdict so a stray status-only payload cannot parse into an empty verdict;
+// write outputs (branch-commit / revert-pr) accept a status key instead.
+func ExtractReviewResult(text, output string) (*Result, error) {
 	candidates := extractJSONCandidates(text)
 	var lastErr error
 	for i := len(candidates) - 1; i >= 0; i-- {
@@ -302,7 +304,8 @@ func ExtractReviewResult(text string) (*Result, error) {
 		// reported for a different candidate that parsed without a verdict.
 		lastErr = nil
 		err := json.Unmarshal([]byte(candidates[i]), &res)
-		if err == nil && (res.Verdict != "" || res.Status != "") {
+		accepted := res.Verdict != "" || (res.Status != "" && IsWriteOutput(output))
+		if err == nil && accepted {
 			return &res, nil
 		}
 		if err != nil {

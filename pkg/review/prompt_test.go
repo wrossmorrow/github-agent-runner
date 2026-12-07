@@ -99,7 +99,7 @@ func TestDefaultWriteBranchSystemPromptStatusContract(t *testing.T) {
 
 func TestExtractReviewResultWriterStatus(t *testing.T) {
 	text := "Done.\n```json\n{\"status\":\"NOOP\",\"title\":\"chore: sync\",\"summary\":\"Already up to date\",\"comments\":[]}\n```"
-	res, err := ExtractReviewResult(text)
+	res, err := ExtractReviewResult(text, OutputBranchCommit)
 	if err != nil {
 		t.Fatalf("ExtractReviewResult: %v", err)
 	}
@@ -108,6 +108,18 @@ func TestExtractReviewResultWriterStatus(t *testing.T) {
 	}
 	if res.Verdict != "" {
 		t.Fatalf("verdict = %q, want empty for writer status payload", res.Verdict)
+	}
+}
+
+// A status-only payload must not satisfy the reviewer contract: non-write
+// outputs require a verdict so a stray "status" key cannot parse into an
+// empty verdict that would post a COMMENT with no content.
+func TestExtractReviewResultStatusOnlyRejectedForReviewerOutput(t *testing.T) {
+	text := `{"status":"NOOP","summary":"stray status key","comments":[]}`
+	for _, output := range []string{OutputPRReview, OutputSuggest, OutputStdout, OutputComment} {
+		if _, err := ExtractReviewResult(text, output); err == nil {
+			t.Fatalf("ExtractReviewResult(%q) accepted a status-only payload for output %q", text, output)
+		}
 	}
 }
 
@@ -152,7 +164,7 @@ func TestMapEventApprove(t *testing.T) {
 
 func TestExtractReviewResultApprove(t *testing.T) {
 	text := "Some preamble\n```json\n{\"verdict\":\"APPROVE\",\"summary\":\"Clean\",\"comments\":[{\"path\":\"a.go\",\"line\":3,\"severity\":\"info\",\"body\":\"nit\"}]}\n```"
-	res, err := ExtractReviewResult(text)
+	res, err := ExtractReviewResult(text, OutputPRReview)
 	if err != nil {
 		t.Fatalf("ExtractReviewResult: %v", err)
 	}
@@ -189,7 +201,7 @@ func TestCommentUnmarshalJSON(t *testing.T) {
 
 func TestExtractReviewResultPlainStringComments(t *testing.T) {
 	text := `{"verdict":"COMMENT","summary":"noted","comments":["note 1","note 2",{"path":"pkg/a.go","line":12,"severity":"warning","body":"tighten this"}]}`
-	res, err := ExtractReviewResult(text)
+	res, err := ExtractReviewResult(text, OutputPRReview)
 	if err != nil {
 		t.Fatalf("ExtractReviewResult: %v", err)
 	}
@@ -210,7 +222,7 @@ func TestExtractReviewResultPlainStringComments(t *testing.T) {
 func TestExtractReviewResultSurfacesParseError(t *testing.T) {
 	// Unescaped quotes inside "summary" produce a concrete json.Unmarshal error.
 	text := `{"verdict":"APPROVE","summary":"status:"active","comments":[]}`
-	_, err := ExtractReviewResult(text)
+	_, err := ExtractReviewResult(text, OutputPRReview)
 	if err == nil {
 		t.Fatal("expected error for malformed JSON")
 	}
@@ -227,7 +239,7 @@ func TestExtractReviewResultIgnoresStaleFallbackParseError(t *testing.T) {
 	// fenced candidate parses cleanly with an empty verdict. The stale
 	// fallback error must not be reported as the "last parse error".
 	text := "prefix ```json\n{\"summary\":\"x\"}\n``` suffix }"
-	_, err := ExtractReviewResult(text)
+	_, err := ExtractReviewResult(text, OutputPRReview)
 	if err == nil {
 		t.Fatal("expected error for missing verdict")
 	}

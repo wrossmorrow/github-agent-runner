@@ -1285,13 +1285,13 @@ func TestFormatNudgeWithParseError(t *testing.T) {
 	base := "BASE_NUDGE_PROMPT"
 
 	// Real syntax error shape: unescaped quotes inside "summary".
-	_, syntaxErr := ExtractReviewResult(`{"verdict":"APPROVE","summary":"status:"active","comments":[]}`)
+	_, syntaxErr := ExtractReviewResult(`{"verdict":"APPROVE","summary":"status:"active","comments":[]}`, OutputPRReview)
 	if syntaxErr == nil {
 		t.Fatal("expected syntax error")
 	}
 
 	// Real type-error shape: comments entries that are not objects.
-	_, typeErr := ExtractReviewResult(`{"verdict":"APPROVE","summary":"x","comments":[7]}`)
+	_, typeErr := ExtractReviewResult(`{"verdict":"APPROVE","summary":"x","comments":[7]}`, OutputPRReview)
 	if typeErr == nil {
 		t.Fatal("expected type error")
 	}

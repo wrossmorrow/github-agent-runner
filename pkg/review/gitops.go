@@ -366,12 +366,19 @@ func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, re
 
 	// NOOP: the model reported legitimately nothing to do. That is a success
 	// only on a clean worktree — unexplained edits must never be silently
-	// dropped, so a dirty worktree under NOOP is a guardrail block.
+	// dropped, so a dirty worktree under NOOP is a guardrail block. Under
+	// forceWithLease a clean worktree is not an early return: in the
+	// conflict-fix/sync flow the rebase itself is the deliverable, so fall
+	// through to the rebased-push validation below (a clean-worktree rebase
+	// with HEAD == origin/<branch> still fails closed via the "no workspace
+	// changes" guard).
 	if normalizeWriterStatus(res.Status) == RunStatusNOOP {
 		if len(changed) > 0 {
 			return fmt.Errorf("%w: model reported NOOP but the workspace has uncommitted changes (%d path(s), e.g. %q)", ErrBlocked, len(changed), changed[0])
 		}
-		return nil
+		if !req.ForceWithLease {
+			return nil
+		}
 	}
 
 	var basePaths []string

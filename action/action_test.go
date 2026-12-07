@@ -511,3 +511,68 @@ func TestActionIssueNumberRejectsMalformed(t *testing.T) {
 		})
 	}
 }
+
+// TestActionStatusOutputExposed verifies the composite action parses the
+// trailer's status (daemon-stamped COMPLETED | NOOP | BLOCKED | FAILED for
+// write runs) and exposes it as the step output `status`.
+func TestActionStatusOutputExposed(t *testing.T) {
+	script := extractRunScript(t)
+	bin := t.TempDir()
+	wrap := t.TempDir()
+	stub := `#!/bin/bash
+cat > /dev/null
+cat <<'OUT'
+AGENTRUNNER_RESULT={"status":"NOOP","summary":"already in place","findings":0,"turns":1,"exitCode":0,"sessionId":"sess-status"}
+OUT
+`
+	if err := os.WriteFile(filepath.Join(bin, "curl"), []byte(stub), 0o755); err != nil {
+		t.Fatalf("write stub curl: %v", err)
+	}
+	outFile := filepath.Join(wrap, "gh_output")
+	if err := os.WriteFile(outFile, []byte{}, 0o644); err != nil {
+		t.Fatalf("write output file: %v", err)
+	}
+	summaryFile := filepath.Join(wrap, "gh_summary")
+	if err := os.WriteFile(summaryFile, []byte{}, 0o644); err != nil {
+		t.Fatalf("write summary file: %v", err)
+	}
+	cmd := exec.Command("bash", "-c", script)
+	cmd.Env = []string{
+		"AGENT_INSTRUCTIONS=test instruction",
+		"AGENT_FAIL_ON=error",
+		"AGENT_OUTPUT=branch-commit",
+		"AGENT_BRANCH=bot/x",
+		"AGENT_OPEN_PR=false",
+		"AGENT_TAG=",
+		"AGENT_PR_NUMBER=",
+		"AGENT_MODEL=",
+		"AGENT_ENDPOINT=http://127.0.0.1:8788/run",
+		"GITHUB_WORKSPACE=" + wrap,
+		"GITHUB_EVENT_PATH=" + filepath.Join(wrap, "event.json"),
+		"GITHUB_EVENT_NAME=workflow_dispatch",
+		"GITHUB_REPOSITORY=octo/repo",
+		"GITHUB_RUN_ID=123",
+		"GITHUB_REF_TYPE=",
+		"GITHUB_OUTPUT=" + outFile,
+		"GITHUB_STEP_SUMMARY=" + summaryFile,
+		"PATH=" + bin + ":" + os.Getenv("PATH"),
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("run script: %v\n%s", err, out)
+	}
+	raw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read output file: %v", err)
+	}
+	content := string(raw)
+	if !strings.Contains(content, "status=NOOP") {
+		t.Fatalf("expected status=NOOP in step outputs, got:\n%s", content)
+	}
+	if !strings.Contains(content, "verdict") {
+		t.Fatalf("expected verdict output key (empty for write runs) in step outputs, got:\n%s", content)
+	}
+	summaryRaw, _ := os.ReadFile(summaryFile)
+	if !strings.Contains(string(summaryRaw), "**Status:** `NOOP`") {
+		t.Fatalf("expected Status line in step summary, got:\n%s", string(summaryRaw))
+	}
+}

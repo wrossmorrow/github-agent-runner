@@ -493,7 +493,7 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 	if req.Output == OutputReleaseDraft {
 		reviewRes, err = ExtractReleaseResult(finalText, req.Tag)
 	} else {
-		reviewRes, err = ExtractReviewResult(finalText)
+		reviewRes, err = ExtractReviewResult(finalText, req.Output)
 		if err == nil {
 			err = validateWriteBranchStatus(req.Output, reviewRes)
 		}
@@ -519,7 +519,7 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 						return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, contErr
 					}
 					finalText = contText
-					reviewRes, err = ExtractReviewResult(finalText)
+					reviewRes, err = ExtractReviewResult(finalText, req.Output)
 					if err == nil {
 						err = validateWriteBranchStatus(req.Output, reviewRes)
 					}
@@ -536,7 +536,7 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 				return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, nudgeErr
 			}
 			finalText = nudgeText
-			reviewRes, err = ExtractReviewResult(finalText)
+			reviewRes, err = ExtractReviewResult(finalText, req.Output)
 			if err == nil {
 				err = validateWriteBranchStatus(req.Output, reviewRes)
 			}
@@ -576,7 +576,7 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 				_, _ = fmt.Fprintf(logOut, "agentrunner: forbidden path nudge did not complete (%v); falling through to commit attempt\n", nudgeErr)
 			} else {
 				finalText = nudgeText
-				if refreshed, extractErr := ExtractReviewResult(nudgeText); extractErr != nil {
+				if refreshed, extractErr := ExtractReviewResult(nudgeText, req.Output); extractErr != nil {
 					_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not extract final JSON from forbidden-path nudge response (%v); keeping prior result\n", extractErr)
 				} else if statusErr := validateWriteBranchStatus(req.Output, refreshed); statusErr != nil {
 					_, _ = fmt.Fprintf(logOut, "agentrunner: warning: forbidden-path nudge response failed status validation (%v); keeping prior result\n", statusErr)

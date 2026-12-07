@@ -901,6 +901,44 @@ func TestGhPosterBranchCommitForceWithLeaseNoOpCleanRebasedPushRejected(t *testi
 	}
 }
 
+// NOOP under forceWithLease with a clean worktree and HEAD advanced past
+// origin/<branch>: the rebase itself is the deliverable, so the rebased
+// commits must still be validated and pushed with lease.
+func TestGhPosterBranchCommitForceWithLeaseNoOpCleanRebasedPush(t *testing.T) {
+	bareDir, workDir, branch, oldRemoteSHA := setupRebasedBotBranch(t)
+	logPath := installGitShim(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:      workDir,
+		Repo:           "org/repo",
+		Output:         OutputBranchCommit,
+		TargetBranch:   branch,
+		BaseRef:        "main",
+		ForceWithLease: true,
+	}, &Result{Status: RunStatusNOOP, Title: "chore: sync", Summary: "rebased onto main"})
+	if err != nil {
+		t.Fatalf("PostReview force-with-lease NOOP failed: %v", err)
+	}
+
+	wrappedHEAD := runTestGit(t, workDir, "rev-parse", "HEAD")
+	if wrappedHEAD == oldRemoteSHA {
+		t.Fatal("expected rebased branch (HEAD) to differ from pre-rebase remote SHA")
+	}
+	remoteSHA := strings.TrimSpace(string(mustExec(t, "git", "-C", bareDir, "rev-parse", "refs/heads/"+branch)))
+	if remoteSHA != wrappedHEAD {
+		t.Fatalf("remote branch %q = %s, want rebased HEAD %s", branch, remoteSHA, wrappedHEAD)
+	}
+	logRaw, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(logRaw), "push --force-with-lease origin HEAD:refs/heads/"+branch) {
+		t.Fatalf("expected --force-with-lease push in log, got:\n%s", string(logRaw))
+	}
+}
+
 func TestGhPosterBranchCommitForceWithLeaseDirtyOnRebasedBranch(t *testing.T) {
 	bareDir, workDir, branch, oldRemoteSHA := setupRebasedBotBranch(t)
 	logPath := installGitShim(t)
