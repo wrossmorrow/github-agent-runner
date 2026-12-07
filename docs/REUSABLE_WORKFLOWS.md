@@ -315,7 +315,12 @@ Keeps eligible open PRs up to date after `main` advances in three coordinated jo
    the writer run-status contract above): `COMPLETED` when the rebased branch is
    pushed, `NOOP` when the rebase leaves nothing to change (success), or
    `BLOCKED`/`FAILED` when `base-ref` validation or the push fails (non-zero
-   exit).
+   exit). The job runs with `continue-on-error: true`: a failing (or timed-out)
+   conflict-fix entry is reported per PR through the `conflict_fix_status` row
+   and the WIP patch artifact, and does **not** fail the run — so a single
+   unresolvable PR cannot mark the triggering `main` commit's check red.
+   `sync` failures, by contrast, do fail the run (a real infrastructure
+   failure should surface on the trigger).
 3. `conflict_fix_status` (`ubuntu-latest`, when `status-comments: true`) writes a
    `conflict-fix` sticky status row for each dirty PR in the matrix and adds the
    `needs-human` label when `max-conflict-rounds` is exhausted.

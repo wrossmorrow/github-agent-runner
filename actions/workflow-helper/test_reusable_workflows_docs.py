@@ -64,6 +64,26 @@ def docs_text() -> str:
         return fh.read()
 
 
+def job_block(filename: str, job: str) -> str:
+    """Return the raw text of a top-level job body (`  <job>:` under `jobs:`)."""
+    with open(os.path.join(WORKFLOW_DIR, filename), encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    capture = False
+    block: list[str] = []
+    for line in lines:
+        if not capture:
+            if re.match(rf"^  {job}:\s*$", line):
+                capture = True
+            continue
+        # Next job key (2-space indent) or non-indented line ends the block.
+        if line and not line.startswith(" "):
+            break
+        if re.match(r"^  [A-Za-z0-9_-]+:\s*$", line):
+            break
+        block.append(line)
+    return "\n".join(block)
+
+
 class ReusableWorkflowsDocsTest(unittest.TestCase):
     def test_doc_covers_all_reusable_workflows(self) -> None:
         doc = docs_text()
@@ -112,6 +132,25 @@ class ReusableWorkflowsDocsTest(unittest.TestCase):
             else:
                 self.assertIsInstance(value, list, key)
                 self.assertTrue(all(isinstance(x, str) for x in value), key)
+
+    def test_sync_prs_status_outcome_plumbing(self) -> None:
+        """conflict_fix_status must read the true per-run outcome from status.json.
+
+        The conflict_fix job's failure reporting relies on status.json capturing
+        steps.run.outcome under always(), so per-PR outcomes stay accurate even
+        if the job's own result is masked (issue #183).
+        """
+        conflict_fix = job_block("reusable-sync-prs.yml", "conflict_fix")
+        self.assertIn("steps.run.outcome", conflict_fix)
+        status = job_block("reusable-sync-prs.yml", "conflict_fix_status")
+        self.assertIn("run_outcome", status)
+
+    def test_sync_prs_doc_covers_continue_on_error_policy(self) -> None:
+        """§5 of the doc must state the fail-open policy for conflict_fix."""
+        doc = docs_text()
+        self.assertIn("`continue-on-error: true`", doc)
+        self.assertIn("does **not** fail the run", doc)
+        self.assertIn("`sync` failures, by contrast, do fail the run", doc)
 
     def test_readme_links_doc(self) -> None:
         with open(README, encoding="utf-8") as fh:
