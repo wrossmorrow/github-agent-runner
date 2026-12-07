@@ -303,7 +303,10 @@ Keeps eligible open PRs up to date after `main` advances in three coordinated jo
    `allowed-branch-prefix` **or** carries `opt-in-label`, and that carry no
    blocking label (`block-labels`). `behind` PRs are updated server-side via
    `PUT /repos/{owner}/{repo}/pulls/{n}/update-branch` (prioritizing PRs with a
-   current-HEAD `APPROVED` review or queued auto-merge). `dirty` PRs are never
+   current-HEAD `APPROVED` review or queued auto-merge), unless a workflow run
+   is currently `queued` or `in_progress` on the PR's head branch: such PRs are
+   skipped (`update-branch` not attempted, counted in `skipped`) so the sync
+   pass never moves a branch out from under a running writer. `dirty` PRs are never
    updated via `update-branch`; they are optionally labeled (`dirty-label`),
    recorded in sticky status comments (when `dirty-status-comment: true`), and
    emitted in the compact JSON array output `dirty-prs`.
@@ -329,13 +332,17 @@ Keeps eligible open PRs up to date after `main` advances in three coordinated jo
 dispatch `pull_request: synchronize`, so CI and `agent-review` will not re-run
 on the new HEAD. Pass `merge-bot-app-id` + `MERGE_BOT_PRIVATE_KEY` for live
 runs so `actions/create-github-app-token@v2` mints a merge-bot installation
-token that dispatches `synchronize`. When `merge-bot-app-id` is unset in a live
+token that dispatches `synchronize`. The minted merge-bot token also requests
+`permission-actions: read` (so the sync pass can list in-progress workflow runs
+on head branches before calling `update-branch`); for that token permission to
+take effect, the merge-bot App must be installed with **Actions: Read-only** on
+the repository (see the onboarding checklist). When `merge-bot-app-id` is unset in a live
 run, the workflow logs a warning and falls back to `github.token`.
 
 | Input | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `author-runner` | no | `""` | ARC author runner scale-set label for automatic `dirty` PR conflict resolution (empty disables the agent conflict-fix job) |
-| `merge-bot-app-id` | no | `""` | Merge bot App ID (needs `MERGE_BOT_PRIVATE_KEY` so `update-branch` dispatches `synchronize`) |
+| `merge-bot-app-id` | no | `""` | Merge bot App ID (needs `MERGE_BOT_PRIVATE_KEY` so `update-branch` dispatches `synchronize`; the minted token also requests `actions: read`, so the App must be installed with **Actions: Read-only**) |
 | `default-branch` | no | `main` | Default base branch to target |
 | `allowed-branch-prefix` | no | `bot/` | Manage open PRs whose head branch starts with this prefix |
 | `opt-in-label` | no | `automerge` | Label opting in PRs whose head branch does not match `allowed-branch-prefix` |
@@ -353,7 +360,7 @@ run, the workflow logs a warning and falls back to `github.token`.
 
 - Secrets: `MERGE_BOT_PRIVATE_KEY` (optional; required with `merge-bot-app-id`)
 - Permissions: `contents: write`, `pull-requests: write`, `issues: read`, `actions: read`
-  (`sync` writes `contents` + `pull-requests`; `conflict_fix` keeps `contents: read`,
+  (`sync` writes `contents` + `pull-requests` and reads `actions`; `conflict_fix` keeps `contents: read`,
   `pull-requests: read`, `issues: read`, `actions: read`; `conflict_fix_status` holds
   `pull-requests: write` + `actions: read`)
 - Outputs: `synced`, `dirty`, `skipped`, `failed`, `dirty-prs`

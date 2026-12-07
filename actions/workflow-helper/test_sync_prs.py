@@ -12,6 +12,7 @@ import re
 import tempfile
 import unittest
 import unittest.mock
+import urllib.parse
 from contextlib import redirect_stdout
 
 import sync_prs
@@ -57,21 +58,28 @@ class FakeGh:
     ``compare_by`` maps PR number -> ``behind_by`` value returned by the REST
     Compare API (default 0, i.e. current with the base). ``compare_errors``
     maps PR number -> exception raised by the Compare request.
+    ``runs_by_branch`` maps head-branch name -> list of workflow-run dicts
+    returned by the runs list API (default empty). ``runs_errors`` maps
+    head-branch name -> exception raised by the runs list request.
     """
 
     def __init__(self, *, prs=None, reviews=None, auto_merge_numbers=None,
-                 single_pr_responses=None, compare_by=None, compare_errors=None):
+                 single_pr_responses=None, compare_by=None, compare_errors=None,
+                 runs_by_branch=None, runs_errors=None):
         self.prs = prs or []
         self.reviews = reviews or {}
         self.auto_merge_numbers = set(auto_merge_numbers or ())
         self.single_pr_responses = single_pr_responses or {}
         self.compare_by = dict(compare_by or {})
         self.compare_errors = dict(compare_errors or {})
+        self.runs_by_branch = dict(runs_by_branch or {})
+        self.runs_errors = dict(runs_errors or {})
         self.auto_merge_count = 0
         self.requests: list[dict] = []
         self.pr_numbers_seen: list[int] = []
         self.single_pr_fetches: list[int] = []
         self.compare_calls: list[str] = []
+        self.runs_calls: list[str] = []
 
     def paginate(self, url, **kwargs):
         if "/pulls?state=open" in url:
@@ -89,6 +97,14 @@ class FakeGh:
     def request(self, url, data=None, method=None):
         method = method or "GET"
         self.requests.append({"url": url, "method": method, "data": data})
+        m = re.match(r".*/actions/runs\?branch=([^&]*)&(.*)$", url)
+        if m and method == "GET":
+            branch = urllib.parse.unquote(m.group(1))
+            self.runs_calls.append(url)
+            if branch in self.runs_errors:
+                raise self.runs_errors[branch]
+            runs = self.runs_by_branch.get(branch, [])
+            return {"workflow_runs": list(runs)}
         m = re.match(r".*/compare/([^/]+)\.\.\.(.+)$", url)
         if m and method == "GET":
             head_sha = m.group(2)
@@ -153,6 +169,10 @@ def call(gh, prs=None, **kwargs):
         gh.compare_by.update(defaults.pop("compare_by"))
     if "compare_errors" in defaults:
         gh.compare_errors.update(defaults.pop("compare_errors"))
+    if "runs_by_branch" in defaults:
+        gh.runs_by_branch.update(defaults.pop("runs_by_branch"))
+    if "runs_errors" in defaults:
+        gh.runs_errors.update(defaults.pop("runs_errors"))
     return sync_prs.sync_prs(**defaults)
 
 
@@ -316,6 +336,62 @@ class TestPerPRAction(unittest.TestCase):
         ])
         self.assertEqual(gh.calls(method="PUT"), [])
         self.assertEqual(gh.calls(method="POST"), [])
+        # The in-progress-run check applies only to the live update-branch
+        # path; dry-run never queries the runs API.
+        self.assertEqual(gh.runs_calls, [])
+
+    def test_in_progress_run_on_head_branch_skips_update_branch(self):
+        gh = FakeGh(compare_by={5: 2}, runs_by_branch={
+            "bot/feat-x": [
+                {"id": 101, "status": "completed"},
+                {"id": 102, "status": "in_progress"},
+            ],
+        })
+        result = call(gh, prs=[make_pr(5)])
+        self.assertEqual(result["counts"]["skipped"], 1)
+        self.assertEqual(result["counts"]["synced"], 0)
+        self.assertEqual(result["rows"][0]["action"], "skipped")
+        self.assertIn("in-progress run on head branch bot/feat-x", result["rows"][0]["note"])
+        self.assertIn("run 102", result["rows"][0]["note"])
+        self.assertEqual(gh.calls(method="PUT"), [])
+
+    def test_queued_run_on_head_branch_skips_update_branch(self):
+        gh = FakeGh(compare_by={6: 1}, runs_by_branch={
+            "bot/feat-x": [{"id": 202, "status": "queued"}],
+        })
+        result = call(gh, prs=[make_pr(6)])
+        self.assertEqual(result["counts"]["skipped"], 1)
+        self.assertEqual(result["rows"][0]["action"], "skipped")
+        self.assertIn("in-progress run on head branch bot/feat-x", result["rows"][0]["note"])
+        self.assertIn("run 202", result["rows"][0]["note"])
+        self.assertEqual(gh.calls(method="PUT"), [])
+
+    def test_no_active_runs_on_head_branch_updates_branch(self):
+        gh = FakeGh(compare_by={7: 1}, runs_by_branch={
+            "bot/feat-x": [
+                {"id": 301, "status": "completed"},
+                {"id": 302, "status": "waiting"},
+            ],
+        })
+        result = call(gh, prs=[make_pr(7)])
+        self.assertEqual(result["counts"]["synced"], 1)
+        self.assertEqual(len(gh.calls(method="PUT")), 1)
+        self.assertEqual(
+            gh.runs_calls,
+            ["https://api.github.com/repos/o/r/actions/runs?branch=bot%2Ffeat-x&per_page=30"],
+        )
+
+    def test_runs_api_failure_skips_pr_without_update_branch(self):
+        gh = FakeGh(compare_by={10: 1}, runs_errors={
+            "bot/feat-x": Exception("403 Resource not accessible by integration"),
+        })
+        result = call(gh, prs=[make_pr(10)])
+        self.assertEqual(result["counts"]["skipped"], 1)
+        self.assertEqual(result["counts"]["failed"], 0)
+        self.assertEqual(result["rows"][0]["action"], "skipped")
+        self.assertIn("run check failed", result["rows"][0]["note"])
+        self.assertIn("403", result["rows"][0]["note"])
+        self.assertEqual(gh.calls(method="PUT"), [])
 
     def test_behind_priority_ordering_applies_to_update_branch(self):
         gh = FakeGh(auto_merge_numbers={1}, compare_by={1: 1, 2: 1})
