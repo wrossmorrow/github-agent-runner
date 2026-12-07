@@ -145,6 +145,19 @@ class ReusableWorkflowsDocsTest(unittest.TestCase):
         status = job_block("reusable-sync-prs.yml", "conflict_fix_status")
         self.assertIn("run_outcome", status)
 
+    def test_sync_prs_sync_job_requests_actions_read(self) -> None:
+        """sync job permissions and merge_token must request actions: read (issue #187)."""
+        sync_job = job_block("reusable-sync-prs.yml", "sync")
+        self.assertRegex(
+            sync_job,
+            r"(?m)^    permissions:\n(?:      [^\n]+\n)*      actions:\s*read\s*$",
+        )
+        self.assertRegex(
+            sync_job,
+            r"(?m)^          permission-actions:\s*read\s*$",
+        )
+        self.assertIn("`permission-actions: read`", docs_text())
+
     def test_sync_prs_doc_covers_continue_on_error_policy(self) -> None:
         """§5 of the doc must state the fail-open policy for conflict_fix."""
         doc = docs_text()

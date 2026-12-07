@@ -118,6 +118,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      actions: read
     outputs:
       synced: ${{ steps.sync.outputs.synced }}
       dirty: ${{ steps.sync.outputs.dirty }}
@@ -133,6 +134,7 @@ jobs:
           private-key: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
+          permission-actions: read
 
       - if: ${{ !inputs.dry-run && inputs.merge-bot-app-id == '' }}
         shell: bash
