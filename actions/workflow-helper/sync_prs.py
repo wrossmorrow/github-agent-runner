@@ -14,13 +14,17 @@ Behaviour (driven by env inputs — see action.yml):
     computing or with mergeability unresolved;
   * for each PR that is not ``dirty``, call the REST Compare API
     (``GET /repos/{owner}/{repo}/compare/{base_ref}...{head_sha}``) and,
-    when ``behind_by > 0``, call server-side
+    when ``behind_by > 0``, first check ``GET /repos/{owner}/{repo}/actions/runs``
+    for an in-progress or queued workflow run on the head branch and skip the
+    PR when one exists (so the sync pass never moves a branch out from under a
+    running writer), then call server-side
     ``PUT /repos/{owner}/{repo}/pulls/{n}/update-branch`` with the provided
     token (never ``github.token``) regardless of whether the settled
     ``mergeable_state`` is ``clean``/``has_hooks``/``unstable``/``blocked``
     (the REST enum has no ``behind`` value). PRs that already carry an
     APPROVED review on the current head SHA or a queued auto-merge are
-    processed first; a Compare API failure skips the PR (no ``update-branch``).
+    processed first; a Compare API or run-check failure skips the PR (no
+    ``update-branch``).
   * for each ``dirty`` PR, do NOT attempt an update; log the PR number and
     optionally add a configurable label and/or post a sticky status row via
     the existing status-comment helper noting the conflict;
@@ -38,6 +42,7 @@ import os
 import sys
 import time
 from typing import Any
+from urllib.parse import quote
 
 import status_comment
 from gh_api import GhClient, append_step_summary, write_github_output
@@ -49,6 +54,7 @@ DEFAULT_BLOCK_LABELS = "needs-human,do-not-merge,skip-automerge"
 GRAPHQL_URL = "https://api.github.com/graphql"
 MAX_HYDRATE_RETRIES = 3
 HYDRATE_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
+ACTIVE_RUN_STATUSES = frozenset({"queued", "in_progress"})
 
 AUTO_MERGE_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
@@ -258,6 +264,35 @@ def pr_is_behind(client: Any, repo: str, pr: dict[str, Any]) -> tuple[bool, int,
     return behind_by > 0, behind_by, f"behind_by={behind_by}"
 
 
+def head_branch_active_run(client: Any, repo: str, head_ref: str) -> tuple[bool, str]:
+    """Return ``(skip, note)`` from the workflow-runs list API.
+
+    Lists recent runs on ``head_ref``; ``skip`` is True when a queued or
+    in-progress run exists (the caller must not call ``update-branch``, which
+    would move the branch out from under the running writer). Fails open like
+    ``pr_is_behind``: on any HTTP/parse error, returns
+    ``(True, "run check failed: ...")`` so the caller skips the PR instead of
+    guessing; the next sync pass picks it up.
+    """
+    api_base = f"https://api.github.com/repos/{repo}"
+    url = f"{api_base}/actions/runs?branch={quote(head_ref, safe='')}&per_page=30"
+    try:
+        data = client.request(url)
+    except Exception as exc:
+        return True, f"run check failed: {type(exc).__name__}: {exc}"
+    if not isinstance(data, dict):
+        return True, "run check failed: unexpected response"
+    runs = data.get("workflow_runs")
+    if not isinstance(runs, list):
+        return True, "run check failed: missing workflow_runs"
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        if run.get("status") in ACTIVE_RUN_STATUSES:
+            return True, f"in-progress run on head branch {head_ref} (run {run.get('id')})"
+    return False, f"no in-progress run on head branch {head_ref}"
+
+
 def process_pr(client: Any, repo: str, pr: dict[str, Any], *, dry_run: bool, dirty_label: str,
                dirty_status_comment: bool, token: str, default_branch: str) -> dict[str, Any]:
     """Act (or dry-run-log) on a single candidate PR. Failures propagate."""
@@ -336,6 +371,24 @@ def process_pr(client: Any, repo: str, pr: dict[str, Any], *, dry_run: bool, dir
             "state": state,
             "action": "synced",
             "note": f"dry-run: would PUT update-branch ({compare_note})",
+        }
+    # Live update-branch path only: never move the head branch while a queued
+    # or in-progress workflow run is writing to it (the writer's
+    # --force-with-lease would reject with (stale info) otherwise). Dirty-PR
+    # handling does not move the branch and needs no check.
+    head_ref = ((pr.get("head") or {}).get("ref")) or ""
+    skip, run_note = head_branch_active_run(client, repo, head_ref)
+    if skip:
+        try:
+            print(f"::notice::PR #{number} not updated: {run_note}")
+        except Exception:
+            pass
+        return {
+            "number": number,
+            "title": pr.get("title") or "",
+            "state": state,
+            "action": "skipped",
+            "note": run_note,
         }
     client.request(f"{api_base}/pulls/{number}/update-branch", method="PUT")
     return {

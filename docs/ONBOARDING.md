@@ -45,7 +45,7 @@ Create three App registrations for the loop. The ARC registration App (`arc-gith
 ### 1d. (Optional) `merge-bot` (automerge approval)
 
 - [ ] App name: `merge-bot`
-- [ ] Permissions: **Contents: Read & write**, **Pull requests: Read & write**, **Issues: Read & write** (needed so GitHub honors `Closes #N` markers when auto-merging)
+- [ ] Permissions: **Contents: Read & write**, **Pull requests: Read & write**, **Issues: Read & write** (needed so GitHub honors `Closes #N` markers when auto-merging), **Actions: Read-only** (the sync-prs pass lists in-progress workflow runs on head branches before `update-branch`, and the minted token requests `permission-actions: read`)
 - [ ] Store the private key as Actions secret `MERGE_BOT_PRIVATE_KEY` and the App id as Actions var `MERGE_BOT_APP_ID`
 - [ ] Mark this App as the one that approves via the API in `reusable-automerge.yml`'s merge job
 
