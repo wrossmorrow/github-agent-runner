@@ -119,6 +119,8 @@ End your final response with a single JSON object matching:
 {"verdict":"APPROVE"|"COMMENT"|"REQUEST_CHANGES","summary":"...","comments":[{"path":"...","line":1,"severity":"info"|"warning"|"error","body":"..."}]}'
 ```
 
+> **Note:** The `00-base.md` fragment above is the read-only reviewer override. Deployments that also serve write-branch runs (`output: branch-commit` / `revert-pr`) need a base override that covers the writer contract too: the built-in writer prompt reports a run status, not a verdict, ending its final response with `{"status":"COMPLETED"|"NOOP","title":"...","summary":"...","comments":[]}`. `agentrunnerd` stamps the final `COMPLETED` | `NOOP` | `BLOCKED` | `FAILED` status (guardrail/push failures are classified `BLOCKED`/`FAILED` regardless of the agent's report), and the composite action exposes it as the `status` action output (empty `verdict` for writer runs).
+
 ---
 
 ## 7. Render & Apply the Runner Deployment

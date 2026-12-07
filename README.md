@@ -132,7 +132,7 @@ kubectl -n actions-runners get ard
 
 `agentrunnerd` assembles the system prompt from numbered `*.md` fragments found across the configured `agentsDirs` (e.g. `/opt/agents`, `/etc/agentrunner/prompts`, `/etc/agentrunner`), sorted lexicographically by basename:
 
-- **`00-*.md`** (e.g. `00-base.md`) — a **base prompt fragment**. If any `00-*.md` file is present across the directories, it fully **overrides** the built-in default system prompt (JSON schema, verdict rules, suggestion-block discipline, write-branch guardrails), preserving backwards-compatible override behavior.
+- **`00-*.md`** (e.g. `00-base.md`) — a **base prompt fragment**. If any `00-*.md` file is present across the directories, it fully **overrides** the built-in default system prompt (JSON schema, reviewer verdict rules, writer `status` schema, suggestion-block discipline, write-branch guardrails), preserving backwards-compatible override behavior. Deployments serving write-branch runs (`output: branch-commit` / `revert-pr`) should include the writer `status` schema in their `00-*.md` override: the built-in writer prompt ends its final response with `{"status":"COMPLETED"|"NOOP","title":"...","summary":"...","comments":[]}`, and `agentrunnerd` stamps the final `COMPLETED` | `NOOP` | `BLOCKED` | `FAILED` status (surfaced as the action's `status` output; `verdict` stays empty for write runs).
 - **`10-*.md` and higher** (e.g. `10-org-policy.md`, `15-toolchain-crd.md`, `20-deployment.md`) — **augmentations**. When no `00-*.md` fragment is present, the built-in default system prompt is prepended ahead of these fragments (separated by a blank line) so org policy and toolchain hints layer on top of the built-in rules instead of silently shadowing them.
 
 With no `00-*.md` fragment present and no fragments at all, the built-in default system prompt is used unchanged.
@@ -184,7 +184,7 @@ jobs:
 | `open-pr` | `"false"` | Open a pull request after pushing for `branch-commit` output (`true` \| `false`; `revert-pr` always opens a PR regardless of `open-pr`) |
 | `tag` | `""` | Git tag name for `release-draft` output (defaults to `GITHUB_REF_NAME` on tag pushes) |
 | `pr-number` | `""` | Optional pull request number to target for non-PR event triggers (e.g. `workflow_dispatch`); must be a positive integer no greater than 9007199254740991 (2^53-1) when set (validated fail-fast with `::error::`) and passed as integer `prNumber` to `agentrunnerd`. When empty, `prNumber` is omitted and hydrated from `GITHUB_EVENT_PATH` |
-| `post-on-fail` | `"false"` | Skip posting the result entirely when the verdict is `APPROVE` (useful for pre-merge audits that must never post an approval review); applies to non-write outputs only — `branch-commit` / `revert-pr` always post |
+| `post-on-fail` | `"false"` | Skip posting the result entirely when the reviewer verdict is `APPROVE` (useful for pre-merge audits that must never post an approval review); applies to reviewer outputs only — write outputs (`branch-commit` / `revert-pr`) always post |
 | `endpoint` | `http://127.0.0.1:8788/run` | Local `agentrunnerd` sidecar HTTP endpoint (`POST /run` and backwards-compatible alias `POST /review`) |
 
 ### Action Outputs
@@ -193,7 +193,8 @@ jobs:
 
 | Output | Description |
 | :--- | :--- |
-| `verdict` | Structured verdict returned by the agent (e.g. `APPROVE`, `COMMENT`, `REQUEST_CHANGES`) |
+| `verdict` | Structured review verdict returned by the agent for reviewer outputs (`APPROVE`, `COMMENT`, `REQUEST_CHANGES`); empty for write outputs (`branch-commit` / `revert-pr`) |
+| `status` | Run status stamped by `agentrunnerd` for write-branch outputs (`COMPLETED`, `NOOP`, `BLOCKED`, `FAILED`); empty for reviewer outputs. `NOOP` (nothing to do) is a success; `BLOCKED`/`FAILED` exit non-zero |
 | `summary` | Concise summary returned by the agent |
 | `findings` | Number of findings emitted by the agent |
 | `turns` | Number of agent turns executed |

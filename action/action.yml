@@ -14,7 +14,7 @@ inputs:
     description: Output target (pr-review | suggest | comment | issue-comment | release-draft | branch-commit | revert-pr | stdout)
     default: pr-review
   post-on-fail:
-    description: Only post the result when the verdict is not APPROVE (skip posting on approvals, e.g. for pre-merge audits that must not re-trigger automerge); applies to non-write outputs only (branch-commit / revert-pr always post)
+    description: Only post the result when the reviewer verdict is not APPROVE (skip posting on approvals, e.g. for pre-merge audits that must not re-trigger automerge); applies to reviewer outputs only — write outputs (branch-commit / revert-pr) always post
     default: "false"
   branch:
     description: Target branch for branch-commit / revert-pr (defaults to PR head/current branch for branch-commit, bot/revert-<short-sha> for revert-pr; required in detached-HEAD non-PR runs)
@@ -45,10 +45,10 @@ inputs:
     default: http://127.0.0.1:8788/run
 outputs:
   verdict:
-    description: Structured verdict returned by the agent (e.g. APPROVE, COMMENT, REQUEST_CHANGES); empty for write outputs (branch-commit / revert-pr), which report status instead
+    description: "Structured review verdict returned by the agent for reviewer outputs (APPROVE, COMMENT, REQUEST_CHANGES); empty for write outputs."
     value: ${{ steps.run.outputs.verdict }}
   status:
-    description: Daemon-stamped run status for write outputs (COMPLETED | NOOP | BLOCKED | FAILED); empty for reviewer outputs, which report verdict
+    description: "Run status stamped by agentrunnerd for write-branch outputs (COMPLETED, NOOP, BLOCKED, FAILED); empty for reviewer outputs."
     value: ${{ steps.run.outputs.status }}
   summary:
     description: Concise summary returned by the agent
@@ -158,7 +158,9 @@ runs:
 
         # Grant group-write on the checkout so the agent sidecar (UID 1000) can edit
         # files and write .git state alongside the runner (UID 1001) via SharedFSGroup.
+        write_output=false
         if [ "$AGENT_OUTPUT" = "branch-commit" ] || [ "$AGENT_OUTPUT" = "revert-pr" ]; then
+          write_output=true
           chmod -R g+w "$GITHUB_WORKSPACE"
         fi
 
@@ -201,6 +203,18 @@ runs:
         findings="$(printf '%s' "$result_json" | jq -r '.findings // 0')"
         turns="$(printf '%s' "$result_json" | jq -r '.turns // 0')"
         exit_code="$(printf '%s' "$result_json" | jq -r '.exitCode // 1')"
+        # Backward-compat fallback for write runs against an older agentrunnerd
+        # (pre run-status contract) that emits no status in the trailer: infer
+        # COMPLETED when the run exited cleanly without an error message, else
+        # FAILED. Reviewer runs keep verdict-only semantics (status stays empty).
+        if [ -z "$status" ] && [ "$write_output" = "true" ]; then
+          error_msg="$(printf '%s' "$result_json" | jq -r '.error // ""')"
+          if [ "$exit_code" = "0" ] && [ -z "$error_msg" ]; then
+            status="COMPLETED"
+          else
+            status="FAILED"
+          fi
+        fi
         session_id="$(printf '%s' "$result_json" | jq -r '.sessionId // ""')"
         pr_number="$(printf '%s' "$result_json" | jq -r 'if (.prNumber // 0) > 0 then (.prNumber | tostring) else "" end')"
         pending_resolved_thread_ids="$(printf '%s' "$result_json" | jq -c '.pendingResolvedThreadIds // []')"
@@ -223,9 +237,10 @@ runs:
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
           {
             printf '### Agentrunner Result\n\n'
-            printf -- '- **Verdict:** `%s`\n' "${verdict:-N/A}"
-            if [ -n "$status" ]; then
-              printf -- '- **Status:** `%s`\n' "$status"
+            if [ "$write_output" = "true" ]; then
+              printf -- '- **Status:** `%s`\n' "${status:-N/A}"
+            else
+              printf -- '- **Verdict:** `%s`\n' "${verdict:-N/A}"
             fi
             printf -- '- **Findings:** `%s`\n' "$findings"
             printf -- '- **Turns:** `%s`\n' "$turns"
