@@ -42,14 +42,15 @@ Respond with ONLY a single valid JSON object matching:
 
 	formatWriteBranchNudgePrompt = `Your previous response did not contain the required final JSON summary object.
 Do not run any more tools. Respond with ONLY a single valid JSON object matching:
-{"verdict":"APPROVE","title":"concise commit/PR title","summary":"concise summary of changes made and checks run","comments":[]}`
+{"status":"COMPLETED"|"NOOP","title":"concise commit/PR title","summary":"concise summary of edits made and checks run, or why there is nothing to do","comments":[]}`
 
 	defaultSessionSinkFlushInterval = 5 * time.Second // fallback when env unset/unparseable
 	sessionSinkActiveTimeout        = 5 * time.Second
 
 	formatWriteBranchContinuePrompt = `You have not made any workspace edits yet.
 Use your file and bash tools to implement the requested changes in the workspace, run the repository's validation/test commands, and then end your final response with a single valid JSON object matching:
-{"verdict":"APPROVE","title":"concise commit/PR title","summary":"concise summary of changes made and checks run","comments":[]}`
+{"status":"COMPLETED"|"NOOP","title":"concise commit/PR title","summary":"concise summary of edits made and checks run","comments":[]}
+If there is legitimately nothing to do (the requested change is already in place, nothing to sync, nothing to revert), do not invent edits: end with {"status":"NOOP","title":"concise commit/PR title","summary":"why there is nothing to do","comments":[]}`
 
 	formatWriteBranchForbiddenPathsNudgePrompt = `You have modified files that are out of scope for this bot branch:
 %s
@@ -57,7 +58,7 @@ Use your file and bash tools to implement the requested changes in the workspace
 .github/workflows/** and CODEOWNERS files must never be edited by a bot branch. Revert exactly those files using your git tools (e.g. git checkout -- <path> for tracked files, or git rm / rm for files you added) and leave every other workspace change intact.
 Then document the workflow/CODEOWNERS change you needed in the "summary" field of your final JSON object instead of making the edit — the PR summary will carry that note.
 End your final response with a single valid JSON object matching:
-{"verdict":"APPROVE","title":"concise commit/PR title","summary":"concise summary of changes made and checks run, including the workflow/CODEOWNERS change you documented instead of making","comments":[]}`
+{"status":"COMPLETED"|"NOOP","title":"concise commit/PR title","summary":"concise summary of edits made and checks run, including the workflow/CODEOWNERS change you documented instead of making","comments":[]}`
 )
 
 // Config holds runtime settings loaded by agentrunnerd from /etc/agentrunner/config.json.
@@ -127,11 +128,43 @@ func sessionSinkFlushIntervalFromEnv() time.Duration {
 
 // Run spawns `pi`, executes the review prompt, streams GitHub Actions log
 // groups to logOut, optionally posts to GitHub, and returns the Outcome.
-// The named returns let the deferred final-upload closure below observe the
-// exact terminal error and the returned outcome: failure is keyed off `err`,
-// since every return path (including error paths) hands the caller a non-nil
-// *Outcome literal.
-func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (outcome *Outcome, err error) {
+// For write outputs the returned Outcome carries the daemon-stamped run
+// status in Outcome.Status (COMPLETED | NOOP | BLOCKED | FAILED).
+func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (*Outcome, error) {
+	outcome, err := r.run(ctx, req, logOut)
+	if outcome != nil {
+		outcome.Status = runStatusFor(req, outcome, err)
+	}
+	return outcome, err
+}
+
+// runStatusFor derives the daemon-stamped run status for write outputs:
+// BLOCKED when the terminal error wraps ErrBlocked, FAILED for every other
+// terminal error, and the normalized model-reported status (COMPLETED | NOOP)
+// on success. Reviewer outputs get "" (they report Result.Verdict instead).
+func runStatusFor(req Request, outcome *Outcome, err error) string {
+	if !IsWriteOutput(req.Output) {
+		return ""
+	}
+	if err != nil {
+		if errors.Is(err, ErrBlocked) {
+			return RunStatusBlocked
+		}
+		return RunStatusFailed
+	}
+	if outcome != nil && outcome.Result != nil {
+		if s := normalizeWriterStatus(outcome.Result.Status); s != "" {
+			return s
+		}
+	}
+	return RunStatusFailed
+}
+
+// run executes the review step. The named returns let the deferred
+// final-upload closure observe the exact terminal error and the returned
+// outcome: failure is keyed off `err`, since every return path (including
+// error paths) hands the caller a non-nil *Outcome literal.
+func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcome *Outcome, err error) {
 	if logOut == nil {
 		logOut = io.Discard
 	}
@@ -149,7 +182,7 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (outcom
 			return &Outcome{PRNumber: req.PRNumber}, fmt.Errorf("checking workspace git status before write-branch run: %w", err)
 		}
 		if len(dirty) > 0 {
-			return &Outcome{PRNumber: req.PRNumber}, fmt.Errorf("workspace has pre-existing uncommitted changes before write-branch run (%d path(s), e.g. %q); ensure the workspace is clean before invoking write outputs", len(dirty), dirty[0])
+			return &Outcome{PRNumber: req.PRNumber}, fmt.Errorf("%w: workspace has pre-existing uncommitted changes before write-branch run (%d path(s), e.g. %q); ensure the workspace is clean before invoking write outputs", ErrBlocked, len(dirty), dirty[0])
 		}
 	}
 	if req.Output == OutputReleaseDraft && req.BaseRef == "" {
@@ -400,8 +433,12 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (outcom
 				EndedAt:     time.Now().UTC(),
 				Stats:       stats,
 			}
-			if outcome != nil && outcome.Result != nil {
+			if IsWriteOutput(req.Output) {
+				meta.RunStatus = runStatusFor(req, outcome, err)
+			} else if outcome != nil && outcome.Result != nil {
 				meta.Verdict = outcome.Result.Verdict
+			}
+			if outcome != nil && outcome.Result != nil {
 				meta.Findings = len(outcome.Result.Comments)
 			}
 			switch {
@@ -456,18 +493,37 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (outcom
 	if req.Output == OutputReleaseDraft {
 		reviewRes, err = ExtractReleaseResult(finalText, req.Tag)
 	} else {
-		reviewRes, err = ExtractReviewResult(finalText)
-		if err != nil && IsWriteOutput(req.Output) && ctx.Err() == nil && (r.Config.Limits.MaxTurns <= 0 || int(turns.Load()) < r.Config.Limits.MaxTurns) {
+		reviewRes, err = ExtractReviewResult(finalText, req.Output)
+		if err == nil {
+			err = validateWriteBranchStatus(req.Output, reviewRes)
+		}
+		if IsWriteOutput(req.Output) && ctx.Err() == nil && (r.Config.Limits.MaxTurns <= 0 || int(turns.Load()) < r.Config.Limits.MaxTurns) {
+			// One corrective nudge for write runs whose final JSON is missing or
+			// invalid on a clean workspace, or whose model-reported COMPLETED has
+			// no workspace edits behind it ("make the edits or report NOOP").
 			if changed, statusErr := listChangedPaths(ctx, req.Workspace); statusErr == nil && len(changed) == 0 {
-				_, _ = fmt.Fprintln(logOut, "agentrunner: write-branch output missing final JSON and workspace has no edits; nudging to implement changes...")
-				contText, contErr := sendPromptWithTransportRetries(
-					ctx, client, events, formatWriteBranchContinuePrompt, formatWriteBranchContinuePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
-				)
-				if contErr != nil {
-					return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, contErr
+				reportedStatus := ""
+				if reviewRes != nil {
+					reportedStatus = reviewRes.Status
 				}
-				finalText = contText
-				reviewRes, err = ExtractReviewResult(finalText)
+				if err != nil || reportedStatus == RunStatusCompleted {
+					if err != nil {
+						_, _ = fmt.Fprintln(logOut, "agentrunner: write-branch output missing final JSON and workspace has no edits; nudging to implement changes...")
+					} else {
+						_, _ = fmt.Fprintln(logOut, "agentrunner: write-branch reported COMPLETED but workspace has no edits; nudging to make the edits or report NOOP...")
+					}
+					contText, contErr := sendPromptWithTransportRetries(
+						ctx, client, events, formatWriteBranchContinuePrompt, formatWriteBranchContinuePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
+					)
+					if contErr != nil {
+						return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, contErr
+					}
+					finalText = contText
+					reviewRes, err = ExtractReviewResult(finalText, req.Output)
+					if err == nil {
+						err = validateWriteBranchStatus(req.Output, reviewRes)
+					}
+				}
 			}
 		}
 		if err != nil && ctx.Err() == nil && (r.Config.Limits.MaxTurns <= 0 || int(turns.Load()) < r.Config.Limits.MaxTurns) {
@@ -480,7 +536,10 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (outcom
 				return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, nudgeErr
 			}
 			finalText = nudgeText
-			reviewRes, err = ExtractReviewResult(finalText)
+			reviewRes, err = ExtractReviewResult(finalText, req.Output)
+			if err == nil {
+				err = validateWriteBranchStatus(req.Output, reviewRes)
+			}
 		}
 	}
 	if err != nil {
@@ -517,8 +576,10 @@ func (r *Runner) Run(ctx context.Context, req Request, logOut io.Writer) (outcom
 				_, _ = fmt.Fprintf(logOut, "agentrunner: forbidden path nudge did not complete (%v); falling through to commit attempt\n", nudgeErr)
 			} else {
 				finalText = nudgeText
-				if refreshed, extractErr := ExtractReviewResult(nudgeText); extractErr != nil {
+				if refreshed, extractErr := ExtractReviewResult(nudgeText, req.Output); extractErr != nil {
 					_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not extract final JSON from forbidden-path nudge response (%v); keeping prior result\n", extractErr)
+				} else if statusErr := validateWriteBranchStatus(req.Output, refreshed); statusErr != nil {
+					_, _ = fmt.Fprintf(logOut, "agentrunner: warning: forbidden-path nudge response failed status validation (%v); keeping prior result\n", statusErr)
 				} else {
 					reviewRes = refreshed
 				}
@@ -623,6 +684,27 @@ func formatNudgeWithParseError(base string, err error, writeBranch bool) string 
 		b.WriteString(" Leave \"comments\": [] in the final JSON object.")
 	}
 	return b.String()
+}
+
+// validateWriteBranchStatus fail-closed validates the model-reported writer
+// status for write outputs: after trim + uppercase normalization the status
+// must be COMPLETED or NOOP; anything else (including a legacy verdict-only
+// JSON with no status) is an error so the runner nudges once, and a still
+// invalid result after the nudge fails the run (FAILED). It is a no-op for
+// non-write outputs.
+func validateWriteBranchStatus(output string, res *Result) error {
+	if !IsWriteOutput(output) {
+		return nil
+	}
+	if res == nil {
+		return fmt.Errorf("write-branch result is missing")
+	}
+	normalized := normalizeWriterStatus(res.Status)
+	if normalized == "" {
+		return fmt.Errorf("write-branch result status %q is not valid; expected \"COMPLETED\" or \"NOOP\"", strings.TrimSpace(res.Status))
+	}
+	res.Status = normalized
+	return nil
 }
 
 func selectFormatNudgePrompt(mode, output string) string {

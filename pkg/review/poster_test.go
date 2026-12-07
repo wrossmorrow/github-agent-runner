@@ -104,6 +104,50 @@ func TestPartitionCommentsAndBodyFormatting(t *testing.T) {
 	}
 }
 
+func TestFormatWriteRunMarkdown(t *testing.T) {
+	md := formatWriteRunMarkdown(&Result{
+		Status:  RunStatusCompleted,
+		Summary: "Fixed the thing",
+		Comments: []Comment{
+			{Path: "a.go", Line: 3, Severity: "info", Body: "note"},
+		},
+	})
+	if !strings.Contains(md, "**Status:** `COMPLETED`") {
+		t.Fatalf("missing status header:\n%s", md)
+	}
+	if strings.Contains(md, "Verdict") {
+		t.Fatalf("write-run markdown must not carry a verdict:\n%s", md)
+	}
+	if !strings.Contains(md, "Fixed the thing") || !strings.Contains(md, "a.go") {
+		t.Fatalf("missing summary/comments:\n%s", md)
+	}
+
+	// Empty status defaults to COMPLETED; NOOP renders as-is.
+	if md := formatWriteRunMarkdown(&Result{Summary: "done"}); !strings.Contains(md, "**Status:** `COMPLETED`") {
+		t.Fatalf("empty status should default to COMPLETED:\n%s", md)
+	}
+	if md := formatWriteRunMarkdown(&Result{Status: "noop", Summary: "nothing"}); !strings.Contains(md, "**Status:** `NOOP`") {
+		t.Fatalf("lowercase noop should normalize to NOOP:\n%s", md)
+	}
+}
+
+func TestNormalizeWriterStatus(t *testing.T) {
+	cases := map[string]string{
+		"COMPLETED": RunStatusCompleted,
+		"completed": RunStatusCompleted,
+		"  NOOP\n":  RunStatusNOOP,
+		"":          "",
+		"APPROVE":   "",
+		"BLOCKED":   "",
+		"GARBAGE":   "",
+	}
+	for in, want := range cases {
+		if got := normalizeWriterStatus(in); got != want {
+			t.Errorf("normalizeWriterStatus(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestGhPoster422Fallback(t *testing.T) {
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "token")

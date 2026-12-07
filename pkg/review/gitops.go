@@ -38,7 +38,7 @@ func validateTargetBranch(branch string, protected []string) (string, error) {
 	for _, entry := range branches {
 		trimmed := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(entry), "refs/heads/"))
 		if trimmed != "" && trimmed == lowerTarget {
-			return "", fmt.Errorf("refusing to push to protected branch %q", b)
+			return "", fmt.Errorf("%w: refusing to push to protected branch %q", ErrBlocked, b)
 		}
 	}
 	return b, nil
@@ -75,7 +75,7 @@ func validateChangedPaths(paths []string) error {
 	}
 	for _, p := range paths {
 		if isForbiddenChangedPath(p) {
-			return fmt.Errorf("blocked path modified in workspace: %q", p)
+			return fmt.Errorf("%w: blocked path modified in workspace: %q", ErrBlocked, p)
 		}
 	}
 	return nil
@@ -296,7 +296,7 @@ func (p *GhPoster) maybeCreatePR(ctx context.Context, ghBin, token string, req R
 	if base == "" {
 		base = "main"
 	}
-	prBody := formatReviewMarkdown(res)
+	prBody := formatWriteRunMarkdown(res)
 	args := []string{
 		"pr", "create",
 		"--repo", req.Repo,
@@ -364,6 +364,23 @@ func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, re
 	changed = filterCollectorArtifacts(changed)
 	toStage = filterCollectorArtifacts(toStage)
 
+	// NOOP: the model reported legitimately nothing to do. That is a success
+	// only on a clean worktree — unexplained edits must never be silently
+	// dropped, so a dirty worktree under NOOP is a guardrail block. Under
+	// forceWithLease a clean worktree is not an early return: in the
+	// conflict-fix/sync flow the rebase itself is the deliverable, so fall
+	// through to the rebased-push validation below (a clean-worktree rebase
+	// with HEAD == origin/<branch> still fails closed via the "no workspace
+	// changes" guard).
+	if normalizeWriterStatus(res.Status) == RunStatusNOOP {
+		if len(changed) > 0 {
+			return fmt.Errorf("%w: model reported NOOP but the workspace has uncommitted changes (%d path(s), e.g. %q)", ErrBlocked, len(changed), changed[0])
+		}
+		if !req.ForceWithLease {
+			return nil
+		}
+	}
+
 	var basePaths []string
 	if req.ForceWithLease {
 		// Rebased branches are validated against the base ref instead of
@@ -371,7 +388,7 @@ func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, re
 		// CI workflows or CODEOWNERS. BaseRef is required: an empty base ref
 		// would skip that validation entirely, so fail closed.
 		if strings.TrimSpace(req.BaseRef) == "" {
-			return fmt.Errorf("baseRef is required when forceWithLease is true")
+			return fmt.Errorf("%w: baseRef is required when forceWithLease is true", ErrBlocked)
 		}
 		var baseErr error
 		basePaths, baseErr = diffPathsSinceBase(ctx, req.Workspace, req.BaseRef)

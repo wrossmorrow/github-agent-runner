@@ -155,9 +155,11 @@ func TestUnsupportedModesReturn501(t *testing.T) {
 	t.Run("write-branch mode allowed", func(t *testing.T) {
 		exec := &stubExecutor{
 			outcome: &review.Outcome{
-				ExitCode: 0,
-				Turns:    2,
-				Result:   &review.Result{Verdict: "APPROVE", Summary: "Committed fix"},
+				SessionID: "sess-write-1",
+				ExitCode:  0,
+				Turns:     2,
+				Status:    review.RunStatusCompleted,
+				Result:    &review.Result{Status: review.RunStatusCompleted, Summary: "Committed fix"},
 			},
 		}
 		mux := newMux(exec, review.Config{Mode: v1alpha1.AgentModeWriteBranch})
@@ -171,6 +173,93 @@ func TestUnsupportedModesReturn501(t *testing.T) {
 		}
 		if !exec.called {
 			t.Fatal("expected executor to run in write-branch mode")
+		}
+
+		// Writer runs stamp a status in the trailer, never a verdict.
+		lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\n")
+		last := lines[len(lines)-1]
+		var trailer resultTrailer
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(last, "AGENTRUNNER_RESULT=")), &trailer); err != nil {
+			t.Fatalf("unmarshal write trailer: %v (%s)", err, last)
+		}
+		if trailer.Status != review.RunStatusCompleted || trailer.Verdict != "" || trailer.ExitCode != 0 {
+			t.Fatalf("unexpected write trailer: %+v (%s)", trailer, last)
+		}
+		if !strings.Contains(rec.Body.String(), "Summary (COMPLETED):") {
+			t.Fatalf("expected status-labelled summary line, got:\n%s", rec.Body.String())
+		}
+	})
+
+	t.Run("write-branch blocked run trailer carries BLOCKED status", func(t *testing.T) {
+		exec := &stubExecutor{
+			outcome: &review.Outcome{SessionID: "sess-blocked", Turns: 1, Status: review.RunStatusBlocked},
+			err:     fmt.Errorf("%w: refusing to push to protected branch %q", review.ErrBlocked, "main"),
+		}
+		mux := newMux(exec, review.Config{Mode: v1alpha1.AgentModeWriteBranch})
+		body := strings.NewReader(`{"workspace":"/home/runner/_work/repo","instructions":"fix tests","output":"branch-commit"}`)
+		req := httptest.NewRequest(http.MethodPost, "/run", body)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\n")
+		last := lines[len(lines)-1]
+		var trailer resultTrailer
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(last, "AGENTRUNNER_RESULT=")), &trailer); err != nil {
+			t.Fatalf("unmarshal blocked trailer: %v (%s)", err, last)
+		}
+		if trailer.Status != review.RunStatusBlocked || trailer.Verdict != "" || trailer.ExitCode != 1 {
+			t.Fatalf("unexpected blocked trailer: %+v (%s)", trailer, last)
+		}
+	})
+
+	t.Run("write-branch failed run trailer carries FAILED status", func(t *testing.T) {
+		exec := &stubExecutor{
+			outcome: &review.Outcome{SessionID: "sess-failed", Turns: 1, Status: review.RunStatusFailed},
+			err:     fmt.Errorf("gateway unreachable"),
+		}
+		mux := newMux(exec, review.Config{Mode: v1alpha1.AgentModeWriteBranch})
+		body := strings.NewReader(`{"workspace":"/home/runner/_work/repo","instructions":"fix tests","output":"branch-commit"}`)
+		req := httptest.NewRequest(http.MethodPost, "/run", body)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\n")
+		last := lines[len(lines)-1]
+		var trailer resultTrailer
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(last, "AGENTRUNNER_RESULT=")), &trailer); err != nil {
+			t.Fatalf("unmarshal failed trailer: %v (%s)", err, last)
+		}
+		if trailer.Status != review.RunStatusFailed || trailer.Verdict != "" || trailer.ExitCode != 1 {
+			t.Fatalf("unexpected failed trailer: %+v (%s)", trailer, last)
+		}
+	})
+
+	t.Run("reviewer run trailer keeps verdict and never a status", func(t *testing.T) {
+		exec := &stubExecutor{
+			outcome: &review.Outcome{
+				SessionID: "sess-review-1",
+				ExitCode:  0,
+				Turns:     1,
+				Result:    &review.Result{Verdict: "APPROVE", Summary: "Looks good"},
+			},
+		}
+		mux := newMux(exec, review.Config{Mode: v1alpha1.AgentModeReadOnly})
+		body := strings.NewReader(`{"workspace":"/home/runner/_work/repo","instructions":"review","output":"pr-review"}`)
+		req := httptest.NewRequest(http.MethodPost, "/run", body)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\n")
+		last := lines[len(lines)-1]
+		var trailer resultTrailer
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(last, "AGENTRUNNER_RESULT=")), &trailer); err != nil {
+			t.Fatalf("unmarshal review trailer: %v (%s)", err, last)
+		}
+		if trailer.Verdict != "APPROVE" || trailer.Status != "" {
+			t.Fatalf("unexpected review trailer: %+v (%s)", trailer, last)
+		}
+		if !strings.Contains(rec.Body.String(), "Summary (APPROVE):") {
+			t.Fatalf("expected verdict-labelled summary line, got:\n%s", rec.Body.String())
 		}
 	})
 

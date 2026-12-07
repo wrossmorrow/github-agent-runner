@@ -17,7 +17,17 @@ func TestValidateTargetBranch(t *testing.T) {
 			t.Errorf("validateTargetBranch(%q, nil) = (%q, %v), want (%q, nil)", okBranch, got, err, okBranch)
 		}
 	}
-	for _, bad := range []string{"", "main", "master", "refs/heads/main", "HEAD", "--force", "feat..bar", "has space", "feat/tail/"} {
+	// Protected-branch refusals are guardrail blocks and wrap ErrBlocked.
+	for _, bad := range []string{"main", "master", "refs/heads/main", "HEAD"} {
+		_, err := validateTargetBranch(bad, nil)
+		if err == nil {
+			t.Errorf("validateTargetBranch(%q, nil) succeeded, expected error", bad)
+		} else if !errors.Is(err, ErrBlocked) {
+			t.Errorf("validateTargetBranch(%q, nil) error %v must wrap ErrBlocked", bad, err)
+		}
+	}
+	// Malformed refs are plain validation errors, not guardrail blocks.
+	for _, bad := range []string{"", "--force", "feat..bar", "has space", "feat/tail/"} {
 		if _, err := validateTargetBranch(bad, nil); err == nil {
 			t.Errorf("validateTargetBranch(%q, nil) succeeded, expected error", bad)
 		}
@@ -412,6 +422,63 @@ func TestGhPosterBranchCommitRejectsWorkflowEdit(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "blocked path") {
 		t.Fatalf("expected blocked path error for workflow edit, got %v", err)
 	}
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("forbidden-path error must wrap ErrBlocked, got %v", err)
+	}
+}
+
+func TestGhPosterBranchCommitNOOPCleanWorkspaceSucceeds(t *testing.T) {
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	headBefore := strings.TrimSpace(string(mustExec(t, "git", "-C", workDir, "rev-parse", "HEAD")))
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: "bot/noop-run",
+	}, &Result{Status: RunStatusNOOP, Title: "chore: nothing to do", Summary: "The requested change is already in place"})
+	if err != nil {
+		t.Fatalf("NOOP on clean worktree should succeed, got %v", err)
+	}
+
+	// No commit and no push: HEAD is unchanged and the remote has no branch.
+	headAfter := strings.TrimSpace(string(mustExec(t, "git", "-C", workDir, "rev-parse", "HEAD")))
+	if headBefore != headAfter {
+		t.Fatalf("HEAD must be unchanged on NOOP, was %s now %s", headBefore, headAfter)
+	}
+	if _, err := exec.Command("git", "-C", bareDir, "rev-parse", "--verify", "refs/heads/bot/noop-run").CombinedOutput(); err == nil {
+		t.Fatal("NOOP run must not create a remote branch")
+	}
+}
+
+func TestGhPosterBranchCommitNOOPDirtyWorkspaceBlocked(t *testing.T) {
+	_, workDir := initTestRepoWithBareRemote(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Changed() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: "bot/noop-dirty",
+	}, &Result{Status: RunStatusNOOP, Title: "chore: claim nothing", Summary: "claims nothing to do"})
+	if err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+		t.Fatalf("expected NOOP-with-changes error, got %v", err)
+	}
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("NOOP-with-dirty-worktree error must wrap ErrBlocked, got %v", err)
+	}
 }
 
 func TestGhPosterRevertPROpensPR(t *testing.T) {
@@ -800,6 +867,9 @@ func TestGhPosterBranchCommitForceWithLeaseRejectsProtectedBranch(t *testing.T) 
 	if err == nil || !strings.Contains(err.Error(), "protected branch") {
 		t.Fatalf("expected protected branch error, got %v", err)
 	}
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("protected-branch error must wrap ErrBlocked, got %v", err)
+	}
 }
 
 func TestGhPosterBranchCommitForceWithLeaseNoOpCleanRebasedPushRejected(t *testing.T) {
@@ -828,6 +898,44 @@ func TestGhPosterBranchCommitForceWithLeaseNoOpCleanRebasedPushRejected(t *testi
 	logRaw, _ := os.ReadFile(logPath)
 	if strings.Contains(string(logRaw), "push") {
 		t.Fatalf("no push expected for no-op, log:\n%s", string(logRaw))
+	}
+}
+
+// NOOP under forceWithLease with a clean worktree and HEAD advanced past
+// origin/<branch>: the rebase itself is the deliverable, so the rebased
+// commits must still be validated and pushed with lease.
+func TestGhPosterBranchCommitForceWithLeaseNoOpCleanRebasedPush(t *testing.T) {
+	bareDir, workDir, branch, oldRemoteSHA := setupRebasedBotBranch(t)
+	logPath := installGitShim(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:      workDir,
+		Repo:           "org/repo",
+		Output:         OutputBranchCommit,
+		TargetBranch:   branch,
+		BaseRef:        "main",
+		ForceWithLease: true,
+	}, &Result{Status: RunStatusNOOP, Title: "chore: sync", Summary: "rebased onto main"})
+	if err != nil {
+		t.Fatalf("PostReview force-with-lease NOOP failed: %v", err)
+	}
+
+	wrappedHEAD := runTestGit(t, workDir, "rev-parse", "HEAD")
+	if wrappedHEAD == oldRemoteSHA {
+		t.Fatal("expected rebased branch (HEAD) to differ from pre-rebase remote SHA")
+	}
+	remoteSHA := strings.TrimSpace(string(mustExec(t, "git", "-C", bareDir, "rev-parse", "refs/heads/"+branch)))
+	if remoteSHA != wrappedHEAD {
+		t.Fatalf("remote branch %q = %s, want rebased HEAD %s", branch, remoteSHA, wrappedHEAD)
+	}
+	logRaw, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(logRaw), "push --force-with-lease origin HEAD:refs/heads/"+branch) {
+		t.Fatalf("expected --force-with-lease push in log, got:\n%s", string(logRaw))
 	}
 }
 
@@ -893,6 +1001,9 @@ func TestGhPosterBranchCommitForceWithLeaseEmptyBaseRefRejected(t *testing.T) {
 	}, &Result{Verdict: "APPROVE", Title: "rebased"})
 	if err == nil || !strings.Contains(err.Error(), "baseRef is required") {
 		t.Fatalf("expected baseRef-required error, got %v", err)
+	}
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("baseRef-required error must wrap ErrBlocked, got %v", err)
 	}
 
 	logRaw, _ := os.ReadFile(logPath)

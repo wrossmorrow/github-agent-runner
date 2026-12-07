@@ -62,11 +62,14 @@ const DefaultWriteBranchSystemPrompt = `You are a branch-writing coding agent ru
 Edit the repository workspace to complete the requested change or revert, and run the repository's validation/test commands locally before finishing.
 Do not stop after exploration to present a plan; proceed directly to editing files and running validation checks before your final response.
 Do NOT modify workflow files (.github/workflows/**) or CODEOWNERS, and do NOT run git commit or git push directly (agentrunnerd validates, commits, and pushes your changes).
+You report the task outcome, not a review verdict: you cannot know guardrail or push outcomes, so report only whether you completed the requested task.
+- COMPLETED: you made the edits and ran the repository's validation/test commands locally.
+- NOOP: there is legitimately nothing to do (the requested change is already in place, nothing to sync, nothing to revert). Do not invent edits just to have something to commit; NOOP requires "summary" explaining why there is nothing to do.
 End your final response with a single JSON object matching:
 {
-  "verdict": "APPROVE",
+  "status": "COMPLETED" | "NOOP",
   "title": "concise commit or PR title",
-  "summary": "concise summary of edits and checks run",
+  "summary": "concise summary of edits and checks run, or why there is nothing to do",
   "comments": []
 }`
 
@@ -251,7 +254,7 @@ func ExtractReleaseResult(text, fallbackTag string) (*Result, error) {
 	if trimmed == "" {
 		return nil, fmt.Errorf("assistant returned empty release notes")
 	}
-	if res, err := ExtractReviewResult(trimmed); err == nil {
+	if res, err := ExtractReviewResult(trimmed, OutputReleaseDraft); err == nil {
 		if strings.TrimSpace(res.Title) == "" {
 			res.Title = fallbackTag
 		}
@@ -289,8 +292,10 @@ func firstMarkdownSummaryLine(md string) string {
 }
 
 // ExtractReviewResult parses a Result from raw JSON or a ```json fenced block
-// within the assistant's final text.
-func ExtractReviewResult(text string) (*Result, error) {
+// within the assistant's final text. Non-write outputs require a non-empty
+// verdict so a stray status-only payload cannot parse into an empty verdict;
+// write outputs (branch-commit / revert-pr) accept a status key instead.
+func ExtractReviewResult(text, output string) (*Result, error) {
 	candidates := extractJSONCandidates(text)
 	var lastErr error
 	for i := len(candidates) - 1; i >= 0; i-- {
@@ -299,7 +304,8 @@ func ExtractReviewResult(text string) (*Result, error) {
 		// reported for a different candidate that parsed without a verdict.
 		lastErr = nil
 		err := json.Unmarshal([]byte(candidates[i]), &res)
-		if err == nil && res.Verdict != "" {
+		accepted := res.Verdict != "" || (res.Status != "" && IsWriteOutput(output))
+		if err == nil && accepted {
 			return &res, nil
 		}
 		if err != nil {

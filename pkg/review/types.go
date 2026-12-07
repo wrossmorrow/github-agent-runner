@@ -95,9 +95,36 @@ func (c *Comment) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// Writer run-status vocabulary. Write outputs (branch-commit, revert-pr)
+// report a run status instead of a reviewer verdict: the model emits
+// COMPLETED or NOOP (task outcome only), and the daemon stamps the final
+// status carried by the trailer, PR body, logs, and session archive:
+//
+//   - COMPLETED: guardrails passed; changes committed + pushed (PR opened when requested).
+//   - NOOP: model reported nothing to do and the worktree is clean; no commit/push/PR.
+//   - BLOCKED: a safety guardrail refused (forbidden path, protected target branch,
+//     pre-run dirty-worktree guard, force-with-lease without baseRef, NOOP with a
+//     dirty worktree).
+//   - FAILED: model/transport error, timeout, maxTurns, JSON extraction failure,
+//     commit/push failure, or COMPLETED reported with a clean worktree.
+const (
+	RunStatusCompleted = "COMPLETED"
+	RunStatusNOOP      = "NOOP"
+	RunStatusBlocked   = "BLOCKED"
+	RunStatusFailed    = "FAILED"
+)
+
 // Result is the structured JSON payload emitted by pi at the end of a run.
+// Reviewer outputs report Verdict (APPROVE | COMMENT | REQUEST_CHANGES);
+// writer outputs report Status instead (RunStatusCompleted | RunStatusNOOP).
 type Result struct {
-	Verdict        string    `json:"verdict"` // APPROVE | COMMENT | REQUEST_CHANGES
+	// Status carries the model-reported task outcome for writer runs:
+	// "COMPLETED" (edits made and validated) or "NOOP" (legitimately nothing to
+	// do). Empty for reviewer outputs and release drafts.
+	Status string `json:"status,omitempty"`
+	// Verdict carries the reviewer verdict (APPROVE | COMMENT | REQUEST_CHANGES)
+	// for reviewer outputs. Writer runs leave it empty going forward.
+	Verdict        string    `json:"verdict,omitempty"`
 	Title          string    `json:"title,omitempty"`
 	Summary        string    `json:"summary"`
 	Body           string    `json:"body,omitempty"`
@@ -120,6 +147,10 @@ type Outcome struct {
 	Result    *Result `json:"result"`
 	ExitCode  int     `json:"exitCode"`
 	Turns     int     `json:"turns"`
+	// Status carries the daemon-stamped run status for write outputs
+	// (RunStatusCompleted | RunStatusNOOP | RunStatusBlocked | RunStatusFailed).
+	// Empty for reviewer outputs, which report Result.Verdict instead.
+	Status string `json:"status,omitempty"`
 	// PendingResolvedThreadIds carries the allowlisted thread IDs that could not
 	// be resolved in-pod, so an isolated post-review job can resolve them.
 	PendingResolvedThreadIds []string `json:"pendingResolvedThreadIds,omitempty"`
