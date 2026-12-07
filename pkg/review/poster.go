@@ -28,6 +28,13 @@ const (
 // ErrOutputNotImplemented marks planned output publishers that are not yet implemented.
 var ErrOutputNotImplemented = errors.New("output mode not yet implemented")
 
+// ErrBlocked marks a write-branch run refused by a safety guardrail (forbidden
+// path, protected target branch, pre-run dirty-worktree guard, force-with-lease
+// without baseRef, NOOP reported with a dirty worktree). The runner classifies
+// write-run failures wrapping ErrBlocked as the BLOCKED run status; every other
+// write-run failure is FAILED.
+var ErrBlocked = errors.New("run blocked by safety guardrail")
+
 // CheckOutputSupport validates whether req.Output is currently implemented.
 // Planned future outputs wrap ErrOutputNotImplemented so callers can surface HTTP 501.
 func CheckOutputSupport(output string) error {
@@ -333,6 +340,36 @@ func mapEvent(verdict string) string {
 	default:
 		return "COMMENT"
 	}
+}
+
+// normalizeWriterStatus normalizes a model-reported writer status (trim +
+// uppercase) and returns it when it is part of the writer vocabulary
+// (COMPLETED | NOOP). Anything else — including a legacy verdict-only payload
+// with no status — normalizes to "" so callers can fail closed.
+func normalizeWriterStatus(status string) string {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case RunStatusCompleted:
+		return RunStatusCompleted
+	case RunStatusNOOP:
+		return RunStatusNOOP
+	default:
+		return ""
+	}
+}
+
+// formatWriteRunMarkdown renders the body of a writer-opened PR. Writer runs
+// report a run status instead of a reviewer verdict; PRs are only opened after
+// a successful push, so only COMPLETED reaches a PR body today, but the
+// renderer stays status-aware for the future.
+func formatWriteRunMarkdown(res *Result) string {
+	status := normalizeWriterStatus(res.Status)
+	if status == "" {
+		status = RunStatusCompleted
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Status:** `%s`\n\n%s\n", status, strings.TrimSpace(res.Summary))
+	appendCommentSection(&b, "Findings", res.Comments)
+	return b.String()
 }
 
 func appendSessionFooter(body, sessionID string) string {

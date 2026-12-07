@@ -341,7 +341,53 @@ func TestHelperPiReview(t *testing.T) {
 				"messages": []any{
 					map[string]any{
 						"role":    "assistant",
-						"content": `{"verdict":"APPROVE","title":"feat: implement fix","summary":"Wrote implemented.txt","comments":[]}`,
+						"content": `{"status":"COMPLETED","title":"feat: implement fix","summary":"Wrote implemented.txt","comments":[]}`,
+					},
+				},
+			})
+			continue
+		}
+
+		if mode == "write_noop" {
+			// Model reports NOOP with a clean worktree: nothing to commit.
+			_ = enc.Encode(map[string]any{"type": "turn_start"})
+			_ = enc.Encode(map[string]any{
+				"type": "agent_end",
+				"messages": []any{
+					map[string]any{
+						"role":    "assistant",
+						"content": `{"status":"NOOP","title":"chore: nothing to do","summary":"The requested change is already in place","comments":[]}`,
+					},
+				},
+			})
+			continue
+		}
+
+		if mode == "write_legacy_verdict_no_status" {
+			// Legacy writer payload with only a verdict and no status: the
+			// runner must fail closed after the format nudge.
+			_ = enc.Encode(map[string]any{"type": "turn_start"})
+			_ = enc.Encode(map[string]any{
+				"type": "agent_end",
+				"messages": []any{
+					map[string]any{
+						"role":    "assistant",
+						"content": `{"verdict":"APPROVE","title":"feat: legacy","summary":"legacy writer payload","comments":[]}`,
+					},
+				},
+			})
+			continue
+		}
+
+		if mode == "write_completed_no_edits" {
+			// Model reports COMPLETED on every turn without making any edits.
+			_ = enc.Encode(map[string]any{"type": "turn_start"})
+			_ = enc.Encode(map[string]any{
+				"type": "agent_end",
+				"messages": []any{
+					map[string]any{
+						"role":    "assistant",
+						"content": `{"status":"COMPLETED","title":"feat: claim edits","summary":"Claimed edits that were never made","comments":[]}`,
 					},
 				},
 			})
@@ -362,7 +408,7 @@ func TestHelperPiReview(t *testing.T) {
 					"messages": []any{
 						map[string]any{
 							"role":    "assistant",
-							"content": `{"verdict":"APPROVE","title":"feat: edit pkg","summary":"Edited pkg/forbidden_edit.txt","comments":[]}`,
+							"content": `{"status":"COMPLETED","title":"feat: edit pkg","summary":"Edited pkg/forbidden_edit.txt","comments":[]}`,
 						},
 					},
 				})
@@ -398,7 +444,7 @@ func TestHelperPiReview(t *testing.T) {
 					"messages": []any{
 						map[string]any{
 							"role":    "assistant",
-							"content": `{"verdict":"APPROVE","title":"feat: edit pkg","summary":"` + summary + `","comments":[]}`,
+							"content": `{"status":"COMPLETED","title":"feat: edit pkg","summary":"` + summary + `","comments":[]}`,
 						},
 					},
 				})
@@ -486,10 +532,15 @@ func TestHelperPiReview(t *testing.T) {
 			if mode == "bad_format_then_ok" || mode == "bad_json_then_ok" || mode == "bad_json_write_branch_then_ok" {
 				summary = "Formatted after nudge"
 			}
+			var finalJSON string
 			_ = enc.Encode(map[string]any{"type": "turn_start"})
-			finalJSON := `{"verdict":"APPROVE","summary":"` + summary + `","comments":[]}`
 			if mode == "bad_json_write_branch_then_ok" {
-				finalJSON = `{"verdict":"APPROVE","title":"feat: fix json nudge","summary":"` + summary + `","comments":[]}`
+				// Land the edit the final format-nudge response claims so the
+				// COMPLETED status is backed by an actual workspace change.
+				_ = os.WriteFile("implemented.txt", []byte("done\n"), 0o600)
+				finalJSON = `{"status":"COMPLETED","title":"feat: fix json nudge","summary":"` + summary + `","comments":[]}`
+			} else {
+				finalJSON = `{"verdict":"APPROVE","summary":"` + summary + `","comments":[]}`
 			}
 			_ = enc.Encode(map[string]any{
 				"type": "agent_end",
@@ -506,14 +557,22 @@ func TestHelperPiReview(t *testing.T) {
 		_ = enc.Encode(map[string]any{"type": "turn_start"})
 		_ = enc.Encode(map[string]any{"type": "tool_execution_start", "toolName": "read"})
 		_ = enc.Encode(map[string]any{"type": "tool_execution_end", "result": map[string]any{"lines": 20}})
+		sp, _ := cmd["systemPrompt"].(string)
+		content := "Here is my review:\n```json\n" +
+			`{"verdict":"REQUEST_CHANGES","summary":"Missing unit tests","comments":[{"path":"pkg/a.go","line":12,"severity":"error","body":"Add test"}]}` +
+			"\n```"
+		if strings.Contains(sp, "branch-writing coding agent") {
+			// Write-branch runs get the status vocabulary; land a workspace edit
+			// so the COMPLETED status is backed by an actual change.
+			_ = os.WriteFile("agentrunner-helper-edit.txt", []byte("helper edit\n"), 0o600)
+			content = `{"status":"COMPLETED","title":"feat: helper write","summary":"Edited agentrunner-helper-edit.txt","comments":[]}`
+		}
 		_ = enc.Encode(map[string]any{
 			"type": "agent_end",
 			"messages": []any{
 				map[string]any{
-					"role": "assistant",
-					"content": "Here is my review:\n```json\n" +
-						`{"verdict":"REQUEST_CHANGES","summary":"Missing unit tests","comments":[{"path":"pkg/a.go","line":12,"severity":"error","body":"Add test"}]}` +
-						"\n```",
+					"role":    "assistant",
+					"content": content,
 				},
 			},
 		})
@@ -1560,6 +1619,140 @@ func TestRunnerBackfillsOpenedPRNumberInOutcomeAndArchive(t *testing.T) {
 	if meta.PRNumber != 43 || meta.IssueNumber != 12 {
 		t.Fatalf("unexpected uploaded archive metadata: pr=%d issue=%d", meta.PRNumber, meta.IssueNumber)
 	}
+	// Writer runs record the stamped run status, not a reviewer verdict.
+	if meta.RunStatus != RunStatusCompleted {
+		t.Fatalf("archive meta.RunStatus = %q, want %q", meta.RunStatus, RunStatusCompleted)
+	}
+	if meta.Verdict != "" {
+		t.Fatalf("archive meta.Verdict = %q, want empty for writer runs", meta.Verdict)
+	}
+}
+
+func TestRunnerWriteBranchNOOPCleanWorkspaceSucceeds(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_noop")
+
+	_, repo := initTestRepoWithBareRemote(t)
+	poster := &mockPoster{}
+	runner := &Runner{
+		Config: Config{
+			PiBin:  exe,
+			PiArgs: []string{"-test.run=TestHelperPiReview"},
+			Mode:   v1alpha1.AgentModeWriteBranch,
+			Limits: v1alpha1.LimitsSpec{MaxTurns: 5, MaxDuration: "5s"},
+		},
+		Poster: poster,
+	}
+
+	var logs bytes.Buffer
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Sync the rebased branch",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+	}, &logs)
+	if err != nil {
+		t.Fatalf("NOOP write run should succeed, got %v\nlogs:\n%s", err, logs.String())
+	}
+	if outcome.Status != RunStatusNOOP {
+		t.Fatalf("outcome.Status = %q, want %q", outcome.Status, RunStatusNOOP)
+	}
+	if outcome.Result == nil || outcome.Result.Status != RunStatusNOOP || outcome.ExitCode != 0 {
+		t.Fatalf("unexpected outcome: %+v", outcome)
+	}
+	if !poster.called || poster.res == nil || poster.res.Status != RunStatusNOOP {
+		t.Fatalf("poster should receive the NOOP result: %+v", poster)
+	}
+}
+
+func TestRunnerWriteBranchCompletedNoEditsNudgesThenFails(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_completed_no_edits")
+
+	_, repo := initTestRepoWithBareRemote(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runner := &Runner{
+		Config: Config{
+			PiBin:  exe,
+			PiArgs: []string{"-test.run=TestHelperPiReview"},
+			Mode:   v1alpha1.AgentModeWriteBranch,
+			Limits: v1alpha1.LimitsSpec{MaxTurns: 5, MaxDuration: "5s"},
+		},
+		Poster: &GhPoster{TokenFile: tokenFile},
+	}
+
+	var logs bytes.Buffer
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Implement the requested change",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+		TargetBranch: "bot/fake-status",
+	}, &logs)
+	if err == nil || !strings.Contains(err.Error(), "no workspace changes") {
+		t.Fatalf("expected no-workspace-changes failure, got %v\nlogs:\n%s", err, logs.String())
+	}
+	if outcome == nil || outcome.Status != RunStatusFailed {
+		t.Fatalf("outcome.Status = %v, want %q", outcome, RunStatusFailed)
+	}
+	if outcome.Turns != 2 {
+		t.Fatalf("expected exactly one corrective nudge (turns=2), got %+v", outcome)
+	}
+	if !strings.Contains(logs.String(), "reported COMPLETED but workspace has no edits") {
+		t.Fatalf("expected corrective nudge log message, got:\n%s", logs.String())
+	}
+}
+
+func TestRunnerWriteBranchLegacyVerdictFailsClosed(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_legacy_verdict_no_status")
+
+	_, repo := initTestRepoWithBareRemote(t)
+	poster := &mockPoster{}
+	runner := &Runner{
+		Config: Config{
+			PiBin:  exe,
+			PiArgs: []string{"-test.run=TestHelperPiReview"},
+			Mode:   v1alpha1.AgentModeWriteBranch,
+			Limits: v1alpha1.LimitsSpec{MaxTurns: 5, MaxDuration: "5s"},
+		},
+		Poster: poster,
+	}
+
+	var logs bytes.Buffer
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Implement the requested change",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+	}, &logs)
+	if err == nil || !strings.Contains(err.Error(), `expected "COMPLETED" or "NOOP"`) {
+		t.Fatalf("expected fail-closed status validation error, got %v\nlogs:\n%s", err, logs.String())
+	}
+	if outcome == nil || outcome.Status != RunStatusFailed {
+		t.Fatalf("outcome.Status = %v, want %q", outcome, RunStatusFailed)
+	}
+	if poster.called {
+		t.Fatal("poster must not be called when writer status stays invalid after nudges")
+	}
+	if !strings.Contains(logs.String(), "nudging") {
+		t.Fatalf("expected nudge log messages, got:\n%s", logs.String())
+	}
 }
 
 func TestWritePiConfigDirModelOverride(t *testing.T) {
@@ -1761,6 +1954,9 @@ func TestRunnerWriteBranchZeroEditsNudge(t *testing.T) {
 	}
 	if outcome.Turns != 2 || outcome.Result.Title != "feat: implement fix" {
 		t.Fatalf("unexpected outcome: %+v", outcome)
+	}
+	if outcome.Status != RunStatusCompleted {
+		t.Fatalf("outcome.Status = %q, want %q", outcome.Status, RunStatusCompleted)
 	}
 	if !poster.called {
 		t.Fatal("expected poster to be called")

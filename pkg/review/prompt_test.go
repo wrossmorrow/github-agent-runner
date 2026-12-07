@@ -76,6 +76,41 @@ func TestFormatSuggestNudgePromptSuggestionDiscipline(t *testing.T) {
 	}
 }
 
+func TestDefaultWriteBranchSystemPromptStatusContract(t *testing.T) {
+	for _, want := range []string{
+		"COMPLETED",
+		"NOOP",
+		`"status": "COMPLETED" | "NOOP"`,
+		"there is legitimately nothing to do",
+		"Do not invent edits",
+		"NOOP requires \"summary\" explaining why there is nothing to do",
+	} {
+		if !strings.Contains(DefaultWriteBranchSystemPrompt, want) {
+			t.Errorf("DefaultWriteBranchSystemPrompt missing status contract %q:\n%s", want, DefaultWriteBranchSystemPrompt)
+		}
+	}
+	// Writer prompts must not ask for a reviewer verdict JSON key.
+	for _, forbidden := range []string{`"verdict"`} {
+		if strings.Contains(DefaultWriteBranchSystemPrompt, forbidden) {
+			t.Errorf("DefaultWriteBranchSystemPrompt must not carry the %s key:\n%s", forbidden, DefaultWriteBranchSystemPrompt)
+		}
+	}
+}
+
+func TestExtractReviewResultWriterStatus(t *testing.T) {
+	text := "Done.\n```json\n{\"status\":\"NOOP\",\"title\":\"chore: sync\",\"summary\":\"Already up to date\",\"comments\":[]}\n```"
+	res, err := ExtractReviewResult(text)
+	if err != nil {
+		t.Fatalf("ExtractReviewResult: %v", err)
+	}
+	if res.Status != "NOOP" {
+		t.Fatalf("status = %q, want NOOP", res.Status)
+	}
+	if res.Verdict != "" {
+		t.Fatalf("verdict = %q, want empty for writer status payload", res.Verdict)
+	}
+}
+
 func TestFormatNudgePromptsVerdictRules(t *testing.T) {
 	for name, prompt := range map[string]string{
 		"formatNudgePrompt":        formatNudgePrompt,

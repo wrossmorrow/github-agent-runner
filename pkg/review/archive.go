@@ -51,10 +51,17 @@ type SessionArchiveMetadata struct {
 	Model       string `json:"model,omitempty"`
 	Mode        string `json:"mode,omitempty"`
 	Output      string `json:"output,omitempty"`
-	Verdict     string `json:"verdict,omitempty"`
-	Findings    int    `json:"findings"`
-	Turns       int    `json:"turns"`
-	EndReason   string `json:"end_reason,omitempty"`
+	// Verdict carries the reviewer verdict (APPROVE | COMMENT |
+	// REQUEST_CHANGES) for reviewer runs. Writer runs leave it empty and
+	// carry RunStatus instead.
+	Verdict string `json:"verdict,omitempty"`
+	// RunStatus carries the daemon-stamped run status for writer runs
+	// (COMPLETED | NOOP | BLOCKED | FAILED). The wire key is run_status
+	// because Status above is the archive lifecycle state (active/closed).
+	RunStatus string `json:"run_status,omitempty"`
+	Findings  int    `json:"findings"`
+	Turns     int    `json:"turns"`
+	EndReason string `json:"end_reason,omitempty"`
 	// Error carries the run's terminal error text (bounded to
 	// maxSessionArchiveErrorBytes) on failed runs. Empty on successful runs,
 	// so it is omitted via omitempty.

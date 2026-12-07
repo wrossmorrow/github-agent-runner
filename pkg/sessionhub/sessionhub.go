@@ -54,22 +54,26 @@ type ResourceSummary struct {
 // error/exit_code fields the final closed archive carries), so no shipped
 // metadata field is silently dropped.
 type ArchiveMetadata struct {
-	Status          string           `json:"status,omitempty"`
-	SessionID       string           `json:"session_id"`
-	SessionKind     string           `json:"session_kind,omitempty"`
-	SessionName     string           `json:"session_name,omitempty"`
-	Repo            string           `json:"repo,omitempty"`
-	PRNumber        int              `json:"pr_number,omitempty"`
-	IssueNumber     int              `json:"issue_number,omitempty"`
-	RunID           string           `json:"run_id,omitempty"`
-	HeadSHA         string           `json:"head_sha,omitempty"`
-	BaseRef         string           `json:"base_ref,omitempty"`
-	Tag             string           `json:"tag,omitempty"`
-	Provider        string           `json:"provider,omitempty"`
-	Model           string           `json:"model,omitempty"`
-	Mode            string           `json:"mode,omitempty"`
-	Output          string           `json:"output,omitempty"`
-	Verdict         string           `json:"verdict,omitempty"`
+	Status      string `json:"status,omitempty"`
+	SessionID   string `json:"session_id"`
+	SessionKind string `json:"session_kind,omitempty"`
+	SessionName string `json:"session_name,omitempty"`
+	Repo        string `json:"repo,omitempty"`
+	PRNumber    int    `json:"pr_number,omitempty"`
+	IssueNumber int    `json:"issue_number,omitempty"`
+	RunID       string `json:"run_id,omitempty"`
+	HeadSHA     string `json:"head_sha,omitempty"`
+	BaseRef     string `json:"base_ref,omitempty"`
+	Tag         string `json:"tag,omitempty"`
+	Provider    string `json:"provider,omitempty"`
+	Model       string `json:"model,omitempty"`
+	Mode        string `json:"mode,omitempty"`
+	Output      string `json:"output,omitempty"`
+	Verdict     string `json:"verdict,omitempty"`
+	// RunStatus carries the daemon-stamped run status for writer runs
+	// (COMPLETED | NOOP | BLOCKED | FAILED). The wire key is run_status
+	// because Status above is the archive lifecycle state (active/closed).
+	RunStatus       string           `json:"run_status,omitempty"`
 	Findings        int              `json:"findings"`
 	Turns           int              `json:"turns"`
 	EndReason       string           `json:"end_reason,omitempty"`

@@ -132,11 +132,15 @@ type resultTrailer struct {
 	SessionID string `json:"sessionId,omitempty"`
 	PRNumber  int    `json:"prNumber,omitempty"`
 	ExitCode  int    `json:"exitCode"`
-	Verdict   string `json:"verdict,omitempty"`
-	Summary   string `json:"summary,omitempty"`
-	Findings  int    `json:"findings"`
-	Turns     int    `json:"turns"`
-	Error     string `json:"error,omitempty"`
+	// Status carries the daemon-stamped run status (COMPLETED | NOOP |
+	// BLOCKED | FAILED) for write runs; reviewer runs leave it empty and
+	// carry Verdict instead. Exactly one of the two is set per run kind.
+	Status   string `json:"status,omitempty"`
+	Verdict  string `json:"verdict,omitempty"`
+	Summary  string `json:"summary,omitempty"`
+	Findings int    `json:"findings"`
+	Turns    int    `json:"turns"`
+	Error    string `json:"error,omitempty"`
 	// PendingResolvedThreadIds lists allowlisted thread IDs that could not be
 	// resolved in-pod; omitted when empty.
 	PendingResolvedThreadIds []string `json:"pendingResolvedThreadIds,omitempty"`
@@ -193,26 +197,51 @@ func handleRun(exec reviewExecutor, cfg review.Config) http.HandlerFunc {
 		var trailer resultTrailer
 		if err != nil {
 			trailer = resultTrailer{ExitCode: 1, PRNumber: req.PRNumber, Error: err.Error()}
+			if review.IsWriteOutput(req.Output) {
+				// Writer runs report a run status, never a verdict.
+				if errors.Is(err, review.ErrBlocked) {
+					trailer.Status = review.RunStatusBlocked
+				} else {
+					trailer.Status = review.RunStatusFailed
+				}
+			}
 			if outcome != nil {
 				trailer.SessionID = outcome.SessionID
 				if outcome.PRNumber > 0 {
 					trailer.PRNumber = outcome.PRNumber
 				}
 				trailer.Turns = outcome.Turns
+				if review.IsWriteOutput(req.Output) && outcome.Status != "" {
+					trailer.Status = outcome.Status
+				}
 			}
 			_, _ = fmt.Fprintf(fw, "::error::%s\n", err.Error())
 		} else {
+			var verdict, status string
+			if review.IsWriteOutput(req.Output) {
+				status = outcome.Status
+				if status == "" && outcome.Result != nil {
+					status = strings.ToUpper(strings.TrimSpace(outcome.Result.Status))
+				}
+			} else {
+				verdict = outcome.Result.Verdict
+			}
 			trailer = resultTrailer{
 				SessionID:                outcome.SessionID,
 				PRNumber:                 outcome.PRNumber,
 				ExitCode:                 outcome.ExitCode,
-				Verdict:                  outcome.Result.Verdict,
+				Status:                   status,
+				Verdict:                  verdict,
 				Summary:                  outcome.Result.Summary,
 				Findings:                 len(outcome.Result.Comments),
 				Turns:                    outcome.Turns,
 				PendingResolvedThreadIds: outcome.PendingResolvedThreadIds,
 			}
-			_, _ = fmt.Fprintf(fw, "\nSummary (%s): %s\n", outcome.Result.Verdict, outcome.Result.Summary)
+			summaryLabel := verdict
+			if status != "" {
+				summaryLabel = status
+			}
+			_, _ = fmt.Fprintf(fw, "\nSummary (%s): %s\n", summaryLabel, outcome.Result.Summary)
 		}
 
 		b, _ := json.Marshal(trailer)
