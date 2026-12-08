@@ -197,7 +197,10 @@ class ReusableWorkflowsDocsTest(unittest.TestCase):
         self.assertIn("`<!-- agentrunner-session: <id> -->` session marker", section)
         self.assertIn("No free-form model text is", section)
         # 3. Thread replies restricted to pre-fetched allowlisted IDs; others dropped.
-        self.assertIn("pre-fetched from the latest review on the PR in-pod", section)
+        self.assertIn("pre-fetched in-pod before the agent", section)
+        self.assertIn("CHANGES_REQUESTED/COMMENTED review", section)
+        self.assertIn("pulls/{n}/reviews/{id}/comments", section)
+        self.assertIn("hydrate_pr_fix.py", section)
         self.assertIn("model-invented", section)
         self.assertIn("dropped with a warning in the run log", section)
         self.assertIn(
