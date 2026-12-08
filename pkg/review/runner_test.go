@@ -3599,18 +3599,28 @@ func TestRunnerWriteBranchPrefetchesPriorReviewCommentIDs(t *testing.T) {
 
 	dir := t.TempDir()
 	captureFile := filepath.Join(dir, "args.log")
-	// Latest review is id 60 (comment 103); comment 104 has no review id.
-	canned := `[
-	  {"id":101,"pull_request_review_id":50,"path":"a.go"},
-	  {"id":102,"pull_request_review_id":50,"path":"b.go"},
-	  {"id":103,"pull_request_review_id":60,"path":"c.go"},
-	  {"id":104,"pull_request_review_id":null,"path":"d.go"}
-	]`
+	// Latest CHANGES_REQUESTED/COMMENTED review is id 60; its inline comments
+	// are 201 and 202.
 	script := `#!/bin/sh
 printf '%s\n' "$*" >> "` + captureFile + `"
-cat <<'CANNED_EOF'
-` + canned + `
-CANNED_EOF
+case "$*" in
+  *"/reviews?per_page=100"*)
+    cat <<'REVIEWS_EOF'
+[
+  {"id": 50, "state": "CHANGES_REQUESTED"},
+  {"id": 60, "state": "COMMENTED"}
+]
+REVIEWS_EOF
+    ;;
+  *"/reviews/60/comments?per_page=100"*)
+    cat <<'COMMENTS_EOF'
+[{"id": 201}, {"id": 202}]
+COMMENTS_EOF
+    ;;
+  *)
+    echo '[]'
+    ;;
+esac
 `
 	ghScript := writeFakeGHScript(t, dir, "fake-gh.sh", script)
 	tokenFile := filepath.Join(t.TempDir(), "token")
@@ -3648,17 +3658,20 @@ CANNED_EOF
 	if !poster.called {
 		t.Fatal("poster was not called")
 	}
-	if got := poster.req.PriorReviewCommentIDs; len(got) != 1 || got[0] != "103" {
-		t.Fatalf("poster req.PriorReviewCommentIDs = %v, want [103]", got)
+	if got := poster.req.PriorReviewCommentIDs; len(got) != 2 || got[0] != "201" || got[1] != "202" {
+		t.Fatalf("poster req.PriorReviewCommentIDs = %v, want [201 202]", got)
 	}
 	argsSeen, readErr := os.ReadFile(captureFile)
 	if readErr != nil {
 		t.Fatalf("reading captured gh args: %v", readErr)
 	}
-	if !strings.Contains(string(argsSeen), "api repos/org/repo/pulls/42/comments") {
-		t.Fatalf("expected review comments API call, got:\n%s", argsSeen)
+	if !strings.Contains(string(argsSeen), "api repos/org/repo/pulls/42/reviews/60/comments") {
+		t.Fatalf("expected latest-review comments API call, got:\n%s", argsSeen)
 	}
-	if !strings.Contains(logs.String(), "found 1 inline comment ID") {
+	if strings.Contains(string(argsSeen), "api repos/org/repo/pulls/42/comments") {
+		t.Fatalf("must not page the PR-wide inline comment history, got:\n%s", argsSeen)
+	}
+	if !strings.Contains(logs.String(), "found 2 inline comment ID") {
 		t.Fatalf("expected allowlist log line, got:\n%s", logs.String())
 	}
 }
@@ -3763,25 +3776,120 @@ echo '[]'
 	}
 }
 
-func TestFetchLatestReviewCommentIDs(t *testing.T) {
+// fakeReviewGHScript builds a fake gh that logs its args and serves canned
+// responses: the reviews list and the comments of any review id via a
+// commentsByID map. Unmatched endpoints return [].
+func fakeReviewGHScript(t *testing.T, dir, name, reviewsJSON string, commentsByID map[string]string) (string, string) {
+	t.Helper()
+	captureFile := filepath.Join(dir, name+".args")
+	var branches strings.Builder
+	for id, comments := range commentsByID {
+		fmt.Fprintf(&branches, "  *\"/reviews/%s/comments?per_page=100\"*)\n", id)
+		branches.WriteString("    cat <<'COMMENTS_EOF'\n" + comments + "\nCOMMENTS_EOF\n    ;;\n")
+	}
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "` + captureFile + `"
+case "$*" in
+  *"/reviews?per_page=100"*)
+    cat <<'REVIEWS_EOF'
+` + reviewsJSON + `
+REVIEWS_EOF
+    ;;
+` + branches.String() + `  *)
+    echo '[]'
+    ;;
+esac
+`
+	return writeFakeGHScript(t, dir, name, script), captureFile
+}
+
+func TestFetchLatestReviewCommentIDsLatestCommentedReview(t *testing.T) {
 	dir := t.TempDir()
-	canned := `[
-	  {"id":101,"pull_request_review_id":50},
-	  {"id":102,"pull_request_review_id":null},
-	  {"id":103,"pull_request_review_id":60}
-	]`
-	ghScript := writeFakeGHScript(t, dir, "fake-gh.sh", `#!/bin/sh
-cat <<'CANNED_EOF'
-`+canned+`
-CANNED_EOF
-`)
+	// Latest match is review 60 (state case-insensitive); the DISMISSED review
+	// 50 and APPROVED review 40 must be ignored even though DISMISSED 50 has
+	// inline comments and a higher recency than 51.
+	reviews := `[
+  {"id": 40, "state": "APPROVED"},
+  {"id": 50, "state": "DISMISSED"},
+  {"id": 51, "state": "CHANGES_REQUESTED"},
+  {"id": 60, "state": "commented"}
+]`
+	ghScript, captureFile := fakeReviewGHScript(t, dir, "fake-gh.sh", reviews, map[string]string{
+		"51": `[{"id": 151}, {"id": 152}]`,
+		"60": `[{"id": 201}, {"id": 202}]`,
+	})
 	ids, err := fetchLatestReviewCommentIDs(context.Background(), ghScript, "ghs_test", "org/repo", 7)
 	if err != nil {
 		t.Fatalf("fetchLatestReviewCommentIDs: %v", err)
 	}
-	if len(ids) != 1 || ids[0] != "103" {
-		t.Fatalf("got %v, want [103] (comments of the latest review only)", ids)
+	if len(ids) != 2 || ids[0] != "201" || ids[1] != "202" {
+		t.Fatalf("got %v, want [201 202] (comments of the latest COMMENTED review only)", ids)
 	}
+	argsSeen, readErr := os.ReadFile(captureFile)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(string(argsSeen), "api repos/org/repo/pulls/7/reviews/60/comments?per_page=100") {
+		t.Fatalf("expected comments fetch for review 60, got:\n%s", argsSeen)
+	}
+	if strings.Contains(string(argsSeen), "/reviews/51/comments") || strings.Contains(string(argsSeen), "/reviews/50/comments") {
+		t.Fatalf("must not fetch comments of older/dismissed reviews, got:\n%s", argsSeen)
+	}
+}
+
+func TestFetchLatestReviewCommentIDsIgnoresStaleDismissedAndApprovedReviews(t *testing.T) {
+	dir := t.TempDir()
+	// No CHANGES_REQUESTED/COMMENTED review exists: the DISMISSED review's
+	// inline comments and the APPROVED review's comments never enter the
+	// allowlist, and no comments endpoint is ever called.
+	reviews := `[
+  {"id": 40, "state": "APPROVED"},
+  {"id": 50, "state": "DISMISSED"}
+]`
+	ghScript, captureFile := fakeReviewGHScript(t, dir, "fake-gh.sh", reviews, map[string]string{
+		"50": `[{"id": 151}, {"id": 152}]`,
+		"40": `[{"id": 101}]`,
+	})
+	ids, err := fetchLatestReviewCommentIDs(context.Background(), ghScript, "ghs_test", "org/repo", 7)
+	if err != nil {
+		t.Fatalf("fetchLatestReviewCommentIDs: %v", err)
+	}
+	if ids != nil {
+		t.Fatalf("got %v, want nil (no CHANGES_REQUESTED/COMMENTED review)", ids)
+	}
+	argsSeen, readErr := os.ReadFile(captureFile)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if strings.Contains(string(argsSeen), "/comments?per_page=100") {
+		t.Fatalf("must not fetch any review's comments when no review matches, got:\n%s", argsSeen)
+	}
+}
+
+func TestFetchLatestReviewCommentIDsEmptySelectedReview(t *testing.T) {
+	dir := t.TempDir()
+	// The latest CHANGES_REQUESTED review carries no inline comments: nil
+	// allowlist, no error, and the comments endpoint is still queried once.
+	reviews := `[{"id": 55, "state": "changes_requested"}]`
+	ghScript, captureFile := fakeReviewGHScript(t, dir, "fake-gh.sh", reviews, map[string]string{
+		"55": `[]`,
+	})
+	ids, err := fetchLatestReviewCommentIDs(context.Background(), ghScript, "ghs_test", "org/repo", 7)
+	if err != nil || ids != nil {
+		t.Fatalf("got (%v, %v), want (nil, nil)", ids, err)
+	}
+	argsSeen, readErr := os.ReadFile(captureFile)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(string(argsSeen), "api repos/org/repo/pulls/7/reviews/55/comments?per_page=100") {
+		t.Fatalf("expected comments fetch for review 55, got:\n%s", argsSeen)
+	}
+}
+
+func TestFetchLatestReviewCommentIDsErrorPaths(t *testing.T) {
+	dir := t.TempDir()
+	ghScript, _ := fakeReviewGHScript(t, dir, "fake-gh.sh", `[{"id": 60, "state": "COMMENTED"}]`, nil)
 
 	// Invalid repo fails closed before any API call.
 	if _, err := fetchLatestReviewCommentIDs(context.Background(), ghScript, "ghs_test", "not a repo", 7); err == nil {
@@ -3797,13 +3905,12 @@ exit 1
 		t.Fatal("expected error for failing gh call")
 	}
 
-	// No review-associated comments: nil allowlist, no error.
-	standaloneScript := writeFakeGHScript(t, dir, "standalone-gh.sh", `#!/bin/sh
-echo '[{"id":1,"pull_request_review_id":null}]'
+	// Malformed reviews payload is an error, not a silent empty allowlist.
+	badScript := writeFakeGHScript(t, dir, "bad-gh.sh", `#!/bin/sh
+echo 'not json'
 `)
-	ids, err = fetchLatestReviewCommentIDs(context.Background(), standaloneScript, "ghs_test", "org/repo", 7)
-	if err != nil || ids != nil {
-		t.Fatalf("standalone comments: got (%v, %v), want (nil, nil)", ids, err)
+	if _, err := fetchLatestReviewCommentIDs(context.Background(), badScript, "ghs_test", "org/repo", 7); err == nil {
+		t.Fatal("expected error for malformed reviews response")
 	}
 }
 

@@ -212,7 +212,8 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 	priorThreads := fetchPriorBotThreads(ctx, r.Poster, req, logOut)
 
 	// For write outputs (branch-commit/revert-pr), pre-fetch the inline
-	// comment IDs of the PR's latest review so model-emitted thread replies
+	// comment IDs of the PR's latest CHANGES_REQUESTED/COMMENTED review so
+	// model-emitted thread replies
 	// (Result.ThreadReplies) can later be validated against an in-pod
 	// allowlist, mirroring PriorBotThreads. Fail-open: a prefetch failure is
 	// logged and leaves the allowlist empty without failing the run.
@@ -690,7 +691,8 @@ func (p *GhPoster) ghBinToken() (string, string) {
 
 // prefetchPriorReviewCommentIDs resolves the gh bin/token from the attached
 // poster (if any) and returns the inline comment IDs of the PR's latest
-// review, forming the allowlist for writer Result.ThreadReplies. It mirrors
+// CHANGES_REQUESTED/COMMENTED review, forming the allowlist for writer
+// Result.ThreadReplies. It mirrors
 // fetchPriorBotThreads: it applies only to branch-commit runs with a PR
 // (revert-pr opens a fresh PR and replies are never posted there), and is
 // fail-open — any unavailability (including a prefetch error) is logged and
