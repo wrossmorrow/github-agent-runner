@@ -253,6 +253,10 @@ PR itself (in-pod, via the author App) — **only on `COMPLETED` rounds**:
   (`POST /repos/{repo}/pulls/{n}/comments/{id}/replies`).
 - **NOOP / BLOCKED / FAILED rounds produce no bot comments** — the `status_end`
   sticky row already covers those outcomes, so nothing is double-reported.
+- **Conflict-fix (`force-with-lease`) rounds post no bot PR comments** — the
+  workflow's sticky `status_end` (e.g. "Rebased and pushed conflict resolution
+  to …") covers those rounds, and a rebase round is not answering review
+  feedback, so neither the general comment nor inline thread replies post.
 
 All posting is fail-open: a posting failure is logged as a warning and never
 fails the push or the run.

@@ -257,7 +257,12 @@ func (p *GhPoster) resolvePriorThreads(ctx context.Context, ghBin, token string,
 // changes plus allowlist-validated replies to the inline review comments
 // from the run's triggering review. It is COMPLETED-only: NOOP/BLOCKED/FAILED
 // rounds post nothing (the isolated report job's sticky status_end comment
-// already covers those outcomes, and double-reporting is avoided). Every
+// already covers those outcomes, and double-reporting is avoided). It is
+// also skipped for conflict-fix (forceWithLease) rounds: those rounds post
+// no bot PR comments at all — the workflow's sticky status_end row (e.g.
+// "Rebased and pushed conflict resolution to …") already covers them, and a
+// rebase is not a response to review feedback, so thread replies would be
+// wrong even if the general comment were not double-reported. Every
 // call is fail-open: failures are logged to req.LogOut as warnings and never
 // fail the run or the push. Replies go through the REST endpoint
 // POST /repos/{repo}/pulls/{n}/comments/{id}/replies, which requires only the
@@ -269,6 +274,12 @@ func (p *GhPoster) postFixRoundFeedback(ctx context.Context, ghBin, token string
 	// (BuildUserPrompt's inline review comments section) are branch-commit-only
 	// to match.
 	if req.Output != OutputBranchCommit || res == nil {
+		return
+	}
+	// Conflict-fix (force-with-lease) rounds are rebase/sync rounds, not
+	// responses to review feedback: the workflow's status_end covers them and
+	// posting here would double-report (and mis-reply to review threads).
+	if req.ForceWithLease {
 		return
 	}
 	if normalizeWriterStatus(res.Status) != RunStatusCompleted {

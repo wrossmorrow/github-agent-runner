@@ -181,9 +181,10 @@ class ReusableWorkflowsDocsTest(unittest.TestCase):
             )
 
     def test_fix_pr_doc_covers_pr_feedback_guardrails(self) -> None:
-        """§3 documents the fix-bot PR comment behavior and its four guardrails (#193).
+        """§3 documents the fix-bot PR comment behavior and its guardrails (#193, #202).
 
-        Guardrails: COMPLETED-only posting, Title/Summary-sourced comment body,
+        Guardrails: COMPLETED-only posting, conflict-fix (force-with-lease)
+        rounds posting no bot comments, Title/Summary-sourced comment body,
         allowlist drop of model-invented thread reply IDs, and no
         `contents: write` expansion (no thread resolution either).
         """
@@ -192,6 +193,13 @@ class ReusableWorkflowsDocsTest(unittest.TestCase):
         self.assertIn("only on `COMPLETED` rounds", section)
         self.assertIn("NOOP / BLOCKED / FAILED rounds produce no bot comments", section)
         self.assertIn("`status_end`", section)
+        # 1b. Conflict-fix (force-with-lease) rounds post no bot PR comments;
+        #     the workflow's sticky status_end covers them (#202).
+        self.assertIn(
+            "Conflict-fix (`force-with-lease`) rounds post no bot PR comments",
+            section,
+        )
+        self.assertIn("a rebase round is not answering review", section)
         # 2. General comment body is composed solely from Title/Summary (+ session footer).
         self.assertIn("`Title`/`Summary`", section)
         self.assertIn("`<!-- agentrunner-session: <id> -->` session marker", section)
