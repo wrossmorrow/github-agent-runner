@@ -223,6 +223,7 @@ jobs:
 ### Common `just` Recipes
 ```bash
 just check                    # gofmt check, go vet, go build, go test -race -shuffle=on
+just test-workflows           # run the workflow-helper Python action tests
 just render-summary           # render built-in example manifests and list Kind/Name
 just containerize golang 1.26 # build a toolchain image (agent|python|golang|rust|java; minor tags auto-apply matrix build args)
 just containerize-github-auth # build the github-auth sidecar image
