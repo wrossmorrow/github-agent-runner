@@ -800,6 +800,44 @@ func TestGhPosterBranchCommitForceWithLeaseCleanRebasedPush(t *testing.T) {
 	}
 }
 
+// A COMPLETED conflict-fix (forceWithLease) round posts no fix-round PR
+// feedback at all: no general `gh pr comment` and no thread replies — the
+// workflow's sticky status_end covers those rounds (issue #202).
+func TestGhPosterBranchCommitForceWithLeasePostsNoPRFeedback(t *testing.T) {
+	_, workDir, branch, _ := setupRebasedBotBranch(t)
+	installGitShim(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ghScript, captureFile := newRecordingGH(t)
+
+	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:             workDir,
+		Repo:                  "org/repo",
+		Output:                OutputBranchCommit,
+		TargetBranch:          branch,
+		BaseRef:               "main",
+		PRNumber:              7,
+		ForceWithLease:        true,
+		PriorReviewCommentIDs: []string{"111"},
+	}, &Result{
+		Status:  RunStatusCompleted,
+		Title:   "feat: add Fixed helper",
+		Summary: "rebased onto main",
+		ThreadReplies: []ThreadReply{
+			{CommentID: "111", Body: "Fixed the typo."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PostReview force-with-lease failed: %v", err)
+	}
+	if calls := ghCalls(t, captureFile); len(calls) != 0 {
+		t.Fatalf("conflict-fix (forceWithLease) round must post no PR feedback, got %d gh invocation(s): %v", len(calls), calls)
+	}
+}
+
 func mustExec(t *testing.T, args ...string) []byte {
 	t.Helper()
 	cmd := exec.Command(args[0], args[1:]...)

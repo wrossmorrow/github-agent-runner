@@ -3754,6 +3754,10 @@ echo '[]'
 	if got := prefetchPriorReviewCommentIDs(context.Background(), poster, Request{Output: OutputRevertPR, PRNumber: 7, Repo: "org/repo"}, io.Discard); got != nil {
 		t.Fatalf("revert-pr output: got %v, want nil", got)
 	}
+	// forceWithLease (conflict-fix) round: no pre-fetch (replies are never posted there).
+	if got := prefetchPriorReviewCommentIDs(context.Background(), poster, Request{Output: OutputBranchCommit, PRNumber: 7, Repo: "org/repo", ForceWithLease: true}, io.Discard); got != nil {
+		t.Fatalf("forceWithLease round: got %v, want nil", got)
+	}
 	// No poster: no pre-fetch.
 	if got := prefetchPriorReviewCommentIDs(context.Background(), nil, Request{Output: OutputBranchCommit, PRNumber: 7}, io.Discard); got != nil {
 		t.Fatalf("nil poster: got %v, want nil", got)
