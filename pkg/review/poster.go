@@ -264,6 +264,10 @@ func (p *GhPoster) resolvePriorThreads(ctx context.Context, ghBin, token string,
 // author App's existing pull_requests:write permission; no GraphQL mutation
 // and no contents:write is used.
 func (p *GhPoster) postFixRoundFeedback(ctx context.Context, ghBin, token string, req Request, res *Result) {
+	// This OutputBranchCommit gate is the single source of truth: comment-ID
+	// pre-fetch (prefetchPriorReviewCommentIDs) and prompt rendering
+	// (BuildUserPrompt's inline review comments section) are branch-commit-only
+	// to match.
 	if req.Output != OutputBranchCommit || res == nil {
 		return
 	}
