@@ -29,6 +29,10 @@ test:
 test-v:
     go test -race -shuffle=on -count=1 -v ./...
 
+# run the workflow-helper Python action tests
+test-workflows:
+    python3 -m unittest discover -s actions/workflow-helper -v
+
 alias validate := check
 
 # run all formatting, static, build, and test validations
