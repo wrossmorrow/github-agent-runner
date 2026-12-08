@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -154,6 +155,62 @@ func fetchUnresolvedBotThreads(ctx context.Context, ghBin, token, repo string, p
 		cursor = pageInfo.EndCursor
 	}
 	return nil, fmt.Errorf("review threads pagination exceeded %d pages", maxReviewThreadPages)
+}
+
+// reviewPageCommentSize is the per_page size used when fetching PR inline
+// review comments via the REST API.
+const reviewPageCommentSize = 100
+
+// fetchLatestReviewCommentIDs fetches the PR's inline review comments via
+// `gh api repos/{repo}/pulls/{n}/comments` (read-only) and returns the IDs of
+// the comments belonging to the latest review: the comment with the highest
+// pull_request_review_id identifies the newest review, and every comment
+// sharing that review ID is collected (as decimal-string IDs). It returns
+// nil when no comment carries a review ID (e.g. only standalone comments).
+// Pagination is bounded by maxReviewThreadPages pages.
+func fetchLatestReviewCommentIDs(ctx context.Context, ghBin, token, repo string, prNumber int) ([]string, error) {
+	if !repoNamePattern.MatchString(repo) {
+		return nil, fmt.Errorf("invalid repo %q", repo)
+	}
+	type reviewComment struct {
+		ID                  int64 `json:"id"`
+		PullRequestReviewID int64 `json:"pull_request_review_id"`
+	}
+	var comments []reviewComment
+	for page := 1; page <= maxReviewThreadPages; page++ {
+		args := []string{
+			"api",
+			fmt.Sprintf("repos/%s/pulls/%d/comments?per_page=%d&page=%d", repo, prNumber, reviewPageCommentSize, page),
+		}
+		out, err := runGH(ctx, ghBin, token, args, nil)
+		if err != nil {
+			return nil, err
+		}
+		var batch []reviewComment
+		if err := json.Unmarshal(out, &batch); err != nil {
+			return nil, fmt.Errorf("parsing review comments response: %w", err)
+		}
+		comments = append(comments, batch...)
+		if len(batch) < reviewPageCommentSize {
+			break
+		}
+	}
+	var latest int64
+	for _, c := range comments {
+		if c.PullRequestReviewID > latest {
+			latest = c.PullRequestReviewID
+		}
+	}
+	if latest <= 0 {
+		return nil, nil
+	}
+	var ids []string
+	for _, c := range comments {
+		if c.PullRequestReviewID == latest && c.ID > 0 {
+			ids = append(ids, strconv.FormatInt(c.ID, 10))
+		}
+	}
+	return ids, nil
 }
 
 // collectBotThreads filters a page of reviewThreads nodes down to the

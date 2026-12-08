@@ -3573,3 +3573,292 @@ func TestSessionSinkFlushIntervalFromEnv(t *testing.T) {
 		t.Fatalf("trimmed = %v, want 30s", got)
 	}
 }
+
+// recordingGhPoster embeds *GhPoster (so it satisfies ghBinTokenResolver via
+// the embedded ghBinToken method) while recording the request the runner
+// hands to PostReview.
+type recordingGhPoster struct {
+	*GhPoster
+	called bool
+	req    Request
+}
+
+func (r *recordingGhPoster) PostReview(_ context.Context, req Request, _ *Result) error {
+	r.called = true
+	r.req = req
+	return nil
+}
+
+func TestRunnerWriteBranchPrefetchesPriorReviewCommentIDs(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_noop")
+
+	dir := t.TempDir()
+	captureFile := filepath.Join(dir, "args.log")
+	// Latest review is id 60 (comment 103); comment 104 has no review id.
+	canned := `[
+	  {"id":101,"pull_request_review_id":50,"path":"a.go"},
+	  {"id":102,"pull_request_review_id":50,"path":"b.go"},
+	  {"id":103,"pull_request_review_id":60,"path":"c.go"},
+	  {"id":104,"pull_request_review_id":null,"path":"d.go"}
+	]`
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "` + captureFile + `"
+cat <<'CANNED_EOF'
+` + canned + `
+CANNED_EOF
+`
+	ghScript := writeFakeGHScript(t, dir, "fake-gh.sh", script)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("ghs_test"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, repo := initTestRepoWithBareRemote(t)
+	poster := &recordingGhPoster{GhPoster: &GhPoster{TokenFile: tokenFile, GHBin: ghScript}}
+	runner := &Runner{
+		Config: Config{
+			PiBin:  exe,
+			PiArgs: []string{"-test.run=TestHelperPiReview"},
+			Mode:   v1alpha1.AgentModeWriteBranch,
+			Limits: v1alpha1.LimitsSpec{MaxTurns: 5, MaxDuration: "5s"},
+		},
+		Poster: poster,
+	}
+
+	var logs bytes.Buffer
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Address the review feedback",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+		PRNumber:     42,
+		TargetBranch: "bot/fix-190",
+	}, &logs)
+	if err != nil {
+		t.Fatalf("Run failed: %v\nlogs:\n%s", err, logs.String())
+	}
+	if outcome.Status != RunStatusNOOP {
+		t.Fatalf("outcome.Status = %q, want %q", outcome.Status, RunStatusNOOP)
+	}
+	if !poster.called {
+		t.Fatal("poster was not called")
+	}
+	if got := poster.req.PriorReviewCommentIDs; len(got) != 1 || got[0] != "103" {
+		t.Fatalf("poster req.PriorReviewCommentIDs = %v, want [103]", got)
+	}
+	argsSeen, readErr := os.ReadFile(captureFile)
+	if readErr != nil {
+		t.Fatalf("reading captured gh args: %v", readErr)
+	}
+	if !strings.Contains(string(argsSeen), "api repos/org/repo/pulls/42/comments") {
+		t.Fatalf("expected review comments API call, got:\n%s", argsSeen)
+	}
+	if !strings.Contains(logs.String(), "found 1 inline comment ID") {
+		t.Fatalf("expected allowlist log line, got:\n%s", logs.String())
+	}
+}
+
+func TestRunnerWriteBranchPrefetchFailOpenOnAPIError(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "write_noop")
+
+	dir := t.TempDir()
+	ghScript := writeFakeGHScript(t, dir, "fake-gh.sh", `#!/bin/sh
+echo "gh: HTTP 404: Not Found" >&2
+exit 1
+`)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("ghs_test"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, repo := initTestRepoWithBareRemote(t)
+	poster := &recordingGhPoster{GhPoster: &GhPoster{TokenFile: tokenFile, GHBin: ghScript}}
+	runner := &Runner{
+		Config: Config{
+			PiBin:  exe,
+			PiArgs: []string{"-test.run=TestHelperPiReview"},
+			Mode:   v1alpha1.AgentModeWriteBranch,
+			Limits: v1alpha1.LimitsSpec{MaxTurns: 5, MaxDuration: "5s"},
+		},
+		Poster: poster,
+	}
+
+	var logs bytes.Buffer
+	if _, err := runner.Run(context.Background(), Request{
+		Workspace:    repo,
+		Instructions: "Address the review feedback",
+		Output:       OutputBranchCommit,
+		Repo:         "org/repo",
+		PRNumber:     42,
+		TargetBranch: "bot/fix-190",
+	}, &logs); err != nil {
+		t.Fatalf("prefetch failure must be fail-open, got %v\nlogs:\n%s", err, logs.String())
+	}
+	if !poster.called {
+		t.Fatal("poster was not called")
+	}
+	if got := poster.req.PriorReviewCommentIDs; len(got) != 0 {
+		t.Fatalf("priorReviewCommentIDs = %v, want empty after prefetch error", got)
+	}
+	if !strings.Contains(logs.String(), "warning: could not fetch latest review comment IDs") {
+		t.Fatalf("expected prefetch warning log, got:\n%s", logs.String())
+	}
+}
+
+func TestPrefetchPriorReviewCommentIDsSkips(t *testing.T) {
+	dir := t.TempDir()
+	captureFile := filepath.Join(dir, "args.log")
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "` + captureFile + `"
+echo '[]'
+`
+	ghScript := writeFakeGHScript(t, dir, "fake-gh.sh", script)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("ghs_test"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	poster := &recordingGhPoster{GhPoster: &GhPoster{TokenFile: tokenFile, GHBin: ghScript}}
+
+	// PRNumber <= 0: no pre-fetch.
+	if got := prefetchPriorReviewCommentIDs(context.Background(), poster, Request{Output: OutputBranchCommit}, io.Discard); got != nil {
+		t.Fatalf("PRNumber <= 0: got %v, want nil", got)
+	}
+	// Non-write output: no pre-fetch.
+	if got := prefetchPriorReviewCommentIDs(context.Background(), poster, Request{Output: OutputPRReview, PRNumber: 7}, io.Discard); got != nil {
+		t.Fatalf("non-write output: got %v, want nil", got)
+	}
+	// No poster: no pre-fetch.
+	if got := prefetchPriorReviewCommentIDs(context.Background(), nil, Request{Output: OutputBranchCommit, PRNumber: 7}, io.Discard); got != nil {
+		t.Fatalf("nil poster: got %v, want nil", got)
+	}
+	// Poster without gh credentials (e.g. mockPoster): no pre-fetch.
+	if got := prefetchPriorReviewCommentIDs(context.Background(), &mockPoster{}, Request{Output: OutputBranchCommit, PRNumber: 7, Repo: "org/repo"}, io.Discard); got != nil {
+		t.Fatalf("poster without credentials: got %v, want nil", got)
+	}
+	// Empty token: no pre-fetch.
+	emptyToken := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(emptyToken, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyPoster := &recordingGhPoster{GhPoster: &GhPoster{TokenFile: emptyToken, GHBin: ghScript}}
+	if got := prefetchPriorReviewCommentIDs(context.Background(), emptyPoster, Request{Output: OutputBranchCommit, PRNumber: 7, Repo: "org/repo"}, io.Discard); got != nil {
+		t.Fatalf("empty token: got %v, want nil", got)
+	}
+	if _, err := os.Stat(captureFile); !os.IsNotExist(err) {
+		t.Fatal("gh must not be invoked for skipped pre-fetches")
+	}
+}
+
+func TestFetchLatestReviewCommentIDs(t *testing.T) {
+	dir := t.TempDir()
+	canned := `[
+	  {"id":101,"pull_request_review_id":50},
+	  {"id":102,"pull_request_review_id":null},
+	  {"id":103,"pull_request_review_id":60}
+	]`
+	ghScript := writeFakeGHScript(t, dir, "fake-gh.sh", `#!/bin/sh
+cat <<'CANNED_EOF'
+`+canned+`
+CANNED_EOF
+`)
+	ids, err := fetchLatestReviewCommentIDs(context.Background(), ghScript, "ghs_test", "org/repo", 7)
+	if err != nil {
+		t.Fatalf("fetchLatestReviewCommentIDs: %v", err)
+	}
+	if len(ids) != 1 || ids[0] != "103" {
+		t.Fatalf("got %v, want [103] (comments of the latest review only)", ids)
+	}
+
+	// Invalid repo fails closed before any API call.
+	if _, err := fetchLatestReviewCommentIDs(context.Background(), ghScript, "ghs_test", "not a repo", 7); err == nil {
+		t.Fatal("expected error for invalid repo")
+	}
+
+	// API failure propagates the error to the fail-open caller.
+	failScript := writeFakeGHScript(t, dir, "failing-gh.sh", `#!/bin/sh
+echo "gh: HTTP 500" >&2
+exit 1
+`)
+	if _, err := fetchLatestReviewCommentIDs(context.Background(), failScript, "ghs_test", "org/repo", 7); err == nil {
+		t.Fatal("expected error for failing gh call")
+	}
+
+	// No review-associated comments: nil allowlist, no error.
+	standaloneScript := writeFakeGHScript(t, dir, "standalone-gh.sh", `#!/bin/sh
+echo '[{"id":1,"pull_request_review_id":null}]'
+`)
+	ids, err = fetchLatestReviewCommentIDs(context.Background(), standaloneScript, "ghs_test", "org/repo", 7)
+	if err != nil || ids != nil {
+		t.Fatalf("standalone comments: got (%v, %v), want (nil, nil)", ids, err)
+	}
+}
+
+func TestRequestAllowlistNeverDeserializedFromWire(t *testing.T) {
+	var req Request
+	if err := json.Unmarshal([]byte(`{"workspace":"/ws","instructions":"do it","priorReviewCommentIDs":["1","2"],"priorBotThreads":[{"ID":"thread-1"}]}`), &req); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if req.PriorReviewCommentIDs != nil {
+		t.Fatalf("PriorReviewCommentIDs = %v, want nil (json:\"-\" must never deserialize)", req.PriorReviewCommentIDs)
+	}
+	if req.PriorBotThreads != nil {
+		t.Fatalf("PriorBotThreads = %v, want nil (json:\"-\" must never deserialize)", req.PriorBotThreads)
+	}
+
+	b, err := json.Marshal(Request{
+		Workspace:             "/ws",
+		Instructions:          "do it",
+		PriorReviewCommentIDs: []string{"1"},
+		PriorBotThreads:       []ReviewThread{{ID: "thread-1"}},
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if bytes.Contains(b, []byte("priorReviewCommentIDs")) || bytes.Contains(b, []byte("priorBotThreads")) {
+		t.Fatalf("wire body must not carry in-pod allowlist fields: %s", b)
+	}
+}
+
+func TestResultThreadRepliesRoundTrip(t *testing.T) {
+	res := Result{
+		Status:  RunStatusNOOP,
+		Title:   "chore: reply",
+		Summary: "Replied to review feedback",
+		ThreadReplies: []ThreadReply{
+			{CommentID: "123", Body: "Fixed in the latest push."},
+			{CommentID: "456", Body: "Good catch, addressed."},
+		},
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !bytes.Contains(b, []byte(`"threadReplies":[{"commentID":"123","body":"Fixed in the latest push."},{"commentID":"456","body":"Good catch, addressed."}]`)) {
+		t.Fatalf("unexpected wire JSON: %s", b)
+	}
+	var back Result
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(back.ThreadReplies) != 2 || back.ThreadReplies[0].CommentID != "123" || back.ThreadReplies[1].Body != "Good catch, addressed." {
+		t.Fatalf("round-trip mismatch: %+v", back.ThreadReplies)
+	}
+
+	empty, err := json.Marshal(Result{Summary: "s"})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if bytes.Contains(empty, []byte("threadReplies")) {
+		t.Fatalf("threadReplies must be omitted when empty: %s", empty)
+	}
+}
