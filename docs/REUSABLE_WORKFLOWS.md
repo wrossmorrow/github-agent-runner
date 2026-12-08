@@ -234,6 +234,39 @@ If the agent step fails or times out with uncommitted changes in the workspace, 
 
 The fix run reports `status` (see the writer run-status contract above): `COMPLETED` when fixes are pushed, `NOOP` when the PR already satisfies the feedback (success), or `BLOCKED`/`FAILED` (guardrail, base-ref validation, or push failure; non-zero exit).
 
+### PR feedback comments
+
+After a fix round pushes successfully, the fix bot posts feedback back to the
+PR itself (in-pod, via the author App) — **only on `COMPLETED` rounds**:
+
+- **General comment:** exactly one general PR comment per COMPLETED round,
+  composed solely from the run's `Title`/`Summary` fields behind a `**Status:**`
+  header, plus the `<!-- agentrunner-session: <id> -->` session marker —
+  the same template as the pushed commit message. No free-form model text is
+  inserted; there is no other channel.
+- **Inline thread replies:** replies to reviewer comments are only allowed
+  against inline comment IDs the daemon pre-fetched from the latest review on
+  the PR in-pod before the agent run (read-only `gh api repos/{repo}/pulls/{n}/comments`,
+  fail-open with a warning on error). Replies referencing model-invented,
+  blank, or duplicate IDs are dropped with a warning in the run log and never
+  reach GitHub. Allowed replies post via REST
+  (`POST /repos/{repo}/pulls/{n}/comments/{id}/replies`).
+- **NOOP / BLOCKED / FAILED rounds produce no bot comments** — the `status_end`
+  sticky row already covers those outcomes, so nothing is double-reported.
+
+All posting is fail-open: a posting failure is logged as a warning and never
+fails the push or the run.
+
+The author App's documented **Contents: Read & write** + **Pull requests: Read
+& write** permissions ([onboarding checklist](ONBOARDING.md)) already cover PR
+comments and thread replies: no permission changes are needed, there is no
+`contents: write` expansion, and the fix flow never resolves review threads
+(thread resolution stays behind the isolated `resolve-threads` job described
+in [§1](#optional-resolving-addressed-bot-review-threads)).
+`.github/workflows/reusable-fix-pr.yml` needs no changes for this behavior —
+the daemon finds the triggering review itself, so there are no new workflow
+inputs.
+
 ### Resuming a failed run
 
 Comment triggers support `/fix resume [run-id] [extra guidance]` (and `workflow_dispatch` supports `resume-run-id`). When present, hydration lists the repo's WIP artifacts (paginated, `agent-wip-pr-<pr>-*`, non-expired), pins the match to the given run id when provided, downloads and applies `wip.patch` fail-open via `actions/download-artifact` + `git apply`, and passes `allow-dirty: "true"` to the agent step. `actions: read` is required for artifact discovery and download (403 fails open with a warning and falls back to clean-slate).
