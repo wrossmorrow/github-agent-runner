@@ -194,9 +194,10 @@ class ReusableWorkflowsDocsTest(unittest.TestCase):
         self.assertIn("`status_end`", section)
         # 2. General comment body is composed solely from Title/Summary (+ session footer).
         self.assertIn("`Title`/`Summary`", section)
+        self.assertIn("`<!-- agentrunner-session: <id> -->` session marker", section)
         self.assertIn("No free-form model text is", section)
         # 3. Thread replies restricted to pre-fetched allowlisted IDs; others dropped.
-        self.assertIn("pre-fetched from the triggering review in-pod", section)
+        self.assertIn("pre-fetched from the latest review on the PR in-pod", section)
         self.assertIn("model-invented", section)
         self.assertIn("dropped with a warning in the run log", section)
         self.assertIn(
