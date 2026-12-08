@@ -64,6 +64,37 @@ def docs_text() -> str:
         return fh.read()
 
 
+def top_level_permissions(filename: str) -> list[tuple[str, str]]:
+    """Return the (permission, level) pairs in a workflow's top-level permissions block."""
+    with open(os.path.join(WORKFLOW_DIR, filename), encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    perms: list[tuple[str, str]] = []
+    capture = False
+    for line in lines:
+        if not capture:
+            if line == "permissions:":
+                capture = True
+            continue
+        if not line.strip():
+            continue
+        if line[0] != " ":  # dedent ends the block
+            break
+        m = re.match(r"^  ([a-z-]+):\s*(\S+)\s*$", line)
+        if m:
+            perms.append((m.group(1), m.group(2)))
+        else:  # unexpected indentation -> end of block
+            break
+    return perms
+
+
+def fix_pr_section() -> str:
+    """Return §3 ("Reusable Agent Fix PR") of the doc, up to the next ## heading."""
+    doc = docs_text()
+    start = doc.index("## 3. Reusable Agent Fix PR")
+    end = doc.index("## 4. ", start)
+    return re.sub(r"[ \t]*\n[ \t]*", " ", doc[start:end])
+
+
 def job_block(filename: str, job: str) -> str:
     """Return the raw text of a top-level job body (`  <job>:` under `jobs:`)."""
     with open(os.path.join(WORKFLOW_DIR, filename), encoding="utf-8") as fh:
@@ -132,6 +163,68 @@ class ReusableWorkflowsDocsTest(unittest.TestCase):
             else:
                 self.assertIsInstance(value, list, key)
                 self.assertTrue(all(isinstance(x, str) for x in value), key)
+
+    def test_fix_pr_doc_inputs_match_workflow_definition(self) -> None:
+        """Every reusable-fix-pr.yml input (e.g. status-comments) is documented in §3."""
+        section = fix_pr_section()
+        for name in workflow_block("reusable-fix-pr.yml", "inputs"):
+            self.assertIn(f"`{name}`", section, f"missing input {name} in fix-pr doc section")
+
+    def test_fix_pr_doc_permissions_match_workflow_definition(self) -> None:
+        """§3's documented top-level permissions match reusable-fix-pr.yml."""
+        section = fix_pr_section()
+        for name, level in top_level_permissions("reusable-fix-pr.yml"):
+            self.assertIn(
+                f"`{name}: {level}`",
+                section,
+                f"missing permission {name}: {level} in fix-pr doc section",
+            )
+
+    def test_fix_pr_doc_covers_pr_feedback_guardrails(self) -> None:
+        """§3 documents the fix-bot PR comment behavior and its four guardrails (#193).
+
+        Guardrails: COMPLETED-only posting, Title/Summary-sourced comment body,
+        allowlist drop of model-invented thread reply IDs, and no
+        `contents: write` expansion (no thread resolution either).
+        """
+        section = fix_pr_section()
+        # 1. COMPLETED-only; other outcomes are covered by the sticky row.
+        self.assertIn("only on `COMPLETED` rounds", section)
+        self.assertIn("NOOP / BLOCKED / FAILED rounds produce no bot comments", section)
+        self.assertIn("`status_end`", section)
+        # 2. General comment body is composed solely from Title/Summary (+ session footer).
+        self.assertIn("`Title`/`Summary`", section)
+        self.assertIn("No free-form model text is", section)
+        # 3. Thread replies restricted to pre-fetched allowlisted IDs; others dropped.
+        self.assertIn("pre-fetched from the triggering review in-pod", section)
+        self.assertIn("model-invented", section)
+        self.assertIn("dropped with a warning in the run log", section)
+        self.assertIn(
+            "POST /repos/{repo}/pulls/{n}/comments/{id}/replies",
+            section,
+        )
+        # 4. No permission expansion: author App's existing scopes suffice, no
+        #    contents: write, no thread resolution from the fix flow.
+        self.assertIn("Contents: Read & write", section)
+        self.assertIn("Pull requests: Read & write", section)
+        self.assertIn("no `contents: write` expansion", section)
+        self.assertIn("never resolves review threads", section)
+        # ...and the workflow itself must actually keep those guarantees.
+        top = dict(top_level_permissions("reusable-fix-pr.yml"))
+        self.assertEqual(top.get("contents"), "read")
+        self.assertNotIn(": write", job_block("reusable-fix-pr.yml", "fix"))
+
+    def test_fix_pr_feedback_endpoint_matches_daemon(self) -> None:
+        """The documented reply endpoint matches pkg/review/poster.go."""
+        with open(
+            os.path.join(REPO_ROOT, "pkg", "review", "poster.go"), encoding="utf-8"
+        ) as fh:
+            poster = fh.read()
+        self.assertIn('pulls/%d/comments/%s/replies', poster)
+        self.assertIn(
+            "POST /repos/{repo}/pulls/{n}/comments/{id}/replies",
+            fix_pr_section(),
+        )
 
     def test_sync_prs_status_outcome_plumbing(self) -> None:
         """conflict_fix_status must read the true per-run outcome from status.json.
