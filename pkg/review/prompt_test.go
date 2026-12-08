@@ -426,3 +426,105 @@ func TestBuildUserPromptHeadingByOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultWriteBranchSystemPromptThreadRepliesGuidance(t *testing.T) {
+	for _, want := range []string{
+		"threadReplies",
+		"Never invent comment ids",
+		"only reply to ids from the provided list",
+		`Omit "threadReplies" entirely if there is nothing to reply to`,
+		`{"commentID":`,
+		`"body":`,
+	} {
+		if !strings.Contains(DefaultWriteBranchSystemPrompt, want) {
+			t.Errorf("DefaultWriteBranchSystemPrompt missing thread-reply guidance %q:\n%s", want, DefaultWriteBranchSystemPrompt)
+		}
+	}
+}
+
+// The writer schema example in the prompt must parse and match the Result
+// shape: the threadReplies example entry carries the exact {commentID, body}
+// wire keys decoded by Result.ThreadReplies.
+func TestDefaultWriteBranchSystemPromptSchemaExampleMatchesResultShape(t *testing.T) {
+	idx := strings.Index(DefaultWriteBranchSystemPrompt, "{")
+	if idx < 0 {
+		t.Fatalf("writer prompt has no JSON schema example:\n%s", DefaultWriteBranchSystemPrompt)
+	}
+	example := strings.TrimSpace(DefaultWriteBranchSystemPrompt[idx:])
+	// Normalize the status union literal ("COMPLETED" | "NOOP") to a single
+	// value so the documented example parses as JSON.
+	example = strings.ReplaceAll(example, `"COMPLETED" | "NOOP"`, `"COMPLETED"`)
+
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(example), &keys); err != nil {
+		t.Fatalf("writer prompt schema example does not parse as JSON: %v\n%s", err, example)
+	}
+	for _, key := range []string{"status", "title", "summary", "threadReplies", "comments"} {
+		if _, ok := keys[key]; !ok {
+			t.Errorf("writer prompt schema example missing key %q:\n%s", key, example)
+		}
+	}
+	var replies []ThreadReply
+	if err := json.Unmarshal(keys["threadReplies"], &replies); err != nil {
+		t.Fatalf("threadReplies example does not decode into []ThreadReply: %v\n%s", err, example)
+	}
+	if len(replies) != 1 || strings.TrimSpace(replies[0].CommentID) == "" || strings.TrimSpace(replies[0].Body) == "" {
+		t.Fatalf("threadReplies example = %+v, want one entry with commentID and body", replies)
+	}
+}
+
+// Reviewer prompts must stay untouched: thread-reply guidance only exists on
+// the writer prompt surface.
+func TestReviewerPromptsDoNotMentionThreadReplies(t *testing.T) {
+	for name, prompt := range map[string]string{
+		"reviewer": DefaultReviewerSystemPrompt,
+		"suggest":  DefaultSuggestSystemPrompt,
+	} {
+		if strings.Contains(prompt, "threadReplies") {
+			t.Errorf("%s system prompt must not mention threadReplies:\n%s", name, prompt)
+		}
+		if strings.Contains(prompt, "Never invent comment ids") {
+			t.Errorf("%s system prompt must not carry writer thread-reply wording:\n%s", name, prompt)
+		}
+	}
+}
+
+func TestBuildUserPromptWriterThreadRepliesAllowlist(t *testing.T) {
+	prompt := BuildUserPrompt(Request{
+		Output:                OutputBranchCommit,
+		Instructions:          "Fix the review feedback.",
+		PriorReviewCommentIDs: []string{"101", "102"},
+	}, "", false, nil)
+
+	for _, want := range []string{
+		"## Inline Review Comments",
+		"`101`",
+		"`102`",
+		`"threadReplies"`,
+		"Never invent comment ids",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("writer prompt missing %q:\n%s", want, prompt)
+		}
+	}
+
+	// Empty allowlist omits the section entirely.
+	empty := BuildUserPrompt(Request{
+		Output:       OutputBranchCommit,
+		Instructions: "Fix the review feedback.",
+	}, "", false, nil)
+	if strings.Contains(empty, "Inline Review Comments") {
+		t.Fatalf("prompt should not list comment IDs when the allowlist is empty:\n%s", empty)
+	}
+
+	// Reviewer outputs must not render the writer allowlist section even when
+	// the field is populated.
+	reviewer := BuildUserPrompt(Request{
+		Output:                OutputPRReview,
+		Instructions:          "Review.",
+		PriorReviewCommentIDs: []string{"101"},
+	}, "", false, nil)
+	if strings.Contains(reviewer, "Inline Review Comments") {
+		t.Fatalf("reviewer prompt must not list comment IDs:\n%s", reviewer)
+	}
+}

@@ -65,11 +65,17 @@ Do NOT modify workflow files (.github/workflows/**) or CODEOWNERS, and do NOT ru
 You report the task outcome, not a review verdict: you cannot know guardrail or push outcomes, so report only whether you completed the requested task.
 - COMPLETED: you made the edits and ran the repository's validation/test commands locally.
 - NOOP: there is legitimately nothing to do (the requested change is already in place, nothing to sync, nothing to revert). Do not invent edits just to have something to commit; NOOP requires "summary" explaining why there is nothing to do.
+
+Replying to inline review comments: if the task request lists inline review comment IDs to reply to, address each comment you fixed in your changes by including its exact id in "threadReplies" with a concise "body". Never invent comment ids, and only reply to ids from the provided list. Omit "threadReplies" entirely if there is nothing to reply to.
+
 End your final response with a single JSON object matching:
 {
   "status": "COMPLETED" | "NOOP",
   "title": "concise commit or PR title",
   "summary": "concise summary of edits and checks run, or why there is nothing to do",
+  "threadReplies": [
+    {"commentID": "exact id of an inline review comment you addressed (only from the provided list)", "body": "concise reply to the reviewer"}
+  ],
   "comments": []
 }`
 
@@ -241,6 +247,20 @@ func BuildUserPrompt(req Request, diffStat string, hasRepoAgentsMD bool, priorTh
 				continue
 			}
 			b.WriteString(fmt.Sprintf("- `%s` — `%s` — %s\n", t.ID, loc, strings.Join(strings.Fields(t.Body), " ")))
+		}
+	}
+
+	// For write outputs (branch-commit / revert-pr), surface the pre-fetched
+	// inline review-comment ID allowlist so the model replies only to comments
+	// that actually exist on the PR. Mirrors the prior-threads section: the
+	// daemon still drops replies with IDs outside this list server-side.
+	if len(req.PriorReviewCommentIDs) > 0 && IsWriteOutput(req.Output) {
+		b.WriteString("\n## Inline Review Comments\n")
+		b.WriteString("The following inline review comment IDs on this PR are the only ids you may reply to. If your changes address a comment, include its exact id in the JSON \"threadReplies\" array with a concise \"body\". Never invent comment ids; only reply to ids from this list. Omit \"threadReplies\" entirely if there is nothing to reply to.\n\n")
+		for _, id := range req.PriorReviewCommentIDs {
+			if id = strings.TrimSpace(id); id != "" {
+				b.WriteString(fmt.Sprintf("- `%s`\n", id))
+			}
 		}
 	}
 
