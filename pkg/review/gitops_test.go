@@ -1274,3 +1274,177 @@ func TestForbiddenChangedPaths(t *testing.T) {
 		t.Fatalf("forbiddenChangedPaths(safe) = %v, want empty", got)
 	}
 }
+
+func TestGhPosterBranchCommitPostsFixRoundFeedback(t *testing.T) {
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Fixed() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ghScript, captureFile := newRecordingGH(t)
+	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
+	var logBuf strings.Builder
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:             workDir,
+		Repo:                  "org/repo",
+		Output:                OutputBranchCommit,
+		TargetBranch:          "bot/fix-192",
+		PRNumber:              7,
+		SessionID:             "sess-192",
+		PriorReviewCommentIDs: []string{"111", "222"},
+		LogOut:                &logBuf,
+	}, &Result{
+		Status:  RunStatusCompleted,
+		Title:   "fix: address review feedback",
+		Summary: "Replied to inline comments and pushed fixes.",
+		ThreadReplies: []ThreadReply{
+			{CommentID: "111", Body: "Fixed the typo."},
+			{CommentID: "999", Body: "Not allowlisted."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PostReview branch-commit failed: %v", err)
+	}
+
+	// The push must have happened.
+	if out, err := exec.Command("git", "-C", bareDir, "rev-parse", "--verify", "refs/heads/bot/fix-192").CombinedOutput(); err != nil {
+		t.Fatalf("expected refs/heads/bot/fix-192 on bare remote: %v (%s)", err, string(out))
+	}
+
+	calls := ghCalls(t, captureFile)
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 gh invocations (general comment + 1 reply), got %d: %v", len(calls), calls)
+	}
+	wantComment := "pr comment 7 --repo org/repo --body **Status:** `COMPLETED`\n\nfix: address review feedback\n\nReplied to inline comments and pushed fixes.\n\n<!-- agentrunner-session: sess-192 -->\n"
+	if calls[0] != wantComment {
+		t.Fatalf("general comment =\n%q\nwant\n%q", calls[0], wantComment)
+	}
+	wantReply := "api repos/org/repo/pulls/7/comments/111/replies --method POST -f body=Fixed the typo."
+	if calls[1] != wantReply {
+		t.Fatalf("thread reply =\n%q\nwant\n%q", calls[1], wantReply)
+	}
+	if !strings.Contains(logBuf.String(), "not in the pre-fetched review-comment allowlist") {
+		t.Fatalf("expected allowlist drop warning in log, got:\n%s", logBuf.String())
+	}
+}
+
+func TestGhPosterBranchCommitNOOPPostsNoFeedback(t *testing.T) {
+	_, workDir := initTestRepoWithBareRemote(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ghScript, captureFile := newRecordingGH(t)
+	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
+
+	// Clean-worktree NOOP returns before any push and must post nothing.
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: "bot/fix-192-noop",
+		PRNumber:     7,
+		LogOut:       os.Stderr,
+	}, &Result{Status: RunStatusNOOP, Summary: "nothing to do"})
+	if err != nil {
+		t.Fatalf("NOOP PostReview failed: %v", err)
+	}
+	if calls := ghCalls(t, captureFile); len(calls) != 0 {
+		t.Fatalf("expected 0 gh invocations for NOOP, got %d: %v", len(calls), calls)
+	}
+}
+
+func TestGhPosterBranchCommitPushFailurePostsNoFeedback(t *testing.T) {
+	// A workspace without an origin remote fails the push; the run errors and
+	// no PR feedback (general comment or replies) may be posted.
+	dir := t.TempDir()
+	workDir := filepath.Join(dir, "repo")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runInit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", workDir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runInit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runInit("add", "app.go")
+	runInit("commit", "-m", "initial")
+
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ghScript, captureFile := newRecordingGH(t)
+	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
+
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: "bot/fix-192-fail",
+		PRNumber:     7,
+		LogOut:       os.Stderr,
+	}, &Result{Status: RunStatusCompleted, Title: "fix: x", Summary: "did x"})
+	if err == nil {
+		t.Fatal("expected push failure to fail PostReview")
+	}
+	if calls := ghCalls(t, captureFile); len(calls) != 0 {
+		t.Fatalf("expected 0 gh invocations on push failure, got %d: %v", len(calls), calls)
+	}
+}
+
+func TestGhPosterBranchCommitFeedbackFailOpen(t *testing.T) {
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Fixed() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	ghScript := filepath.Join(dir, "failing-gh.sh")
+	// Every gh call fails; posting failures must not fail the run or the push.
+	script := "#!/bin/sh\nexit 1\n"
+	if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
+	var logBuf strings.Builder
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:             workDir,
+		Repo:                  "org/repo",
+		Output:                OutputBranchCommit,
+		TargetBranch:          "bot/fix-192-fo",
+		PRNumber:              7,
+		PriorReviewCommentIDs: []string{"111"},
+		LogOut:                &logBuf,
+	}, &Result{
+		Status:        RunStatusCompleted,
+		Title:         "fix: x",
+		Summary:       "did x",
+		ThreadReplies: []ThreadReply{{CommentID: "111", Body: "Fixed."}},
+	})
+	if err != nil {
+		t.Fatalf("posting failures must be fail-open, got %v", err)
+	}
+	if out, err := exec.Command("git", "-C", bareDir, "rev-parse", "--verify", "refs/heads/bot/fix-192-fo").CombinedOutput(); err != nil {
+		t.Fatalf("expected the push to succeed despite posting failures: %v (%s)", err, string(out))
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "could not post fix-round comment to PR #7") ||
+		!strings.Contains(logged, "could not post thread reply to comment 111") {
+		t.Fatalf("expected fail-open warnings in log, got:\n%s", logged)
+	}
+}
