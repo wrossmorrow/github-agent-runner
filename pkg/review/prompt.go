@@ -250,11 +250,12 @@ func BuildUserPrompt(req Request, diffStat string, hasRepoAgentsMD bool, priorTh
 		}
 	}
 
-	// For write outputs (branch-commit / revert-pr), surface the pre-fetched
-	// inline review-comment ID allowlist so the model replies only to comments
-	// that actually exist on the PR. Mirrors the prior-threads section: the
-	// daemon still drops replies with IDs outside this list server-side.
-	if len(req.PriorReviewCommentIDs) > 0 && IsWriteOutput(req.Output) {
+	// For branch-commit runs, surface the pre-fetched inline review-comment ID
+	// allowlist so the model replies only to comments that actually exist on
+	// the PR. Mirrors the prior-threads section: the daemon still drops replies
+	// with IDs outside this list server-side, and postFixRoundFeedback only
+	// posts replies for branch-commit runs, so revert-pr runs get no section.
+	if len(req.PriorReviewCommentIDs) > 0 && req.Output == OutputBranchCommit {
 		b.WriteString("\n## Inline Review Comments\n")
 		b.WriteString("The following inline review comment IDs on this PR are the only ids you may reply to. If your changes address a comment, include its exact id in the JSON \"threadReplies\" array with a concise \"body\". Never invent comment ids; only reply to ids from this list. Omit \"threadReplies\" entirely if there is nothing to reply to.\n\n")
 		for _, id := range req.PriorReviewCommentIDs {

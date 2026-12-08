@@ -691,11 +691,12 @@ func (p *GhPoster) ghBinToken() (string, string) {
 // prefetchPriorReviewCommentIDs resolves the gh bin/token from the attached
 // poster (if any) and returns the inline comment IDs of the PR's latest
 // review, forming the allowlist for writer Result.ThreadReplies. It mirrors
-// fetchPriorBotThreads: it applies only to write outputs with a PR, and is
+// fetchPriorBotThreads: it applies only to branch-commit runs with a PR
+// (revert-pr opens a fresh PR and replies are never posted there), and is
 // fail-open — any unavailability (including a prefetch error) is logged and
 // results in an empty allowlist, so the run always proceeds.
 func prefetchPriorReviewCommentIDs(ctx context.Context, poster Poster, req Request, logOut io.Writer) []string {
-	if req.PRNumber <= 0 || !IsWriteOutput(req.Output) {
+	if req.PRNumber <= 0 || req.Output != OutputBranchCommit {
 		return nil
 	}
 	if poster == nil {
