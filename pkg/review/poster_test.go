@@ -618,3 +618,195 @@ exit 0
 		}
 	}
 }
+
+// newRecordingGH writes a fake gh script that appends every invocation to
+// captureFile as a single line (newlines inside arguments are replaced with
+// "~" so each invocation is exactly one line).
+func newRecordingGH(t *testing.T) (ghScript, captureFile string) {
+	t.Helper()
+	dir := t.TempDir()
+	captureFile = filepath.Join(dir, "gh-calls.log")
+	ghScript = filepath.Join(dir, "fake-gh.sh")
+	script := "#!/bin/sh\nprintf '%s' \"$*\" | tr '\\n' '~' >> " + shellQuote(captureFile) + "\nprintf '\\n' >> " + shellQuote(captureFile) + "\nexit 0\n"
+	if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return ghScript, captureFile
+}
+
+// ghCalls reads the fake-gh capture file and decodes "~" back into newlines.
+// It returns an empty slice when the file was never written (no invocations).
+func ghCalls(t *testing.T, captureFile string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(captureFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		out = append(out, strings.ReplaceAll(line, "~", "\n"))
+	}
+	return out
+}
+
+func TestFormatFixRoundComment(t *testing.T) {
+	res := &Result{Status: RunStatusCompleted, Title: "fix: handle nil", Summary: "Guarded the nil deref."}
+	body := formatFixRoundComment(res)
+	want := "**Status:** `COMPLETED`\n\nfix: handle nil\n\nGuarded the nil deref.\n"
+	if body != want {
+		t.Fatalf("formatFixRoundComment() =\n%q\nwant\n%q", body, want)
+	}
+	// The composed body must equal the posted body template when the session
+	// footer is appended (no extra model text sneaks in between).
+	withFooter := appendSessionFooter(body, "sess-1")
+	if !strings.HasSuffix(withFooter, "\n\n<!-- agentrunner-session: sess-1 -->\n") {
+		t.Fatalf("expected session footer appended verbatim, got:\n%q", withFooter)
+	}
+
+	// Title equal to summary is not duplicated; a title-less result still
+	// renders the summary; the status header is normalized.
+	if b := formatFixRoundComment(&Result{Status: "completed", Title: "same", Summary: "same"}); b != "**Status:** `COMPLETED`\n\nsame\n\n" {
+		t.Fatalf("title==summary should render once, got %q", b)
+	}
+	if b := formatFixRoundComment(&Result{Status: RunStatusCompleted, Summary: "only summary"}); b != "**Status:** `COMPLETED`\n\nonly summary\n" {
+		t.Fatalf("title-less result mismatch, got %q", b)
+	}
+}
+
+func TestPostFixRoundFeedbackCompletedOnly(t *testing.T) {
+	ghScript, captureFile := newRecordingGH(t)
+	poster := &GhPoster{GHBin: ghScript}
+	req := Request{
+		Output:   OutputBranchCommit,
+		Repo:     "org/repo",
+		PRNumber: 7,
+		LogOut:   os.Stderr,
+	}
+
+	cases := []struct {
+		name     string
+		mutate   func(*Request, *Result)
+		wantPost bool
+	}{
+		{name: "COMPLETED posts", mutate: func(*Request, *Result) {}, wantPost: true},
+		{name: "NOOP posts nothing", mutate: func(_ *Request, res *Result) { res.Status = RunStatusNOOP }},
+		{name: "empty status posts nothing", mutate: func(_ *Request, res *Result) { res.Status = "" }},
+		{name: "BLOCKED status posts nothing", mutate: func(_ *Request, res *Result) { res.Status = RunStatusBlocked }},
+		{name: "FAILED status posts nothing", mutate: func(_ *Request, res *Result) { res.Status = RunStatusFailed }},
+		{name: "PRNumber 0 posts nothing", mutate: func(r *Request, _ *Result) { r.PRNumber = 0 }},
+		{name: "revert-pr posts nothing", mutate: func(r *Request, _ *Result) { r.Output = OutputRevertPR }},
+	}
+	for _, tc := range cases {
+		reqCopy, resCopy := req, &Result{Status: RunStatusCompleted, Title: "fix: x", Summary: "did x"}
+		tc.mutate(&reqCopy, resCopy)
+		poster.postFixRoundFeedback(context.Background(), ghScript, "", reqCopy, resCopy)
+		calls := ghCalls(t, captureFile)
+		if tc.wantPost && len(calls) != 1 {
+			t.Fatalf("%s: expected 1 gh invocation, got %d: %v", tc.name, len(calls), calls)
+		}
+		if tc.wantPost && !strings.HasPrefix(calls[0], "pr comment 7 --repo org/repo --body **Status:** `COMPLETED`\n\nfix: x\n\ndid x\n") {
+			t.Fatalf("%s: unexpected general comment invocation: %q", tc.name, calls[0])
+		}
+		if !tc.wantPost && len(calls) != 0 {
+			t.Fatalf("%s: expected 0 gh invocations, got %d: %v", tc.name, len(calls), calls)
+		}
+		// Reset the capture file between cases.
+		if err := os.WriteFile(captureFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestPostFixRoundFeedbackThreadRepliesAllowlist(t *testing.T) {
+	ghScript, captureFile := newRecordingGH(t)
+	poster := &GhPoster{GHBin: ghScript}
+	var logBuf strings.Builder
+	req := Request{
+		Output:                OutputBranchCommit,
+		Repo:                  "org/repo",
+		PRNumber:              7,
+		PriorReviewCommentIDs: []string{"111", " 222 ", "333"},
+		LogOut:                &logBuf,
+	}
+	res := &Result{
+		Status:  RunStatusCompleted,
+		Summary: "fixed",
+		ThreadReplies: []ThreadReply{
+			{CommentID: "111", Body: "Fixed the typo."},
+			{CommentID: "999", Body: "Not allowlisted."}, // unknown ID
+			{CommentID: "111", Body: "Duplicate."},       // duplicate ID
+			{CommentID: "  ", Body: "Blank ID."},         // blank ID
+			{CommentID: "222", Body: "Also fixed."},      // allowlisted (padded in allowlist)
+			{CommentID: "333", Body: "   "},              // allowlisted but empty body
+		},
+	}
+	poster.postFixRoundFeedback(context.Background(), ghScript, "", req, res)
+
+	calls := ghCalls(t, captureFile)
+	// Expect: 1 general comment + replies for 111 and 222 only.
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 gh invocations (1 comment + 2 replies), got %d: %v", len(calls), calls)
+	}
+	if !strings.HasPrefix(calls[0], "pr comment 7 ") {
+		t.Fatalf("expected general comment first, got %q", calls[0])
+	}
+	wantReply111 := "api repos/org/repo/pulls/7/comments/111/replies --method POST -f body=Fixed the typo."
+	if calls[1] != wantReply111 {
+		t.Fatalf("reply to 111 =\n%q\nwant\n%q", calls[1], wantReply111)
+	}
+	wantReply222 := "api repos/org/repo/pulls/7/comments/222/replies --method POST -f body=Also fixed."
+	if calls[2] != wantReply222 {
+		t.Fatalf("reply to 222 =\n%q\nwant\n%q", calls[2], wantReply222)
+	}
+	logged := logBuf.String()
+	for _, want := range []string{
+		"dropping thread reply to comment 999: not in the pre-fetched review-comment allowlist",
+		"dropping duplicate thread reply to comment 111",
+		"dropping thread reply with blank comment ID",
+		"dropping empty thread reply to comment 333",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("expected warning %q in log, got:\n%s", want, logged)
+		}
+	}
+}
+
+func TestPostFixRoundFeedbackFailOpen(t *testing.T) {
+	dir := t.TempDir()
+	captureFile := filepath.Join(dir, "gh-calls.log")
+	ghScript := filepath.Join(dir, "failing-gh.sh")
+	// Every gh call fails; posting must never surface an error.
+	script := "#!/bin/sh\nprintf '%s\\n' \"$1\" >> " + shellQuote(captureFile) + "\nexit 1\n"
+	if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	poster := &GhPoster{GHBin: ghScript}
+	var logBuf strings.Builder
+	poster.postFixRoundFeedback(context.Background(), ghScript, "", Request{
+		Output:                OutputBranchCommit,
+		Repo:                  "org/repo",
+		PRNumber:              7,
+		PriorReviewCommentIDs: []string{"111"},
+		LogOut:                &logBuf,
+	}, &Result{
+		Status:  RunStatusCompleted,
+		Summary: "fixed",
+		ThreadReplies: []ThreadReply{
+			{CommentID: "111", Body: "Fixed."},
+		},
+	})
+	logged := logBuf.String()
+	if !strings.Contains(logged, "could not post fix-round comment to PR #7") {
+		t.Fatalf("expected general-comment failure warning, got:\n%s", logged)
+	}
+	if !strings.Contains(logged, "could not post thread reply to comment 111") {
+		t.Fatalf("expected reply failure warning, got:\n%s", logged)
+	}
+}

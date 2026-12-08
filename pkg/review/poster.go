@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -249,6 +250,101 @@ func (p *GhPoster) resolvePriorThreads(ctx context.Context, ghBin, token string,
 			res.PendingResolvedThreadIds = append(res.PendingResolvedThreadIds, id)
 		}
 	}
+}
+
+// postFixRoundFeedback posts the PR-facing feedback for a successful
+// branch-commit fix round: one general PR comment summarizing the pushed
+// changes plus allowlist-validated replies to the inline review comments
+// from the run's triggering review. It is COMPLETED-only: NOOP/BLOCKED/FAILED
+// rounds post nothing (the isolated report job's sticky status_end comment
+// already covers those outcomes, and double-reporting is avoided). Every
+// call is fail-open: failures are logged to req.LogOut as warnings and never
+// fail the run or the push. Replies go through the REST endpoint
+// POST /repos/{repo}/pulls/{n}/comments/{id}/replies, which requires only the
+// author App's existing pull_requests:write permission; no GraphQL mutation
+// and no contents:write is used.
+func (p *GhPoster) postFixRoundFeedback(ctx context.Context, ghBin, token string, req Request, res *Result) {
+	if req.Output != OutputBranchCommit || res == nil {
+		return
+	}
+	if normalizeWriterStatus(res.Status) != RunStatusCompleted {
+		return
+	}
+	if req.PRNumber <= 0 || strings.TrimSpace(req.Repo) == "" {
+		return
+	}
+	logOut := req.LogOut
+	if logOut == nil {
+		logOut = os.Stderr
+	}
+	commentBody := appendSessionFooter(formatFixRoundComment(res), req.SessionID)
+	args := []string{"pr", "comment", strconv.Itoa(req.PRNumber), "--repo", req.Repo, "--body", commentBody}
+	if _, err := runGH(ctx, ghBin, token, args, nil); err != nil {
+		_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not post fix-round comment to PR #%d: %v\n", req.PRNumber, err)
+	}
+	p.postThreadReplies(ctx, ghBin, token, req, res, logOut)
+}
+
+// postThreadReplies posts replies to the inline review comments referenced by
+// res.ThreadReplies via REST. Each CommentID is validated against the
+// runner's pre-fetched allowlist (req.PriorReviewCommentIDs): unknown, blank,
+// or duplicate IDs are dropped with a warning to logOut and never reach
+// GitHub, mirroring resolvePriorThreads' drop/warn behavior. Fail-open: each
+// posting failure is logged as a warning and swallowed.
+func (p *GhPoster) postThreadReplies(ctx context.Context, ghBin, token string, req Request, res *Result, logOut io.Writer) {
+	if len(res.ThreadReplies) == 0 || len(req.PriorReviewCommentIDs) == 0 {
+		return
+	}
+	allow := make(map[string]bool, len(req.PriorReviewCommentIDs))
+	for _, rawID := range req.PriorReviewCommentIDs {
+		if id := strings.TrimSpace(rawID); id != "" {
+			allow[id] = true
+		}
+	}
+	seen := make(map[string]bool, len(res.ThreadReplies))
+	for _, reply := range res.ThreadReplies {
+		id := strings.TrimSpace(reply.CommentID)
+		body := strings.TrimSpace(reply.Body)
+		switch {
+		case id == "":
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: dropping thread reply with blank comment ID\n")
+			continue
+		case !allow[id]:
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: dropping thread reply to comment %s: not in the pre-fetched review-comment allowlist\n", id)
+			continue
+		case seen[id]:
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: dropping duplicate thread reply to comment %s\n", id)
+			continue
+		}
+		seen[id] = true
+		if body == "" {
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: dropping empty thread reply to comment %s\n", id)
+			continue
+		}
+		apiPath := fmt.Sprintf("repos/%s/pulls/%d/comments/%s/replies", req.Repo, req.PRNumber, id)
+		if _, err := runGH(ctx, ghBin, token, []string{"api", apiPath, "--method", "POST", "-f", "body=" + body}, nil); err != nil {
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not post thread reply to comment %s: %v\n", id, err)
+		}
+	}
+}
+
+// formatFixRoundComment composes the general fix-round PR comment body. The
+// body is exactly the commit-body template — Result.Title/Result.Summary,
+// matching the commit message built by commitAndPush — preceded by the run
+// status header; no other model-emitted text is inserted. The caller
+// appends the session footer via appendSessionFooter.
+func formatFixRoundComment(res *Result) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Status:** `%s`\n\n", normalizeWriterStatus(res.Status))
+	title := strings.TrimSpace(res.Title)
+	summary := strings.TrimSpace(res.Summary)
+	if title != "" {
+		fmt.Fprintf(&b, "%s\n\n", title)
+	}
+	if summary != "" && summary != title {
+		fmt.Fprintf(&b, "%s\n", summary)
+	}
+	return b.String()
 }
 
 func validateReleaseTag(tag string) (string, error) {

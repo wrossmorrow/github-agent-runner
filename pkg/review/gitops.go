@@ -419,6 +419,7 @@ func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, re
 			if err := p.pushBranch(ctx, req.Workspace, token, branch, true, req); err != nil {
 				return err
 			}
+			p.postFixRoundFeedback(ctx, ghBin, token, req, res)
 			return p.maybeCreatePR(ctx, ghBin, token, req, res, branch, resolveCommitTitle(res, req.Output))
 		}
 		// Dirty worktree on top of a rebased branch: validate both the worktree
@@ -484,6 +485,9 @@ func (p *GhPoster) commitAndPush(ctx context.Context, ghBin, token string, req R
 	if err := p.pushBranch(ctx, req.Workspace, token, branch, forceWithLease, req); err != nil {
 		return err
 	}
+	// Post-fix-round PR feedback (general comment + allowlisted thread
+	// replies) is fail-open and COMPLETED-only; it never affects the push.
+	p.postFixRoundFeedback(ctx, ghBin, token, req, res)
 	return p.maybeCreatePR(ctx, ghBin, token, req, res, branch, title)
 }
 
