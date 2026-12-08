@@ -211,6 +211,13 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 	// verified in the prompt and resolved after posting if fixed.
 	priorThreads := fetchPriorBotThreads(ctx, r.Poster, req, logOut)
 
+	// For write outputs (branch-commit/revert-pr), pre-fetch the inline
+	// comment IDs of the PR's latest review so model-emitted thread replies
+	// (Result.ThreadReplies) can later be validated against an in-pod
+	// allowlist, mirroring PriorBotThreads. Fail-open: a prefetch failure is
+	// logged and leaves the allowlist empty without failing the run.
+	req.PriorReviewCommentIDs = prefetchPriorReviewCommentIDs(ctx, r.Poster, req, logOut)
+
 	userPrompt := BuildUserPrompt(req, diffStat, hasRepoAgentsMD, priorThreads)
 	req.PriorBotThreads = priorThreads
 
@@ -658,6 +665,60 @@ func fetchPriorBotThreads(ctx context.Context, poster Poster, req Request, logOu
 		}
 	}
 	return threads
+}
+
+// ghBinTokenResolver is implemented by posters that can supply the gh binary
+// path and API token used for read-only in-pod pre-fetches (e.g. GhPoster).
+type ghBinTokenResolver interface {
+	ghBinToken() (bin, token string)
+}
+
+// ghBinToken resolves the gh binary (default "gh") and API token for
+// read-only pre-fetches. Token read failures yield an empty token, which
+// callers treat as "no pre-fetch possible".
+func (p *GhPoster) ghBinToken() (string, string) {
+	ghBin := p.GHBin
+	if ghBin == "" {
+		ghBin = "gh"
+	}
+	var token string
+	if tok, err := p.readToken(); err == nil {
+		token = strings.TrimSpace(tok)
+	}
+	return ghBin, token
+}
+
+// prefetchPriorReviewCommentIDs resolves the gh bin/token from the attached
+// poster (if any) and returns the inline comment IDs of the PR's latest
+// review, forming the allowlist for writer Result.ThreadReplies. It mirrors
+// fetchPriorBotThreads: it applies only to write outputs with a PR, and is
+// fail-open — any unavailability (including a prefetch error) is logged and
+// results in an empty allowlist, so the run always proceeds.
+func prefetchPriorReviewCommentIDs(ctx context.Context, poster Poster, req Request, logOut io.Writer) []string {
+	if req.PRNumber <= 0 || !IsWriteOutput(req.Output) {
+		return nil
+	}
+	if poster == nil {
+		return nil
+	}
+	ghBin, token := "gh", ""
+	if resolver, ok := poster.(ghBinTokenResolver); ok {
+		ghBin, token = resolver.ghBinToken()
+	}
+	if token == "" {
+		return nil
+	}
+	ids, err := fetchLatestReviewCommentIDs(ctx, ghBin, token, req.Repo, req.PRNumber)
+	if err != nil {
+		if logOut != nil {
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not fetch latest review comment IDs: %v (continuing without an allowlist)\n", err)
+		}
+		return nil
+	}
+	if len(ids) > 0 && logOut != nil {
+		_, _ = fmt.Fprintf(logOut, "agentrunner: found %d inline comment ID(s) from the latest review for PR #%d\n", len(ids), req.PRNumber)
+	}
+	return ids
 }
 
 // formatNudgeWithParseError appends the concrete parse error and a targeted

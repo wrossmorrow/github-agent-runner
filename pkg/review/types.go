@@ -51,6 +51,12 @@ type Request struct {
 	// this run. It is populated by the runner before the prompt is built and is
 	// never deserialized from the wire body.
 	PriorBotThreads []ReviewThread `json:"-"`
+	// PriorReviewCommentIDs carries the inline review-comment IDs of the latest
+	// review that triggered a write run (branch-commit, revert-pr). It is
+	// pre-fetched in-pod by the runner before the prompt is built and serves as
+	// the allowlist for Result.ThreadReplies: replies referencing IDs outside
+	// this allowlist are dropped. It is never deserialized from the wire body.
+	PriorReviewCommentIDs []string `json:"-"`
 	// PostOnFail suppresses posting entirely when the verdict is APPROVE.
 	// It applies only to non-write outputs (e.g. pr-review, comment); write
 	// outputs (branch-commit, revert-pr) always post so approved runs still
@@ -114,6 +120,17 @@ const (
 	RunStatusFailed    = "FAILED"
 )
 
+// ThreadReply is a reply to an inline PR review comment, emitted by writer
+// runs via Result.ThreadReplies.
+type ThreadReply struct {
+	// CommentID is the GitHub inline review comment ID being replied to. It
+	// must reference a comment ID from the runner's pre-fetched allowlist
+	// (Request.PriorReviewCommentIDs); IDs outside the allowlist are dropped.
+	CommentID string `json:"commentID"`
+	// Body is the reply text.
+	Body string `json:"body"`
+}
+
 // Result is the structured JSON payload emitted by pi at the end of a run.
 // Reviewer outputs report Verdict (APPROVE | COMMENT | REQUEST_CHANGES);
 // writer outputs report Status instead (RunStatusCompleted | RunStatusNOOP).
@@ -138,6 +155,13 @@ type Result struct {
 	// that could not be resolved in-pod (e.g. the token lacks contents:write).
 	// It is set by the poster and never emitted by pi.
 	PendingResolvedThreadIds []string `json:"-"`
+	// ThreadReplies lists inline review-comment replies emitted by writer runs
+	// (branch-commit, revert-pr) to respond to inline reviewer feedback.
+	// Each CommentID must come from the runner's pre-fetched allowlist
+	// (Request.PriorReviewCommentIDs): the daemon drops replies whose IDs are
+	// not allowlisted, so a prompt-injected model cannot reply to arbitrary
+	// comment IDs. Reviewer runs leave it empty.
+	ThreadReplies []ThreadReply `json:"threadReplies,omitempty"`
 }
 
 // Outcome summarizes a completed review step for the caller.
