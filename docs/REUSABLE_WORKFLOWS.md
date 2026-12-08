@@ -245,14 +245,21 @@ PR itself (in-pod, via the author App) — **only on `COMPLETED` rounds**:
   the same template as the pushed commit message. No free-form model text is
   inserted; there is no other channel.
 - **Inline thread replies:** replies to reviewer comments are only allowed
-  against inline comment IDs the daemon pre-fetched from the latest review on
-  the PR in-pod before the agent run (read-only `gh api repos/{repo}/pulls/{n}/comments`,
+  against inline comment IDs the daemon pre-fetched in-pod before the agent
+  run from the PR's latest CHANGES_REQUESTED/COMMENTED review (read-only
+  `gh api repos/{repo}/pulls/{n}/reviews`, then
+  `gh api repos/{repo}/pulls/{n}/reviews/{id}/comments`, matching
+  `hydrate_pr_fix.py`'s `fetch_latest_review` + `fetch_review_comments`;
   fail-open with a warning on error). Replies referencing model-invented,
   blank, or duplicate IDs are dropped with a warning in the run log and never
   reach GitHub. Allowed replies post via REST
   (`POST /repos/{repo}/pulls/{n}/comments/{id}/replies`).
 - **NOOP / BLOCKED / FAILED rounds produce no bot comments** — the `status_end`
   sticky row already covers those outcomes, so nothing is double-reported.
+- **Conflict-fix (`force-with-lease`) rounds post no bot PR comments** — the
+  workflow's sticky `status_end` (e.g. "Rebased and pushed conflict resolution
+  to …") covers those rounds, and a rebase round is not answering review
+  feedback, so neither the general comment nor inline thread replies post.
 
 All posting is fail-open: a posting failure is logged as a warning and never
 fails the push or the run.

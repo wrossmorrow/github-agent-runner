@@ -702,6 +702,7 @@ func TestPostFixRoundFeedbackCompletedOnly(t *testing.T) {
 		{name: "FAILED status posts nothing", mutate: func(_ *Request, res *Result) { res.Status = RunStatusFailed }},
 		{name: "PRNumber 0 posts nothing", mutate: func(r *Request, _ *Result) { r.PRNumber = 0 }},
 		{name: "revert-pr posts nothing", mutate: func(r *Request, _ *Result) { r.Output = OutputRevertPR }},
+		{name: "forceWithLease posts nothing", mutate: func(r *Request, _ *Result) { r.ForceWithLease = true }},
 	}
 	for _, tc := range cases {
 		reqCopy, resCopy := req, &Result{Status: RunStatusCompleted, Title: "fix: x", Summary: "did x"}
@@ -775,6 +776,34 @@ func TestPostFixRoundFeedbackThreadRepliesAllowlist(t *testing.T) {
 		if !strings.Contains(logged, want) {
 			t.Fatalf("expected warning %q in log, got:\n%s", want, logged)
 		}
+	}
+}
+
+func TestPostFixRoundFeedbackForceWithLeasePostsNothing(t *testing.T) {
+	// A COMPLETED forceWithLease (conflict-fix/sync) round must post neither
+	// the general comment nor any thread replies: the workflow's sticky
+	// status_end covers those rounds, and a rebase is not review feedback.
+	ghScript, captureFile := newRecordingGH(t)
+	poster := &GhPoster{GHBin: ghScript}
+	req := Request{
+		Output:                OutputBranchCommit,
+		Repo:                  "org/repo",
+		PRNumber:              7,
+		ForceWithLease:        true,
+		PriorReviewCommentIDs: []string{"111"},
+		LogOut:                os.Stderr,
+	}
+	res := &Result{
+		Status:  RunStatusCompleted,
+		Title:   "fix: x",
+		Summary: "rebased onto main",
+		ThreadReplies: []ThreadReply{
+			{CommentID: "111", Body: "Fixed the typo."},
+		},
+	}
+	poster.postFixRoundFeedback(context.Background(), ghScript, "", req, res)
+	if calls := ghCalls(t, captureFile); len(calls) != 0 {
+		t.Fatalf("forceWithLease round must post no gh invocations, got %d: %v", len(calls), calls)
 	}
 }
 

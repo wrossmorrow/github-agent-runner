@@ -157,56 +157,70 @@ func fetchUnresolvedBotThreads(ctx context.Context, ghBin, token, repo string, p
 	return nil, fmt.Errorf("review threads pagination exceeded %d pages", maxReviewThreadPages)
 }
 
-// reviewPageCommentSize is the per_page size used when fetching PR inline
-// review comments via the REST API.
+// reviewPageCommentSize is the per_page size used when fetching a PR's
+// reviews and their inline review comments via the REST API.
 const reviewPageCommentSize = 100
 
-// fetchLatestReviewCommentIDs fetches the PR's inline review comments via
-// `gh api repos/{repo}/pulls/{n}/comments` (read-only) and returns the IDs of
-// the comments belonging to the latest review: the comment with the highest
-// pull_request_review_id identifies the newest review, and every comment
-// sharing that review ID is collected (as decimal-string IDs). It returns
-// nil when no comment carries a review ID (e.g. only standalone comments).
-// Pagination is bounded by maxReviewThreadPages pages.
+// fetchLatestReviewCommentIDs mirrors the hydrate_pr_fix.py pattern
+// (fetch_latest_review + fetch_review_comments): it fetches the PR's reviews
+// via a single bounded page of `gh api repos/{repo}/pulls/{n}/reviews?per_page=100`
+// (read-only), selects the last review whose state is CHANGES_REQUESTED or
+// COMMENTED (case-insensitive; GitHub returns reviews oldest-first), and then
+// fetches that review's inline comments via
+// `gh api repos/{repo}/pulls/{n}/reviews/{id}/comments?per_page=100`,
+// returning their IDs as decimal strings. It returns nil when no such review
+// exists or the selected review has no inline comments. DISMISSED/APPROVED
+// reviews (and any other states) never enter the allowlist, so replies cannot
+// target comments from a stale, long-resolved round.
 func fetchLatestReviewCommentIDs(ctx context.Context, ghBin, token, repo string, prNumber int) ([]string, error) {
 	if !repoNamePattern.MatchString(repo) {
 		return nil, fmt.Errorf("invalid repo %q", repo)
 	}
+	type prReview struct {
+		ID    int64  `json:"id"`
+		State string `json:"state"`
+	}
+	reviewsOut, err := runGH(ctx, ghBin, token, []string{
+		"api",
+		fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=%d", repo, prNumber, reviewPageCommentSize),
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var reviews []prReview
+	if err := json.Unmarshal(reviewsOut, &reviews); err != nil {
+		return nil, fmt.Errorf("parsing reviews response: %w", err)
+	}
+	var latestID int64
+	for _, r := range reviews {
+		if r.ID <= 0 {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(r.State)) {
+		case "CHANGES_REQUESTED", "COMMENTED":
+			latestID = r.ID
+		}
+	}
+	if latestID <= 0 {
+		return nil, nil
+	}
 	type reviewComment struct {
-		ID                  int64 `json:"id"`
-		PullRequestReviewID int64 `json:"pull_request_review_id"`
+		ID int64 `json:"id"`
+	}
+	commentsOut, err := runGH(ctx, ghBin, token, []string{
+		"api",
+		fmt.Sprintf("repos/%s/pulls/%d/reviews/%d/comments?per_page=%d", repo, prNumber, latestID, reviewPageCommentSize),
+	}, nil)
+	if err != nil {
+		return nil, err
 	}
 	var comments []reviewComment
-	for page := 1; page <= maxReviewThreadPages; page++ {
-		args := []string{
-			"api",
-			fmt.Sprintf("repos/%s/pulls/%d/comments?per_page=%d&page=%d", repo, prNumber, reviewPageCommentSize, page),
-		}
-		out, err := runGH(ctx, ghBin, token, args, nil)
-		if err != nil {
-			return nil, err
-		}
-		var batch []reviewComment
-		if err := json.Unmarshal(out, &batch); err != nil {
-			return nil, fmt.Errorf("parsing review comments response: %w", err)
-		}
-		comments = append(comments, batch...)
-		if len(batch) < reviewPageCommentSize {
-			break
-		}
-	}
-	var latest int64
-	for _, c := range comments {
-		if c.PullRequestReviewID > latest {
-			latest = c.PullRequestReviewID
-		}
-	}
-	if latest <= 0 {
-		return nil, nil
+	if err := json.Unmarshal(commentsOut, &comments); err != nil {
+		return nil, fmt.Errorf("parsing review comments response: %w", err)
 	}
 	var ids []string
 	for _, c := range comments {
-		if c.PullRequestReviewID == latest && c.ID > 0 {
+		if c.ID > 0 {
 			ids = append(ids, strconv.FormatInt(c.ID, 10))
 		}
 	}

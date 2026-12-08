@@ -527,4 +527,19 @@ func TestBuildUserPromptWriterThreadRepliesAllowlist(t *testing.T) {
 	if strings.Contains(reviewer, "Inline Review Comments") {
 		t.Fatalf("reviewer prompt must not list comment IDs:\n%s", reviewer)
 	}
+
+	// revert-pr opens a fresh PR and never posts replies, so it must not get
+	// the allowlist section even when the field is populated.
+	revert := BuildUserPrompt(Request{
+		Output:                OutputRevertPR,
+		Instructions:          "Revert the merged PR.",
+		PRNumber:              42,
+		PriorReviewCommentIDs: []string{"101"},
+	}, "", false, nil)
+	if strings.Contains(revert, "Inline Review Comments") {
+		t.Fatalf("revert-pr prompt must not list comment IDs:\n%s", revert)
+	}
+	if strings.Contains(revert, "threadReplies") {
+		t.Fatalf("revert-pr prompt must not offer threadReplies:\n%s", revert)
+	}
 }
