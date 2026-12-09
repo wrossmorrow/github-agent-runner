@@ -158,6 +158,12 @@ type Options struct {
 	Namespace   string
 	KubeContext string
 	SkipK8s     bool
+	// EgressProctorAddress is the host:port of the central Envoy egress
+	// proctor; validated for deployments with spec.agent.egress.backend=envoy.
+	EgressProctorAddress string
+	// KubernetesAPIEgressCIDRs lists CIDRs for Kubernetes API server egress;
+	// warned when empty and envoy-backend deployments are present.
+	KubernetesAPIEgressCIDRs []string
 }
 
 // CmdRunner executes external CLI commands (`gh`, `kubectl`) for inspection.

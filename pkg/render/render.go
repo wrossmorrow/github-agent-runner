@@ -26,6 +26,10 @@ const (
 	DefaultARCControllerSA        = "arc-gha-rs-controller"
 	DefaultAgentRunnerPort        = 8788
 	DefaultProxyPort              = 3128
+	DefaultEgressProxyPort        = 10000
+	DefaultEgressProctorAddress   = "agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443"
+	DefaultEnvoyImage             = "envoyproxy/envoy:v1.32-latest"
+	DefaultDecisionPointImage     = "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest"
 	SharedWorkPath                = "/home/runner/_work"
 	SharedCachePath               = SharedWorkPath + "/_cache"
 	SharedFSGroup                 = 1001
@@ -45,6 +49,25 @@ type Options struct {
 	ClusterEgressAllowlist      []string
 	MCPServers                  []*v1alpha1.AgenticRunnerMCPServer
 	BuildCache                  *v1alpha1.AgenticRunnerBuildCache
+	// DefaultEnvoyImage is the Envoy forward-proxy image used when
+	// spec.agent.egress.backend=envoy.
+	DefaultEnvoyImage string
+	// DefaultDecisionPointImage is the decision-point ext_proc sidecar image
+	// used when spec.agent.egress.backend=envoy.
+	DefaultDecisionPointImage string
+	// EgressProxyPort is the port the Envoy forward proxy listens on
+	// (Envoy egress contract port 10000; separate from squid's ProxyPort).
+	EgressProxyPort int
+	// EgressProctorAddress is the host:port of the central Envoy egress
+	// proctor that the decision-point sidecar reports to.
+	EgressProctorAddress string
+	// KubernetesAPIEgressCIDRs lists CIDRs for Kubernetes API server egress
+	// in envoy-backend deployments. Empty means the render (and doctor)
+	// treat Kubernetes API egress as fail-closed/unroutable.
+	KubernetesAPIEgressCIDRs []string
+	// EgressStrictPrivateBlock opts in to blocking RFC1918 and
+	// 169.254.169.254/32 (cloud metadata) egress in envoy-backend renders.
+	EgressStrictPrivateBlock bool
 }
 
 func (o Options) withDefaults() Options {
@@ -74,6 +97,18 @@ func (o Options) withDefaults() Options {
 	}
 	if o.ProxyPort == 0 {
 		o.ProxyPort = DefaultProxyPort
+	}
+	if o.DefaultEnvoyImage == "" {
+		o.DefaultEnvoyImage = DefaultEnvoyImage
+	}
+	if o.DefaultDecisionPointImage == "" {
+		o.DefaultDecisionPointImage = DefaultDecisionPointImage
+	}
+	if o.EgressProxyPort == 0 {
+		o.EgressProxyPort = DefaultEgressProxyPort
+	}
+	if strings.TrimSpace(o.EgressProctorAddress) == "" {
+		o.EgressProctorAddress = DefaultEgressProctorAddress
 	}
 	if len(o.ClusterEgressAllowlist) == 0 {
 		o.ClusterEgressAllowlist = []string{

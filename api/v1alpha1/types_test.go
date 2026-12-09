@@ -111,6 +111,21 @@ func TestDeploymentValidate(t *testing.T) {
 		t.Fatalf("expected custom protectedBranches to be valid, got %v", err)
 	}
 
+	for _, backend := range []string{"", EgressBackendSquid, EgressBackendEnvoy} {
+		withEgress := validDeployment()
+		withEgress.Spec.Agent.Egress = &EgressSpec{Backend: backend}
+		if err := withEgress.Validate(); err != nil {
+			t.Fatalf("expected egress backend %q to be valid, got %v", backend, err)
+		}
+		want := backend
+		if want == "" {
+			want = EgressBackendSquid
+		}
+		if got := withEgress.Spec.Agent.EgressBackend(); got != want {
+			t.Fatalf("expected egress backend %q to resolve to %q, got %q", backend, want, got)
+		}
+	}
+
 	emptyProtected := []string{}
 	withEmptyProtected := validDeployment()
 	withEmptyProtected.Spec.Agent.ProtectedBranches = &emptyProtected
@@ -247,6 +262,13 @@ func TestDeploymentValidate(t *testing.T) {
 				d.Spec.Agent.EgressAllowlist = []string{"https://staging.example.com/health"}
 			},
 			wantErr: "spec.agent.egressAllowlist",
+		},
+		{
+			name: "invalid agent egress backend",
+			mutate: func(d *AgenticRunnerDeployment) {
+				d.Spec.Agent.Egress = &EgressSpec{Backend: "haproxy"}
+			},
+			wantErr: "spec.agent.egress.backend",
 		},
 		{
 			name:    "invalid serviceAccountName with slash",

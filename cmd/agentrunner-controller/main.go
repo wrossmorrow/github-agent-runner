@@ -6,6 +6,7 @@ package main
 import (
 	"flag"
 	"os"
+	"strings"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -18,14 +19,20 @@ import (
 
 func main() {
 	var (
-		metricsAddr     string
-		probeAddr       string
-		leaderElect     bool
-		arcVersion      string
-		arcControllerNS string
-		arcControllerSA string
-		githubAuthImage string
-		imagePullPolicy string
+		metricsAddr              string
+		probeAddr                string
+		leaderElect              bool
+		arcVersion               string
+		arcControllerNS          string
+		arcControllerSA          string
+		githubAuthImage          string
+		imagePullPolicy          string
+		envoyImage               string
+		decisionPointImage       string
+		egressProxyPort          int
+		egressProctorAddress     string
+		kubernetesAPIEgressCIDRs string
+		egressStrictPrivateBlock bool
 	)
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "Address the metrics endpoint binds to.")
@@ -36,6 +43,12 @@ func main() {
 	flag.StringVar(&arcControllerSA, "arc-controller-sa", render.DefaultARCControllerSA, "ARC controller ServiceAccount name.")
 	flag.StringVar(&githubAuthImage, "github-auth-image", render.DefaultGitHubAuthImage, "Image used for the github-auth sidecar.")
 	flag.StringVar(&imagePullPolicy, "image-pull-policy", render.DefaultImagePullPolicy, "ImagePullPolicy applied to agentrunner sidecars.")
+	flag.StringVar(&envoyImage, "envoy-image", render.DefaultEnvoyImage, "Image used for the Envoy forward proxy when spec.agent.egress.backend=envoy.")
+	flag.StringVar(&decisionPointImage, "decision-point-image", render.DefaultDecisionPointImage, "Image used for the decision-point ext_proc sidecar when spec.agent.egress.backend=envoy.")
+	flag.IntVar(&egressProxyPort, "egress-proxy-port", render.DefaultEgressProxyPort, "Port the Envoy egress forward proxy listens on (Envoy egress contract port).")
+	flag.StringVar(&egressProctorAddress, "egress-proctor-address", render.DefaultEgressProctorAddress, "host:port of the central Envoy egress proctor the decision-point sidecar reports to.")
+	flag.StringVar(&kubernetesAPIEgressCIDRs, "kubernetes-api-egress-cidrs", "", "Comma-separated CIDRs allowed for Kubernetes API server egress in envoy-backend deployments.")
+	flag.BoolVar(&egressStrictPrivateBlock, "egress-strict-private-block", false, "Opt in to blocking RFC1918 and 169.254.169.254/32 (cloud metadata) egress in envoy-backend deployments.")
 
 	zapOpts := zap.Options{Development: true}
 	zapOpts.BindFlags(flag.CommandLine)
@@ -64,6 +77,12 @@ func main() {
 			ARCControllerServiceAccount: arcControllerSA,
 			DefaultGitHubAuthImage:      githubAuthImage,
 			ImagePullPolicy:             imagePullPolicy,
+			DefaultEnvoyImage:           envoyImage,
+			DefaultDecisionPointImage:   decisionPointImage,
+			EgressProxyPort:             egressProxyPort,
+			EgressProctorAddress:        egressProctorAddress,
+			KubernetesAPIEgressCIDRs:    splitCSV(kubernetesAPIEgressCIDRs),
+			EgressStrictPrivateBlock:    egressStrictPrivateBlock,
 		},
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
@@ -85,4 +104,15 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// splitCSV splits a comma-separated flag value into trimmed non-empty entries.
+func splitCSV(value string) []string {
+	var out []string
+	for _, part := range strings.Split(value, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

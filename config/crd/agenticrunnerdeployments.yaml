@@ -137,6 +137,14 @@ spec:
                       type: array
                       items:
                         type: string
+                    egress:
+                      description: Selects the agent egress backend rendered alongside the runner. Omitted or empty defaults to squid; envoy selects the Envoy forward proxy + decision-point ext_proc sidecar (pre-deployed central proctor required).
+                      type: object
+                      properties:
+                        backend:
+                          type: string
+                          enum: [squid, envoy]
+                          default: squid
                     protectedBranches:
                       type: array
                       default: [main, master, HEAD]

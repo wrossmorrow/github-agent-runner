@@ -19,6 +19,10 @@ const (
 	AgentModeReadOnly    = "read-only"
 	AgentModeSuggest     = "suggest"
 	AgentModeWriteBranch = "write-branch"
+
+	// Egress backend selections for spec.agent.egress.backend.
+	EgressBackendSquid = "squid"
+	EgressBackendEnvoy = "envoy"
 )
 
 // TypeMeta mirrors Kubernetes metav1.TypeMeta.
@@ -149,6 +153,27 @@ type AgentSpec struct {
 	GitHubAppConfigMapRef *ConfigMapKeyRef      `json:"githubAppConfigMapRef,omitempty"`
 	GitHubAppID           string                `json:"githubAppId,omitempty"`
 	GitHubInstallID       string                `json:"githubAppInstallationId,omitempty"`
+	Egress                *EgressSpec           `json:"egress,omitempty"`
+}
+
+// EgressSpec selects the agent egress backend rendered alongside the runner.
+type EgressSpec struct {
+	// Backend selects the egress proxy implementation: "squid" (default)
+	// renders the squid sidecar; "envoy" selects the Envoy forward proxy +
+	// decision-point ext_proc sidecar. Empty defaults to "squid".
+	Backend string `json:"backend,omitempty"`
+}
+
+// EgressBackend returns the selected egress backend, defaulting to
+// EgressBackendSquid when unset.
+func (s AgentSpec) EgressBackend() string {
+	if s.Egress == nil {
+		return EgressBackendSquid
+	}
+	if backend := strings.TrimSpace(s.Egress.Backend); backend != "" {
+		return backend
+	}
+	return EgressBackendSquid
 }
 
 // AgenticRunnerMCPServer is a namespace-scoped resource defining a reusable MCP server
@@ -446,6 +471,14 @@ func (d *AgenticRunnerDeployment) Validate() error {
 		errs = append(errs, fmt.Errorf("unsupported spec.agent.mode %q", d.Spec.Agent.Mode))
 	}
 	errs = append(errs, validateEgressAllowlist("spec.agent.egressAllowlist", d.Spec.Agent.EgressAllowlist)...)
+	if d.Spec.Agent.Egress != nil {
+		switch backend := strings.TrimSpace(d.Spec.Agent.Egress.Backend); backend {
+		case "", EgressBackendSquid, EgressBackendEnvoy:
+		default:
+			errs = append(errs, fmt.Errorf("unsupported spec.agent.egress.backend %q (supported: %q, %q)",
+				backend, EgressBackendSquid, EgressBackendEnvoy))
+		}
+	}
 	if d.Spec.Agent.ProtectedBranches != nil {
 		for _, b := range *d.Spec.Agent.ProtectedBranches {
 			if strings.TrimSpace(b) == "" || strings.ContainsAny(b, " \t\n\r") {
