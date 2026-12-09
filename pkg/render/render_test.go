@@ -2093,3 +2093,117 @@ func TestKubernetesAPIEgressCIDRValidation(t *testing.T) {
 		t.Fatal("squid Render accepted an invalid Kubernetes-API egress CIDR")
 	}
 }
+
+// TestEgressDocsDenialConvention guards the operator/agent-facing documentation
+// of the envoy backend against drift from the ratified upstream contract
+// (wrossmorrow/agentrunner-envoyegress docs/ARCHITECTURE.md, "Egress denial
+// convention (ratified)"): docs/ARCHITECTURE.md must cite every denial reason
+// code and every x-agentrunner-egress-* header name exactly, document the
+// /egress-request comment flow with its 168h TTL cap, and reference the
+// vendored testdata configs plus the upstream sync SHA.
+func TestEgressDocsDenialConvention(t *testing.T) {
+	data, err := os.ReadFile("../../docs/ARCHITECTURE.md")
+	if err != nil {
+		t.Fatalf("read docs/ARCHITECTURE.md: %v", err)
+	}
+	doc := string(data)
+
+	for _, code := range []string{
+		"EGRESS_HOST_NOT_ALLOWED",
+		"EGRESS_HOST_INVALID",
+		"EGRESS_REQUEST_INVALID",
+		"EGRESS_GRANT_REQUIRED",
+		"EGRESS_GRANT_EXPIRED",
+		"EGRESS_GRANT_SCOPE_MISMATCH",
+		"EGRESS_GRANT_MALFORMED",
+		"EGRESS_GRANT_SOURCE_ERROR",
+	} {
+		if !strings.Contains(doc, code) {
+			t.Errorf("docs/ARCHITECTURE.md is missing denial reason code %s", code)
+		}
+	}
+	for _, header := range []string{
+		"x-agentrunner-egress-reason",
+		"x-agentrunner-egress-host",
+		"x-agentrunner-egress-escalation",
+		"x-agentrunner-egress-guidance",
+	} {
+		if !strings.Contains(doc, header) {
+			t.Errorf("docs/ARCHITECTURE.md is missing denial header %s", header)
+		}
+	}
+	for _, want := range []string{
+		"/egress-request <host> <ttl> <reason>",
+		"168h",
+		"CONNECT",
+		"discard the 403 response body",
+		"pkg/render/testdata/",
+		"deploy/envoy/proctor-bootstrap.yaml",
+		"deploy/decision-point.yaml",
+		"agentrunner-egress",
+		"cc3242fbab2414890841a0b0ae35a541fd6191e5",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("docs/ARCHITECTURE.md is missing %q", want)
+		}
+	}
+
+	// The vendored configs the doc references must exist (they are the
+	// go:embed render inputs), and the doc must name the parity tests that
+	// guard them.
+	for _, path := range []string{"testdata/envoy-bootstrap.yaml", "testdata/decision-point-server-options.yaml"} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("vendored config %s referenced by docs/ARCHITECTURE.md is missing: %v", path, err)
+		}
+	}
+	for _, test := range []string{"TestEnvoyBootstrapParity", "TestEnvoyServerOptionsParity"} {
+		if !strings.Contains(doc, test) {
+			t.Errorf("docs/ARCHITECTURE.md does not mention parity test %s", test)
+		}
+	}
+}
+
+// TestEgressDocsOnboardingChecklist guards the envoy-backend onboarding
+// checklist: docs/ONBOARDING.md §6a must name the controller flags the
+// operators actually set, the per-deployment opt-in field, the doctor
+// verification, and the GKE Autopilot control-plane discovery command.
+func TestEgressDocsOnboardingChecklist(t *testing.T) {
+	data, err := os.ReadFile("../../docs/ONBOARDING.md")
+	if err != nil {
+		t.Fatalf("read docs/ONBOARDING.md: %v", err)
+	}
+	doc := string(data)
+
+	for _, want := range []string{
+		"spec.agent.egress.backend: envoy",
+		"--decision-point-image",
+		"--envoy-image",
+		"--egress-proctor-address",
+		"--kubernetes-api-egress-cidrs",
+		"--egress-strict-private-block",
+		"agentrunner-doctor",
+		"k8s.egress_grant_crd",
+		"k8s.egress_proctor_address",
+		"k8s.kubernetes_api_egress_cidrs",
+		"gcloud container clusters describe",
+		"privateEndpointConfig.gcpPrivateEndpoint",
+		"deploy/README.md",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("docs/ONBOARDING.md is missing %q", want)
+		}
+	}
+
+	// The doctor flags the checklist tells operators to run must exist on the
+	// agentrunner-doctor flag surface (guards against the runbook drifting from
+	// the binary's --help output).
+	doctorSrc, err := os.ReadFile("../../cmd/agentrunner-doctor/main.go")
+	if err != nil {
+		t.Fatalf("read cmd/agentrunner-doctor/main.go: %v", err)
+	}
+	for _, flag := range []string{"egress-proctor-address", "kubernetes-api-egress-cidrs"} {
+		if !strings.Contains(string(doctorSrc), `"`+flag+`"`) {
+			t.Errorf("agentrunner-doctor does not register --%s (ONBOARDING.md tells operators to run it)", flag)
+		}
+	}
+}

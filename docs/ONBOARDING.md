@@ -196,6 +196,85 @@ Create the toolchain and deployment manifests (namespaced):
   - [ ] (Optional) **Session-sink** — `spec.agent.sessionSink: {endpoint, authSecretRef}`
   - [ ] (Optional) **Shared build cache** — create an `AgenticRunnerBuildCache` (examples: [build-cache-pvc.yaml](../examples/build-cache-pvc.yaml) for controller-managed or BYO RWX PVC, [build-cache-hostpath.yaml](../examples/build-cache-hostpath.yaml) for dedicated single-tenant/kind node pools) and set `spec.buildCacheRef.name` on your `AgenticRunnerDeployment` to persist `/home/runner/_work/_cache` across ephemeral runner pods (without any GitHub Actions cache API calls or `actions: write` grants; controller-managed PVCs are created once — resize/recreate the PVC directly if growing storage, and avoid `hostPath` in shared multi-tenant clusters).
 
+## 6a. Envoy egress backend (optional)
+
+The default egress backend is Squid. To opt a deployment into the Envoy backend
+(`spec.agent.egress.backend: envoy` — decision-point + Envoy forward-proxy
+sidecar pair, denial conventions, and topology in
+[ARCHITECTURE.md](ARCHITECTURE.md#egress-backends)), work through this checklist:
+
+- [ ] **Deploy the proctor first.** The envoy backend has an external
+  prerequisite: the `agentrunner-envoyegress` proctor and the `EgressGrant`
+  CRD (`egress.agentrunner.dev/v1alpha1`) must be installed in the
+  `agentrunner-egress` namespace (see the sibling repo's
+  [`deploy/README.md`](https://github.com/wrossmorrow/agentrunner-envoyegress/blob/main/deploy/README.md)).
+  agentrunner never installs or reads `EgressGrant` itself — the decision-point
+  sidecar only watches the CR in its own namespace, and the decision-point's
+  grant-watch informer fails closed without the CRD.
+- [ ] **Set the controller flags** (or the matching
+  `controller.*` Helm chart values):
+  - `--decision-point-image` (chart `controller.decisionPointImage`) — the
+    decision-point ext_proc image.
+  - `--envoy-image` (chart `controller.envoyImage`) — the Envoy forward-proxy
+    image (default `envoyproxy/envoy:v1.40-latest`).
+  - `--egress-proctor-address` (chart `controller.egressProctorAddress`,
+    default `agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443`)
+    — must match where the proctor Service actually lives.
+  - `--kubernetes-api-egress-cidrs`
+    (chart `controller.kubernetesAPIEgressCIDRs`) — CIDRs of the Kubernetes API
+    server(s) the decision-point watches for grants; when empty, the grant-watch
+    NetworkPolicy egress rule renders off and dynamic grants will not resolve
+    (doctor warns). See the GKE Autopilot runbook below for how to discover
+    these CIDRs.
+- [ ] **Opt in per deployment**: set `spec.agent.egress.backend: envoy` on the
+  `AgenticRunnerDeployment`(s) that should use it (parallel-run: unset stays
+  Squid).
+- [ ] **Verify with `agentrunner-doctor`**: with envoy-backend deployments
+  present, the Kubernetes checks
+  `k8s.egress_grant_crd` (CRD present — FAIL when missing),
+  `k8s.egress_proctor_address` (valid `host:port`), and
+  `k8s.kubernetes_api_egress_cidrs` (WARN when empty) run automatically:
+
+  ```sh
+  agentrunner-doctor --repo <org>/<repo> \
+    --egress-proctor-address <host:port> \
+    --kubernetes-api-egress-cidrs <cidr>[,<cidr>...]
+  ```
+
+### GKE Autopilot runbook
+
+- **Discover the control-plane endpoint CIDRs** for
+  `--kubernetes-api-egress-cidrs` (the grant-watch NetworkPolicy egress target):
+
+  ```sh
+  gcloud container clusters describe <cluster> --format='value(privateEndpointConfig.gcpPrivateEndpoint, masterAuth.masterVersion)'
+  ```
+
+  Pass the master IPv4 range that corresponds to the cluster's endpoint config
+  (private endpoint ⇒ the control-plane internal/RFC1918 range; public
+  endpoint ⇒ the master's public IPv4 range) as
+  `--kubernetes-api-egress-cidrs`.
+- **DNS needs no special handling.** The rendered egress NetworkPolicy already
+  allows UDP/TCP port 53 unscoped, which covers the cluster DNS ClusterIP and
+  the `169.254.20.10` NodeLocal DNSCache path — no extra rule is required for
+  envoy-backend pods.
+- **Envoy container restrictions are already handled by the render.** GKE
+  Autopilot rejects root containers; the render already runs envoy as its own
+  non-root uid/gid `101`, and its readiness/startup check is an exec probe
+  against the loopback listener (`exec 3<>/dev/tcp/127.0.0.1/10000`) rather than
+  a `tcpSocket` port probe (Envoy binds `127.0.0.1:10000` only, so a pod-IP port
+  probe fails on GKE). No manual pod-shape edits are needed.
+- **Deferred hardening — `--egress-strict-private-block` (opt-in).** The opt-in
+  flag adds deny-by-absence blocking of RFC1918 ranges and the cloud metadata
+  IP `169.254.169.254/32` from the internet egress rule (DNS and the configured
+  Kubernetes-API/proctor rules stay open), with an empty CIDR list rendering the
+  fail-closed `192.0.2.1/32` placeholder. It is documented but left **off by
+  default**: blanket RFC1918 blocking breaks private model-gateway,
+  session-sink, and MCP endpoints reached directly over NO_PROXY, and automatic
+  endpoint-exception derivation is tracked follow-up work, not part of this
+  rollout. Enable only once your endpoint set is known to be non-private or the
+  exception work lands.
+
 ## 7. Verify with agentrunner-doctor
 
 Run after the Apps are wired and the CRDs are applied:
