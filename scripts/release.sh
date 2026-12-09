@@ -3,19 +3,20 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/release.sh <vX.Y.Z> [--push] [--no-major-tag] [--remote <name>] [--base <ref>]
+Usage: scripts/release.sh <vX.Y.Z[-prerelease]> [--push] [--no-major-tag] [--remote <name>] [--base <ref>]
 
 Creates a detached release commit off <base> (default: origin/main) that pins
 wrossmorrow/github-agent-runner/{action,actions/workflow-helper}@main refs in
-.github/workflows/reusable-*.yml to <vX.Y.Z>, tags the detached commit as
-<vX.Y.Z> (and optionally moves the floating major tag vX), and leaves main untouched.
+.github/workflows/reusable-*.yml to <vX.Y.Z[-prerelease]>, tags the detached commit as
+<vX.Y.Z[-prerelease]> (and optionally moves the floating major tag vX for stable
+releases), and leaves main untouched.
 
 Dry-run by default: previews the exact diff and git commands without creating
 tags or pushing. Pass --push to commit locally in a temp worktree, tag, and push.
 
 Options:
   --push            Create the tag(s) and push to <remote> (default: dry-run)
-  --no-major-tag    Do not update the floating major tag (e.g. v0)
+  --no-major-tag    Do not update the floating major tag (e.g. v0; automatically skipped for prereleases)
   --remote <name>   Git remote to inspect/push (default: origin)
   --base <ref>      Base ref to branch the detached release commit from (default: <remote>/main)
   -h, --help        Show this help message
@@ -80,11 +81,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [[ ! "$VERSION" =~ ^v([0-9]+)\.[0-9]+\.[0-9]+$ ]]; then
-  echo "error: version must match vX.Y.Z (got: ${VERSION:-<empty>})" >&2
+if [[ ! "$VERSION" =~ ^v([0-9]+)\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+  echo "error: version must match vX.Y.Z or vX.Y.Z-<prerelease> (got: ${VERSION:-<empty>})" >&2
   exit 2
 fi
 MAJOR="v${BASH_REMATCH[1]}"
+IS_PRERELEASE=false
+if [ -n "${BASH_REMATCH[2]:-}" ]; then
+  IS_PRERELEASE=true
+  if [ "$UPDATE_MAJOR" = "true" ]; then
+    echo "==> Prerelease tag ${VERSION}; skipping floating major tag ${MAJOR}."
+    UPDATE_MAJOR=false
+  fi
+fi
 
 if [ -z "$BASE" ]; then
   BASE="${REMOTE}/main"
@@ -193,6 +202,8 @@ if [ "$PUSH" != "true" ]; then
   echo "Immutable tag:     ${VERSION}"
   if [ "$UPDATE_MAJOR" = "true" ]; then
     echo "Floating major:    ${MAJOR} -> ${VERSION}"
+  elif [ "$IS_PRERELEASE" = "true" ]; then
+    echo "Floating major:    (skipped for prerelease)"
   else
     echo "Floating major:    (skipped via --no-major-tag)"
   fi
