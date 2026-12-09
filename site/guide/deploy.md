@@ -89,6 +89,36 @@ Confirm the controller reconciled each deployment and created the backing ARC sc
 kubectl -n actions-runners get agenticrunnerdeployments,autoscalingrunnersets
 ```
 
+## 4a. Envoy egress backend (optional)
+
+Deployments default to the Squid egress backend. To opt one into the Envoy
+backend (`spec.agent.egress.backend: envoy` — an Envoy forward proxy at
+`127.0.0.1:10000` with a decision-point ext_proc sidecar, CONNECT tunnel
+denials with structured `x-agentrunner-egress-*` headers, and dynamic
+`EgressGrant` access requests), complete the checklist in
+[Onboarding §6a](/docs/ONBOARDING#6a-envoy-egress-backend-optional):
+
+1. **Deploy the proctor first** — the sibling
+   [`agentrunner-envoyegress`](https://github.com/wrossmorrow/agentrunner-envoyegress)
+   repo's `deploy/README.md` install (proctor + `EgressGrant` CRD in the
+   `agentrunner-egress` namespace); agentrunner never reads `EgressGrant` itself.
+2. **Configure the controller** — `--decision-point-image`, `--envoy-image`,
+   `--egress-proctor-address`, and `--kubernetes-api-egress-cidrs`
+   (matching `controller.*` Helm values; the GKE Autopilot runbook in the same
+   section explains how to discover the API-server CIDRs).
+3. **Opt in per deployment** — set `spec.agent.egress.backend: envoy` on the
+   `AgenticRunnerDeployment`(s) that should use it.
+4. **Verify** — run `agentrunner-doctor` with `--egress-proctor-address` and
+   `--kubernetes-api-egress-cidrs`; it checks the `EgressGrant` CRD, proctor
+   address, and CIDR configuration for envoy-backend deployments.
+
+The denial contract (the `REASON: host. guidance.` 403 body, the reason codes,
+the `x-agentrunner-egress-{reason,host,escalation,guidance}` headers, and the
+`/egress-request <host> <ttl> <reason>` comment flow with its 168h TTL cap)
+is ratified in
+[Architecture §Egress backends](/docs/ARCHITECTURE#egress-backends) — point
+agent instructions there so runners know how to react to a denial.
+
 ## 5. Configure the Target GitHub Repository
 
 1. In **Settings → General**: enable **Allow auto-merge** and **Automatically delete head branches**.

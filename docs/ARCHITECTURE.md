@@ -58,6 +58,161 @@ Isolation properties:
 - The in-namespace `*-arc-manager` Role (rendered by the renderer for the ARC controller's service account) grants: pods create/delete/get, pods/status get, secrets create/delete/get/list/patch/update, serviceaccounts create/delete/get/patch/update, roles/rolebindings create/delete/get/list/patch/update/watch in the runner namespace.
 - The `agentrunner-controller` chart's ClusterRole grants the agentrunner controller: read on all four CRDs, status update, RW on configmaps/networkpolicies/roles/rolebindings/autoscalingrunnersets (create/delete/get/list/patch/update/watch), create/get/list/watch on persistentvolumeclaims (for controller-managed build caches), create/delete/get on pods (plus pods/status get), create/delete/get/list/patch/update on secrets, create/delete/get/patch/update on serviceaccounts, and read-only on Deployments.
 
+## Egress backends
+
+Runner egress has two selectable backends, chosen per deployment via
+`spec.agent.egress.backend` (`squid` | `envoy`; default `squid`). The design is
+**parallel-run, not migrate**: an unset field keeps today's Squid topology, and
+operators opt individual deployments into Envoy one at a time.
+
+### Squid backend (default)
+
+The `egress-proxy` sidecar runs Squid with a rendered domain allowlist (see the
+[Security / isolation boundary](#security--isolation-boundary) section above).
+Host policy is enforced inside Squid via its dstdomain ACLs; there is no TLS
+interception and no external dependency.
+
+### Envoy backend (`spec.agent.egress.backend: envoy`)
+
+The Envoy backend replaces the Squid sidecar with an **Envoy + decision-point
+sidecar pair** (both Kubernetes native sidecars, decision-point first):
+
+- Envoy is an **explicit forward proxy at `127.0.0.1:10000`**: the runner/agent
+  container points `HTTP_PROXY`/`HTTPS_PROXY` at the loopback listener (no
+  `iptables` init container, no `NET_ADMIN`). HTTPS clients tunnel with
+  `CONNECT <host>:443`; the ext_proc filter evaluates the CONNECT `:authority`,
+  and upstreams go through Envoy's `dynamic_forward_proxy` (Envoy resolves the
+  checked host itself and dials the resolved address). There is **no TLS
+  interception** — no MITM certificates, no baked static SNI fallback list:
+  the bootstrap carries no host policy.
+- The **decision-point** (the ext_proc server from the sibling
+  [`wrossmorrow/agentrunner-envoyegress`](https://github.com/wrossmorrow/agentrunner-envoyegress)
+  repo) is the only host-policy evaluator: a static `--allow` allowlist plus an
+  in-pod informer watch on `EgressGrant` CRs, scoped to the pod's
+  `{namespace, serviceAccount}` identity. The render gives each runner namespace
+  a dedicated ServiceAccount + namespaced read-only Role/RoleBinding
+  (`get/list/watch` on `egressgrants.egress.agentrunner.dev`) with the
+  projected-token trio mounted only in the decision-point container.
+- **Fail-closed**: Envoy's ext_proc filter uses `failure_mode_allow: false`, so
+  an ext_proc failure fails the stream rather than allowing traffic through.
+
+### External proctor prerequisite
+
+The Envoy backend requires an external install of the sibling
+`agentrunner-envoyegress` system — the **proctor and the `EgressGrant` CRD
+(`egress.agentrunner.dev/v1alpha1`) deployed in the `agentrunner-egress`
+namespace** (see the sibling repo's `deploy/README.md`). The controller's
+`--egress-proctor-address` (default
+`agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443`) must point
+at that proctor service. Division of labor:
+
+- The **decision-point** sidecar only *watches* `EgressGrant` CRs in its own
+  namespace (fail closed when the CRD is missing or the grant source errors).
+- The **proctor** owns all CR writes: the admin approval path (`proctor approve`)
+  and the `/egress-request` comment intake (`proctor watch-comments`).
+- **agentrunner never reads EgressGrant itself** — coupling to the sibling
+  system is by address/config only (no Go imports, no CRD handling in the
+  agentrunner controller).
+
+### Denial convention (ratified)
+
+The authoritative definition lives in the sibling repo's
+`docs/ARCHITECTURE.md` ("Egress denial convention (ratified)"); this section is
+the agentrunner-side restatement so agent instructions can point runners at it.
+The client of every denial 403 is an LLM agent, so the body is actionable and
+greppable, not a bare proxy error.
+
+**403 body** — plain text, one logical line:
+
+```
+<REASON_CODE>: <host>. <guidance>.
+```
+
+`<REASON_CODE>` is a stable machine-readable token — a wire-visible contract
+agents grep for (new codes are additive; existing codes are never redefined or
+removed). Example plain denial:
+
+```
+EGRESS_HOST_NOT_ALLOWED: wrossmorrowart.com. To request temporary access, post an /egress-request comment (see the agentrunner egress documentation for the channel and required fields).
+```
+
+Denial reason codes:
+
+| Code | Meaning |
+|---|---|
+| `EGRESS_HOST_NOT_ALLOWED` | Host is valid but not allowlisted and not covered by a grant. |
+| `EGRESS_HOST_INVALID` | Host string could not be normalized (empty or unparseable). |
+| `EGRESS_REQUEST_INVALID` | Request itself was missing identity data (namespace or service account). |
+| `EGRESS_GRANT_REQUIRED` | No static match and no covering grant at all. |
+| `EGRESS_GRANT_EXPIRED` | A grant covers the host for this scope, but its expiry has passed. |
+| `EGRESS_GRANT_SCOPE_MISMATCH` | A grant covers the host, but its namespace/serviceAccount selectors don't match. |
+| `EGRESS_GRANT_MALFORMED` | Only malformed cache entries were present for the host. |
+| `EGRESS_GRANT_SOURCE_ERROR` | Grant source failed or is not configured (fail-closed). |
+
+(`EGRESS_ALLOWED_STATIC`, `EGRESS_ALLOWED_GRANT`, `EGRESS_ALLOWED_ESCALATION`,
+and `EGRESS_ALLOWED_ESCALATION_APPROVED` are allow-path tokens and never appear
+in a 403 body.)
+
+**Denial headers** — every 403 also carries a compact response-header suite
+under the project-owned `x-agentrunner-` prefix:
+
+| Header | Value | Omit rule |
+|---|---|---|
+| `x-agentrunner-egress-reason` | the reason code (same token as the body) | never — present on every 403 |
+| `x-agentrunner-egress-host` | the normalized denied host | omitted when the host is empty or does not normalize cleanly |
+| `x-agentrunner-egress-escalation` | the escalation / denied CR ref (`namespace/name`) | omitted unless the escalation was recorded |
+| `x-agentrunner-egress-guidance` | the single-line guidance string | never — present on every 403 |
+
+**CONNECT caveat** — denied HTTPS requests fail at the `CONNECT` stage, and
+standard HTTPS clients (`curl`, `git`, Go `net/http`, Python
+`urllib3`/`requests`) **discard the 403 response body**, surfacing only e.g.
+`Received HTTP code 403 from proxy after CONNECT`. The header suite is the only
+client-observable denial signal on the CONNECT path: `curl -v` on a CONNECT
+denial shows the reason, host, escalation ref (when recorded), and guidance in
+the response headers.
+
+**Escalation hold** — when the decision-point can't decide (no static match, no
+covering grant, no user directive), it holds the request ~30s while it asks the
+proctor (`Resolve`). The hold is a blocking wait **on denials only**, so with a
+proctor configured, expect ~30s of extra latency on denials (never on allows).
+Escalations are recorded as a pending `EgressGrant` CR (empty `spec.approvedBy`,
+which is never enforceable); approval is a human flipping that field via
+`proctor approve`. The 403 guidance for an escalated denial tells the agent to
+**back off and retry shortly** — each retry re-holds for another ~30s.
+
+**`/egress-request` comment flow** — agents request temporary access by posting
+a comment on the repo that owns the agent workflow:
+
+```
+/egress-request <host> <ttl> <reason>
+```
+
+One host per comment. `<ttl>` is a Go duration string (`30m`, `48h`) capped at
+**168h (7 days)** by the EgressGrant CRD's CEL validation — there are no
+"no expiry" grants. `<reason>` is a required human-readable justification. The
+proctor's comment intake either commits a **pending** `EgressGrant` CR (awaiting
+human approval) or replies with an actionable rejection; a comment request can
+never allow egress on its own.
+
+### Vendored configuration
+
+Two render inputs are vendored verbatim from
+[`wrossmorrow/agentrunner-envoyegress`](https://github.com/wrossmorrow/agentrunner-envoyegress)
+into [`pkg/render/testdata/`](../pkg/render/testdata/) (go:embed; no Go imports
+from the sibling repo):
+
+| Vendored file | Upstream source | Guarded by |
+|---|---|---|
+| `envoy-bootstrap.yaml` | `deploy/envoy/proctor-bootstrap.yaml` (`envoy.yaml` payload) | `TestEnvoyBootstrapParity` |
+| `decision-point-server-options.yaml` | `deploy/decision-point.yaml` (`options.yaml` payload) | `TestEnvoyServerOptionsParity` |
+
+The parity tests pin the load-bearing invariants (loopback listener at
+`127.0.0.1:10000`, ext_proc against the local decision-point on 8443, no host
+policy, `extproc_port: 8443`, all SDK `ServerOptions` fields spelled out).
+The vendored copies correspond to upstream commit
+`cc3242fbab2414890841a0b0ae35a541fd6191e5` — use that SHA (or a newer verified
+one) as the sync reference when upstream changes these manifests.
+
 ## CRD schema summaries
 
 All four CRDs live in group `agentrunner.wrossmorrow.org/v1alpha1` (storage version
@@ -105,6 +260,7 @@ ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
 | `spec.agent.protectedBranches` | no | `[main, master, HEAD]` | Branches the agent must never push to in `write-branch` mode. |
 | `spec.agent.mcpServerRefs` | no | `[]` | Names of `AgenticRunnerMCPServer` resources (resolved by controller). |
 | `spec.agent.mcpServers` | no | `[]` | Inline MCP server declarations (same shape as `spec`). |
+| `spec.agent.egress.backend` | no | `squid` | Egress backend selection: `squid` (default) or `envoy` (decision-point + Envoy forward-proxy sidecar pair; requires the external proctor + `EgressGrant` CRD — see [Egress backends](#egress-backends)). Parallel-run opt-in per deployment. |
 | `spec.agent.sessionSink` | no | — | Fail-open session transcript archival (`endpoint` + `authSecretRef`). |
 | `spec.agent.systemPromptRef` | no | — | `configMapName` + `key` for the base prompt (e.g. `00-base.md`). |
 | `spec.agent.agentsMd` | no | — | Extra AGENTS.md-style instructions appended as `20-deployment.md`. |
