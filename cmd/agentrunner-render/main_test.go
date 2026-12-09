@@ -33,6 +33,16 @@ func TestExampleToolchainYAMLMentionsGolangciLint(t *testing.T) {
 	}
 }
 
+func TestExampleToolchainYAMLMentionsHelm(t *testing.T) {
+	raw, err := os.ReadFile("../../examples/toolchain-go.yaml")
+	if err != nil {
+		t.Fatalf("reading example toolchain yaml: %v", err)
+	}
+	if !strings.Contains(string(raw), "helm") {
+		t.Errorf("examples/toolchain-go.yaml missing helm:\n%s", raw)
+	}
+}
+
 type matrixEntry struct {
 	Name      string   `json:"name"`
 	Minor     string   `json:"minor"`
@@ -57,6 +67,30 @@ func TestGolangMatrixSmokeCmdsVerifyGolangciLint(t *testing.T) {
 		count++
 		if !strings.Contains(e.SmokeCmd, "golangci-lint --version") {
 			t.Errorf("golang (%s) smoke_cmd missing golangci-lint --version: %q", e.Minor, e.SmokeCmd)
+		}
+	}
+	if count == 0 {
+		t.Fatal("matrix.json has no golang entries")
+	}
+}
+
+func TestGolangMatrixSmokeCmdsVerifyHelm(t *testing.T) {
+	raw, err := os.ReadFile("../../images/toolchains/matrix.json")
+	if err != nil {
+		t.Fatalf("reading matrix.json: %v", err)
+	}
+	var entries []matrixEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatalf("matrix.json is not valid JSON: %v", err)
+	}
+	count := 0
+	for _, e := range entries {
+		if e.Name != "golang" {
+			continue
+		}
+		count++
+		if !strings.Contains(e.SmokeCmd, "helm version") {
+			t.Errorf("golang (%s) smoke_cmd missing helm version check: %q", e.Minor, e.SmokeCmd)
 		}
 	}
 	if count == 0 {

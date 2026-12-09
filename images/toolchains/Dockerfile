@@ -4,6 +4,7 @@ ARG NODE_TAG=22-bookworm
 ARG PI_VERSION=1.6.1
 ARG JUST_VERSION=1.59.0
 ARG GH_VERSION=2.105.0
+ARG HELM_VERSION=3.22.2
 
 ARG SHELLCHECK_VERSION=v0.10.0
 ARG HADOLINT_VERSION=v2.12.0
@@ -160,11 +161,13 @@ FROM agent AS golang
 USER root
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
+ARG TARGETARCH
 ARG GO_VERSION
 ARG GOLANGCI_LINT_VERSION
 ARG PROTOC_GEN_GO_VERSION
 ARG PROTOC_GEN_GO_GRPC_VERSION
 ARG PROTOC_GEN_CONNECT_GO_VERSION
+ARG HELM_VERSION
 LABEL io.agentrunner.toolchain="golang-${GO_VERSION}"
 
 COPY --from=go-dist /usr/local/go /usr/local/go
@@ -178,6 +181,11 @@ RUN GOBIN=/usr/local/bin go install "google.golang.org/protobuf/cmd/protoc-gen-g
     && GOBIN=/usr/local/bin go install "connectrpc.com/connect/cmd/protoc-gen-connect-go@v${PROTOC_GEN_CONNECT_GO_VERSION}" \
     && GOBIN=/usr/local/bin go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v${GOLANGCI_LINT_VERSION}" \
     && rm -rf /root/go /root/.cache/go-build
+
+RUN curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${TARGETARCH}.tar.gz" -o /tmp/helm.tar.gz \
+    && tar -xzf /tmp/helm.tar.gz -C /tmp \
+    && mv "/tmp/linux-${TARGETARCH}/helm" /usr/local/bin/helm \
+    && rm -rf /tmp/helm.tar.gz "/tmp/linux-${TARGETARCH}"
 
 ENV GOCACHE=/home/runner/_work/_cache/go-build \
     GOMODCACHE=/home/runner/_work/_cache/go-mod \
