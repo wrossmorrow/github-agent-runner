@@ -817,6 +817,28 @@ func buildEnvoyEgressVolumes(bootstrapCMName string) []K8sObject {
 	}
 }
 
+// smallContainerResources builds an explicit resources block for a helper
+// container sharing the runner pod. Without explicit requests/limits, GKE
+// Autopilot defaults every container to 500m CPU / 2Gi memory / 1Gi
+// ephemeral-storage — across the helper sidecars (and the mostly-idle runner)
+// that over-reserves multiple nodes' worth of capacity per runner pod. The
+// agent sidecar is deliberately excluded: its resources come from the
+// AgenticRunnerToolchain CRD.
+func smallContainerResources(cpuReq, memReq, ephemeralReq, cpuLim, memLim, ephemeralLim string) K8sObject {
+	return K8sObject{
+		"requests": K8sObject{
+			"cpu":               cpuReq,
+			"memory":            memReq,
+			"ephemeral-storage": ephemeralReq,
+		},
+		"limits": K8sObject{
+			"cpu":               cpuLim,
+			"memory":            memLim,
+			"ephemeral-storage": ephemeralLim,
+		},
+	}
+}
+
 // buildDecisionPointSidecar renders the decision-point ext_proc native sidecar
 // (initContainer with restartPolicy: Always, first in the sidecar pair).
 // Ordering alone does not wait for the ext_proc listener: kubelet only waits
@@ -842,6 +864,7 @@ func buildDecisionPointSidecar(allowlist []string, opts Options) K8sObject {
 		"imagePullPolicy": opts.ImagePullPolicy,
 		"restartPolicy":   "Always",
 		"args":            args,
+		"resources":       smallContainerResources("50m", "64Mi", "128Mi", "250m", "256Mi", "256Mi"),
 		"ports": []K8sObject{
 			{"name": "grpc-extproc", "containerPort": envoyExtProcPort, "protocol": "TCP"},
 			{"name": "health", "containerPort": envoyHealthPort, "protocol": "TCP"},
@@ -930,6 +953,7 @@ func buildEnvoySidecar(opts Options) K8sObject {
 		"image":           opts.DefaultEnvoyImage,
 		"imagePullPolicy": opts.ImagePullPolicy,
 		"restartPolicy":   "Always",
+		"resources":       smallContainerResources("100m", "128Mi", "128Mi", "500m", "512Mi", "256Mi"),
 		// Explicit command: do not rely on the image's default entrypoint.
 		"command": []string{"envoy"},
 		"args":    []string{"-c", "/etc/envoy/bootstrap.yaml"},
@@ -1172,6 +1196,11 @@ func buildAutoscalingRunnerSet(
 			"periodSeconds":       2,
 		},
 	}
+	// Toolchain resources pass through to the agent sidecar as-is. When the
+	// toolchain omits them entirely, the agent deliberately renders with no
+	// resources block (on GKE Autopilot the platform defaults then apply);
+	// sizing an arbitrary agent workload is left to the toolchain author
+	// rather than defaulted here.
 	if len(tc.Spec.Resources.Requests) > 0 || len(tc.Spec.Resources.Limits) > 0 {
 		res := K8sObject{}
 		if len(tc.Spec.Resources.Requests) > 0 {
@@ -1192,6 +1221,7 @@ func buildAutoscalingRunnerSet(
 				"imagePullPolicy": opts.ImagePullPolicy,
 				"restartPolicy":   "Always",
 				"command":         []string{"squid", "-N", "-f", "/etc/squid/conf.d/squid.conf"},
+				"resources":       smallContainerResources("50m", "64Mi", "128Mi", "250m", "256Mi", "256Mi"),
 				"volumeMounts": []K8sObject{
 					{"name": "egress-config", "mountPath": "/etc/squid/conf.d", "readOnly": true},
 				},
@@ -1242,6 +1272,7 @@ func buildAutoscalingRunnerSet(
 		"image":           opts.DefaultGitHubAuthImage,
 		"imagePullPolicy": opts.ImagePullPolicy,
 		"restartPolicy":   "Always",
+		"resources":       smallContainerResources("25m", "32Mi", "64Mi", "100m", "128Mi", "64Mi"),
 		"volumeMounts":    ghAuthMounts,
 		"readinessProbe": K8sObject{
 			"exec": K8sObject{
@@ -1266,6 +1297,12 @@ func buildAutoscalingRunnerSet(
 				"name":    "runner",
 				"image":   runnerImage,
 				"command": []string{"/home/runner/run.sh"},
+				// Fixed and intentionally small (not configurable per
+				// deployment): the stock runner only waits for jobs and runs the
+				// thin `uses: ./action` step — the build/toolchain work happens in
+				// the agent sidecar, whose headroom comes from the
+				// AgenticRunnerToolchain resources (see docs/ONBOARDING.md sizing).
+				"resources": smallContainerResources("100m", "512Mi", "1Gi", "1", "2Gi", "1Gi"),
 				"volumeMounts": []K8sObject{
 					{"name": "work", "mountPath": SharedWorkPath},
 				},

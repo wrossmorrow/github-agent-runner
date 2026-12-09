@@ -232,7 +232,17 @@ Deployments by name.
 | `spec.resources.requests` | no | — | Arbitrary key/value map (e.g. `cpu: 2`, `memory: 4Gi`, `ephemeral-storage: 8Gi`). |
 | `spec.resources.limits` | no | — | Arbitrary key/value map (e.g. `cpu: 4`, `memory: 8Gi`). |
 | `spec.egressAllowlist` | no | `[]` (+ cluster default) | Extra egress hosts for Squid/NetworkPolicy (e.g. `proxy.golang.org`, `sum.golang.org`). |
-| `spec.agentsMd` | no | — | AGENTS.md-style guidance appended as `15-toolchain-crd.md` to the agent prompt. |
+| `spec.agentsMd` | no | — | AGENTS.md-style guidance appended as `15-toolchain-crd.md` to the agent prompt.
+
+`spec.resources` sizes the **agent sidecar only**. When it is omitted, the
+agent renders with no `resources` block and GKE Autopilot's platform defaults
+(500m CPU / 2Gi memory / 1Gi ephemeral-storage) apply — so toolchain resources
+are effectively required on Autopilot (see the sizing guidance in
+[ONBOARDING.md](ONBOARDING.md)). The helper sidecars (`decision-point`,
+`envoy`, `egress-proxy`, `github-auth`) and the stock `runner` container (which
+only waits for jobs and runs the thin `uses: ./action` step) instead get fixed,
+intentionally small, non-configurable resources blocks from `pkg/render` —
+build/toolchain headroom is sized via the toolchain, not these containers.
 
 ### AgenticRunnerDeployment (namespaced, `ard`; status subresource)
 
