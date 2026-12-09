@@ -3,6 +3,7 @@ package render
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -1191,6 +1192,30 @@ func TestEnvoyImageDefaults(t *testing.T) {
 	}
 	if strings.HasSuffix(DefaultDecisionPointImage, ":0.0.0") {
 		t.Fatalf("DefaultDecisionPointImage = %q is the upstream reference placeholder, not a published tag", DefaultDecisionPointImage)
+	}
+}
+
+func TestChartEnvoyImageMatchesDefault(t *testing.T) {
+	// Guard against chart drift: the Helm chart passes --envoy-image
+	// explicitly, so a stale pin there would shadow DefaultEnvoyImage and
+	// chart-deployed controllers would render a different Envoy tag than
+	// the smoke-tested binary default. An empty value is allowed (it keeps
+	// the binary default), but a non-empty pin must match.
+	data, err := os.ReadFile("../../charts/agentrunner-controller/values.yaml")
+	if err != nil {
+		t.Fatalf("read chart values.yaml: %v", err)
+	}
+	var values struct {
+		Controller struct {
+			EnvoyImage string `json:"envoyImage"`
+		} `json:"controller"`
+	}
+	if err := yaml.Unmarshal(data, &values); err != nil {
+		t.Fatalf("parse chart values.yaml: %v", err)
+	}
+	pin := values.Controller.EnvoyImage
+	if pin != "" && pin != DefaultEnvoyImage {
+		t.Fatalf("chart controller.envoyImage = %q, want empty (defer to binary default) or %q", pin, DefaultEnvoyImage)
 	}
 }
 
