@@ -411,6 +411,9 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	}
 
 	opts = opts.withDefaults()
+	if err := validateKubernetesAPIEgressCIDRs(opts.KubernetesAPIEgressCIDRs); err != nil {
+		return nil, err
+	}
 	ns := dep.Metadata.Namespace
 	if ns == "" {
 		ns = "default"
@@ -440,7 +443,13 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 		// The decision-point sidecar reports to the central proctor from the
 		// agent pod, so its port must be allowed by the egress NetworkPolicy
 		// even when no gateway/session-sink/MCP endpoint happens to use it.
-		if pp := egressProctorPort(opts.EgressProctorAddress); pp > 0 {
+		// In strict mode the proctor port is deliberately kept out of
+		// endpointPorts: the generic internet rule (443/endpoint ports scoped
+		// to 0.0.0.0/0 minus RFC1918) would otherwise leave the proctor port
+		// open to the entire public internet. The namespaceSelector-scoped
+		// proctor rule in buildNetworkPolicy is then its only egress path, so
+		// a non-cluster proctor address fails closed in strict mode.
+		if pp := egressProctorPort(opts.EgressProctorAddress); pp > 0 && !opts.EgressStrictPrivateBlock {
 			endpointPorts = append(endpointPorts, pp)
 		}
 	} else {
@@ -1479,6 +1488,25 @@ func egressProctorNamespace(address string) string {
 	return parts[len(parts)-4]
 }
 
+// validateKubernetesAPIEgressCIDRs rejects malformed CIDRs before they are
+// rendered into the egress NetworkPolicy, so an invalid
+// --kubernetes-api-egress-cidrs value fails at render time instead of at
+// kubectl apply time. Empty/whitespace-only entries are skipped (the render
+// already drops them); the fail-closed strict placeholder is internal and not
+// part of user input.
+func validateKubernetesAPIEgressCIDRs(cidrs []string) error {
+	for _, c := range cidrs {
+		trimmed := strings.TrimSpace(c)
+		if trimmed == "" {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(trimmed); err != nil {
+			return fmt.Errorf("invalid kubernetes-api-egress-cidr %q: %w", c, err)
+		}
+	}
+	return nil
+}
+
 // egressProctorPort returns the TCP port of an EgressProctorAddress
 // (host:port). decision-point reports to the central proctor from the agent
 // pod, so envoy-backend renders must allow this port in the egress
@@ -1502,8 +1530,10 @@ func egressProctorPort(address string) int {
 // the proctor namespace via namespaceSelector; and (c) when
 // EgressStrictPrivateBlock is on, deny-by-absence for RFC1918 +
 // 169.254.169.254/32: the internet 443/endpoint-port rule excludes those
-// ranges (DNS to the cluster DNS ClusterIP stays unscoped). Default off
-// leaves the squid path and non-strict envoy renders with today's rules.
+// ranges (DNS to the cluster DNS ClusterIP stays unscoped) and the proctor
+// port stays out of that generic rule so the namespaceSelector proctor rule
+// (b) is its only egress path. Default off leaves the squid path and
+// non-strict envoy renders with today's rules.
 func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpointPorts []int, opts Options) K8sObject {
 	envoy := dep.Spec.Agent.EgressBackend() == v1alpha1.EgressBackendEnvoy
 

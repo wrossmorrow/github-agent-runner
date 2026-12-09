@@ -1950,6 +1950,35 @@ func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
 		t.Fatal("non-cluster proctor address must not emit a namespaceSelector rule")
 	}
 
+	// Non-strict: a proctor-only port rides the generic internet ports rule
+	// (unchanged behavior). The sample gateway endpoint already uses 8443, so
+	// a distinct custom proctor port isolates the proctor-specific append.
+	custom := Options{EgressProctorAddress: "proctor.agentrunner-egress.svc.cluster.local:9443"}
+	if !portListContains(envoyNetPolicyRules(t, bundle(t, custom))[1]["ports"].([]K8sObject), 9443) {
+		t.Fatal("non-strict generic ports rule must carry the proctor port (unchanged)")
+	}
+
+	// Strict: the proctor port must NOT ride the generic internet ports
+	// rule (scoped to 0.0.0.0/0 minus RFC1918); the namespaceSelector
+	// proctor rule is its only egress path.
+	strict := bundle(t, Options{EgressStrictPrivateBlock: true, EgressProctorAddress: custom.EgressProctorAddress})
+	if portListContains(envoyNetPolicyRules(t, strict)[1]["ports"].([]K8sObject), 9443) {
+		t.Fatal("strict generic ports rule must not carry the proctor port")
+	}
+	if _, found := proctorRule(t, strict); !found {
+		t.Fatal("strict render must still emit the namespaceSelector proctor rule")
+	}
+
+	// Strict + non-cluster proctor address fails closed: no generic 9443
+	// either (it cannot be scoped to a namespace).
+	strictNonCluster := bundle(t, Options{
+		EgressStrictPrivateBlock: true,
+		EgressProctorAddress:     "proctor.example.com:9443",
+	})
+	if portListContains(envoyNetPolicyRules(t, strictNonCluster)[1]["ports"].([]K8sObject), 9443) {
+		t.Fatal("strict render with non-cluster proctor must not open the proctor port on the generic rule")
+	}
+
 	// Squid renders never emit it.
 	squidDep, squidTC := sampleInputs()
 	squidBundle, err := Render(squidDep, squidTC, Options{})
@@ -2032,4 +2061,35 @@ func containsString(vals []string, v string) bool {
 		}
 	}
 	return false
+}
+
+func portListContains(ports []K8sObject, port int) bool {
+	for _, p := range ports {
+		if p["port"] == port {
+			return true
+		}
+	}
+	return false
+}
+
+// TestKubernetesAPIEgressCIDRValidation covers render-time rejection of
+// malformed Kubernetes-API egress CIDRs, so an invalid
+// --kubernetes-api-egress-cidrs value fails at render time instead of at
+// kubectl apply time. Empty/whitespace entries are skipped as before.
+func TestKubernetesAPIEgressCIDRValidation(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	for _, bad := range []string{"not-a-cidr", "10.0.0.0/33", "10.0.0"} {
+		if _, err := Render(dep, tc, Options{KubernetesAPIEgressCIDRs: []string{"10.0.0.0/16", bad}}); err == nil {
+			t.Fatalf("Render accepted invalid CIDR %q", bad)
+		}
+	}
+	if _, err := Render(dep, tc, Options{KubernetesAPIEgressCIDRs: []string{"10.0.0.0/16", "  ", "192.168.7.0/24"}}); err != nil {
+		t.Fatalf("Render rejected valid CIDRs (with a blank entry): %v", err)
+	}
+	// Squid renders share the option surface and validate too.
+	squidDep, squidTC := sampleInputs()
+	if _, err := Render(squidDep, squidTC, Options{KubernetesAPIEgressCIDRs: []string{"bogus"}}); err == nil {
+		t.Fatal("squid Render accepted an invalid Kubernetes-API egress CIDR")
+	}
 }
