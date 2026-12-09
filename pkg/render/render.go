@@ -74,6 +74,11 @@ const (
 	// envoySidecarUID/GID is the envoy image's own non-root user; GKE
 	// Autopilot rejects root containers, so the envoy sidecar is pinned to it.
 	envoySidecarUID = 101
+	// decisionPointUID is the decision-point image's non-root user
+	// (USER 65532:65532, matching images/controller/Dockerfile and
+	// addons/usage-sink/Dockerfile); pinned numerically so runAsNonRoot
+	// compliance is self-contained in the pod spec.
+	decisionPointUID = 65532
 	// envoyBootstrapListenerPort is the loopback listener port hard-coded in
 	// the vendored static Envoy bootstrap (pkg/render/testdata/envoy-bootstrap.yaml,
 	// 127.0.0.1:10000). Envoy-backend renders cannot honor a custom
@@ -873,6 +878,8 @@ func buildDecisionPointSidecar(allowlist []string, opts Options) K8sObject {
 			"allowPrivilegeEscalation": false,
 			"readOnlyRootFilesystem":   true,
 			"runAsNonRoot":             true,
+			"runAsUser":                decisionPointUID,
+			"runAsGroup":               decisionPointUID,
 			"capabilities":             K8sObject{"drop": []string{"ALL"}},
 		},
 		"env": []K8sObject{
