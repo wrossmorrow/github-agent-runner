@@ -229,6 +229,14 @@ sidecar pair, denial conventions, and topology in
 - [ ] **Opt in per deployment**: set `spec.agent.egress.backend: envoy` on the
   `AgenticRunnerDeployment`(s) that should use it (parallel-run: unset stays
   Squid).
+- [ ] **Clean up pre-rc3 un-prefixed resources after upgrading the controller**
+  (only if envoy-backend deployments ran before the upgrade): the decision-point
+  resources are now deployment-name-prefixed, so the old un-prefixed
+  `decision-point-server-options` ConfigMap, `agentrunner-envoyegress-decision-point`
+  Role/RoleBinding, and `decision-point` ServiceAccount are no longer in the
+  desired bundle and are **not** pruned automatically — delete them manually
+  (or delete/recreate the deployment, which GCs its owned resources via owner
+  references).
 - [ ] **Verify with `agentrunner-doctor`**: with envoy-backend deployments
   present, the Kubernetes checks
   `k8s.egress_grant_crd` (CRD present — FAIL when missing),
