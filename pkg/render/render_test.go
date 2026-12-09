@@ -1441,6 +1441,9 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 	if dpSec["runAsNonRoot"] != true || dpSec["readOnlyRootFilesystem"] != true || dpSec["allowPrivilegeEscalation"] != false {
 		t.Fatalf("decision-point securityContext not hardened: %#v", dpSec)
 	}
+	if dpSec["runAsUser"] != decisionPointUID || dpSec["runAsGroup"] != decisionPointUID {
+		t.Fatalf("decision-point securityContext uid/gid = %#v/%#v, want %d/%d", dpSec["runAsUser"], dpSec["runAsGroup"], decisionPointUID, decisionPointUID)
+	}
 	if dropped, _ := dpSec["capabilities"].(K8sObject)["drop"].([]string); len(dropped) != 1 || dropped[0] != "ALL" {
 		t.Fatalf("decision-point capabilities.drop = %#v, want [ALL]", dpSec["capabilities"])
 	}
