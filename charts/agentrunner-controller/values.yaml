@@ -31,7 +31,8 @@ controller:
   # Empty envoyImage/decisionPointImage/egressProctorAddress keep the
   # controller binary defaults; empty kubernetesAPIEgressCIDRs and
   # egressStrictPrivateBlock=false are the envoy render defaults.
-  envoyImage: envoyproxy/envoy:v1.32-latest
+  # Pinned to the smoke-tested v1.40 line (matches render.DefaultEnvoyImage).
+  envoyImage: envoyproxy/envoy:v1.40-latest
   decisionPointImage: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest
   egressProxyPort: 10000
   egressProctorAddress: agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443

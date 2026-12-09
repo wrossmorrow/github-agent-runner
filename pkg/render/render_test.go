@@ -3,10 +3,12 @@ package render
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
+	"sigs.k8s.io/yaml"
 )
 
 func sampleInputs() (*v1alpha1.AgenticRunnerDeployment, *v1alpha1.AgenticRunnerToolchain) {
@@ -992,5 +994,589 @@ func TestOptionsEgressDefaults(t *testing.T) {
 	}
 	if len(o.KubernetesAPIEgressCIDRs) != 0 {
 		t.Fatalf("expected KubernetesAPIEgressCIDRs to default to empty, got %v", o.KubernetesAPIEgressCIDRs)
+	}
+}
+
+// --- Envoy backend (issue #208) ---
+
+func envoyRenderBundle(t *testing.T) (*Bundle, *v1alpha1.AgenticRunnerDeployment, *v1alpha1.AgenticRunnerToolchain) {
+	t.Helper()
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	return bundle, dep, tc
+}
+
+func envoyPodSpec(t *testing.T, bundle *Bundle) K8sObject {
+	t.Helper()
+	return bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+}
+
+func sidecarByName(t *testing.T, podSpec K8sObject, name string) K8sObject {
+	t.Helper()
+	for _, ic := range podSpec["initContainers"].([]K8sObject) {
+		if ic["name"] == name {
+			return ic
+		}
+	}
+	t.Fatalf("initContainer %q not found", name)
+	return nil
+}
+
+func asMap(t *testing.T, v any, path string) map[string]any {
+	t.Helper()
+	m, ok := v.(map[string]any)
+	if !ok {
+		t.Fatalf("%s: expected map, got %T (%#v)", path, v, v)
+	}
+	return m
+}
+
+// TestEnvoyBootstrapParity guards the load-bearing invariants of the vendored
+// Envoy bootstrap (pkg/render/testdata/envoy-bootstrap.yaml, verbatim copy of
+// upstream deploy/envoy/proctor-bootstrap.yaml's envoy.yaml payload). It
+// mirrors the sibling repo's deploy/manifests_test.go: if a vendoring refresh
+// drops one of these invariants, envoy either fails to load the config or
+// silently misbehaves (fail-closed on a healthy config).
+func TestEnvoyBootstrapParity(t *testing.T) {
+	var bootstrap map[string]any
+	if err := yaml.Unmarshal([]byte(envoyBootstrapYAML), &bootstrap); err != nil {
+		t.Fatalf("vendored envoy bootstrap does not parse as YAML: %v", err)
+	}
+
+	statics := asMap(t, bootstrap["static_resources"], "static_resources")
+	clusters, _ := statics["clusters"].([]any)
+	byClusterName := map[string]map[string]any{}
+	for _, raw := range clusters {
+		c := asMap(t, raw, "cluster")
+		byClusterName[c["name"].(string)] = c
+	}
+
+	// ext_proc cluster: STATIC loopback endpoint 127.0.0.1:8443 with h2c via
+	// typed_extension_protocol_options (the non-deprecated form).
+	dpCluster := byClusterName["decision-point"]
+	if dpCluster == nil {
+		t.Fatal("missing decision-point ext_proc cluster")
+	}
+	protoOpts := asMap(t, dpCluster["typed_extension_protocol_options"], "decision-point.typed_extension_protocol_options")
+	h2c, ok := protoOpts["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+	if !ok {
+		t.Fatalf("ext_proc cluster missing h2c typed_extension_protocol_options: %#v", protoOpts)
+	}
+	h2cCfg := asMap(t, h2c, "h2c options")
+	if asMap(t, h2cCfg["explicit_http_config"], "explicit_http_config")["http2_protocol_options"] == nil {
+		t.Fatal("ext_proc cluster explicit_http_config missing http2_protocol_options")
+	}
+	endpoints, _ := asMap(t, dpCluster["load_assignment"], "load_assignment")["endpoints"].([]any)
+	if len(endpoints) != 1 {
+		t.Fatalf("expected 1 ext_proc lb endpoint group, got %d", len(endpoints))
+	}
+	lbEndpoint := asMap(t, asMap(t, endpoints[0], "lb_endpoints group")["lb_endpoints"].([]any)[0], "lb_endpoint")
+	endpoint := asMap(t, lbEndpoint["endpoint"], "endpoint")
+	sock := asMap(t, asMap(t, endpoint["address"], "address")["socket_address"], "socket_address")
+	if sock["address"] != "127.0.0.1" || sock["port_value"] != float64(8443) {
+		t.Fatalf("ext_proc cluster endpoint = %v, want 127.0.0.1:8443", sock)
+	}
+
+	// dynamic_forward_proxy cluster: egress-dns-cache, V4_ONLY.
+	dfpCluster := byClusterName["dynamic_forward_proxy_cluster"]
+	if dfpCluster == nil {
+		t.Fatal("missing dynamic_forward_proxy_cluster")
+	}
+	clusterType := asMap(t, dfpCluster["cluster_type"], "cluster_type")
+	if asMap(t, clusterType, "cluster_type")["name"] != "envoy.clusters.dynamic_forward_proxy" {
+		t.Fatal("dynamic_forward_proxy_cluster has wrong cluster type name")
+	}
+	clusterCache := asMap(t, asMap(t, asMap(t, clusterType["typed_config"], "typed_config")["dns_cache_config"], "dns_cache_config"), "dns_cache_config")
+	if clusterCache["name"] != "egress-dns-cache" || clusterCache["dns_lookup_family"] != "V4_ONLY" {
+		t.Fatalf("cluster dns_cache_config = %#v, want egress-dns-cache/V4_ONLY", clusterCache)
+	}
+
+	// Listener: loopback-only 127.0.0.1:10000 (envoy probes must be exec).
+	listeners, _ := statics["listeners"].([]any)
+	if len(listeners) != 1 {
+		t.Fatalf("expected 1 listener, got %d", len(listeners))
+	}
+	lAddr := asMap(t, asMap(t, asMap(t, listeners[0], "listener")["address"], "address"), "address")["socket_address"]
+	lSock := asMap(t, lAddr, "listener socket_address")
+	if lSock["address"] != "127.0.0.1" || lSock["port_value"] != float64(10000) {
+		t.Fatalf("listener address = %v, want 127.0.0.1:10000", lSock)
+	}
+
+	// Filter chain: ext_proc (ExternalProcessor) before dynamic_forward_proxy,
+	// router terminal; 45s timeouts (> escalation hold); fail-closed.
+	chainFilter := asMap(t, asMap(t, listeners[0], "listener")["filter_chains"].([]any)[0], "filter_chain")
+	networkFilter := asMap(t, chainFilter["filters"].([]any)[0], "network filter")
+	if networkFilter["name"] != "envoy.filters.network.http_connection_manager" {
+		t.Fatalf("filter chain entry = %v, want the http_connection_manager", networkFilter["name"])
+	}
+	filters := asMap(t, networkFilter["typed_config"], "hcm typed_config")
+	hcmFilters, _ := asMap(t, filters, "hcm typed_config")["http_filters"].([]any)
+	if len(hcmFilters) != 3 {
+		t.Fatalf("expected 3 http_filters, got %d", len(hcmFilters))
+	}
+	extProcFilter := asMap(t, asMap(t, hcmFilters[0], "filter0")["typed_config"], "ext_proc typed_config")
+	if got := extProcFilter["@type"]; got != "type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor" {
+		t.Fatalf("ext_proc filter @type = %v, want ...v3.ExternalProcessor (not ExtProc)", got)
+	}
+	if got := asMap(t, extProcFilter["grpc_service"], "grpc_service")["timeout"]; got != "45s" {
+		t.Fatalf("grpc_service.timeout = %v, want 45s (> escalation hold)", got)
+	}
+	if got := extProcFilter["message_timeout"]; got != "45s" {
+		t.Fatalf("message_timeout = %v, want 45s (> escalation hold)", got)
+	}
+	if got := extProcFilter["failure_mode_allow"]; got != false {
+		t.Fatalf("failure_mode_allow = %v, want false (fail closed)", got)
+	}
+	if got := asMap(t, asMap(t, extProcFilter["grpc_service"], "grpc_service")["envoy_grpc"], "envoy_grpc")["cluster_name"]; got != "decision-point" {
+		t.Fatalf("grpc_service.envoy_grpc.cluster_name = %v, want decision-point", got)
+	}
+	dfpFilter := asMap(t, asMap(t, hcmFilters[1], "filter1")["typed_config"], "dfp typed_config")
+	filterCache := asMap(t, asMap(t, dfpFilter, "dfp filter typed_config")["dns_cache_config"], "dns_cache_config")
+	// The dns_cache_config name MUST match the cluster's (same-name instances
+	// are shared; a mismatch fails silently on a healthy config).
+	if filterCache["name"] != clusterCache["name"] {
+		t.Fatalf("filter dns_cache name %v != cluster dns_cache name %v", filterCache["name"], clusterCache["name"])
+	}
+	if filterCache["dns_lookup_family"] != "V4_ONLY" {
+		t.Fatalf("filter dns_lookup_family = %v, want V4_ONLY", filterCache["dns_lookup_family"])
+	}
+	if got := asMap(t, asMap(t, hcmFilters[2], "filter2")["typed_config"], "router typed_config")["@type"]; got != "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router" {
+		t.Fatalf("last http filter = %v, want the terminal router", got)
+	}
+
+	// The vendored bootstrap is static: it carries no host policy (no
+	// allowlist data baked into the proxy config).
+	if strings.Contains(envoyBootstrapYAML, "pypi.org") || strings.Contains(envoyBootstrapYAML, "registry.npmjs.org") {
+		t.Fatal("vendored bootstrap must not carry host policy")
+	}
+}
+
+func TestEnvoyServerOptionsParity(t *testing.T) {
+	var options map[string]any
+	if err := yaml.Unmarshal([]byte(decisionPointServerOptionsYAML), &options); err != nil {
+		t.Fatalf("vendored decision-point server options do not parse: %v", err)
+	}
+	// ServerOptions replaces defaults wholesale, so every field must be
+	// spelled out and extproc_port must pin the settled 8443 contract.
+	want := map[string]float64{
+		"extproc_port":                      8443,
+		"metrics_http_port":                 9090,
+		"max_concurrent_streams":            1000,
+		"unready_propagation_delay_seconds": 5,
+		"termination_grace_period_seconds":  10,
+	}
+	for key, wantVal := range want {
+		got, ok := options[key]
+		if !ok {
+			t.Fatalf("server options missing %s", key)
+		}
+		if got != wantVal {
+			t.Fatalf("server option %s = %v, want %v", key, got, wantVal)
+		}
+	}
+}
+
+func TestEnvoyImageDefaults(t *testing.T) {
+	// Envoy must be pinned to the smoke-tested v1.40 line; the decision-point
+	// default must be a real published tag (not the upstream 0.0.0 reference
+	// placeholder). Both are overridable via Options/controller flags/chart.
+	if DefaultEnvoyImage != "envoyproxy/envoy:v1.40-latest" {
+		t.Fatalf("DefaultEnvoyImage = %q, want envoyproxy/envoy:v1.40-latest", DefaultEnvoyImage)
+	}
+	if !strings.HasPrefix(DefaultDecisionPointImage, "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:") {
+		t.Fatalf("DefaultDecisionPointImage = %q, want a ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point tag", DefaultDecisionPointImage)
+	}
+	if strings.HasSuffix(DefaultDecisionPointImage, ":0.0.0") {
+		t.Fatalf("DefaultDecisionPointImage = %q is the upstream reference placeholder, not a published tag", DefaultDecisionPointImage)
+	}
+}
+
+func TestChartEnvoyImageMatchesDefault(t *testing.T) {
+	// Guard against chart drift: the Helm chart passes --envoy-image
+	// explicitly, so a stale pin there would shadow DefaultEnvoyImage and
+	// chart-deployed controllers would render a different Envoy tag than
+	// the smoke-tested binary default. An empty value is allowed (it keeps
+	// the binary default), but a non-empty pin must match.
+	data, err := os.ReadFile("../../charts/agentrunner-controller/values.yaml")
+	if err != nil {
+		t.Fatalf("read chart values.yaml: %v", err)
+	}
+	var values struct {
+		Controller struct {
+			EnvoyImage string `json:"envoyImage"`
+		} `json:"controller"`
+	}
+	if err := yaml.Unmarshal(data, &values); err != nil {
+		t.Fatalf("parse chart values.yaml: %v", err)
+	}
+	pin := values.Controller.EnvoyImage
+	if pin != "" && pin != DefaultEnvoyImage {
+		t.Fatalf("chart controller.envoyImage = %q, want empty (defer to binary default) or %q", pin, DefaultEnvoyImage)
+	}
+}
+
+func TestRenderEnvoyBackendShape(t *testing.T) {
+	bundle, _, _ := envoyRenderBundle(t)
+
+	// Object set: no squid egress-config; the two envoy ConfigMaps are
+	// emitted in apply order after the agent ConfigMap.
+	if bundle.EgressConfigMap != nil {
+		t.Fatal("expected no squid egress-config ConfigMap for envoy backend")
+	}
+	objects := bundle.Objects()
+	if len(objects) != 7 {
+		t.Fatalf("expected 7 objects, got %d", len(objects))
+	}
+	type objRef struct{ kind, name string }
+	var refs []objRef
+	for _, obj := range objects {
+		kind, _ := obj["kind"].(string)
+		name := obj["metadata"].(K8sObject)["name"].(string)
+		refs = append(refs, objRef{kind, name})
+	}
+	want := []objRef{
+		{"ConfigMap", "go-reviewer-agent-config"},
+		{"ConfigMap", "go-reviewer-envoy-bootstrap"},
+		{"ConfigMap", "decision-point-server-options"},
+		{"NetworkPolicy", "go-reviewer-egress"},
+		{"Role", "agentic-go-review-arc-manager"},
+		{"RoleBinding", "agentic-go-review-arc-manager"},
+		{"AutoscalingRunnerSet", "agentic-go-review"},
+	}
+	for i, w := range want {
+		if refs[i] != w {
+			t.Fatalf("object %d = %+v, want %+v", i, refs[i], w)
+		}
+	}
+
+	// Vendored payloads land in the ConfigMaps verbatim.
+	bootstrapData := bundle.EnvoyBootstrapConfigMap["data"].(map[string]string)
+	if bootstrapData["envoy.yaml"] != envoyBootstrapYAML {
+		t.Fatal("envoy-bootstrap ConfigMap does not carry the vendored bootstrap verbatim")
+	}
+	optionsData := bundle.DecisionPointServerOptionsConfigMap["data"].(map[string]string)
+	if optionsData["options.yaml"] != decisionPointServerOptionsYAML {
+		t.Fatal("server-options ConfigMap does not carry the vendored options verbatim")
+	}
+
+	podSpec := envoyPodSpec(t, bundle)
+
+	// Sidecar pair: decision-point first, envoy second, both native sidecars.
+	inits := podSpec["initContainers"].([]K8sObject)
+	if len(inits) != 4 {
+		t.Fatalf("expected 4 initContainers, got %d", len(inits))
+	}
+	if inits[0]["name"] != "decision-point" || inits[1]["name"] != "envoy" {
+		t.Fatalf("sidecar pair order = %v, %v, want decision-point, envoy", inits[0]["name"], inits[1]["name"])
+	}
+	for _, name := range []string{"decision-point", "envoy", "github-auth", "agent"} {
+		ic := sidecarByName(t, podSpec, name)
+		if name == "decision-point" || name == "envoy" {
+			if ic["restartPolicy"] != "Always" {
+				t.Fatalf("%s missing restartPolicy: Always (native sidecar)", name)
+			}
+		}
+	}
+	for _, ic := range inits {
+		if ic["name"] == "egress-proxy" {
+			t.Fatal("squid egress-proxy sidecar must not render for envoy backend")
+		}
+	}
+
+	// decision-point: args (merged static allowlist + contract flags), identity
+	// env from the downward API, tcpSocket startupProbe on the ext_proc port.
+	dp := sidecarByName(t, podSpec, "decision-point")
+	if dp["image"] != DefaultDecisionPointImage {
+		t.Fatalf("decision-point image = %v, want %v", dp["image"], DefaultDecisionPointImage)
+	}
+	args := dp["args"].([]string)
+	wantArgs := []string{
+		"--allow=api.github.com",
+		"--allow=github.com",
+		"--allow=objects.githubusercontent.com",
+		"--allow=proxy.golang.org",
+		"--allow=sum.golang.org",
+		"--health-addr=:8080",
+		"--server-options=/etc/envoyegress/options.yaml",
+		"--proctor-address=" + DefaultEgressProctorAddress,
+	}
+	if len(args) != len(wantArgs) {
+		t.Fatalf("decision-point args = %#v, want %#v", args, wantArgs)
+	}
+	for i, w := range wantArgs {
+		if args[i] != w {
+			t.Fatalf("decision-point args[%d] = %q, want %q", i, args[i], w)
+		}
+	}
+	dpEnv := map[string]K8sObject{}
+	for _, e := range dp["env"].([]K8sObject) {
+		dpEnv[e["name"].(string)] = e
+	}
+	for name, fieldPath := range map[string]string{
+		"EGRESS_NAMESPACE":       "metadata.namespace",
+		"EGRESS_SERVICE_ACCOUNT": "spec.serviceAccountName",
+		"EGRESS_INSTANCE_ID":     "metadata.name",
+	} {
+		env := dpEnv[name]
+		if env == nil {
+			t.Fatalf("decision-point missing %s env", name)
+		}
+		if got := env["valueFrom"].(K8sObject)["fieldRef"].(K8sObject)["fieldPath"]; got != fieldPath {
+			t.Fatalf("%s fieldPath = %v, want %s", name, got, fieldPath)
+		}
+	}
+	startup := dp["startupProbe"].(K8sObject)
+	if startup["tcpSocket"] == nil {
+		t.Fatalf("decision-point startupProbe must be tcpSocket on the ext_proc port, got %#v", startup)
+	}
+	if got := startup["tcpSocket"].(K8sObject)["port"]; got != "grpc-extproc" {
+		t.Fatalf("decision-point startupProbe target = %v, want grpc-extproc (8443)", got)
+	}
+	if readiness := dp["readinessProbe"].(K8sObject); asMap(t, readiness["httpGet"], "readiness httpGet")["path"] != "/healthz" {
+		t.Fatalf("unexpected decision-point readinessProbe: %#v", readiness)
+	}
+	dpSec := dp["securityContext"].(K8sObject)
+	if dpSec["runAsNonRoot"] != true || dpSec["readOnlyRootFilesystem"] != true || dpSec["allowPrivilegeEscalation"] != false {
+		t.Fatalf("decision-point securityContext not hardened: %#v", dpSec)
+	}
+	if dropped, _ := dpSec["capabilities"].(K8sObject)["drop"].([]string); len(dropped) != 1 || dropped[0] != "ALL" {
+		t.Fatalf("decision-point capabilities.drop = %#v, want [ALL]", dpSec["capabilities"])
+	}
+
+	// envoy: explicit command + bootstrap config, loopback exec probes,
+	// pinned non-root uid/gid 101.
+	envoy := sidecarByName(t, podSpec, "envoy")
+	if envoy["image"] != DefaultEnvoyImage {
+		t.Fatalf("envoy image = %v, want %v", envoy["image"], DefaultEnvoyImage)
+	}
+	if cmd, _ := envoy["command"].([]string); len(cmd) != 1 || cmd[0] != "envoy" {
+		t.Fatalf("envoy command = %#v, want [envoy]", envoy["command"])
+	}
+	if args, _ := envoy["args"].([]string); len(args) != 2 || args[0] != "-c" || args[1] != "/etc/envoy/bootstrap.yaml" {
+		t.Fatalf("envoy args = %#v, want [-c /etc/envoy/bootstrap.yaml]", envoy["args"])
+	}
+	for _, probeName := range []string{"startupProbe", "readinessProbe"} {
+		probe := envoy[probeName].(K8sObject)
+		cmd, _ := asMap(t, probe["exec"], probeName+" exec")["command"].([]string)
+		if len(cmd) != 3 || cmd[0] != "/usr/bin/bash" || cmd[1] != "-c" || cmd[2] != "exec 3<>/dev/tcp/127.0.0.1/10000" {
+			t.Fatalf("envoy %s must be a loopback exec probe, got %#v", probeName, probe)
+		}
+		if probe["tcpSocket"] != nil || probe["httpGet"] != nil {
+			t.Fatalf("envoy %s must not be a tcpSocket/httpGet probe (envoy binds loopback only): %#v", probeName, probe)
+		}
+	}
+	envoySec := envoy["securityContext"].(K8sObject)
+	if envoySec["runAsUser"] != envoySidecarUID || envoySec["runAsGroup"] != envoySidecarUID {
+		t.Fatalf("envoy must pin uid/gid %d (GKE Autopilot rejects root containers), got %#v", envoySidecarUID, envoySec)
+	}
+	if envoySec["runAsNonRoot"] != true || envoySec["readOnlyRootFilesystem"] != true || envoySec["allowPrivilegeEscalation"] != false {
+		t.Fatalf("envoy securityContext not hardened: %#v", envoySec)
+	}
+
+	// Volumes: server-options, envoy-bootstrap (key remap), and the projected
+	// kube-api-token trio. The projected token volume is mounted ONLY in
+	// decision-point; no container mounts the squid egress-config.
+	vols := map[string]K8sObject{}
+	for _, v := range podSpec["volumes"].([]K8sObject) {
+		vols[v["name"].(string)] = v
+	}
+	if _, ok := vols["egress-config"]; ok {
+		t.Fatal("squid egress-config volume must not render for envoy backend")
+	}
+	if cm := vols["server-options"]["configMap"].(K8sObject); cm["name"] != DecisionPointServerOptionsConfigMapName {
+		t.Fatalf("server-options volume = %#v", vols["server-options"])
+	}
+	bootstrapVol := vols["envoy-bootstrap"]["configMap"].(K8sObject)
+	if bootstrapVol["name"] != "go-reviewer-envoy-bootstrap" {
+		t.Fatalf("envoy-bootstrap volume = %#v", vols["envoy-bootstrap"])
+	}
+	items, _ := bootstrapVol["items"].([]K8sObject)
+	if len(items) != 1 || items[0]["key"] != "envoy.yaml" || items[0]["path"] != "bootstrap.yaml" {
+		t.Fatalf("envoy-bootstrap volume items = %#v, want envoy.yaml->bootstrap.yaml", items)
+	}
+	sources, _ := vols["kube-api-token"]["projected"].(K8sObject)["sources"].([]K8sObject)
+	if len(sources) != 3 {
+		t.Fatalf("kube-api-token projected sources = %#v, want 3 (token + ca.crt + namespace)", sources)
+	}
+	if tok := sources[0]["serviceAccountToken"].(K8sObject); tok["path"] != "token" || tok["expirationSeconds"] != 3600 {
+		t.Fatalf("kube-api-token serviceAccountToken source = %#v", sources[0])
+	}
+	if caCM := sources[1]["configMap"].(K8sObject); caCM["name"] != "kube-root-ca.crt" {
+		t.Fatalf("kube-api-token ca.crt source = %#v", sources[1])
+	}
+	if da := sources[2]["downwardAPI"].(K8sObject); asMap(t, da["items"].([]K8sObject)[0], "downwardAPI item")["path"] != "namespace" {
+		t.Fatalf("kube-api-token downwardAPI source = %#v", sources[2])
+	}
+	const saMountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+	for _, ic := range inits {
+		count := 0
+		for _, vm := range ic["volumeMounts"].([]K8sObject) {
+			if vm["mountPath"] == saMountPath {
+				count++
+			}
+		}
+		if ic["name"] == "decision-point" && count != 1 {
+			t.Fatalf("decision-point must mount kube-api-token at %s, got %#v", saMountPath, ic["volumeMounts"])
+		}
+		if ic["name"] != "decision-point" && count != 0 {
+			t.Fatalf("%s must not mount the projected SA token at %s", ic["name"], saMountPath)
+		}
+	}
+
+	// Agent container proxy env: Envoy port 10000 in both casings, extended
+	// NO_PROXY, and JAVA_TOOL_OPTIONS on the Envoy port (not squid's).
+	agent := sidecarByName(t, podSpec, "agent")
+	agentEnv := map[string]string{}
+	for _, e := range agent["env"].([]K8sObject) {
+		if v, ok := e["value"].(string); ok {
+			agentEnv[e["name"].(string)] = v
+		}
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if agentEnv[key] != "http://127.0.0.1:10000" {
+			t.Fatalf("%s = %q, want http://127.0.0.1:10000", key, agentEnv[key])
+		}
+	}
+	wantNoProxy := "localhost,127.0.0.1,::1,agent-gateway.internal"
+	if agentEnv["NO_PROXY"] != wantNoProxy || agentEnv["no_proxy"] != wantNoProxy {
+		t.Fatalf("expected NO_PROXY/no_proxy=%q, got %q / %q", wantNoProxy, agentEnv["NO_PROXY"], agentEnv["no_proxy"])
+	}
+	if !strings.Contains(agentEnv["JAVA_TOOL_OPTIONS"], "proxyPort=10000") || strings.Contains(agentEnv["JAVA_TOOL_OPTIONS"], "3128") {
+		t.Fatalf("JAVA_TOOL_OPTIONS must use the Envoy port, got %q", agentEnv["JAVA_TOOL_OPTIONS"])
+	}
+}
+
+// netPolicyTCPPorts returns the TCP ports allowed by the second egress rule
+// (the endpoint-ports rule) of the rendered NetworkPolicy.
+func netPolicyTCPPorts(bundle *Bundle) []int {
+	egressRules := bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
+	var ports []int
+	for _, p := range egressRules[1]["ports"].([]K8sObject) {
+		if p["protocol"] == "TCP" {
+			ports = append(ports, p["port"].(int))
+		}
+	}
+	return ports
+}
+
+func containsInt(vals []int, v int) bool {
+	for _, x := range vals {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// TestEnvoyNetworkPolicyAllowsProctorPort guards the review finding that the
+// decision-point sidecar reports to the central proctor (default port 8443)
+// from the agent pod: with only 443 endpoints, an envoy-backend NetworkPolicy
+// built from endpointPorts alone would block decision-point -> proctor.
+func TestEnvoyNetworkPolicyAllowsProctorPort(t *testing.T) {
+	newDep := func() (*v1alpha1.AgenticRunnerDeployment, *v1alpha1.AgenticRunnerToolchain) {
+		dep, tc := sampleInputs()
+		// Only a 443 endpoint: no 8443 gateway port, no sessionSink, no MCPs.
+		dep.Spec.Agent.Gateway.Endpoint = "https://agent-gateway.internal/v1"
+		return dep, tc
+	}
+
+	dep, tc := newDep()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	if ports := netPolicyTCPPorts(bundle); !containsInt(ports, 8443) {
+		t.Fatalf("envoy-backend NetworkPolicy missing default proctor port 8443: %v", ports)
+	}
+
+	// squid renders are unchanged: no proctor port added.
+	squidDep, squidTC := newDep()
+	squidBundle, err := Render(squidDep, squidTC, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	if ports := netPolicyTCPPorts(squidBundle); containsInt(ports, 8443) {
+		t.Fatalf("squid-backend NetworkPolicy unexpectedly includes proctor port 8443: %v", ports)
+	}
+}
+
+// TestEnvoyNetworkPolicyCustomProctorPort covers a non-default
+// EgressProctorAddress: its port must appear in the egress policy (and only
+// once when it collides with an endpoint port).
+func TestEnvoyNetworkPolicyCustomProctorPort(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	bundle, err := Render(dep, tc, Options{EgressProctorAddress: "proctor.agentrunner-egress.svc.cluster.local:9443"})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	if ports := netPolicyTCPPorts(bundle); !containsInt(ports, 9443) {
+		t.Fatalf("envoy-backend NetworkPolicy missing custom proctor port 9443: %v", ports)
+	}
+
+	// Dedup: default proctor port 8443 collides with the sample gateway port.
+	dep, tc = sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	bundle, err = Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	occurrences := 0
+	for _, p := range netPolicyTCPPorts(bundle) {
+		if p == 8443 {
+			occurrences++
+		}
+	}
+	if occurrences != 1 {
+		t.Fatalf("expected exactly one 8443 egress port entry, got %d", occurrences)
+	}
+}
+
+// TestEnvoyBackendRejectsCustomEgressProxyPort guards the review finding that
+// a non-default --egress-proxy-port renders an internally contradictory pod:
+// the vendored static bootstrap hard-codes the loopback listener at
+// 127.0.0.1:10000, so Render must fail instead of emitting mismatched
+// env/probes. squid renders keep honoring the override.
+func TestEnvoyBackendRejectsCustomEgressProxyPort(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	_, err := Render(dep, tc, Options{EgressProxyPort: 12345})
+	if err == nil {
+		t.Fatal("expected envoy backend to reject a custom egressProxyPort")
+	} else if !strings.Contains(err.Error(), "10000") || !strings.Contains(err.Error(), "12345") {
+		t.Fatalf("error should name both ports, got: %v", err)
+	}
+
+	// The default port renders fine, and squid keeps honoring overrides.
+	if _, err := Render(dep, tc, Options{EgressProxyPort: DefaultEgressProxyPort}); err != nil {
+		t.Fatalf("default egressProxyPort should render: %v", err)
+	}
+	squidDep, squidTC := sampleInputs()
+	if _, err := Render(squidDep, squidTC, Options{EgressProxyPort: 12345}); err != nil {
+		t.Fatalf("squid backend should not reject egressProxyPort override: %v", err)
+	}
+}
+
+func TestRenderEnvoyBackendImageOverrides(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	bundle, err := Render(dep, tc, Options{
+		DefaultEnvoyImage:         "registry.example.com/envoy:custom",
+		DefaultDecisionPointImage: "registry.example.com/decision-point:custom",
+	})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	podSpec := envoyPodSpec(t, bundle)
+	if got := sidecarByName(t, podSpec, "envoy")["image"]; got != "registry.example.com/envoy:custom" {
+		t.Fatalf("envoy image override not applied: %v", got)
+	}
+	if got := sidecarByName(t, podSpec, "decision-point")["image"]; got != "registry.example.com/decision-point:custom" {
+		t.Fatalf("decision-point image override not applied: %v", got)
 	}
 }
