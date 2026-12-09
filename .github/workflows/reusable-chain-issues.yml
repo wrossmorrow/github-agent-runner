@@ -94,7 +94,7 @@ jobs:
       ready_issues: ${{ steps.find.outputs.ready_issues }}
     steps:
       - id: find
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.3.0-rc4
         with:
           mode: find-ready-dependents
           repo: ${{ github.repository }}
@@ -118,7 +118,7 @@ jobs:
       matrix:
         issue_number: ${{ fromJSON(needs.find_ready.outputs.ready_issues) }}
     steps:
-      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.3.0-rc4
         with:
           mode: status-comment
           repo: ${{ github.repository }}
@@ -146,7 +146,7 @@ jobs:
         issue_number: ${{ fromJSON(needs.find_ready.outputs.ready_issues) }}
     steps:
       - id: hydrate
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.3.0-rc4
         with:
           mode: hydrate-issue
           repo: ${{ github.repository }}
@@ -163,7 +163,7 @@ jobs:
 
       - id: run
         if: steps.hydrate.outputs.skip != 'true'
-        uses: wrossmorrow/github-agent-runner/action@main
+        uses: wrossmorrow/github-agent-runner/action@v0.3.0-rc4
         with:
           instructions: ${{ steps.hydrate.outputs.instructions }}
           model: ${{ inputs.model }}
@@ -175,7 +175,7 @@ jobs:
 
       - id: snapshot
         if: ${{ always() && steps.hydrate.outputs.skip != 'true' && steps.run.outcome != 'success' && steps.run.outcome != 'skipped' }}
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.3.0-rc4
         with:
           mode: save-dirty-workdir
           out-dir: ${{ runner.temp }}/agent-dirty-workdir
@@ -303,7 +303,7 @@ jobs:
             printf 'session_url=%s\n' "$session_url"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.3.0-rc4
         with:
           mode: status-comment
           repo: ${{ github.repository }}
