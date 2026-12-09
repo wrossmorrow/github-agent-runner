@@ -228,6 +228,79 @@ func TestRenderARCv2AndSidecars(t *testing.T) {
 
 func intPtr(v int) *int { return &v }
 
+// TestRenderContainerResources pins the explicit small resources blocks on
+// every helper container in the runner pod (GKE Autopilot defaults
+// resource-less containers to 500m CPU / 2Gi memory / 1Gi ephemeral-storage,
+// which massively over-reserves per runner pod). The agent sidecar is
+// excluded: its resources pass through from the toolchain CRD.
+func TestRenderContainerResources(t *testing.T) {
+	check := func(t *testing.T, name string, c K8sObject, wantReq, wantLim K8sObject) {
+		t.Helper()
+		res, ok := c["resources"].(K8sObject)
+		if !ok || len(res) == 0 {
+			t.Fatalf("container %q: missing resources block: %#v", name, c["resources"])
+		}
+		for section, want := range map[string]K8sObject{"requests": wantReq, "limits": wantLim} {
+			got, ok := res[section].(K8sObject)
+			if !ok || len(got) == 0 {
+				t.Fatalf("container %q: missing resources.%s: %#v", name, section, res[section])
+			}
+			for _, key := range []string{"cpu", "memory", "ephemeral-storage"} {
+				if got[key] != want[key] {
+					t.Fatalf("container %q resources.%s.%s = %v, want %v", name, section, key, got[key], want[key])
+				}
+			}
+			if len(got) != 3 {
+				t.Fatalf("container %q resources.%s has unexpected keys: %#v", name, section, got)
+			}
+		}
+	}
+	wantDP := K8sObject{"cpu": "50m", "memory": "64Mi", "ephemeral-storage": "128Mi"}
+	wantDPLim := K8sObject{"cpu": "250m", "memory": "256Mi", "ephemeral-storage": "256Mi"}
+	wantRunner := K8sObject{"cpu": "100m", "memory": "512Mi", "ephemeral-storage": "1Gi"}
+	wantRunnerLim := K8sObject{"cpu": "1", "memory": "2Gi", "ephemeral-storage": "1Gi"}
+	wantGhAuth := K8sObject{"cpu": "25m", "memory": "32Mi", "ephemeral-storage": "64Mi"}
+	wantGhAuthLim := K8sObject{"cpu": "100m", "memory": "128Mi", "ephemeral-storage": "64Mi"}
+
+	t.Run("squid-backend", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+		check(t, "egress-proxy", sidecarByName(t, podSpec, "egress-proxy"), wantDP, wantDPLim)
+		check(t, "github-auth", sidecarByName(t, podSpec, "github-auth"), wantGhAuth, wantGhAuthLim)
+		check(t, "runner", podSpec["containers"].([]K8sObject)[0], wantRunner, wantRunnerLim)
+
+		// agent sidecar resources come from the toolchain pass-through, not the
+		// small defaults (no ephemeral-storage in the toolchain spec here).
+		agent := sidecarByName(t, podSpec, "agent")
+		agentRes := agent["resources"].(K8sObject)
+		got, ok := agentRes["requests"].(map[string]string)
+		if !ok {
+			t.Fatalf("agent requests should be the toolchain map, got %#v", agentRes["requests"])
+		}
+		if got["cpu"] != "2" || got["memory"] != "4Gi" {
+			t.Fatalf("agent requests should pass through toolchain values, got %#v", got)
+		}
+		if _, has := got["ephemeral-storage"]; has {
+			t.Fatal("agent resources must not inject small default ephemeral-storage")
+		}
+	})
+
+	t.Run("envoy-backend", func(t *testing.T) {
+		bundle, _, _ := envoyRenderBundle(t)
+		podSpec := envoyPodSpec(t, bundle)
+		check(t, "decision-point", sidecarByName(t, podSpec, "decision-point"), wantDP, wantDPLim)
+		wantEnvoy := K8sObject{"cpu": "100m", "memory": "128Mi", "ephemeral-storage": "128Mi"}
+		wantEnvoyLim := K8sObject{"cpu": "500m", "memory": "512Mi", "ephemeral-storage": "256Mi"}
+		check(t, "envoy", sidecarByName(t, podSpec, "envoy"), wantEnvoy, wantEnvoyLim)
+		check(t, "github-auth", sidecarByName(t, podSpec, "github-auth"), wantGhAuth, wantGhAuthLim)
+		check(t, "runner", podSpec["containers"].([]K8sObject)[0], wantRunner, wantRunnerLim)
+	})
+}
+
 func TestRenderToolchainMismatch(t *testing.T) {
 	dep, tc := sampleInputs()
 	tc.Metadata.Name = "python-3.12"

@@ -826,6 +826,28 @@ func buildEnvoyEgressVolumes(bootstrapCMName string) []K8sObject {
 // (EGRESS_NAMESPACE / EGRESS_SERVICE_ACCOUNT / EGRESS_INSTANCE_ID) comes from
 // the downward API: empty identity denies every non-static host, so the render
 // must populate them.
+// smallContainerResources builds an explicit resources block for a helper
+// container sharing the runner pod. Without explicit requests/limits, GKE
+// Autopilot defaults every container to 500m CPU / 2Gi memory / 1Gi
+// ephemeral-storage — across the helper sidecars (and the mostly-idle runner)
+// that over-reserves multiple nodes' worth of capacity per runner pod. The
+// agent sidecar is deliberately excluded: its resources come from the
+// AgenticRunnerToolchain CRD.
+func smallContainerResources(cpuReq, memReq, ephemeralReq, cpuLim, memLim, ephemeralLim string) K8sObject {
+	return K8sObject{
+		"requests": K8sObject{
+			"cpu":               cpuReq,
+			"memory":            memReq,
+			"ephemeral-storage": ephemeralReq,
+		},
+		"limits": K8sObject{
+			"cpu":               cpuLim,
+			"memory":            memLim,
+			"ephemeral-storage": ephemeralLim,
+		},
+	}
+}
+
 func buildDecisionPointSidecar(allowlist []string, opts Options) K8sObject {
 	args := make([]string, 0, len(allowlist)+3)
 	for _, h := range allowlist {
@@ -842,6 +864,7 @@ func buildDecisionPointSidecar(allowlist []string, opts Options) K8sObject {
 		"imagePullPolicy": opts.ImagePullPolicy,
 		"restartPolicy":   "Always",
 		"args":            args,
+		"resources":       smallContainerResources("50m", "64Mi", "128Mi", "250m", "256Mi", "256Mi"),
 		"ports": []K8sObject{
 			{"name": "grpc-extproc", "containerPort": envoyExtProcPort, "protocol": "TCP"},
 			{"name": "health", "containerPort": envoyHealthPort, "protocol": "TCP"},
@@ -930,6 +953,7 @@ func buildEnvoySidecar(opts Options) K8sObject {
 		"image":           opts.DefaultEnvoyImage,
 		"imagePullPolicy": opts.ImagePullPolicy,
 		"restartPolicy":   "Always",
+		"resources":       smallContainerResources("100m", "128Mi", "128Mi", "500m", "512Mi", "256Mi"),
 		// Explicit command: do not rely on the image's default entrypoint.
 		"command": []string{"envoy"},
 		"args":    []string{"-c", "/etc/envoy/bootstrap.yaml"},
@@ -1192,6 +1216,7 @@ func buildAutoscalingRunnerSet(
 				"imagePullPolicy": opts.ImagePullPolicy,
 				"restartPolicy":   "Always",
 				"command":         []string{"squid", "-N", "-f", "/etc/squid/conf.d/squid.conf"},
+				"resources":       smallContainerResources("50m", "64Mi", "128Mi", "250m", "256Mi", "256Mi"),
 				"volumeMounts": []K8sObject{
 					{"name": "egress-config", "mountPath": "/etc/squid/conf.d", "readOnly": true},
 				},
@@ -1242,6 +1267,7 @@ func buildAutoscalingRunnerSet(
 		"image":           opts.DefaultGitHubAuthImage,
 		"imagePullPolicy": opts.ImagePullPolicy,
 		"restartPolicy":   "Always",
+		"resources":       smallContainerResources("25m", "32Mi", "64Mi", "100m", "128Mi", "64Mi"),
 		"volumeMounts":    ghAuthMounts,
 		"readinessProbe": K8sObject{
 			"exec": K8sObject{
@@ -1263,9 +1289,10 @@ func buildAutoscalingRunnerSet(
 		"initContainers": append(append([]K8sObject{}, enforcementSidecars...), ghAuthSidecar, agentSidecar),
 		"containers": []K8sObject{
 			{
-				"name":    "runner",
-				"image":   runnerImage,
-				"command": []string{"/home/runner/run.sh"},
+				"name":      "runner",
+				"image":     runnerImage,
+				"command":   []string{"/home/runner/run.sh"},
+				"resources": smallContainerResources("100m", "512Mi", "1Gi", "1", "2Gi", "1Gi"),
 				"volumeMounts": []K8sObject{
 					{"name": "work", "mountPath": SharedWorkPath},
 				},
