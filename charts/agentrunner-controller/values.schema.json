@@ -110,6 +110,30 @@
         "leaderElect": {
           "type": "boolean"
         },
+        "envoyImage": {
+          "type": "string"
+        },
+        "decisionPointImage": {
+          "type": "string"
+        },
+        "egressProxyPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "egressProctorAddress": {
+          "type": "string"
+        },
+        "kubernetesAPIEgressCIDRs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "egressStrictPrivateBlock": {
+          "type": "boolean"
+        },
         "metricsBindAddress": {
           "type": "string",
           "minLength": 1

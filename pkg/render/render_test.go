@@ -1,6 +1,7 @@
 package render
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -917,4 +918,79 @@ func TestRenderBuildCacheAndSecurityContext(t *testing.T) {
 			t.Fatalf("expected mismatched buildCache error, got %v", err)
 		}
 	})
+}
+
+func TestRenderSquidBackendUnchanged(t *testing.T) {
+	baseDep, baseTC := sampleInputs()
+	baseBundle, err := Render(baseDep, baseTC, Options{})
+	if err != nil {
+		t.Fatalf("baseline Render failed: %v", err)
+	}
+	baseJSON, err := json.Marshal(baseBundle.Objects())
+	if err != nil {
+		t.Fatalf("marshal baseline bundle: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		egress  *v1alpha1.EgressSpec
+		options Options
+	}{
+		{name: "egress unset", egress: nil},
+		{name: "explicit squid backend", egress: &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendSquid}},
+		{name: "explicit squid backend with envoy options set",
+			egress: &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendSquid},
+			options: Options{
+				DefaultEnvoyImage:         "envoyproxy/envoy:custom",
+				DefaultDecisionPointImage: "ghcr.io/org/decision-point:custom",
+				EgressProxyPort:           12345,
+				EgressProctorAddress:      "proctor.example.com:9443",
+				KubernetesAPIEgressCIDRs:  []string{"10.0.0.0/8"},
+				EgressStrictPrivateBlock:  true,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dep, toolchain := sampleInputs()
+			dep.Spec.Agent.Egress = tc.egress
+			bundle, err := Render(dep, toolchain, tc.options)
+			if err != nil {
+				t.Fatalf("Render failed: %v", err)
+			}
+			got, err := json.Marshal(bundle.Objects())
+			if err != nil {
+				t.Fatalf("marshal bundle: %v", err)
+			}
+			if !bytes.Equal(got, baseJSON) {
+				t.Fatalf("rendered bundle changed for squid backend; diff:\nbase: %s\ngot:  %s", baseJSON, got)
+			}
+		})
+	}
+}
+
+func TestOptionsEgressDefaults(t *testing.T) {
+	o := Options{}.withDefaults()
+	if o.DefaultEnvoyImage != DefaultEnvoyImage {
+		t.Fatalf("expected DefaultEnvoyImage=%q, got %q", DefaultEnvoyImage, o.DefaultEnvoyImage)
+	}
+	if o.DefaultDecisionPointImage != DefaultDecisionPointImage {
+		t.Fatalf("expected DefaultDecisionPointImage=%q, got %q", DefaultDecisionPointImage, o.DefaultDecisionPointImage)
+	}
+	if o.EgressProxyPort != DefaultEgressProxyPort {
+		t.Fatalf("expected EgressProxyPort=%d, got %d", DefaultEgressProxyPort, o.EgressProxyPort)
+	}
+	if o.EgressProxyPort == DefaultProxyPort {
+		t.Fatalf("Envoy egress proxy port must differ from squid ProxyPort %d", DefaultProxyPort)
+	}
+	if o.EgressProctorAddress != DefaultEgressProctorAddress {
+		t.Fatalf("expected EgressProctorAddress=%q, got %q", DefaultEgressProctorAddress, o.EgressProctorAddress)
+	}
+	if o.EgressStrictPrivateBlock {
+		t.Fatal("expected EgressStrictPrivateBlock to default to false")
+	}
+	if len(o.KubernetesAPIEgressCIDRs) != 0 {
+		t.Fatalf("expected KubernetesAPIEgressCIDRs to default to empty, got %v", o.KubernetesAPIEgressCIDRs)
+	}
 }

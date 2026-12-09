@@ -4,14 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
+	"github.com/wrossmorrow/github-agent-runner/pkg/render"
 )
 
 const minRecommendedAuthorMaxTokens = 16384
+
+// egressGrantsCRD is the cluster-scoped CustomResourceDefinition the
+// decision-point ext_proc sidecar's grant-watch informer needs. It ships with
+// the agentrunner-envoyegress proctor install; without it the informer fails
+// closed and dynamic egress grants never resolve.
+const egressGrantsCRD = "egressgrants.egress.agentrunner.dev"
 
 type deploymentList struct {
 	Items []v1alpha1.AgenticRunnerDeployment `json:"items"`
@@ -271,6 +280,90 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 		checkDeploymentRefs(kc, dep, report)
 		checkDeploymentGuardrails(dep, report)
 	}
+	checkEnvoyEgress(kc, matching, opts, report)
+}
+
+// checkEnvoyEgress verifies envoy-backend prerequisites for deployments with
+// spec.agent.egress.backend=envoy: the EgressGrant CRD must exist in-cluster
+// (it ships with the proctor install; the decision-point informer fails closed
+// without it), Kubernetes API egress CIDRs must be configured, and the egress
+// proctor address must be a valid host:port.
+func checkEnvoyEgress(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
+	var envoyDeps []v1alpha1.AgenticRunnerDeployment
+	for _, dep := range deps {
+		if dep.Spec.Agent.EgressBackend() == v1alpha1.EgressBackendEnvoy {
+			envoyDeps = append(envoyDeps, dep)
+		}
+	}
+	if len(envoyDeps) == 0 {
+		return
+	}
+	names := make([]string, len(envoyDeps))
+	for i, dep := range envoyDeps {
+		names[i] = dep.Metadata.Namespace + "/" + dep.Metadata.Name
+	}
+
+	if _, _, err := kc.kubectl("get", "crd", egressGrantsCRD, "-o", "name"); err != nil {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.egress_grant_crd",
+			Status:   StatusFail,
+			Message:  fmt.Sprintf("envoy egress deployment(s) (%s) require the %s CRD, which was not found in-cluster", strings.Join(names, ", "), egressGrantsCRD),
+			Hint:     "Install the agentrunner-envoyegress proctor (it ships the EgressGrant CRD); the decision-point grant-watch informer fails closed without it.",
+		})
+	} else {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.egress_grant_crd",
+			Status:   StatusPass,
+			Message:  fmt.Sprintf("%s CRD present for envoy egress deployment(s): %s", egressGrantsCRD, strings.Join(names, ", ")),
+		})
+	}
+
+	if len(opts.KubernetesAPIEgressCIDRs) == 0 {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.kubernetes_api_egress_cidrs",
+			Status:   StatusWarn,
+			Message:  "--kubernetes-api-egress-cidrs is empty; the grant-watch NetworkPolicy egress renders with the fail-closed unroutable placeholder and dynamic grants will not resolve",
+			Hint:     "Set --kubernetes-api-egress-cidrs (or the controller's kubernetesAPIEgressCIDRs value) to the CIDR(s) of the Kubernetes API server(s) the decision-point watches.",
+		})
+	}
+
+	addr := strings.TrimSpace(opts.EgressProctorAddress)
+	if addr == "" {
+		addr = render.DefaultEgressProctorAddress
+	}
+	if !isValidHostPort(addr) {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.egress_proctor_address",
+			Status:   StatusFail,
+			Message:  fmt.Sprintf("invalid envoy egress proctor address %q: expected host:port", addr),
+			Hint:     "Set --egress-proctor-address (or the controller's egressProctorAddress value) to a valid host:port of the agentrunner-envoyegress proctor service.",
+		})
+	} else {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.egress_proctor_address",
+			Status:   StatusPass,
+			Message:  fmt.Sprintf("envoy egress proctor address %s is a valid host:port", addr),
+		})
+	}
+}
+
+// isValidHostPort reports whether addr parses as host:port with a non-empty
+// host and a TCP port in [1, 65535].
+func isValidHostPort(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return false
+	}
+	return n >= 1 && n <= 65535
 }
 
 func checkSeparationOfPowers(deps []v1alpha1.AgenticRunnerDeployment, report *Report) {

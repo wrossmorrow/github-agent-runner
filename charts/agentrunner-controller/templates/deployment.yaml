@@ -42,6 +42,22 @@ spec:
             {{- if .Values.controller.arcVersion }}
             - --arc-version={{ .Values.controller.arcVersion }}
             {{- end }}
+            {{- if .Values.controller.envoyImage }}
+            - --envoy-image={{ .Values.controller.envoyImage }}
+            {{- end }}
+            {{- if .Values.controller.decisionPointImage }}
+            - --decision-point-image={{ .Values.controller.decisionPointImage }}
+            {{- end }}
+            - --egress-proxy-port={{ .Values.controller.egressProxyPort }}
+            {{- if .Values.controller.egressProctorAddress }}
+            - --egress-proctor-address={{ .Values.controller.egressProctorAddress }}
+            {{- end }}
+            {{- if .Values.controller.kubernetesAPIEgressCIDRs }}
+            - --kubernetes-api-egress-cidrs={{ join "," .Values.controller.kubernetesAPIEgressCIDRs }}
+            {{- end }}
+            {{- if .Values.controller.egressStrictPrivateBlock }}
+            - --egress-strict-private-block
+            {{- end }}
             {{- if .Values.controller.leaderElect }}
             - --leader-elect
             {{- end }}

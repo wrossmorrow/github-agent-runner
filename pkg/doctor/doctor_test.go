@@ -963,3 +963,94 @@ func TestEffectiveScopePermission(t *testing.T) {
 		})
 	}
 }
+
+func envoyHealthyMockRunner() *mockRunner {
+	m := healthyMockRunner()
+	depsStdout := m.responses["kubectl get agenticrunnerdeployments -A -o json"].stdout
+	m.responses["kubectl get agenticrunnerdeployments -A -o json"] = mockResp{
+		stdout: strings.Replace(depsStdout,
+			`"mode": "read-only",`,
+			`"mode": "read-only",
+          "egress": {"backend": "envoy"},`, 1),
+	}
+	m.responses["kubectl get crd egressgrants.egress.agentrunner.dev -o name"] = mockResp{
+		stdout: "customresourcedefinition.apiextensions.k8s.io/egressgrants.egress.agentrunner.dev\n",
+	}
+	return m
+}
+
+func hasCheck(report *Report, id string) bool {
+	for _, c := range report.Checks {
+		if c.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func TestRunEnvoyEgressHealthy(t *testing.T) {
+	m := envoyHealthyMockRunner()
+	report, err := Run(context.Background(), m, Options{
+		Repo:                     "acme/demo",
+		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/32"},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if got := findCheck(t, report, "k8s.egress_grant_crd"); got.Status != StatusPass {
+		t.Fatalf("expected k8s.egress_grant_crd PASS, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if got := findCheck(t, report, "k8s.egress_proctor_address"); got.Status != StatusPass {
+		t.Fatalf("expected k8s.egress_proctor_address PASS, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if hasCheck(report, "k8s.kubernetes_api_egress_cidrs") {
+		t.Fatalf("expected no k8s.kubernetes_api_egress_cidrs warning when CIDRs configured:\n%+v", report.Checks)
+	}
+}
+
+func TestRunEnvoyEgressMissingCRDAndCIDRs(t *testing.T) {
+	m := envoyHealthyMockRunner()
+	delete(m.responses, "kubectl get crd egressgrants.egress.agentrunner.dev -o name")
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if got := findCheck(t, report, "k8s.egress_grant_crd"); got.Status != StatusFail {
+		t.Fatalf("expected k8s.egress_grant_crd FAIL, got %s (msg=%q)", got.Status, got.Message)
+	}
+	got := findCheck(t, report, "k8s.kubernetes_api_egress_cidrs")
+	if got.Status != StatusWarn {
+		t.Fatalf("expected k8s.kubernetes_api_egress_cidrs WARN, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "fail-closed") {
+		t.Fatalf("expected fail-closed hint in warning message, got %q", got.Message)
+	}
+}
+
+func TestRunEnvoyEgressInvalidProctorAddress(t *testing.T) {
+	m := envoyHealthyMockRunner()
+	report, err := Run(context.Background(), m, Options{
+		Repo:                 "acme/demo",
+		EgressProctorAddress: "not-a-host-port",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if got := findCheck(t, report, "k8s.egress_proctor_address"); got.Status != StatusFail {
+		t.Fatalf("expected k8s.egress_proctor_address FAIL, got %s (msg=%q)", got.Status, got.Message)
+	}
+}
+
+func TestRunSquidBackendNoEnvoyChecks(t *testing.T) {
+	m := healthyMockRunner()
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	for _, id := range []string{"k8s.egress_grant_crd", "k8s.egress_proctor_address", "k8s.kubernetes_api_egress_cidrs"} {
+		if hasCheck(report, id) {
+			t.Fatalf("expected no %s check for squid-backend deployments", id)
+		}
+	}
+}

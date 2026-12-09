@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/wrossmorrow/github-agent-runner/pkg/doctor"
+	"github.com/wrossmorrow/github-agent-runner/pkg/render"
 )
 
 func main() {
@@ -33,6 +35,8 @@ func main() {
 	resolveThreads := flag.Bool("resolve-threads", false, "include the opt-in Path B resolve_threads job in generated agent-review.yml")
 	writeWorkflowsDir := flag.String("write-workflows-dir", "", "directory into which to write generated .github/workflows and automerge-policy.json")
 	force := flag.Bool("force", false, "allow overwriting existing generated workflow/policy files")
+	egressProctorAddress := flag.String("egress-proctor-address", render.DefaultEgressProctorAddress, "host:port of the central Envoy egress proctor (validated for deployments with spec.agent.egress.backend=envoy)")
+	kubernetesAPIEgressCIDRs := flag.String("kubernetes-api-egress-cidrs", "", "comma-separated CIDRs for Kubernetes API server egress (warns when empty and envoy-backend deployments are present)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -112,11 +116,13 @@ func main() {
 	}
 
 	report, err := doctor.Run(ctx, doctor.ExecRunner{}, doctor.Options{
-		Repo:        *repo,
-		Branch:      *branch,
-		Namespace:   *namespace,
-		KubeContext: *kubeContext,
-		SkipK8s:     *skipK8s,
+		Repo:                     *repo,
+		Branch:                   *branch,
+		Namespace:                *namespace,
+		KubeContext:              *kubeContext,
+		SkipK8s:                  *skipK8s,
+		EgressProctorAddress:     *egressProctorAddress,
+		KubernetesAPIEgressCIDRs: splitCSV(*kubernetesAPIEgressCIDRs),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agentrunner-doctor: %v\n", err)
@@ -138,4 +144,15 @@ func main() {
 	if report.HasFailures(*strict) {
 		os.Exit(1)
 	}
+}
+
+// splitCSV splits a comma-separated flag value into trimmed non-empty entries.
+func splitCSV(value string) []string {
+	var out []string
+	for _, part := range strings.Split(value, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
