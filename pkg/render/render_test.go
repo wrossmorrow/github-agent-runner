@@ -299,6 +299,28 @@ func TestRenderContainerResources(t *testing.T) {
 		check(t, "github-auth", sidecarByName(t, podSpec, "github-auth"), wantGhAuth, wantGhAuthLim)
 		check(t, "runner", podSpec["containers"].([]K8sObject)[0], wantRunner, wantRunnerLim)
 	})
+
+	// Pin the deliberate behavior when the (optional) toolchain resources are
+	// omitted: the agent sidecar renders with no resources block at all (on
+	// GKE Autopilot the platform defaults then apply); sizing an arbitrary
+	// agent workload is left to the toolchain author rather than defaulted.
+	t.Run("agent-without-toolchain-resources", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		tc.Spec.Resources = v1alpha1.ResourceRequirements{}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+		agent := sidecarByName(t, podSpec, "agent")
+		if _, has := agent["resources"]; has {
+			t.Fatalf("agent should render without a resources block when the toolchain omits resources, got %#v", agent["resources"])
+		}
+		// Helper containers keep their fixed small blocks regardless.
+		check(t, "egress-proxy", sidecarByName(t, podSpec, "egress-proxy"), wantDP, wantDPLim)
+		check(t, "github-auth", sidecarByName(t, podSpec, "github-auth"), wantGhAuth, wantGhAuthLim)
+		check(t, "runner", podSpec["containers"].([]K8sObject)[0], wantRunner, wantRunnerLim)
+	})
 }
 
 func TestRenderToolchainMismatch(t *testing.T) {

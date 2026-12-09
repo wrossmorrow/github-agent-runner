@@ -817,15 +817,6 @@ func buildEnvoyEgressVolumes(bootstrapCMName string) []K8sObject {
 	}
 }
 
-// buildDecisionPointSidecar renders the decision-point ext_proc native sidecar
-// (initContainer with restartPolicy: Always, first in the sidecar pair).
-// Ordering alone does not wait for the ext_proc listener: kubelet only waits
-// on the previous sidecar's startupProbe, and the binary binds /healthz before
-// the gRPC listener — so the startupProbe targets the ext_proc port (8443,
-// safe as tcpSocket: decision-point binds the pod IP). Caller identity
-// (EGRESS_NAMESPACE / EGRESS_SERVICE_ACCOUNT / EGRESS_INSTANCE_ID) comes from
-// the downward API: empty identity denies every non-static host, so the render
-// must populate them.
 // smallContainerResources builds an explicit resources block for a helper
 // container sharing the runner pod. Without explicit requests/limits, GKE
 // Autopilot defaults every container to 500m CPU / 2Gi memory / 1Gi
@@ -848,6 +839,15 @@ func smallContainerResources(cpuReq, memReq, ephemeralReq, cpuLim, memLim, ephem
 	}
 }
 
+// buildDecisionPointSidecar renders the decision-point ext_proc native sidecar
+// (initContainer with restartPolicy: Always, first in the sidecar pair).
+// Ordering alone does not wait for the ext_proc listener: kubelet only waits
+// on the previous sidecar's startupProbe, and the binary binds /healthz before
+// the gRPC listener — so the startupProbe targets the ext_proc port (8443,
+// safe as tcpSocket: decision-point binds the pod IP). Caller identity
+// (EGRESS_NAMESPACE / EGRESS_SERVICE_ACCOUNT / EGRESS_INSTANCE_ID) comes from
+// the downward API: empty identity denies every non-static host, so the render
+// must populate them.
 func buildDecisionPointSidecar(allowlist []string, opts Options) K8sObject {
 	args := make([]string, 0, len(allowlist)+3)
 	for _, h := range allowlist {
@@ -1196,6 +1196,11 @@ func buildAutoscalingRunnerSet(
 			"periodSeconds":       2,
 		},
 	}
+	// Toolchain resources pass through to the agent sidecar as-is. When the
+	// toolchain omits them entirely, the agent deliberately renders with no
+	// resources block (on GKE Autopilot the platform defaults then apply);
+	// sizing an arbitrary agent workload is left to the toolchain author
+	// rather than defaulted here.
 	if len(tc.Spec.Resources.Requests) > 0 || len(tc.Spec.Resources.Limits) > 0 {
 		res := K8sObject{}
 		if len(tc.Spec.Resources.Requests) > 0 {
@@ -1289,9 +1294,14 @@ func buildAutoscalingRunnerSet(
 		"initContainers": append(append([]K8sObject{}, enforcementSidecars...), ghAuthSidecar, agentSidecar),
 		"containers": []K8sObject{
 			{
-				"name":      "runner",
-				"image":     runnerImage,
-				"command":   []string{"/home/runner/run.sh"},
+				"name":    "runner",
+				"image":   runnerImage,
+				"command": []string{"/home/runner/run.sh"},
+				// Fixed and intentionally small (not configurable per
+				// deployment): the stock runner only waits for jobs and runs the
+				// thin `uses: ./action` step — the build/toolchain work happens in
+				// the agent sidecar, whose headroom comes from the
+				// AgenticRunnerToolchain resources (see docs/ONBOARDING.md sizing).
 				"resources": smallContainerResources("100m", "512Mi", "1Gi", "1", "2Gi", "1Gi"),
 				"volumeMounts": []K8sObject{
 					{"name": "work", "mountPath": SharedWorkPath},
