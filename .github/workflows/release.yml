@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release semver tag to cut (e.g. v0.2.5)
+        description: Release semver tag to cut (e.g. v0.2.5 or v0.3.0-rc1)
         required: true
         type: string
       dry_run:
@@ -13,7 +13,7 @@ on:
         type: boolean
         default: true
       update_major_tag:
-        description: Move the floating major tag (e.g. v0) to the detached release commit
+        description: Move the floating major tag (e.g. v0) to the detached release commit (skipped for prereleases)
         required: false
         type: boolean
         default: true
@@ -96,10 +96,15 @@ jobs:
 
           ./scripts/release.sh "${args[@]}"
 
+          major_tag_summary="$UPDATE_MAJOR_TAG"
+          if [[ "$VERSION" == *-* ]]; then
+            major_tag_summary="false (skipped for prerelease)"
+          fi
+
           {
             printf '### Release %s (dry_run=%s)\n\n' "$VERSION" "${DRY_RUN}"
             printf -- '- **Auth mode:** %s\n' "$AUTH_MODE"
-            printf -- '- **Floating major tag updated:** %s\n' "$UPDATE_MAJOR_TAG"
+            printf -- '- **Floating major tag updated:** %s\n' "$major_tag_summary"
             if [ "$DRY_RUN" = "true" ]; then
               printf -- '- **Result:** Dry-run preview only (no tags pushed)\n'
             else
