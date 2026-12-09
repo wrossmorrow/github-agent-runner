@@ -89,12 +89,32 @@ sidecar pair** (both Kubernetes native sidecars, decision-point first):
   [`wrossmorrow/agentrunner-envoyegress`](https://github.com/wrossmorrow/agentrunner-envoyegress)
   repo) is the only host-policy evaluator: a static `--allow` allowlist plus an
   in-pod informer watch on `EgressGrant` CRs, scoped to the pod's
-  `{namespace, serviceAccount}` identity. The render gives each runner namespace
-  a dedicated ServiceAccount + namespaced read-only Role/RoleBinding
-  (`get/list/watch` on `egressgrants.egress.agentrunner.dev`) with the
-  projected-token trio mounted only in the decision-point container.
+  `{namespace, serviceAccount}` identity. The render gives each deployment a
+  dedicated, deployment-name-prefixed ServiceAccount + namespaced read-only
+  Role/RoleBinding (`get/list/watch` on `egressgrants.egress.agentrunner.dev`)
+  with the projected-token trio mounted only in the decision-point container,
+  so multiple envoy-backend deployments can coexist in one namespace — and the
+  grant-scope identity `{namespace, serviceAccount}` is per deployment (each
+  deployment gets its own distinct identity in proctor escalations and
+  `EgressGrant` specs).
 - **Fail-closed**: Envoy's ext_proc filter uses `failure_mode_allow: false`, so
   an ext_proc failure fails the stream rather than allowing traffic through.
+
+> **Upgrade note (rc3)**: the four decision-point resources (server-options
+> ConfigMap, SA, Role, RoleBinding) are now deployment-name-prefixed, so
+> multiple envoy-backend deployments can share a namespace. After upgrading the
+> controller, previously-applied **un-prefixed** resources
+> (`decision-point-server-options`, `agentrunner-envoyegress-decision-point`
+> Role/RoleBinding, `decision-point` SA) are no longer in the desired bundle
+> and must be deleted manually — the controller does not prune stale objects.
+> If the deployment is deleted and recreated anyway, deleting the deployment
+> garbage-collects the owned resources via owner references. Also re-issue or re-scope any
+> existing EgressGrants (and pending escalations) whose serviceAccount selector is the old
+> `decision-point`: grant scope is `{namespace, serviceAccount}`, and the decision-point pods now
+> run as `<deployment>-decision-point`, so grants naming the old SA stop matching and those hosts
+> fail closed (`EGRESS_GRANT_SCOPE_MISMATCH`) until re-granted. Delete the stale un-prefixed SA
+> promptly — until then, any pod in the namespace that sets `serviceAccountName: decision-point`
+> keeps `get/list/watch` access on egressgrants.
 
 ### External proctor prerequisite
 

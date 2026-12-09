@@ -1336,10 +1336,10 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 	want := []objRef{
 		{"ConfigMap", "go-reviewer-agent-config"},
 		{"ConfigMap", "go-reviewer-envoy-bootstrap"},
-		{"ConfigMap", "decision-point-server-options"},
-		{"ServiceAccount", "decision-point"},
-		{"Role", "agentrunner-envoyegress-decision-point"},
-		{"RoleBinding", "agentrunner-envoyegress-decision-point"},
+		{"ConfigMap", "go-reviewer-decision-point-server-options"},
+		{"ServiceAccount", "go-reviewer-decision-point"},
+		{"Role", "go-reviewer-agentrunner-envoyegress-decision-point"},
+		{"RoleBinding", "go-reviewer-agentrunner-envoyegress-decision-point"},
 		{"NetworkPolicy", "go-reviewer-egress"},
 		{"Role", "agentic-go-review-arc-manager"},
 		{"RoleBinding", "agentic-go-review-arc-manager"},
@@ -1488,7 +1488,7 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 	if _, ok := vols["egress-config"]; ok {
 		t.Fatal("squid egress-config volume must not render for envoy backend")
 	}
-	if cm := vols["server-options"]["configMap"].(K8sObject); cm["name"] != DecisionPointServerOptionsConfigMapName {
+	if cm := vols["server-options"]["configMap"].(K8sObject); cm["name"] != "go-reviewer-decision-point-server-options" {
 		t.Fatalf("server-options volume = %#v", vols["server-options"])
 	}
 	bootstrapVol := vols["envoy-bootstrap"]["configMap"].(K8sObject)
@@ -1696,10 +1696,11 @@ func envoyNetPolicyRules(t *testing.T, bundle *Bundle) []K8sObject {
 }
 
 // TestEnvoyDecisionPointRBAC covers the golden shape of the decision-point
-// RBAC trio: namespaced ServiceAccount "decision-point", read-only Role with
-// exactly get/list/watch on egressgrants.egress.agentrunner.dev (never the
-// proctor's cluster CRUD), RoleBinding binding them, and apply order
-// (SA before RoleBinding before the runner set). The squid path emits none.
+// RBAC trio: namespaced per-deployment ServiceAccount
+// "go-reviewer-decision-point", read-only Role with exactly get/list/watch on
+// egressgrants.egress.agentrunner.dev (never the proctor's cluster CRUD),
+// RoleBinding binding them, and apply order (SA before RoleBinding before the
+// runner set). The squid path emits none.
 func TestEnvoyDecisionPointRBAC(t *testing.T) {
 	bundle, _, _ := envoyRenderBundle(t)
 
@@ -1708,8 +1709,8 @@ func TestEnvoyDecisionPointRBAC(t *testing.T) {
 		t.Fatalf("expected envoy-backend decision-point ServiceAccount, got %#v", sa)
 	}
 	saMeta := asMap(t, sa["metadata"], "SA metadata")
-	if saMeta["name"] != "decision-point" || saMeta["namespace"] != "actions-runners" {
-		t.Fatalf("SA metadata = %#v, want decision-point in actions-runners", saMeta)
+	if saMeta["name"] != "go-reviewer-decision-point" || saMeta["namespace"] != "actions-runners" {
+		t.Fatalf("SA metadata = %#v, want go-reviewer-decision-point in actions-runners", saMeta)
 	}
 
 	role := bundle.DecisionPointRole
@@ -1717,7 +1718,7 @@ func TestEnvoyDecisionPointRBAC(t *testing.T) {
 		t.Fatalf("expected envoy-backend decision-point Role, got %#v", role)
 	}
 	roleMeta := asMap(t, role["metadata"], "Role metadata")
-	if roleMeta["name"] != "agentrunner-envoyegress-decision-point" || roleMeta["namespace"] != "actions-runners" {
+	if roleMeta["name"] != "go-reviewer-agentrunner-envoyegress-decision-point" || roleMeta["namespace"] != "actions-runners" {
 		t.Fatalf("Role metadata = %#v", roleMeta)
 	}
 	rules := role["rules"].([]K8sObject)
@@ -1740,15 +1741,15 @@ func TestEnvoyDecisionPointRBAC(t *testing.T) {
 		t.Fatalf("expected envoy-backend decision-point RoleBinding, got %#v", binding)
 	}
 	roleRef := asMap(t, binding["roleRef"], "RoleBinding roleRef")
-	if roleRef["kind"] != "Role" || roleRef["name"] != "agentrunner-envoyegress-decision-point" {
+	if roleRef["kind"] != "Role" || roleRef["name"] != "go-reviewer-agentrunner-envoyegress-decision-point" {
 		t.Fatalf("RoleBinding roleRef = %#v", roleRef)
 	}
 	subjects := binding["subjects"].([]K8sObject)
 	if len(subjects) != 1 {
 		t.Fatalf("expected 1 subject, got %#v", subjects)
 	}
-	if subjects[0]["kind"] != "ServiceAccount" || subjects[0]["name"] != "decision-point" || subjects[0]["namespace"] != "actions-runners" {
-		t.Fatalf("RoleBinding subject = %#v, want the namespaced decision-point SA", subjects[0])
+	if subjects[0]["kind"] != "ServiceAccount" || subjects[0]["name"] != "go-reviewer-decision-point" || subjects[0]["namespace"] != "actions-runners" {
+		t.Fatalf("RoleBinding subject = %#v, want the namespaced per-deployment decision-point SA", subjects[0])
 	}
 
 	// Apply order: SA/Role/RoleBinding land before NetworkPolicy and the
@@ -1766,7 +1767,7 @@ func TestEnvoyDecisionPointRBAC(t *testing.T) {
 		case "RoleBinding":
 			if _, ok := bundle.Objects()[i]["metadata"].(K8sObject)["name"]; ok {
 				name := bundle.Objects()[i]["metadata"].(K8sObject)["name"]
-				if name == DecisionPointRoleName {
+				if name == "go-reviewer-agentrunner-envoyegress-decision-point" {
 					bindingIdx = i
 				}
 			}
@@ -1795,7 +1796,7 @@ func TestEnvoyDecisionPointRBAC(t *testing.T) {
 }
 
 // TestEnvoyPodServiceAccountAndAutomount covers the pod wiring: envoy-backend
-// pods run as the deterministic decision-point SA with automount disabled (the
+// pods run as the per-deployment decision-point SA with automount disabled (the
 // projected kube-api-token trio supplies credentials), while an explicit
 // spec.runner.serviceAccountName takes precedence. Squid pods keep today's
 // behavior (no SA unless explicit, no automount key).
@@ -1807,8 +1808,8 @@ func TestEnvoyPodServiceAccountAndAutomount(t *testing.T) {
 		t.Fatalf("Render failed: %v", err)
 	}
 	podSpec := envoyPodSpec(t, bundle)
-	if got := podSpec["serviceAccountName"]; got != DecisionPointServiceAccountName {
-		t.Fatalf("envoy pod serviceAccountName = %v, want %q", got, DecisionPointServiceAccountName)
+	if got := podSpec["serviceAccountName"]; got != "go-reviewer-decision-point" {
+		t.Fatalf("envoy pod serviceAccountName = %v, want %q", got, "go-reviewer-decision-point")
 	}
 	if got := podSpec["automountServiceAccountToken"]; got != false {
 		t.Fatalf("envoy pod automountServiceAccountToken = %#v, want false", got)
@@ -1851,8 +1852,8 @@ func TestEnvoyPodServiceAccountAndAutomount(t *testing.T) {
 		}
 		seen[s["name"].(string)] = true
 	}
-	if !seen[DecisionPointServiceAccountName] || !seen["custom-runner-sa"] {
-		t.Fatalf("RoleBinding subjects = %v, want both %q and the explicit runner SA", subjects, DecisionPointServiceAccountName)
+	if !seen["go-reviewer-decision-point"] || !seen["custom-runner-sa"] {
+		t.Fatalf("RoleBinding subjects = %v, want both %q and the explicit runner SA", subjects, "go-reviewer-decision-point")
 	}
 
 	// Squid pods: unchanged (no SA/automount wiring).
@@ -1867,6 +1868,68 @@ func TestEnvoyPodServiceAccountAndAutomount(t *testing.T) {
 	}
 	if _, ok := squidPodSpec["automountServiceAccountToken"]; ok {
 		t.Fatal("squid pod must not set automountServiceAccountToken")
+	}
+}
+
+// TestEnvoyTwoDeploymentsNoNameCollision covers issue #222: two envoy-backend
+// AgenticRunnerDeployments in the SAME namespace must not collide on any
+// object name — in particular the four decision-point resources (server-options
+// ConfigMap, SA, Role, RoleBinding) carry the deployment-name prefix, so both
+// bundles get distinct identities.
+func TestEnvoyTwoDeploymentsNoNameCollision(t *testing.T) {
+	render := func(t *testing.T, name, scaleSetName string) *Bundle {
+		t.Helper()
+		dep, tc := sampleInputs()
+		dep.Metadata.Name = name
+		dep.Spec.Runner.RunnerScaleSetName = scaleSetName
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render(%s) failed: %v", name, err)
+		}
+		return bundle
+	}
+	a := render(t, "go-reviewer", "agentic-go-review")
+	b := render(t, "rust-reviewer", "agentic-rust-review")
+
+	name := func(obj K8sObject) string {
+		return obj["metadata"].(K8sObject)["name"].(string)
+	}
+
+	// The four decision-point resource names differ between deployments.
+	pairs := []struct {
+		label string
+		x, y  string
+	}{
+		{"server-options ConfigMap", name(a.DecisionPointServerOptionsConfigMap), name(b.DecisionPointServerOptionsConfigMap)},
+		{"ServiceAccount", name(a.DecisionPointServiceAccount), name(b.DecisionPointServiceAccount)},
+		{"Role", name(a.DecisionPointRole), name(b.DecisionPointRole)},
+		{"RoleBinding", name(a.DecisionPointRoleBinding), name(b.DecisionPointRoleBinding)},
+	}
+	for _, p := range pairs {
+		if p.x == "" || p.y == "" || p.x == p.y {
+			t.Fatalf("%s name collides (or is empty) across deployments: %q / %q", p.label, p.x, p.y)
+		}
+	}
+	// RoleBinding roleRef must track its (per-deployment) Role name.
+	for _, bundle := range []*Bundle{a, b} {
+		if got := bundle.DecisionPointRoleBinding["roleRef"].(K8sObject)["name"]; got != name(bundle.DecisionPointRole) {
+			t.Fatalf("RoleBinding roleRef = %v, want the Role name %q", got, name(bundle.DecisionPointRole))
+		}
+	}
+
+	// No object name collides across the two bundles at all.
+	type objRef struct{ kind, name string }
+	seen := map[objRef]bool{}
+	for _, bundle := range []*Bundle{a, b} {
+		for _, obj := range bundle.Objects() {
+			kind, _ := obj["kind"].(string)
+			ref := objRef{kind, name(obj)}
+			if seen[ref] {
+				t.Fatalf("object-name collision across two envoy-backend deployments in namespace %q: %+v", "actions-runners", ref)
+			}
+			seen[ref] = true
+		}
 	}
 }
 

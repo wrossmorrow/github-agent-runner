@@ -36,24 +36,6 @@ const (
 	SharedCachePath               = SharedWorkPath + "/_cache"
 	SharedFSGroup                 = 1001
 
-	// DecisionPointServerOptionsConfigMapName is the (namespace-scoped) name of
-	// the decision-point server-options ConfigMap emitted for envoy-backend
-	// deployments. The name matches the upstream reference manifest
-	// (agentrunner-envoyegress deploy/decision-point.yaml).
-	DecisionPointServerOptionsConfigMapName = "decision-point-server-options"
-
-	// DecisionPointServiceAccountName is the deterministic, namespace-scoped
-	// ServiceAccount the envoy-backend decision-point pod runs as. Grant
-	// scope keys on {namespace, serviceAccount}, so the name must be stable
-	// per namespace for the /egress-request intake flow to match. An explicit
-	// spec.runner.serviceAccountName takes precedence on the pod (the projected
-	// token and EGRESS_SERVICE_ACCOUNT follow it); the decision-point
-	// RoleBinding binds that explicit SA too, so either pod SA can read
-	// egressgrants.
-	DecisionPointServiceAccountName = "decision-point"
-	// DecisionPointRoleName is the namespaced read-only Role binding
-	// DecisionPointServiceAccountName to egressgrant get/list/watch.
-	DecisionPointRoleName = "agentrunner-envoyegress-decision-point"
 	// egressGrantAPIGroup is the API group of the EgressGrant CRD the
 	// decision-point watches in its own namespace.
 	egressGrantAPIGroup = "egress.agentrunner.dev"
@@ -743,6 +725,38 @@ func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, nam
 	}
 }
 
+// The four envoy-backend decision-point resources are prefixed with the
+// deployment name (<dep.Metadata.Name + "-">), like every other per-deployment
+// resource, so multiple envoy-backend AgenticRunnerDeployments can coexist in
+// one namespace without object-name collisions.
+
+// decisionPointServerOptionsConfigMapName is the per-deployment name of the
+// decision-point server-options ConfigMap emitted for envoy-backend
+// deployments (the payload matches the upstream reference manifest
+// agentrunner-envoyegress deploy/decision-point.yaml).
+func decisionPointServerOptionsConfigMapName(dep *v1alpha1.AgenticRunnerDeployment) string {
+	return dep.Metadata.Name + "-decision-point-server-options"
+}
+
+// decisionPointServiceAccountName is the per-deployment ServiceAccount the
+// envoy-backend decision-point pod runs as. The grant-scope identity is the
+// pod's {namespace, serviceAccount}, so it is per-deployment too: each
+// envoy-backend deployment gets its own distinct identity in proctor
+// escalations and EgressGrant specs (issue #222). An explicit
+// spec.runner.serviceAccountName still wins on the pod (the projected token
+// and EGRESS_SERVICE_ACCOUNT follow it), and the decision-point RoleBinding
+// binds that explicit SA as well, so either pod SA can read egressgrants.
+func decisionPointServiceAccountName(dep *v1alpha1.AgenticRunnerDeployment) string {
+	return dep.Metadata.Name + "-decision-point"
+}
+
+// decisionPointRoleName is the per-deployment namespaced read-only Role
+// (and RoleBinding, which shares the name) binding the decision-point SA to
+// egressgrant get/list/watch.
+func decisionPointRoleName(dep *v1alpha1.AgenticRunnerDeployment) string {
+	return dep.Metadata.Name + "-agentrunner-envoyegress-decision-point"
+}
+
 // buildDecisionPointServerOptionsConfigMap renders the decision-point
 // server-options ConfigMap (vendored upstream options.yaml payload) pinning
 // extproc_port to the settled 8443 contract with all SDK ServerOptions fields
@@ -752,7 +766,7 @@ func buildDecisionPointServerOptionsConfigMap(dep *v1alpha1.AgenticRunnerDeploym
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
 		"metadata": K8sObject{
-			"name":      DecisionPointServerOptionsConfigMapName,
+			"name":      decisionPointServerOptionsConfigMapName(dep),
 			"namespace": ns,
 			"labels":    commonLabels(dep),
 		},
@@ -768,11 +782,11 @@ func buildDecisionPointServerOptionsConfigMap(dep *v1alpha1.AgenticRunnerDeploym
 // loads), and the projected kube-api-token volume carrying the full
 // client-go InClusterConfig trio (token + ca.crt + downwardAPI namespace).
 // The projected volume is mounted ONLY in the decision-point container.
-func buildEnvoyEgressVolumes(bootstrapCMName string) []K8sObject {
+func buildEnvoyEgressVolumes(bootstrapCMName, serverOptionsCMName string) []K8sObject {
 	return []K8sObject{
 		{
 			"name":      "server-options",
-			"configMap": K8sObject{"name": DecisionPointServerOptionsConfigMapName},
+			"configMap": K8sObject{"name": serverOptionsCMName},
 		},
 		{
 			"name": "envoy-bootstrap",
@@ -994,6 +1008,7 @@ func buildAutoscalingRunnerSet(
 
 	squidBackend := dep.Spec.Agent.EgressBackend() != v1alpha1.EgressBackendEnvoy
 	envoyBootstrapCMName := dep.Metadata.Name + "-envoy-bootstrap"
+	serverOptionsCMName := decisionPointServerOptionsConfigMapName(dep)
 
 	volumes := []K8sObject{
 		{"name": "work", "emptyDir": K8sObject{}},
@@ -1003,7 +1018,7 @@ func buildAutoscalingRunnerSet(
 	if squidBackend {
 		volumes = append(volumes, K8sObject{"name": "egress-config", "configMap": K8sObject{"name": egressCMName}})
 	} else {
-		volumes = append(volumes, buildEnvoyEgressVolumes(envoyBootstrapCMName)...)
+		volumes = append(volumes, buildEnvoyEgressVolumes(envoyBootstrapCMName, serverOptionsCMName)...)
 	}
 
 	// Envoy-backend renders point runner-side clients at the Envoy loopback
@@ -1323,7 +1338,7 @@ func buildAutoscalingRunnerSet(
 		// so it keeps its egressgrants get/list/watch access.
 		podSpec["serviceAccountName"] = sa
 	} else if !squidBackend {
-		podSpec["serviceAccountName"] = DecisionPointServiceAccountName
+		podSpec["serviceAccountName"] = decisionPointServiceAccountName(dep)
 	}
 	if !squidBackend {
 		// The reference pod shape disables automount: the decision-point gets
@@ -1432,25 +1447,28 @@ func extractRepoName(configURL string) string {
 }
 
 // buildDecisionPointRBAC renders the namespace-scoped RBAC trio the
-// envoy-backend decision-point authenticates as: a deterministic ServiceAccount
-// (grant scope keys on {namespace, serviceAccount}, so the name is stable per
-// namespace), a read-only Role with exactly get/list/watch on
-// egressgrants.egress.agentrunner.dev (never the proctor's cluster CRUD), and
-// the RoleBinding binding them. An explicit spec.runner.serviceAccountName
-// wins on the pod, so the projected kube-api-token (and the decision-point's
-// EGRESS_SERVICE_ACCOUNT downward-API value) resolve to THAT SA: the
-// RoleBinding therefore binds the explicit SA too (in addition to the default
-// decision-point SA), so whichever SA the pod actually runs as can read
-// egressgrants. The trio is always emitted so the deterministic default SA
-// always exists.
+// envoy-backend decision-point authenticates as: a per-deployment ServiceAccount
+// (all three names carry the deployment-name prefix so multiple envoy-backend
+// deployments can share a namespace), a read-only Role with exactly
+// get/list/watch on egressgrants.egress.agentrunner.dev (never the proctor's
+// cluster CRUD), and the RoleBinding binding them. The grant scope keys on
+// {namespace, serviceAccount}, so the grant-scope identity is per-deployment.
+// An explicit spec.runner.serviceAccountName wins on the pod, so the projected
+// kube-api-token (and the decision-point's EGRESS_SERVICE_ACCOUNT downward-API
+// value) resolve to THAT SA: the RoleBinding therefore binds the explicit SA
+// too (in addition to the default decision-point SA), so whichever SA the pod
+// actually runs as can read egressgrants. The trio is always emitted so the
+// default decision-point SA always exists.
 func buildDecisionPointRBAC(dep *v1alpha1.AgenticRunnerDeployment, ns string) (K8sObject, K8sObject, K8sObject) {
 	labels := commonLabels(dep)
+	saName := decisionPointServiceAccountName(dep)
+	roleName := decisionPointRoleName(dep)
 
 	sa := K8sObject{
 		"apiVersion": "v1",
 		"kind":       "ServiceAccount",
 		"metadata": K8sObject{
-			"name":      DecisionPointServiceAccountName,
+			"name":      saName,
 			"namespace": ns,
 			"labels":    labels,
 		},
@@ -1460,7 +1478,7 @@ func buildDecisionPointRBAC(dep *v1alpha1.AgenticRunnerDeployment, ns string) (K
 		"apiVersion": "rbac.authorization.k8s.io/v1",
 		"kind":       "Role",
 		"metadata": K8sObject{
-			"name":      DecisionPointRoleName,
+			"name":      roleName,
 			"namespace": ns,
 			"labels":    labels,
 		},
@@ -1477,14 +1495,14 @@ func buildDecisionPointRBAC(dep *v1alpha1.AgenticRunnerDeployment, ns string) (K
 		"apiVersion": "rbac.authorization.k8s.io/v1",
 		"kind":       "RoleBinding",
 		"metadata": K8sObject{
-			"name":      DecisionPointRoleName,
+			"name":      roleName,
 			"namespace": ns,
 			"labels":    labels,
 		},
 		"roleRef": K8sObject{
 			"apiGroup": "rbac.authorization.k8s.io",
 			"kind":     "Role",
-			"name":     DecisionPointRoleName,
+			"name":     roleName,
 		},
 		"subjects": decisionPointBindingSubjects(dep, ns),
 	}
@@ -1493,7 +1511,7 @@ func buildDecisionPointRBAC(dep *v1alpha1.AgenticRunnerDeployment, ns string) (K
 }
 
 // decisionPointBindingSubjects returns the RoleBinding subjects for the
-// decision-point Role: the deterministic decision-point SA, plus the explicit
+// decision-point Role: the per-deployment decision-point SA, plus the explicit
 // spec.runner.serviceAccountName when set (the pod — and thus the projected
 // token and EGRESS_SERVICE_ACCOUNT — run as the explicit SA, which must have
 // the same egressgrants access or the decision-point fails closed).
@@ -1501,7 +1519,7 @@ func decisionPointBindingSubjects(dep *v1alpha1.AgenticRunnerDeployment, ns stri
 	subjects := []K8sObject{
 		{
 			"kind":      "ServiceAccount",
-			"name":      DecisionPointServiceAccountName,
+			"name":      decisionPointServiceAccountName(dep),
 			"namespace": ns,
 		},
 	}
