@@ -46,8 +46,10 @@ const (
 	// ServiceAccount the envoy-backend decision-point pod runs as. Grant
 	// scope keys on {namespace, serviceAccount}, so the name must be stable
 	// per namespace for the /egress-request intake flow to match. An explicit
-	// spec.runner.serviceAccountName takes precedence on the pod; the grant
-	// scope then follows EGRESS_SERVICE_ACCOUNT (the actual pod SA) either way.
+	// spec.runner.serviceAccountName takes precedence on the pod (the projected
+	// token and EGRESS_SERVICE_ACCOUNT follow it); the decision-point
+	// RoleBinding binds that explicit SA too, so either pod SA can read
+	// egressgrants.
 	DecisionPointServiceAccountName = "decision-point"
 	// DecisionPointRoleName is the namespaced read-only Role binding
 	// DecisionPointServiceAccountName to egressgrant get/list/watch.
@@ -1263,9 +1265,9 @@ func buildAutoscalingRunnerSet(
 		"volumes": volumes,
 	}
 	if sa := strings.TrimSpace(dep.Spec.Runner.ServiceAccountName); sa != "" {
-		// An explicit runner SA takes precedence over the decision-point SA;
-		// the grant scope follows EGRESS_SERVICE_ACCOUNT (the actual pod SA)
-		// either way.
+		// An explicit runner SA takes precedence over the decision-point SA on
+		// the pod; buildDecisionPointRBAC binds that SA as a RoleBinding subject
+		// so it keeps its egressgrants get/list/watch access.
 		podSpec["serviceAccountName"] = sa
 	} else if !squidBackend {
 		podSpec["serviceAccountName"] = DecisionPointServiceAccountName
@@ -1382,8 +1384,12 @@ func extractRepoName(configURL string) string {
 // namespace), a read-only Role with exactly get/list/watch on
 // egressgrants.egress.agentrunner.dev (never the proctor's cluster CRUD), and
 // the RoleBinding binding them. An explicit spec.runner.serviceAccountName
-// wins on the pod, but the trio is always emitted (documented precedence; the
-// grant scope follows EGRESS_SERVICE_ACCOUNT either way).
+// wins on the pod, so the projected kube-api-token (and the decision-point's
+// EGRESS_SERVICE_ACCOUNT downward-API value) resolve to THAT SA: the
+// RoleBinding therefore binds the explicit SA too (in addition to the default
+// decision-point SA), so whichever SA the pod actually runs as can read
+// egressgrants. The trio is always emitted so the deterministic default SA
+// always exists.
 func buildDecisionPointRBAC(dep *v1alpha1.AgenticRunnerDeployment, ns string) (K8sObject, K8sObject, K8sObject) {
 	labels := commonLabels(dep)
 
@@ -1427,16 +1433,33 @@ func buildDecisionPointRBAC(dep *v1alpha1.AgenticRunnerDeployment, ns string) (K
 			"kind":     "Role",
 			"name":     DecisionPointRoleName,
 		},
-		"subjects": []K8sObject{
-			{
-				"kind":      "ServiceAccount",
-				"name":      DecisionPointServiceAccountName,
-				"namespace": ns,
-			},
-		},
+		"subjects": decisionPointBindingSubjects(dep, ns),
 	}
 
 	return sa, role, binding
+}
+
+// decisionPointBindingSubjects returns the RoleBinding subjects for the
+// decision-point Role: the deterministic decision-point SA, plus the explicit
+// spec.runner.serviceAccountName when set (the pod — and thus the projected
+// token and EGRESS_SERVICE_ACCOUNT — run as the explicit SA, which must have
+// the same egressgrants access or the decision-point fails closed).
+func decisionPointBindingSubjects(dep *v1alpha1.AgenticRunnerDeployment, ns string) []K8sObject {
+	subjects := []K8sObject{
+		{
+			"kind":      "ServiceAccount",
+			"name":      DecisionPointServiceAccountName,
+			"namespace": ns,
+		},
+	}
+	if sa := strings.TrimSpace(dep.Spec.Runner.ServiceAccountName); sa != "" {
+		subjects = append(subjects, K8sObject{
+			"kind":      "ServiceAccount",
+			"name":      sa,
+			"namespace": ns,
+		})
+	}
+	return subjects
 }
 
 // egressProctorNamespace returns the namespace component of an

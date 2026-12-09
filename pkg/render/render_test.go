@@ -1736,6 +1736,26 @@ func TestEnvoyPodServiceAccountAndAutomount(t *testing.T) {
 	if bundle.DecisionPointServiceAccount == nil {
 		t.Fatal("decision-point SA must still render when an explicit runner SA is set")
 	}
+	// The explicit pod SA must be a RoleBinding subject too: the projected
+	// kube-api-token binds it, so without the subject the decision-point has
+	// no egressgrants get/list/watch and fails closed (no grants resolve).
+	if bundle.DecisionPointRoleBinding == nil {
+		t.Fatal("decision-point RoleBinding must still render when an explicit runner SA is set")
+	}
+	subjects := bundle.DecisionPointRoleBinding["subjects"].([]K8sObject)
+	if len(subjects) != 2 {
+		t.Fatalf("expected 2 subjects (default + explicit SA), got %#v", subjects)
+	}
+	seen := map[string]bool{}
+	for _, s := range subjects {
+		if s["kind"] != "ServiceAccount" || s["namespace"] != "actions-runners" {
+			t.Fatalf("unexpected RoleBinding subject: %#v", s)
+		}
+		seen[s["name"].(string)] = true
+	}
+	if !seen[DecisionPointServiceAccountName] || !seen["custom-runner-sa"] {
+		t.Fatalf("RoleBinding subjects = %v, want both %q and the explicit runner SA", subjects, DecisionPointServiceAccountName)
+	}
 
 	// Squid pods: unchanged (no SA/automount wiring).
 	squidDep, squidTC := sampleInputs()
