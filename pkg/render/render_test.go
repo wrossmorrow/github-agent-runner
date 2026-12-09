@@ -1425,6 +1425,118 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 	}
 }
 
+// netPolicyTCPPorts returns the TCP ports allowed by the second egress rule
+// (the endpoint-ports rule) of the rendered NetworkPolicy.
+func netPolicyTCPPorts(bundle *Bundle) []int {
+	egressRules := bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
+	var ports []int
+	for _, p := range egressRules[1]["ports"].([]K8sObject) {
+		if p["protocol"] == "TCP" {
+			ports = append(ports, p["port"].(int))
+		}
+	}
+	return ports
+}
+
+func containsInt(vals []int, v int) bool {
+	for _, x := range vals {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// TestEnvoyNetworkPolicyAllowsProctorPort guards the review finding that the
+// decision-point sidecar reports to the central proctor (default port 8443)
+// from the agent pod: with only 443 endpoints, an envoy-backend NetworkPolicy
+// built from endpointPorts alone would block decision-point -> proctor.
+func TestEnvoyNetworkPolicyAllowsProctorPort(t *testing.T) {
+	newDep := func() (*v1alpha1.AgenticRunnerDeployment, *v1alpha1.AgenticRunnerToolchain) {
+		dep, tc := sampleInputs()
+		// Only a 443 endpoint: no 8443 gateway port, no sessionSink, no MCPs.
+		dep.Spec.Agent.Gateway.Endpoint = "https://agent-gateway.internal/v1"
+		return dep, tc
+	}
+
+	dep, tc := newDep()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	if ports := netPolicyTCPPorts(bundle); !containsInt(ports, 8443) {
+		t.Fatalf("envoy-backend NetworkPolicy missing default proctor port 8443: %v", ports)
+	}
+
+	// squid renders are unchanged: no proctor port added.
+	squidDep, squidTC := newDep()
+	squidBundle, err := Render(squidDep, squidTC, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	if ports := netPolicyTCPPorts(squidBundle); containsInt(ports, 8443) {
+		t.Fatalf("squid-backend NetworkPolicy unexpectedly includes proctor port 8443: %v", ports)
+	}
+}
+
+// TestEnvoyNetworkPolicyCustomProctorPort covers a non-default
+// EgressProctorAddress: its port must appear in the egress policy (and only
+// once when it collides with an endpoint port).
+func TestEnvoyNetworkPolicyCustomProctorPort(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	bundle, err := Render(dep, tc, Options{EgressProctorAddress: "proctor.agentrunner-egress.svc.cluster.local:9443"})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	if ports := netPolicyTCPPorts(bundle); !containsInt(ports, 9443) {
+		t.Fatalf("envoy-backend NetworkPolicy missing custom proctor port 9443: %v", ports)
+	}
+
+	// Dedup: default proctor port 8443 collides with the sample gateway port.
+	dep, tc = sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	bundle, err = Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	occurrences := 0
+	for _, p := range netPolicyTCPPorts(bundle) {
+		if p == 8443 {
+			occurrences++
+		}
+	}
+	if occurrences != 1 {
+		t.Fatalf("expected exactly one 8443 egress port entry, got %d", occurrences)
+	}
+}
+
+// TestEnvoyBackendRejectsCustomEgressProxyPort guards the review finding that
+// a non-default --egress-proxy-port renders an internally contradictory pod:
+// the vendored static bootstrap hard-codes the loopback listener at
+// 127.0.0.1:10000, so Render must fail instead of emitting mismatched
+// env/probes. squid renders keep honoring the override.
+func TestEnvoyBackendRejectsCustomEgressProxyPort(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	_, err := Render(dep, tc, Options{EgressProxyPort: 12345})
+	if err == nil {
+		t.Fatal("expected envoy backend to reject a custom egressProxyPort")
+	} else if !strings.Contains(err.Error(), "10000") || !strings.Contains(err.Error(), "12345") {
+		t.Fatalf("error should name both ports, got: %v", err)
+	}
+
+	// The default port renders fine, and squid keeps honoring overrides.
+	if _, err := Render(dep, tc, Options{EgressProxyPort: DefaultEgressProxyPort}); err != nil {
+		t.Fatalf("default egressProxyPort should render: %v", err)
+	}
+	squidDep, squidTC := sampleInputs()
+	if _, err := Render(squidDep, squidTC, Options{EgressProxyPort: 12345}); err != nil {
+		t.Fatalf("squid backend should not reject egressProxyPort override: %v", err)
+	}
+}
+
 func TestRenderEnvoyBackendImageOverrides(t *testing.T) {
 	dep, tc := sampleInputs()
 	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}

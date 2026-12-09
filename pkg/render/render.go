@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"path"
@@ -50,6 +51,12 @@ const (
 	// envoySidecarUID/GID is the envoy image's own non-root user; GKE
 	// Autopilot rejects root containers, so the envoy sidecar is pinned to it.
 	envoySidecarUID = 101
+	// envoyBootstrapListenerPort is the loopback listener port hard-coded in
+	// the vendored static Envoy bootstrap (pkg/render/testdata/envoy-bootstrap.yaml,
+	// 127.0.0.1:10000). Envoy-backend renders cannot honor a custom
+	// EgressProxyPort: env/probes would target the custom port while envoy
+	// still binds this one, so Render rejects any override.
+	envoyBootstrapListenerPort = 10000
 )
 
 // Vendored configs from wrossmorrow/agentrunner-envoyegress (kept verbatim in
@@ -372,11 +379,22 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	var egressCM, envoyBootstrapCM, decisionPointOptionsCM K8sObject
 	var endpointPorts []int
 	if dep.Spec.Agent.EgressBackend() == v1alpha1.EgressBackendEnvoy {
+		// The vendored static bootstrap hard-codes the loopback listener
+		// (envoyBootstrapListenerPort); honor no custom proxy port for envoy.
+		if opts.EgressProxyPort != envoyBootstrapListenerPort {
+			return nil, fmt.Errorf("egress.backend=envoy does not support egressProxyPort %d: the vendored Envoy bootstrap hard-codes its loopback listener at 127.0.0.1:%d", opts.EgressProxyPort, envoyBootstrapListenerPort)
+		}
 		// Envoy backend: the vendored static bootstrap + decision-point
 		// server-options ConfigMaps replace the squid egress-config.
 		envoyBootstrapCM = buildEnvoyBootstrapConfigMap(dep, ns, envoyBootstrapCMName)
 		decisionPointOptionsCM = buildDecisionPointServerOptionsConfigMap(dep, ns)
 		_, endpointPorts = egressDomainsAndPorts(dep, tc, mcps, opts)
+		// The decision-point sidecar reports to the central proctor from the
+		// agent pod, so its port must be allowed by the egress NetworkPolicy
+		// even when no gateway/session-sink/MCP endpoint happens to use it.
+		if pp := egressProctorPort(opts.EgressProctorAddress); pp > 0 {
+			endpointPorts = append(endpointPorts, pp)
+		}
 	} else {
 		egressCM, endpointPorts = buildEgressConfigMap(dep, tc, mcps, ns, egressCMName, opts)
 	}
@@ -1294,12 +1312,33 @@ func extractRepoName(configURL string) string {
 	return ""
 }
 
+// egressProctorPort returns the TCP port of an EgressProctorAddress
+// (host:port). decision-point reports to the central proctor from the agent
+// pod, so envoy-backend renders must allow this port in the egress
+// NetworkPolicy. Returns 0 for a missing/invalid port.
+func egressProctorPort(address string) int {
+	_, portStr, err := net.SplitHostPort(strings.TrimSpace(address))
+	if err != nil {
+		return 0
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p <= 0 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
 func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpointPorts []int) K8sObject {
 	ports := []K8sObject{
 		{"protocol": "TCP", "port": 443},
 	}
+	seen := map[int]struct{}{443: {}}
 	for _, p := range endpointPorts {
-		if p != 443 && p > 0 {
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		if p > 0 {
 			ports = append(ports, K8sObject{"protocol": "TCP", "port": p})
 		}
 	}
