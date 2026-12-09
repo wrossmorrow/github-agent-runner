@@ -236,7 +236,19 @@ sidecar pair, denial conventions, and topology in
   Role/RoleBinding, and `decision-point` ServiceAccount are no longer in the
   desired bundle and are **not** pruned automatically — delete them manually
   (or delete/recreate the deployment, which GCs its owned resources via owner
-  references).
+  references). Delete the stale `decision-point` ServiceAccount **promptly** — until it is
+  removed, any pod in the namespace that sets `serviceAccountName: decision-point` keeps
+  `get/list/watch` access on egressgrants.
+- [ ] **Re-scope existing EgressGrants after upgrading the controller** (only if envoy-backend
+  deployments were granted access before the upgrade): grant scope is
+  `{namespace, serviceAccount}`, and the decision-point pods now run as
+  `<deployment>-decision-point` instead of the old fixed `decision-point`, so any `EgressGrant`
+  (and pending proctor escalation) approved before the upgrade whose `serviceAccount` selector
+  names the old SA stops matching — those hosts fail closed
+  (`EGRESS_GRANT_SCOPE_MISMATCH`) until the grants are re-created or re-scoped to the new
+  per-deployment SA. Find them with `kubectl get egressgrants -A` and inspect each grant's
+  serviceAccount selector; re-issue any naming the old `decision-point` SA (e.g. via the
+  `/egress-request` comment flow or `proctor approve`).
 - [ ] **Verify with `agentrunner-doctor`**: with envoy-backend deployments
   present, the Kubernetes checks
   `k8s.egress_grant_crd` (CRD present — FAIL when missing),

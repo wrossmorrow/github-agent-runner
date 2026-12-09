@@ -108,7 +108,13 @@ sidecar pair** (both Kubernetes native sidecars, decision-point first):
 > Role/RoleBinding, `decision-point` SA) are no longer in the desired bundle
 > and must be deleted manually — the controller does not prune stale objects.
 > If the deployment is deleted and recreated anyway, deleting the deployment
-> garbage-collects the owned resources via owner references.
+> garbage-collects the owned resources via owner references. Also re-issue or re-scope any
+> existing EgressGrants (and pending escalations) whose serviceAccount selector is the old
+> `decision-point`: grant scope is `{namespace, serviceAccount}`, and the decision-point pods now
+> run as `<deployment>-decision-point`, so grants naming the old SA stop matching and those hosts
+> fail closed (`EGRESS_GRANT_SCOPE_MISMATCH`) until re-granted. Delete the stale un-prefixed SA
+> promptly — until then, any pod in the namespace that sets `serviceAccountName: decision-point`
+> keeps `get/list/watch` access on egressgrants.
 
 ### External proctor prerequisite
 
