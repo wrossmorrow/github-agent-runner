@@ -42,6 +42,27 @@ const (
 	// (agentrunner-envoyegress deploy/decision-point.yaml).
 	DecisionPointServerOptionsConfigMapName = "decision-point-server-options"
 
+	// DecisionPointServiceAccountName is the deterministic, namespace-scoped
+	// ServiceAccount the envoy-backend decision-point pod runs as. Grant
+	// scope keys on {namespace, serviceAccount}, so the name must be stable
+	// per namespace for the /egress-request intake flow to match. An explicit
+	// spec.runner.serviceAccountName takes precedence on the pod; the grant
+	// scope then follows EGRESS_SERVICE_ACCOUNT (the actual pod SA) either way.
+	DecisionPointServiceAccountName = "decision-point"
+	// DecisionPointRoleName is the namespaced read-only Role binding
+	// DecisionPointServiceAccountName to egressgrant get/list/watch.
+	DecisionPointRoleName = "agentrunner-envoyegress-decision-point"
+	// egressGrantAPIGroup is the API group of the EgressGrant CRD the
+	// decision-point watches in its own namespace.
+	egressGrantAPIGroup = "egress.agentrunner.dev"
+
+	// failClosedKubernetesAPIPlaceholderCIDR is the unroutable TEST-NET-1
+	// placeholder rendered for the Kubernetes-API egress rule when no
+	// --kubernetes-api-egress-cidrs are configured (same convention as
+	// upstream deploy/networkpolicy.yaml): in strict mode an unconfigured
+	// cluster denies grants instead of silently widening access.
+	failClosedKubernetesAPIPlaceholderCIDR = "192.0.2.1/32"
+
 	// envoyExtProcPort is the settled ext_proc/escalation port: the
 	// decision-point gRPC listener, the port envoy's ext_proc cluster targets,
 	// and the port decision-point's native-sidecar startupProbe gates envoy on.
@@ -58,6 +79,21 @@ const (
 	// still binds this one, so Render rejects any override.
 	envoyBootstrapListenerPort = 10000
 )
+
+// strictPrivateBlockCIDRs are the ranges --egress-strict-private-block denies
+// by absence (deny-by-absence: the egress rules simply exclude them, and
+// Egress-only NetworkPolicy semantics deny anything not allowed). RFC1918 +
+// the cloud metadata IP; the outer DNS-rebinding guardrail. Known friction:
+// blanket blocking breaks private-IP gateway/session-sink/MCP endpoints
+// reached directly (they're on NO_PROXY); automatic endpoint-exception
+// derivation is deferred, so exceptions must be covered by the configured
+// Kubernetes-API CIDRs and the proctor namespace rule.
+var strictPrivateBlockCIDRs = []string{
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"169.254.169.254/32",
+}
 
 // Vendored configs from wrossmorrow/agentrunner-envoyegress (kept verbatim in
 // pkg/render/testdata with parity tests; no Go imports from the sibling repo):
@@ -175,10 +211,17 @@ type Bundle struct {
 	// EgressConfigMap is nil and the squid egress-config is not emitted).
 	EnvoyBootstrapConfigMap             K8sObject
 	DecisionPointServerOptionsConfigMap K8sObject
-	ARCControllerRole                   K8sObject
-	ARCControllerRoleBinding            K8sObject
-	AutoscalingRunnerSet                K8sObject
-	NetworkPolicy                       K8sObject
+	// DecisionPointServiceAccount, DecisionPointRole, and
+	// DecisionPointRoleBinding are set only when
+	// spec.agent.egress.backend=envoy: the namespace-scoped SA/Role/Binding
+	// granting the decision-point get/list/watch on egressgrants.
+	DecisionPointServiceAccount K8sObject
+	DecisionPointRole           K8sObject
+	DecisionPointRoleBinding    K8sObject
+	ARCControllerRole           K8sObject
+	ARCControllerRoleBinding    K8sObject
+	AutoscalingRunnerSet        K8sObject
+	NetworkPolicy               K8sObject
 	// MCPServerNames lists the names of the MCP servers resolved into the bundle
 	// (referenced AgenticRunnerMCPServer manifests plus inline spec.agent.mcpServers).
 	MCPServerNames []string
@@ -195,6 +238,9 @@ func (b *Bundle) Objects() []K8sObject {
 		b.EgressConfigMap,
 		b.EnvoyBootstrapConfigMap,
 		b.DecisionPointServerOptionsConfigMap,
+		b.DecisionPointServiceAccount,
+		b.DecisionPointRole,
+		b.DecisionPointRoleBinding,
 		b.NetworkPolicy,
 		b.ARCControllerRole,
 		b.ARCControllerRoleBinding,
@@ -398,9 +444,13 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	} else {
 		egressCM, endpointPorts = buildEgressConfigMap(dep, tc, mcps, ns, egressCMName, opts)
 	}
+	var dpSA, dpRole, dpBinding K8sObject
+	if dep.Spec.Agent.EgressBackend() == v1alpha1.EgressBackendEnvoy {
+		dpSA, dpRole, dpBinding = buildDecisionPointRBAC(dep, ns)
+	}
 	arcRole, arcRoleBinding := buildARCRBAC(dep, ns, opts)
 	runnerSet := buildAutoscalingRunnerSet(dep, tc, mcps, ns, agentCMName, egressCMName, opts)
-	netPol := buildNetworkPolicy(dep, ns, endpointPorts)
+	netPol := buildNetworkPolicy(dep, ns, endpointPorts, opts)
 
 	mcpNames := make([]string, 0, len(mcps))
 	for _, m := range mcps {
@@ -412,6 +462,9 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 		EgressConfigMap:                     egressCM,
 		EnvoyBootstrapConfigMap:             envoyBootstrapCM,
 		DecisionPointServerOptionsConfigMap: decisionPointOptionsCM,
+		DecisionPointServiceAccount:         dpSA,
+		DecisionPointRole:                   dpRole,
+		DecisionPointRoleBinding:            dpBinding,
 		ARCControllerRole:                   arcRole,
 		ARCControllerRoleBinding:            arcRoleBinding,
 		AutoscalingRunnerSet:                runnerSet,
@@ -1210,7 +1263,18 @@ func buildAutoscalingRunnerSet(
 		"volumes": volumes,
 	}
 	if sa := strings.TrimSpace(dep.Spec.Runner.ServiceAccountName); sa != "" {
+		// An explicit runner SA takes precedence over the decision-point SA;
+		// the grant scope follows EGRESS_SERVICE_ACCOUNT (the actual pod SA)
+		// either way.
 		podSpec["serviceAccountName"] = sa
+	} else if !squidBackend {
+		podSpec["serviceAccountName"] = DecisionPointServiceAccountName
+	}
+	if !squidBackend {
+		// The reference pod shape disables automount: the decision-point gets
+		// its credentials from the projected kube-api-token trio volume (the
+		// only consumer), and no other container needs an API token.
+		podSpec["automountServiceAccountToken"] = false
 	}
 
 	runnerSpec := K8sObject{
@@ -1312,6 +1376,86 @@ func extractRepoName(configURL string) string {
 	return ""
 }
 
+// buildDecisionPointRBAC renders the namespace-scoped RBAC trio the
+// envoy-backend decision-point authenticates as: a deterministic ServiceAccount
+// (grant scope keys on {namespace, serviceAccount}, so the name is stable per
+// namespace), a read-only Role with exactly get/list/watch on
+// egressgrants.egress.agentrunner.dev (never the proctor's cluster CRUD), and
+// the RoleBinding binding them. An explicit spec.runner.serviceAccountName
+// wins on the pod, but the trio is always emitted (documented precedence; the
+// grant scope follows EGRESS_SERVICE_ACCOUNT either way).
+func buildDecisionPointRBAC(dep *v1alpha1.AgenticRunnerDeployment, ns string) (K8sObject, K8sObject, K8sObject) {
+	labels := commonLabels(dep)
+
+	sa := K8sObject{
+		"apiVersion": "v1",
+		"kind":       "ServiceAccount",
+		"metadata": K8sObject{
+			"name":      DecisionPointServiceAccountName,
+			"namespace": ns,
+			"labels":    labels,
+		},
+	}
+
+	role := K8sObject{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "Role",
+		"metadata": K8sObject{
+			"name":      DecisionPointRoleName,
+			"namespace": ns,
+			"labels":    labels,
+		},
+		"rules": []K8sObject{
+			{
+				"apiGroups": []string{egressGrantAPIGroup},
+				"resources": []string{"egressgrants"},
+				"verbs":     []string{"get", "list", "watch"},
+			},
+		},
+	}
+
+	binding := K8sObject{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "RoleBinding",
+		"metadata": K8sObject{
+			"name":      DecisionPointRoleName,
+			"namespace": ns,
+			"labels":    labels,
+		},
+		"roleRef": K8sObject{
+			"apiGroup": "rbac.authorization.k8s.io",
+			"kind":     "Role",
+			"name":     DecisionPointRoleName,
+		},
+		"subjects": []K8sObject{
+			{
+				"kind":      "ServiceAccount",
+				"name":      DecisionPointServiceAccountName,
+				"namespace": ns,
+			},
+		},
+	}
+
+	return sa, role, binding
+}
+
+// egressProctorNamespace returns the namespace component of an
+// EgressProctorAddress that is a cluster service DNS name
+// (<svc>.<ns>.svc.<cluster-domain>), so the NetworkPolicy can scope proctor
+// egress with a namespaceSelector instead of a bare port. Returns "" when the
+// address is not a cluster-scoped name (caller skips the selector rule).
+func egressProctorNamespace(address string) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(address))
+	if err != nil {
+		host = strings.TrimSpace(address)
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) < 4 || parts[len(parts)-3] != "svc" {
+		return ""
+	}
+	return parts[len(parts)-4]
+}
+
 // egressProctorPort returns the TCP port of an EgressProctorAddress
 // (host:port). decision-point reports to the central proctor from the agent
 // pod, so envoy-backend renders must allow this port in the egress
@@ -1328,7 +1472,18 @@ func egressProctorPort(address string) int {
 	return p
 }
 
-func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpointPorts []int) K8sObject {
+// buildNetworkPolicy renders the egress NetworkPolicy. The envoy backend
+// additionally renders: (a) TCP 443 egress to each configured Kubernetes-API
+// CIDR (grant watch) — empty list renders nothing unless strict mode, which
+// gets the fail-closed unroutable placeholder 192.0.2.1/32; (b) TCP egress to
+// the proctor namespace via namespaceSelector; and (c) when
+// EgressStrictPrivateBlock is on, deny-by-absence for RFC1918 +
+// 169.254.169.254/32: the internet 443/endpoint-port rule excludes those
+// ranges (DNS to the cluster DNS ClusterIP stays unscoped). Default off
+// leaves the squid path and non-strict envoy renders with today's rules.
+func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpointPorts []int, opts Options) K8sObject {
+	envoy := dep.Spec.Agent.EgressBackend() == v1alpha1.EgressBackendEnvoy
+
 	ports := []K8sObject{
 		{"protocol": "TCP", "port": 443},
 	}
@@ -1340,6 +1495,80 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 		seen[p] = struct{}{}
 		if p > 0 {
 			ports = append(ports, K8sObject{"protocol": "TCP", "port": p})
+		}
+	}
+
+	portsRule := K8sObject{"ports": ports}
+	egress := []K8sObject{
+		{
+			"ports": []K8sObject{
+				{"protocol": "UDP", "port": 53},
+				{"protocol": "TCP", "port": 53},
+			},
+		},
+		portsRule,
+	}
+
+	if envoy {
+		if opts.EgressStrictPrivateBlock {
+			// Deny-by-absence: scope the internet 443/endpoint-port rule to
+			// exclude RFC1918 + cloud metadata. Private endpoints reached
+			// directly (NO_PROXY) break unless covered by the configured
+			// Kubernetes-API CIDRs or the proctor namespace rule below;
+			// automatic endpoint-exception derivation is deferred.
+			portsRule["to"] = []K8sObject{
+				{
+					"ipBlock": K8sObject{
+						"cidr":   "0.0.0.0/0",
+						"except": strictPrivateBlockCIDRs,
+					},
+				},
+			}
+		}
+
+		// Kubernetes-API server egress for the grant watch. Unconfigured +
+		// strict: fail-closed unroutable placeholder so an unconfigured
+		// cluster denies grants instead of silently widening access. The
+		// placeholder is emitted only in strict mode to avoid breaking
+		// non-strict deployments (whose 443 rule is unscoped today).
+		var cidrs []string
+		for _, c := range opts.KubernetesAPIEgressCIDRs {
+			if trimmed := strings.TrimSpace(c); trimmed != "" {
+				cidrs = append(cidrs, trimmed)
+			}
+		}
+		if len(cidrs) == 0 && opts.EgressStrictPrivateBlock {
+			cidrs = []string{failClosedKubernetesAPIPlaceholderCIDR}
+		}
+		if len(cidrs) > 0 {
+			to := make([]K8sObject, 0, len(cidrs))
+			for _, c := range cidrs {
+				to = append(to, K8sObject{"ipBlock": K8sObject{"cidr": c}})
+			}
+			egress = append(egress, K8sObject{
+				"ports": []K8sObject{{"protocol": "TCP", "port": 443}},
+				"to":    to,
+			})
+		}
+
+		// Proctor egress scoped to the proctor's namespace (default
+		// agentrunner-egress); namespace is overridable via the proctor
+		// address. Skipped for non-cluster DNS addresses.
+		if pp := egressProctorPort(opts.EgressProctorAddress); pp > 0 {
+			if pns := egressProctorNamespace(opts.EgressProctorAddress); pns != "" {
+				egress = append(egress, K8sObject{
+					"ports": []K8sObject{{"protocol": "TCP", "port": pp}},
+					"to": []K8sObject{
+						{
+							"namespaceSelector": K8sObject{
+								"matchLabels": map[string]string{
+									"kubernetes.io/metadata.name": pns,
+								},
+							},
+						},
+					},
+				})
+			}
 		}
 	}
 
@@ -1358,17 +1587,7 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 				},
 			},
 			"policyTypes": []string{"Egress"},
-			"egress": []K8sObject{
-				{
-					"ports": []K8sObject{
-						{"protocol": "UDP", "port": 53},
-						{"protocol": "TCP", "port": 53},
-					},
-				},
-				{
-					"ports": ports,
-				},
-			},
+			"egress":      egress,
 		},
 	}
 }
