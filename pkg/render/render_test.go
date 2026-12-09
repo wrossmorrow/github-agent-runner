@@ -1228,8 +1228,8 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 		t.Fatal("expected no squid egress-config ConfigMap for envoy backend")
 	}
 	objects := bundle.Objects()
-	if len(objects) != 7 {
-		t.Fatalf("expected 7 objects, got %d", len(objects))
+	if len(objects) != 10 {
+		t.Fatalf("expected 10 objects, got %d", len(objects))
 	}
 	type objRef struct{ kind, name string }
 	var refs []objRef
@@ -1242,6 +1242,9 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 		{"ConfigMap", "go-reviewer-agent-config"},
 		{"ConfigMap", "go-reviewer-envoy-bootstrap"},
 		{"ConfigMap", "decision-point-server-options"},
+		{"ServiceAccount", "decision-point"},
+		{"Role", "agentrunner-envoyegress-decision-point"},
+		{"RoleBinding", "agentrunner-envoyegress-decision-point"},
 		{"NetworkPolicy", "go-reviewer-egress"},
 		{"Role", "agentic-go-review-arc-manager"},
 		{"RoleBinding", "agentic-go-review-arc-manager"},
@@ -1578,5 +1581,515 @@ func TestRenderEnvoyBackendImageOverrides(t *testing.T) {
 	}
 	if got := sidecarByName(t, podSpec, "decision-point")["image"]; got != "registry.example.com/decision-point:custom" {
 		t.Fatalf("decision-point image override not applied: %v", got)
+	}
+}
+
+// --- Per-namespace decision-point RBAC, SA wiring, and scoped NetworkPolicy (issue #209) ---
+
+// envoyNetPolicyRules returns the rendered envoy-backend NetworkPolicy egress
+// rules.
+func envoyNetPolicyRules(t *testing.T, bundle *Bundle) []K8sObject {
+	t.Helper()
+	rules, ok := bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
+	if !ok {
+		t.Fatal("NetworkPolicy missing egress rules")
+	}
+	return rules
+}
+
+// TestEnvoyDecisionPointRBAC covers the golden shape of the decision-point
+// RBAC trio: namespaced ServiceAccount "decision-point", read-only Role with
+// exactly get/list/watch on egressgrants.egress.agentrunner.dev (never the
+// proctor's cluster CRUD), RoleBinding binding them, and apply order
+// (SA before RoleBinding before the runner set). The squid path emits none.
+func TestEnvoyDecisionPointRBAC(t *testing.T) {
+	bundle, _, _ := envoyRenderBundle(t)
+
+	sa := bundle.DecisionPointServiceAccount
+	if sa == nil || sa["kind"] != "ServiceAccount" {
+		t.Fatalf("expected envoy-backend decision-point ServiceAccount, got %#v", sa)
+	}
+	saMeta := asMap(t, sa["metadata"], "SA metadata")
+	if saMeta["name"] != "decision-point" || saMeta["namespace"] != "actions-runners" {
+		t.Fatalf("SA metadata = %#v, want decision-point in actions-runners", saMeta)
+	}
+
+	role := bundle.DecisionPointRole
+	if role == nil || role["kind"] != "Role" {
+		t.Fatalf("expected envoy-backend decision-point Role, got %#v", role)
+	}
+	roleMeta := asMap(t, role["metadata"], "Role metadata")
+	if roleMeta["name"] != "agentrunner-envoyegress-decision-point" || roleMeta["namespace"] != "actions-runners" {
+		t.Fatalf("Role metadata = %#v", roleMeta)
+	}
+	rules := role["rules"].([]K8sObject)
+	if len(rules) != 1 {
+		t.Fatalf("expected exactly 1 Role rule, got %#v", rules)
+	}
+	if groups, _ := rules[0]["apiGroups"].([]string); len(groups) != 1 || groups[0] != "egress.agentrunner.dev" {
+		t.Fatalf("Role apiGroups = %#v, want [egress.agentrunner.dev]", rules[0]["apiGroups"])
+	}
+	if res, _ := rules[0]["resources"].([]string); len(res) != 1 || res[0] != "egressgrants" {
+		t.Fatalf("Role resources = %#v, want [egressgrants]", rules[0]["resources"])
+	}
+	if verbs, _ := rules[0]["verbs"].([]string); len(verbs) != 3 ||
+		verbs[0] != "get" || verbs[1] != "list" || verbs[2] != "watch" {
+		t.Fatalf("Role verbs = %#v, want exactly [get list watch] (read-only, never cluster CRUD)", rules[0]["verbs"])
+	}
+
+	binding := bundle.DecisionPointRoleBinding
+	if binding == nil || binding["kind"] != "RoleBinding" {
+		t.Fatalf("expected envoy-backend decision-point RoleBinding, got %#v", binding)
+	}
+	roleRef := asMap(t, binding["roleRef"], "RoleBinding roleRef")
+	if roleRef["kind"] != "Role" || roleRef["name"] != "agentrunner-envoyegress-decision-point" {
+		t.Fatalf("RoleBinding roleRef = %#v", roleRef)
+	}
+	subjects := binding["subjects"].([]K8sObject)
+	if len(subjects) != 1 {
+		t.Fatalf("expected 1 subject, got %#v", subjects)
+	}
+	if subjects[0]["kind"] != "ServiceAccount" || subjects[0]["name"] != "decision-point" || subjects[0]["namespace"] != "actions-runners" {
+		t.Fatalf("RoleBinding subject = %#v, want the namespaced decision-point SA", subjects[0])
+	}
+
+	// Apply order: SA/Role/RoleBinding land before NetworkPolicy and the
+	// runner set (the pod references the SA).
+	var order []string
+	for _, obj := range bundle.Objects() {
+		kind, _ := obj["kind"].(string)
+		order = append(order, kind)
+	}
+	saIdx, bindingIdx, netPolIdx, rsIdx := -1, -1, -1, -1
+	for i, k := range order {
+		switch k {
+		case "ServiceAccount":
+			saIdx = i
+		case "RoleBinding":
+			if _, ok := bundle.Objects()[i]["metadata"].(K8sObject)["name"]; ok {
+				name := bundle.Objects()[i]["metadata"].(K8sObject)["name"]
+				if name == DecisionPointRoleName {
+					bindingIdx = i
+				}
+			}
+		case "NetworkPolicy":
+			netPolIdx = i
+		case "AutoscalingRunnerSet":
+			rsIdx = i
+		}
+	}
+	if saIdx < 0 || bindingIdx <= saIdx || netPolIdx < bindingIdx || rsIdx < netPolIdx {
+		t.Fatalf("unexpected apply order %v (SA=%d, binding=%d, netpol=%d, rs=%d)", order, saIdx, bindingIdx, netPolIdx, rsIdx)
+	}
+
+	// The squid path emits none of the trio.
+	squidDep, squidTC := sampleInputs()
+	squidBundle, err := Render(squidDep, squidTC, Options{
+		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/8"},
+		EgressStrictPrivateBlock: true,
+	})
+	if err != nil {
+		t.Fatalf("squid Render failed: %v", err)
+	}
+	if squidBundle.DecisionPointServiceAccount != nil || squidBundle.DecisionPointRole != nil || squidBundle.DecisionPointRoleBinding != nil {
+		t.Fatal("squid backend must not emit the decision-point RBAC trio")
+	}
+}
+
+// TestEnvoyPodServiceAccountAndAutomount covers the pod wiring: envoy-backend
+// pods run as the deterministic decision-point SA with automount disabled (the
+// projected kube-api-token trio supplies credentials), while an explicit
+// spec.runner.serviceAccountName takes precedence. Squid pods keep today's
+// behavior (no SA unless explicit, no automount key).
+func TestEnvoyPodServiceAccountAndAutomount(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	podSpec := envoyPodSpec(t, bundle)
+	if got := podSpec["serviceAccountName"]; got != DecisionPointServiceAccountName {
+		t.Fatalf("envoy pod serviceAccountName = %v, want %q", got, DecisionPointServiceAccountName)
+	}
+	if got := podSpec["automountServiceAccountToken"]; got != false {
+		t.Fatalf("envoy pod automountServiceAccountToken = %#v, want false", got)
+	}
+
+	// Explicit runner SA wins on the pod (grant scope follows
+	// EGRESS_SERVICE_ACCOUNT = actual pod SA either way).
+	dep, tc = sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	dep.Spec.Runner.ServiceAccountName = "custom-runner-sa"
+	bundle, err = Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	podSpec = envoyPodSpec(t, bundle)
+	if got := podSpec["serviceAccountName"]; got != "custom-runner-sa" {
+		t.Fatalf("explicit runner SA must take precedence, got %v", got)
+	}
+	if got := podSpec["automountServiceAccountToken"]; got != false {
+		t.Fatalf("envoy pod automountServiceAccountToken = %#v, want false", got)
+	}
+	// The trio is still emitted so the documented default SA exists.
+	if bundle.DecisionPointServiceAccount == nil {
+		t.Fatal("decision-point SA must still render when an explicit runner SA is set")
+	}
+	// The explicit pod SA must be a RoleBinding subject too: the projected
+	// kube-api-token binds it, so without the subject the decision-point has
+	// no egressgrants get/list/watch and fails closed (no grants resolve).
+	if bundle.DecisionPointRoleBinding == nil {
+		t.Fatal("decision-point RoleBinding must still render when an explicit runner SA is set")
+	}
+	subjects := bundle.DecisionPointRoleBinding["subjects"].([]K8sObject)
+	if len(subjects) != 2 {
+		t.Fatalf("expected 2 subjects (default + explicit SA), got %#v", subjects)
+	}
+	seen := map[string]bool{}
+	for _, s := range subjects {
+		if s["kind"] != "ServiceAccount" || s["namespace"] != "actions-runners" {
+			t.Fatalf("unexpected RoleBinding subject: %#v", s)
+		}
+		seen[s["name"].(string)] = true
+	}
+	if !seen[DecisionPointServiceAccountName] || !seen["custom-runner-sa"] {
+		t.Fatalf("RoleBinding subjects = %v, want both %q and the explicit runner SA", subjects, DecisionPointServiceAccountName)
+	}
+
+	// Squid pods: unchanged (no SA/automount wiring).
+	squidDep, squidTC := sampleInputs()
+	squidBundle, err := Render(squidDep, squidTC, Options{})
+	if err != nil {
+		t.Fatalf("squid Render failed: %v", err)
+	}
+	squidPodSpec := squidBundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+	if _, ok := squidPodSpec["serviceAccountName"]; ok {
+		t.Fatal("squid pod must not set serviceAccountName by default")
+	}
+	if _, ok := squidPodSpec["automountServiceAccountToken"]; ok {
+		t.Fatal("squid pod must not set automountServiceAccountToken")
+	}
+}
+
+// TestEgressProctorNamespace covers parsing of the proctor namespace from the
+// proctor address (namespaceSelector scoping is overridable via the
+// proctor-address option).
+func TestEgressProctorNamespace(t *testing.T) {
+	cases := map[string]string{
+		DefaultEgressProctorAddress:                         "agentrunner-egress",
+		"proctor.agentrunner-egress.svc.cluster.local:9443": "agentrunner-egress",
+		"proctor.other-ns.svc.cluster.local:8443":           "other-ns",
+		"proctor.example.com:9443":                          "",
+		"10.0.0.1:8443":                                     "",
+		"":                                                  "",
+	}
+	for addr, want := range cases {
+		if got := egressProctorNamespace(addr); got != want {
+			t.Fatalf("egressProctorNamespace(%q) = %q, want %q", addr, got, want)
+		}
+	}
+}
+
+// TestEnvoyNetworkPolicyKubernetesAPIEgress covers the grant-watch rule
+// variants: unconfigured non-strict renders nothing new (today's behavior),
+// configured CIDRs render a scoped TCP 443 rule, and unconfigured + strict
+// renders the fail-closed unroutable placeholder 192.0.2.1/32.
+func TestEnvoyNetworkPolicyKubernetesAPIEgress(t *testing.T) {
+	render := func(t *testing.T, opts Options) *Bundle {
+		t.Helper()
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+		bundle, err := Render(dep, tc, opts)
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		return bundle
+	}
+	// apiCIDRRule returns the egress rule scoped to Kubernetes-API CIDRs
+	// (ports=[TCP 443], no namespaceSelector), if present.
+	hasNamespaceSelector := func(rule K8sObject) bool {
+		for _, to := range rule["to"].([]K8sObject) {
+			if to["namespaceSelector"] != nil {
+				return true
+			}
+		}
+		return false
+	}
+	apiCIDRRule := func(t *testing.T, bundle *Bundle) (K8sObject, bool) {
+		t.Helper()
+		for _, rule := range envoyNetPolicyRules(t, bundle) {
+			to, _ := rule["to"].([]K8sObject)
+			if len(to) == 0 || hasNamespaceSelector(rule) {
+				continue
+			}
+			ports, _ := rule["ports"].([]K8sObject)
+			if len(ports) == 1 && ports[0]["port"] == 443 {
+				return rule, true
+			}
+		}
+		return nil, false
+	}
+	cidrsOf := func(t *testing.T, rule K8sObject) []string {
+		t.Helper()
+		var cidrs []string
+		for _, to := range rule["to"].([]K8sObject) {
+			cidrs = append(cidrs, asMap(t, to["ipBlock"], "ipBlock")["cidr"].(string))
+		}
+		return cidrs
+	}
+
+	// Default (unconfigured, non-strict): no API-CIDR rule at all.
+	if _, found := apiCIDRRule(t, render(t, Options{})); found {
+		t.Fatal("unconfigured non-strict render must not emit a Kubernetes-API CIDR rule")
+	}
+
+	// Configured CIDRs: one scoped TCP 443 rule with each CIDR.
+	rule, found := apiCIDRRule(t, render(t, Options{KubernetesAPIEgressCIDRs: []string{"10.0.0.0/16", "192.168.7.0/24"}}))
+	if !found {
+		t.Fatal("configured CIDRs must render a Kubernetes-API egress rule")
+	}
+	if got := cidrsOf(t, rule); len(got) != 2 || got[0] != "10.0.0.0/16" || got[1] != "192.168.7.0/24" {
+		t.Fatalf("API CIDR rule to = %#v, want [10.0.0.0/16 192.168.7.0/24]", got)
+	}
+
+	// Negative check: unconfigured + strict renders the fail-closed
+	// placeholder 192.0.2.1/32 so grants cannot resolve.
+	rule, found = apiCIDRRule(t, render(t, Options{EgressStrictPrivateBlock: true}))
+	if !found {
+		t.Fatal("strict render with unconfigured CIDRs must emit the fail-closed placeholder rule")
+	}
+	if got := cidrsOf(t, rule); len(got) != 1 || got[0] != "192.0.2.1/32" {
+		t.Fatalf("strict placeholder rule to = %#v, want [192.0.2.1/32]", got)
+	}
+
+	// Configured + strict: real CIDRs, no placeholder.
+	rule, found = apiCIDRRule(t, render(t, Options{
+		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/16"},
+		EgressStrictPrivateBlock: true,
+	}))
+	if !found {
+		t.Fatal("strict render with configured CIDRs must emit the API egress rule")
+	}
+	if got := cidrsOf(t, rule); len(got) != 1 || got[0] != "10.0.0.0/16" {
+		t.Fatalf("strict configured rule to = %#v, want [10.0.0.0/16]", got)
+	}
+
+	// Squid renders are untouched even with the options set.
+	squidDep, squidTC := sampleInputs()
+	squidBundle, err := Render(squidDep, squidTC, Options{
+		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/8"},
+		EgressStrictPrivateBlock: true,
+	})
+	if err != nil {
+		t.Fatalf("squid Render failed: %v", err)
+	}
+	if rules := squidBundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject); len(rules) != 2 {
+		t.Fatalf("squid NetworkPolicy must keep exactly the DNS + ports rules, got %d", len(rules))
+	}
+}
+
+// TestEnvoyNetworkPolicyProctorNamespace covers the namespaceSelector-scoped
+// proctor egress rule (default and overridden proctor namespace/port), and
+// that non-cluster proctor addresses skip the selector rule.
+func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
+	proctorRule := func(t *testing.T, bundle *Bundle) (K8sObject, bool) {
+		t.Helper()
+		for _, rule := range envoyNetPolicyRules(t, bundle) {
+			to, _ := rule["to"].([]K8sObject)
+			for _, entry := range to {
+				if entry["namespaceSelector"] != nil {
+					return rule, true
+				}
+			}
+		}
+		return nil, false
+	}
+
+	bundle := func(t *testing.T, opts Options) *Bundle {
+		t.Helper()
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+		b, err := Render(dep, tc, opts)
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		return b
+	}
+
+	// Default proctor: TCP 8443 to kubernetes.io/metadata.name=agentrunner-egress.
+	rule, found := proctorRule(t, bundle(t, Options{}))
+	if !found {
+		t.Fatal("envoy render must emit a namespaceSelector-scoped proctor rule")
+	}
+	sel := asMap(t, rule["to"].([]K8sObject)[0]["namespaceSelector"], "namespaceSelector")
+	labels, _ := sel["matchLabels"].(map[string]string)
+	if labels["kubernetes.io/metadata.name"] != "agentrunner-egress" {
+		t.Fatalf("proctor namespaceSelector = %#v, want kubernetes.io/metadata.name=agentrunner-egress", sel)
+	}
+	ports := rule["ports"].([]K8sObject)
+	if len(ports) != 1 || ports[0]["port"] != 8443 || ports[0]["protocol"] != "TCP" {
+		t.Fatalf("proctor rule ports = %#v, want TCP 8443", ports)
+	}
+
+	// Namespace/port overridable via the proctor-address option.
+	rule, found = proctorRule(t, bundle(t, Options{EgressProctorAddress: "proctor.custom-ns.svc.cluster.local:9443"}))
+	if !found {
+		t.Fatal("custom proctor address must still emit the namespaceSelector rule")
+	}
+	sel = asMap(t, rule["to"].([]K8sObject)[0]["namespaceSelector"], "namespaceSelector")
+	if got := sel["matchLabels"].(map[string]string)["kubernetes.io/metadata.name"]; got != "custom-ns" {
+		t.Fatalf("proctor namespaceSelector = %#v, want custom-ns", sel)
+	}
+	if p := rule["ports"].([]K8sObject)[0]["port"]; p != 9443 {
+		t.Fatalf("proctor rule port = %v, want 9443", p)
+	}
+
+	// Non-cluster DNS proctor address: no selector rule (cannot scope).
+	if _, found := proctorRule(t, bundle(t, Options{EgressProctorAddress: "proctor.example.com:9443"})); found {
+		t.Fatal("non-cluster proctor address must not emit a namespaceSelector rule")
+	}
+
+	// Non-strict: a proctor-only port rides the generic internet ports rule
+	// (unchanged behavior). The sample gateway endpoint already uses 8443, so
+	// a distinct custom proctor port isolates the proctor-specific append.
+	custom := Options{EgressProctorAddress: "proctor.agentrunner-egress.svc.cluster.local:9443"}
+	if !portListContains(envoyNetPolicyRules(t, bundle(t, custom))[1]["ports"].([]K8sObject), 9443) {
+		t.Fatal("non-strict generic ports rule must carry the proctor port (unchanged)")
+	}
+
+	// Strict: the proctor port must NOT ride the generic internet ports
+	// rule (scoped to 0.0.0.0/0 minus RFC1918); the namespaceSelector
+	// proctor rule is its only egress path.
+	strict := bundle(t, Options{EgressStrictPrivateBlock: true, EgressProctorAddress: custom.EgressProctorAddress})
+	if portListContains(envoyNetPolicyRules(t, strict)[1]["ports"].([]K8sObject), 9443) {
+		t.Fatal("strict generic ports rule must not carry the proctor port")
+	}
+	if _, found := proctorRule(t, strict); !found {
+		t.Fatal("strict render must still emit the namespaceSelector proctor rule")
+	}
+
+	// Strict + non-cluster proctor address fails closed: no generic 9443
+	// either (it cannot be scoped to a namespace).
+	strictNonCluster := bundle(t, Options{
+		EgressStrictPrivateBlock: true,
+		EgressProctorAddress:     "proctor.example.com:9443",
+	})
+	if portListContains(envoyNetPolicyRules(t, strictNonCluster)[1]["ports"].([]K8sObject), 9443) {
+		t.Fatal("strict render with non-cluster proctor must not open the proctor port on the generic rule")
+	}
+
+	// Squid renders never emit it.
+	squidDep, squidTC := sampleInputs()
+	squidBundle, err := Render(squidDep, squidTC, Options{})
+	if err != nil {
+		t.Fatalf("squid Render failed: %v", err)
+	}
+	if rules := squidBundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject); len(rules) != 2 {
+		t.Fatalf("squid NetworkPolicy must keep exactly the DNS + ports rules, got %d", len(rules))
+	}
+}
+
+// TestEnvoyNetworkPolicyStrictPrivateBlock covers the opt-in deny-by-absence
+// for RFC1918 + 169.254.169.254/32: the internet 443/endpoint-port rule is
+// scoped to exclude those ranges (DNS stays unscoped for the cluster DNS
+// ClusterIP). Default off leaves today's rules untouched.
+func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
+	render := func(t *testing.T, opts Options) *Bundle {
+		t.Helper()
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+		bundle, err := Render(dep, tc, opts)
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		return bundle
+	}
+
+	// Default off: the ports rule carries no scoping.
+	rules := envoyNetPolicyRules(t, render(t, Options{}))
+	if to := rules[1]["to"]; to != nil {
+		t.Fatalf("non-strict ports rule must be unscoped, got %#v", to)
+	}
+
+	// Strict on: the ports rule excludes RFC1918 + metadata; DNS stays unscoped.
+	rules = envoyNetPolicyRules(t, render(t, Options{
+		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/16"},
+		EgressStrictPrivateBlock: true,
+	}))
+	if to := rules[0]["to"]; to != nil {
+		t.Fatalf("strict DNS rule must stay unscoped (cluster DNS ClusterIP is private), got %#v", to)
+	}
+	to, _ := rules[1]["to"].([]K8sObject)
+	if len(to) != 1 {
+		t.Fatalf("strict ports rule to = %#v, want one ipBlock", to)
+	}
+	block := asMap(t, to[0]["ipBlock"], "strict ipBlock")
+	if block["cidr"] != "0.0.0.0/0" {
+		t.Fatalf("strict ipBlock cidr = %v, want 0.0.0.0/0", block["cidr"])
+	}
+	except, _ := block["except"].([]string)
+	want := strictPrivateBlockCIDRs
+	if len(except) != len(want) {
+		t.Fatalf("strict except = %#v, want %#v", except, want)
+	}
+	for i, w := range want {
+		if except[i] != w {
+			t.Fatalf("strict except[%d] = %q, want %q", i, except[i], w)
+		}
+	}
+	if !containsString(except, "169.254.169.254/32") {
+		t.Fatalf("strict except must include the cloud metadata IP: %#v", except)
+	}
+
+	// Squid renders are untouched even with strict on.
+	squidDep, squidTC := sampleInputs()
+	squidBundle, err := Render(squidDep, squidTC, Options{EgressStrictPrivateBlock: true})
+	if err != nil {
+		t.Fatalf("squid Render failed: %v", err)
+	}
+	squidRules := squidBundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
+	if len(squidRules) != 2 || squidRules[1]["to"] != nil {
+		t.Fatalf("squid NetworkPolicy must keep today's unscoped rules, got %#v", squidRules)
+	}
+}
+
+func containsString(vals []string, v string) bool {
+	for _, x := range vals {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func portListContains(ports []K8sObject, port int) bool {
+	for _, p := range ports {
+		if p["port"] == port {
+			return true
+		}
+	}
+	return false
+}
+
+// TestKubernetesAPIEgressCIDRValidation covers render-time rejection of
+// malformed Kubernetes-API egress CIDRs, so an invalid
+// --kubernetes-api-egress-cidrs value fails at render time instead of at
+// kubectl apply time. Empty/whitespace entries are skipped as before.
+func TestKubernetesAPIEgressCIDRValidation(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	for _, bad := range []string{"not-a-cidr", "10.0.0.0/33", "10.0.0"} {
+		if _, err := Render(dep, tc, Options{KubernetesAPIEgressCIDRs: []string{"10.0.0.0/16", bad}}); err == nil {
+			t.Fatalf("Render accepted invalid CIDR %q", bad)
+		}
+	}
+	if _, err := Render(dep, tc, Options{KubernetesAPIEgressCIDRs: []string{"10.0.0.0/16", "  ", "192.168.7.0/24"}}); err != nil {
+		t.Fatalf("Render rejected valid CIDRs (with a blank entry): %v", err)
+	}
+	// Squid renders share the option surface and validate too.
+	squidDep, squidTC := sampleInputs()
+	if _, err := Render(squidDep, squidTC, Options{KubernetesAPIEgressCIDRs: []string{"bogus"}}); err == nil {
+		t.Fatal("squid Render accepted an invalid Kubernetes-API egress CIDR")
 	}
 }

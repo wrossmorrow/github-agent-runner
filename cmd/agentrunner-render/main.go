@@ -53,6 +53,9 @@ func main() {
 	arcVersion := flag.String("arc-version", render.DefaultARCVersion, "ARC controller version stamped onto AutoscalingRunnerSet labels")
 	arcControllerNS := flag.String("arc-controller-namespace", render.DefaultARCControllerNamespace, "namespace of the ARC controller ServiceAccount")
 	arcControllerSA := flag.String("arc-controller-sa", render.DefaultARCControllerSA, "ARC controller ServiceAccount name")
+	var kubernetesAPIEgressCIDRs multiStringFlag
+	flag.Var(&kubernetesAPIEgressCIDRs, "kubernetes-api-egress-cidrs", "Comma-separated CIDRs allowed for Kubernetes API server egress in envoy-backend renders (empty + strict renders the fail-closed 192.0.2.1/32 placeholder).")
+	egressStrictPrivateBlock := flag.Bool("egress-strict-private-block", false, "Opt in to blocking RFC1918 and 169.254.169.254/32 (cloud metadata) egress in envoy-backend renders.")
 	flag.Parse()
 
 	var tc *v1alpha1.AgenticRunnerToolchain
@@ -124,6 +127,8 @@ func main() {
 		ARCControllerServiceAccount: *arcControllerSA,
 		MCPServers:                  mcpServers,
 		BuildCache:                  buildCache,
+		KubernetesAPIEgressCIDRs:    kubernetesAPIEgressCIDRs,
+		EgressStrictPrivateBlock:    *egressStrictPrivateBlock,
 	}
 
 	bundle, err := render.Render(dep, tc, opts)
