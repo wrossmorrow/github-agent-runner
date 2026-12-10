@@ -556,6 +556,50 @@ func TestRunMissingInlineMCPAuthSecret(t *testing.T) {
 	}
 }
 
+func TestRunMissingRunAuthSecret(t *testing.T) {
+	m := healthyMockRunner()
+	m.responses["kubectl get agenticrunnerdeployments -A -o json"] = mockResp{
+		stdout: `{
+  "items": [
+    {
+      "metadata": {"name": "review-runner", "namespace": "actions-runners"},
+      "spec": {
+        "runner": {
+          "githubConfigUrl": "https://github.com/acme/demo",
+          "githubConfigSecret": "arc-app-secret",
+          "runnerScaleSetName": "github-agent-runner-review"
+        },
+        "toolchainRef": {"name": "go-toolchain"},
+        "agent": {
+          "mode": "read-only",
+          "model": "claude-sonnet",
+          "gateway": {"endpoint": "http://router:8080", "authSecretRef": {"name": "gateway-auth"}},
+          "runAuthSecretRef": {"name": "run-auth-secret"}
+        }
+      }
+    }
+  ]
+}`,
+	}
+	m.responses["kubectl get secret run-auth-secret -n actions-runners -o name"] = mockResp{
+		stderr: `Error from server (NotFound): secrets "run-auth-secret" not found`,
+		err:    errors.New("exit status 1"),
+	}
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	got := findCheck(t, report, "k8s.refs.review-runner")
+	if got.Status != StatusFail {
+		t.Fatalf("expected k8s.refs.review-runner FAIL for missing run-token secret, got %s (%s)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "Secret/run-auth-secret (runAuthSecretRef)") {
+		t.Fatalf("expected missing run-token secret in message, got %q", got.Message)
+	}
+}
+
 func TestRunOptionalActionsVarsWithoutMergeBot(t *testing.T) {
 	m := healthyMockRunner()
 	m.responses["gh api repos/acme/demo/actions/variables?per_page=100"] = mockResp{
