@@ -39,6 +39,10 @@ const (
 	// decision-point watches in its own namespace.
 	egressGrantAPIGroup = "egress.agentrunner.dev"
 
+	// gkeNodeLocalDNSCacheCIDR is GKE's NodeLocal DNSCache link-local address,
+	// allowed alongside cluster DNS in the port-53 egress rule (EGR-02).
+	gkeNodeLocalDNSCacheCIDR = "169.254.20.10/32"
+
 	// failClosedKubernetesAPIPlaceholderCIDR is the unroutable TEST-NET-1
 	// placeholder rendered for the Kubernetes-API egress rule when no
 	// --kubernetes-api-egress-cidrs are configured (same convention as
@@ -253,6 +257,12 @@ type Options struct {
 	// EgressStrictPrivateBlock opts in to blocking RFC1918 and
 	// 169.254.169.254/32 (cloud metadata) egress in envoy-backend renders.
 	EgressStrictPrivateBlock bool
+	// EgressDNSAllowCIDRs lists additional CIDRs allowed for DNS egress on
+	// top of the cluster DNS (kube-dns pods + the GKE NodeLocal DNSCache
+	// 169.254.20.10/32 link-local address). Operators with custom upstream
+	// DNS resolvers (e.g. outside the cluster on a VPC) use this to allow
+	// them; empty means cluster DNS + NodeLocal only (EGR-02).
+	EgressDNSAllowCIDRs []string
 }
 
 func (o Options) withDefaults() Options {
@@ -511,6 +521,9 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 
 	opts = opts.withDefaults()
 	if err := validateKubernetesAPIEgressCIDRs(opts.KubernetesAPIEgressCIDRs); err != nil {
+		return nil, err
+	}
+	if err := validateEgressDNSAllowCIDRs(opts.EgressDNSAllowCIDRs); err != nil {
 		return nil, err
 	}
 	ns := dep.Metadata.Namespace
@@ -1649,6 +1662,23 @@ func egressProctorNamespace(address string) string {
 	return parts[len(parts)-4]
 }
 
+// validateEgressDNSAllowCIDRs rejects malformed CIDRs in
+// --egress-dns-allow-cidrs before they are rendered into the port-53 egress
+// rule (same fail-at-render-time convention as the Kubernetes-API CIDRs).
+// Empty/whitespace-only entries are skipped (the render drops them too).
+func validateEgressDNSAllowCIDRs(cidrs []string) error {
+	for _, c := range cidrs {
+		trimmed := strings.TrimSpace(c)
+		if trimmed == "" {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(trimmed); err != nil {
+			return fmt.Errorf("invalid egress-dns-allow-cidr %q: %w", c, err)
+		}
+	}
+	return nil
+}
+
 // validateKubernetesAPIEgressCIDRs rejects malformed CIDRs before they are
 // rendered into the egress NetworkPolicy, so an invalid
 // --kubernetes-api-egress-cidrs value fails at render time instead of at
@@ -1687,9 +1717,15 @@ func egressProctorPort(address string) int {
 // buildNetworkPolicy renders the egress NetworkPolicy. The envoy-shaped
 // policy (443 + endpoint ports, always scoped to exclude the cloud-metadata
 // CIDRs and, under strict mode, additionally RFC1918) applies to every
-// render. The internet-facing rule stays IPv4-scoped (0.0.0.0/0): no ::/0
-// egress is ever added, matching Envoy's V4_ONLY resolver — IPv6 egress is
-// denied by absence. Dynamic mode
+// render. The UDP/TCP 53 rule is scoped to cluster DNS (kube-dns pods via
+// namespaceSelector + podSelector, plus the GKE NodeLocal DNSCache
+// 169.254.20.10/32 link-local address and any --egress-dns-allow-cidrs
+// overrides) so raw :53 sockets cannot use external attacker-controlled
+// nameservers as an exfiltration/C2 channel that never touches Envoy
+// (EGR-02). DNS tunneling through legit cluster DNS resolution is the
+// separate EGR-03 architectural item, not solved here. The internet-facing
+// rule stays IPv4-scoped (0.0.0.0/0): no ::/0 egress is ever added, matching
+// Envoy's V4_ONLY resolver — IPv6 egress is denied by absence. Dynamic mode
 // additionally renders: (a) TCP 443 egress to each configured Kubernetes-API
 // CIDR (grant watch) — empty list renders nothing unless strict mode, which
 // gets the fail-closed unroutable placeholder 192.0.2.1/32; and (b) TCP
@@ -1714,12 +1750,39 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 	}
 
 	portsRule := K8sObject{"ports": ports}
+
+	// DNS egress (EGR-02): scoped to cluster DNS so port 53 never reaches
+	// 0.0.0.0/0. The kube-dns selector is generic (CNI-agnostic: kube-system
+	// namespace + k8s-app=kube-dns pods, no vendor CRDs); NodeLocal DNSCache
+	// uses the 169.254.20.10/32 link-local address; custom upstream resolvers
+	// are added via EgressDNSAllowCIDRs (--egress-dns-allow-cidrs).
+	dnsTo := []K8sObject{
+		{
+			"namespaceSelector": K8sObject{
+				"matchLabels": map[string]string{
+					"kubernetes.io/metadata.name": "kube-system",
+				},
+			},
+			"podSelector": K8sObject{
+				"matchLabels": map[string]string{
+					"k8s-app": "kube-dns",
+				},
+			},
+		},
+		{"ipBlock": K8sObject{"cidr": gkeNodeLocalDNSCacheCIDR}},
+	}
+	for _, c := range opts.EgressDNSAllowCIDRs {
+		if trimmed := strings.TrimSpace(c); trimmed != "" {
+			dnsTo = append(dnsTo, K8sObject{"ipBlock": K8sObject{"cidr": trimmed}})
+		}
+	}
 	egress := []K8sObject{
 		{
 			"ports": []K8sObject{
 				{"protocol": "UDP", "port": 53},
 				{"protocol": "TCP", "port": 53},
 			},
+			"to": dnsTo,
 		},
 		portsRule,
 	}

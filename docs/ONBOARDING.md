@@ -277,10 +277,14 @@ denial conventions, and topology in
   (private endpoint ⇒ the control-plane internal/RFC1918 range; public
   endpoint ⇒ the master's public IPv4 range) as
   `--kubernetes-api-egress-cidrs`.
-- **DNS needs no special handling.** The rendered egress NetworkPolicy already
-  allows UDP/TCP port 53 unscoped, which covers the cluster DNS ClusterIP and
-  the `169.254.20.10` NodeLocal DNSCache path — no extra rule is required for
-  Envoy-proxied pods.
+- **DNS needs no special handling.** The rendered egress NetworkPolicy scopes
+  UDP/TCP port 53 to cluster DNS: `kube-system` `kube-dns` pods
+  (`namespaceSelector` + `podSelector`) plus the `169.254.20.10` NodeLocal
+  DNSCache link-local address — no extra rule is required for Envoy-proxied
+  pods. Clusters with custom upstream resolvers (e.g. outside the VPC) add
+  their server CIDRs via `--egress-dns-allow-cidrs` (`egressDNSAllowCIDRs`).
+  Note this is only the NetworkPolicy half of DNS egress: DNS tunneling
+  through legit cluster DNS resolution is the separate `EGR-03` item.
 - **Envoy container restrictions are already handled by the render.** GKE
   Autopilot rejects root containers; the render already runs envoy as its own
   non-root uid/gid `101`, and its readiness/startup check is an exec probe

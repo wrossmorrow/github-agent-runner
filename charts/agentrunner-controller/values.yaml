@@ -39,6 +39,10 @@ controller:
   egressProxyPort: 10000
   egressProctorAddress: agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
   kubernetesAPIEgressCIDRs: []
+  # Additional CIDRs allowed for DNS (port 53) egress on top of cluster DNS
+  # (kube-dns pods + GKE NodeLocal DNSCache 169.254.20.10/32). Use for custom
+  # upstream resolvers (e.g. outside-cluster resolvers on a VPC).
+  egressDNSAllowCIDRs: []
   egressStrictPrivateBlock: false
 
 podAnnotations: {}

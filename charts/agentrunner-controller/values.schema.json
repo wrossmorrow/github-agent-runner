@@ -131,6 +131,13 @@
             "minLength": 1
           }
         },
+        "egressDNSAllowCIDRs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
         "egressStrictPrivateBlock": {
           "type": "boolean"
         },
