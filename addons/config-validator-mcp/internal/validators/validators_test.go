@@ -1,0 +1,154 @@
+package validators
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+// fakeRunner records invocations and returns canned results.
+type fakeRunner struct {
+	calls []CommandSpec
+	res   RunResult
+	err   error
+}
+
+func (f *fakeRunner) Run(_ context.Context, spec CommandSpec) (RunResult, error) {
+	f.calls = append(f.calls, spec)
+	return f.res, f.err
+}
+
+// writeStub creates an executable shell stub in dir and returns its path.
+func writeStub(t *testing.T, dir, name, script string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestEnvoyRejectsBadYAML(t *testing.T) {
+	fr := &fakeRunner{}
+	v := NewEnvoyValidator(fr, "envoy")
+	res := v.Validate(context.Background(), EnvoyInput{YAML: "\tnot: valid: yaml: ["})
+	if res.Valid || len(res.Errors) == 0 || !strings.Contains(res.Errors[0], "yaml syntax error") {
+		t.Fatalf("expected yaml syntax error, got %+v", res)
+	}
+	if len(fr.calls) != 0 {
+		t.Fatalf("runner should not be invoked on yaml syntax error: %v", fr.calls)
+	}
+}
+
+func TestEnvoyFilenameJail(t *testing.T) {
+	fr := &fakeRunner{res: RunResult{}}
+	v := NewEnvoyValidator(fr, "envoy")
+
+	// Absolute path outside the jail is rejected without invoking envoy.
+	doc := `static_resources: {tls: {filename: /etc/shadow}}`
+	res := v.Validate(context.Background(), EnvoyInput{YAML: doc})
+	if res.Valid || len(res.Errors) == 0 {
+		t.Fatalf("expected rejection of absolute filename outside jail, got %+v", res)
+	}
+	if len(fr.calls) != 0 {
+		t.Fatalf("runner should not run for jailed filenames: %v", fr.calls)
+	}
+
+	// Relative traversal is rejected.
+	res = v.Validate(context.Background(), EnvoyInput{YAML: `a: {filename: ../../etc/passwd}`})
+	if res.Valid {
+		t.Fatalf("expected rejection of relative traversal, got %+v", res)
+	}
+
+	// Absolute path inside /etc/ssl/certs is allowed (runner is fake, so it
+	// simply succeeds) and relative filenames are allowed.
+	for _, doc := range []string{
+		`a: {filename: /etc/ssl/certs/ca-certificates.crt}`,
+		`a: {filename: certs/leaf.pem}`,
+	} {
+		res = v.Validate(context.Background(), EnvoyInput{YAML: doc})
+		if !res.Valid {
+			t.Fatalf("expected %q to be allowed, got %+v", doc, res)
+		}
+	}
+}
+
+func TestEnvoyRunsInIsolatedTempDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub binaries require POSIX sh")
+	}
+	dir := t.TempDir()
+	stub := writeStub(t, dir, "envoy", `
+config="$4"
+[ -f "$config" ] || { echo "no config at $config" >&2; exit 1; }
+grep -q cluster "$config" || { echo "bad config" >&2; exit 2; }
+echo validated
+`)
+	fr := &fakeRunner{res: RunResult{}, err: nil}
+	v := NewEnvoyValidator(fr, stub)
+	res := v.Validate(context.Background(), EnvoyInput{YAML: "admin: {address: {socket_address: {}}}\ncluster: []\n"})
+	if !res.Valid {
+		t.Fatalf("expected valid, got %+v (stub=%s)", res, stub)
+	}
+	if len(fr.calls) != 1 {
+		t.Fatalf("expected one recorded call, got %d", len(fr.calls))
+	}
+}
+
+func TestEnvoyBinaryMissingIsUnavailableNotPanic(t *testing.T) {
+	fr := &fakeRunner{err: ErrBinaryNotFound}
+	v := NewEnvoyValidator(fr, "envoy")
+	res := v.Validate(context.Background(), EnvoyInput{YAML: "admin: {}\n"})
+	if res.Valid || !res.Unavailable || res.Error == "" {
+		t.Fatalf("expected unavailable result, got %+v", res)
+	}
+}
+
+func TestK8sRejectsBadYAML(t *testing.T) {
+	fr := &fakeRunner{}
+	v := NewK8sValidator(fr, "kubeconform", "/schemas", "")
+	res := v.Validate(context.Background(), K8sInput{YAML: "a: [1, 2\nb: }{"})
+	if res.Valid || len(res.Errors) == 0 {
+		t.Fatalf("expected yaml syntax error, got %+v", res)
+	}
+	if len(fr.calls) != 0 {
+		t.Fatalf("runner should not run on yaml syntax error")
+	}
+}
+
+func TestK8sPassesStrictAndSchemaArgs(t *testing.T) {
+	fr := &fakeRunner{res: RunResult{Stdout: `{"summary":{}}`}}
+	v := NewK8sValidator(fr, "kubeconform", "/schemas", "v1.31.0")
+	res := v.Validate(context.Background(), K8sInput{YAML: "kind: ConfigMap\napiVersion: v1\n"})
+	if !res.Valid {
+		t.Fatalf("expected valid, got %+v", res)
+	}
+	call := fr.calls[0]
+	joined := strings.Join(call.Args, " ")
+	for _, want := range []string{"-strict", "-summary", "-output json", "-schema-location /schemas", "-kubernetes-version v1.31.0"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("kubeconform args missing %q: %v", want, call.Args)
+		}
+	}
+
+	// strict=false drops -strict.
+	fr2 := &fakeRunner{res: RunResult{}}
+	strictOff := false
+	v2 := NewK8sValidator(fr2, "kubeconform", "", "")
+	v2.Validate(context.Background(), K8sInput{YAML: "kind: Pod\n", Strict: &strictOff})
+	if strings.Contains(strings.Join(fr2.calls[0].Args, " "), "-strict") {
+		t.Errorf("expected -strict omitted when strict=false: %v", fr2.calls[0].Args)
+	}
+}
+
+func TestK8sMultiDocYAMLErrorPropagates(t *testing.T) {
+	fr := &fakeRunner{}
+	v := NewK8sValidator(fr, "kubeconform", "", "")
+	res := v.Validate(context.Background(), K8sInput{YAML: "kind: Pod\n---\n: broken: [\n"})
+	if res.Valid || len(res.Errors) == 0 || !strings.Contains(res.Errors[0], "document 2") {
+		t.Fatalf("expected failure attributed to document 2, got %+v", res)
+	}
+}

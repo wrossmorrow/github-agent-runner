@@ -77,6 +77,16 @@ containerize-controller tag="latest":
 check-usage-sink:
     cd addons/usage-sink && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
 
+# run formatting, static, build, and test checks for the config-validator-mcp add-on
+check-config-validator:
+    cd addons/config-validator-mcp && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
+
+# build the config-validator MCP add-on image (build context is the repo root so CRDs can be baked into /schemas)
+containerize-config-validator tag="latest":
+    docker build -f addons/config-validator-mcp/Dockerfile \
+        -t {{ image_repository }}/{{ image_name_prefix }}-config-validator-mcp:{{ tag }} \
+        .
+
 # build the optional Envoy ALS usage-sink add-on image
 containerize-usage-sink tag="latest":
     docker build -f addons/usage-sink/Dockerfile \
