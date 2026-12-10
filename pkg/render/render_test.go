@@ -1671,10 +1671,21 @@ func envoyBootstrapHCMTypeConfig(t *testing.T, bootstrap map[string]any) map[str
 	t.Helper()
 	statics := asMap(t, bootstrap["static_resources"], "static_resources")
 	listeners, _ := statics["listeners"].([]any)
-	if len(listeners) != 1 {
-		t.Fatalf("expected exactly 1 listener, got %d", len(listeners))
+	// Select the "egress" listener by name: the static bootstrap carries an
+	// additional EGR-11 tls-inspect internal listener next to it, while the
+	// vendored dynamic bootstrap has only this one listener.
+	var chosen any
+	found := 0
+	for _, l := range listeners {
+		if asMap(t, l, "listener")["name"] == "egress" {
+			chosen = l
+			found++
+		}
 	}
-	chains, _ := asMap(t, listeners[0], "listener")["filter_chains"].([]any)
+	if found != 1 {
+		t.Fatalf("expected exactly 1 \"egress\" listener, got %d", found)
+	}
+	chains, _ := asMap(t, chosen, "listener")["filter_chains"].([]any)
 	if len(chains) != 1 {
 		t.Fatalf("expected exactly 1 filter_chain, got %d", len(chains))
 	}
@@ -1836,9 +1847,9 @@ func TestInjectEnvoyAccessLogFailsClosed(t *testing.T) {
 // TestStaticEnvoyAccessLog pins the stdout JSON access_log entry on the
 // generated static-mode bootstrap (EGR-00 item 3): the same audit fields as
 // dynamic mode minus the %DYNAMIC_METADATA(egress)% field (the
-// decision-point never runs in static mode), stdout only (no new clusters —
-// the bootstrap still carries dynamic_forward_proxy_cluster alone), and no
-// filesystem sink.
+// decision-point never runs in static mode), stdout only (no decision-point
+// cluster — dynamic_forward_proxy_cluster plus the EGR-11 in-process
+// tls-inspect cluster only), and no filesystem sink.
 func TestStaticEnvoyAccessLog(t *testing.T) {
 	dep, tc := sampleInputs()
 	bundle, err := Render(dep, tc, Options{})
@@ -1865,11 +1876,13 @@ func TestStaticEnvoyAccessLog(t *testing.T) {
 		t.Errorf("static access_log json_format has %d fields, want exactly %d (%#v)", len(fields), len(wantEnvoyAccessLogFields(false)), fields)
 	}
 
-	// Stdout-only posture: no new clusters in static_resources — the static
-	// bootstrap still carries dynamic_forward_proxy_cluster alone.
+	// Stdout-only posture: no decision-point cluster in static_resources —
+	// the static bootstrap carries dynamic_forward_proxy_cluster plus the
+	// EGR-11 tls-inspect internal-address cluster (in-process, no network
+	// endpoint) and nothing else.
 	clusters, _ := asMap(t, full["static_resources"], "static_resources")["clusters"].([]any)
-	if len(clusters) != 1 || asMap(t, clusters[0], "cluster")["name"] != "dynamic_forward_proxy_cluster" {
-		t.Fatalf("static bootstrap clusters = %#v, want dynamic_forward_proxy_cluster alone", clusters)
+	if len(clusters) != 2 || asMap(t, clusters[0], "cluster")["name"] != "dynamic_forward_proxy_cluster" || asMap(t, clusters[1], "cluster")["name"] != "tls-inspect" {
+		t.Fatalf("static bootstrap clusters = %#v, want dynamic_forward_proxy_cluster + tls-inspect only", clusters)
 	}
 }
 
@@ -3026,6 +3039,244 @@ func TestEgressDocsOnboardingChecklist(t *testing.T) {
 		if !strings.Contains(string(doctorSrc), `"`+flag+`"`) {
 			t.Errorf("agentrunner-doctor does not register --%s (ONBOARDING.md tells operators to run it)", flag)
 		}
+	}
+}
+
+// TestStaticEnvoyTLSInspectChain pins the EGR-11 static-mode domain-fronting
+// chain: allowed CONNECT tunnels are routed into the in-process tls-inspect
+// internal listener (via an envoy_internal_address cluster, enabled by the
+// envoy.bootstrap.internal_listener bootstrap extension), where the
+// tls_inspector listener filter + filter_chain_match (transport_protocol
+// "tls" + server_names: the merged allowlist) require the tunnel's TLS
+// ClientHello SNI to be an allowlisted host. Matching tunnels egress via
+// sni_dynamic_forward_proxy (port_value: 443, shared egress-dns-cache) +
+// tcp_proxy on dynamic_forward_proxy_cluster. The plain-HTTP allow route and
+// every 403 deny route keep the ratified EGRESS_HOST_NOT_ALLOWED convention.
+func TestStaticEnvoyTLSInspectChain(t *testing.T) {
+	dep, tc := sampleInputs()
+	// A wildcard allowlist entry must reach server_names verbatim (Envoy
+	// matches "*.example.com" against any subdomain's SNI), and an external
+	// http:// endpoint keeps the plain-HTTP allow route on the
+	// dynamic_forward_proxy_cluster.
+	dep.Spec.Agent.EgressAllowlist = append(dep.Spec.Agent.EgressAllowlist, "*.wildcard.example")
+	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{Endpoint: "http://sink.example.com/ingest"}
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	bootstrap := staticEgressBootstrap(t, bundle)
+
+	// Rendered-text invariants: bootstrap extension, internal listener, tls
+	// inspection, SNI allowlist, and the sni_dynamic_forward_proxy egress hop.
+	for _, want := range []string{
+		"bootstrap_extensions:",
+		"name: envoy.bootstrap.internal_listener",
+		"\"@type\": type.googleapis.com/envoy.extensions.bootstrap.internal_listener.v3.InternalListener",
+		"envoy_internal_address:",
+		"server_listener_name: tls-inspect",
+		"- name: tls-inspect\n      internal_listener: {}",
+		"name: envoy.filters.listener.tls_inspector",
+		"\"@type\": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector",
+		"transport_protocol: \"tls\"",
+		"server_names: ['*.wildcard.example', 'agent-gateway.internal', 'api.github.com', 'github.com', 'objects.githubusercontent.com', 'proxy.golang.org', 'sink.example.com', 'sum.golang.org']",
+		"envoy.filters.network.sni_dynamic_forward_proxy",
+		"\"@type\": type.googleapis.com/envoy.extensions.filters.network.sni_dynamic_forward_proxy.v3.FilterConfig",
+		"stat_prefix: egress-sni-tunnel",
+	} {
+		if !strings.Contains(bootstrap, want) {
+			t.Fatalf("static bootstrap missing %q:\n%s", want, bootstrap)
+		}
+	}
+	// The sni_dynamic_forward_proxy hop dials :443 through the shared
+	// dns_cache_config invariant (same cache name/family as the cluster).
+	if n := strings.Count(bootstrap, "port_value: 443\n"); n != 1 {
+		t.Fatalf("static bootstrap has %d \"port_value: 443\" lines, want exactly 1 (sni_dynamic_forward_proxy)\n%s", n, bootstrap)
+	}
+	if n := strings.Count(bootstrap, "name: egress-dns-cache"); n != 3 {
+		t.Fatalf("static bootstrap references egress-dns-cache %d times, want 3 (dfp filter + cluster + sni_dynamic_forward_proxy)\n%s", n, bootstrap)
+	}
+
+	// Structural checks on the parsed bootstrap.
+	var full map[string]any
+	if err := yaml.Unmarshal([]byte(bootstrap), &full); err != nil {
+		t.Fatalf("static bootstrap must parse as YAML: %v", err)
+	}
+	statics := asMap(t, full["static_resources"], "static_resources")
+
+	// The tls-inspect cluster is an internal-address cluster pointing at the
+	// internal listener (tunnel bytes never leave the Envoy process).
+	clusters, _ := statics["clusters"].([]any)
+	var tlsInspectCluster map[string]any
+	for _, c := range clusters {
+		if asMap(t, c, "cluster")["name"] == "tls-inspect" {
+			tlsInspectCluster = asMap(t, c, "cluster")
+		}
+	}
+	if tlsInspectCluster == nil {
+		t.Fatal("static bootstrap missing tls-inspect cluster")
+	}
+	lbEndpoints, _ := asMap(t, asMap(t, tlsInspectCluster["load_assignment"], "load_assignment")["endpoints"].([]any)[0], "lb_endpoint")["lb_endpoints"].([]any)
+	endpoint := asMap(t, asMap(t, lbEndpoints[0], "lb_endpoint")["endpoint"], "endpoint")["address"]
+	internalAddr := asMap(t, asMap(t, endpoint, "address")["envoy_internal_address"], "envoy_internal_address")
+	if internalAddr["server_listener_name"] != "tls-inspect" {
+		t.Fatalf("tls-inspect cluster endpoint = %#v, want envoy_internal_address server_listener_name tls-inspect", endpoint)
+	}
+
+	// The tls-inspect internal listener: tls_inspector listener filter and one
+	// filter chain gated on TLS + allowlisted SNI, egressing via
+	// sni_dynamic_forward_proxy + tcp_proxy on dynamic_forward_proxy_cluster.
+	listeners, _ := statics["listeners"].([]any)
+	var tlsInspect map[string]any
+	for _, l := range listeners {
+		if asMap(t, l, "listener")["name"] == "tls-inspect" {
+			tlsInspect = asMap(t, l, "listener")
+		}
+	}
+	if tlsInspect == nil {
+		t.Fatal("static bootstrap missing tls-inspect internal listener")
+	}
+	if _, ok := tlsInspect["internal_listener"].(map[string]any); !ok {
+		t.Fatalf("tls-inspect listener must declare internal_listener: {} (got %#v)", tlsInspect["internal_listener"])
+	}
+	if _, ok := tlsInspect["address"]; ok {
+		t.Fatal("internal listener must not declare a socket address (no network bind)")
+	}
+	listenerFilters, _ := tlsInspect["listener_filters"].([]any)
+	if len(listenerFilters) != 1 || asMap(t, listenerFilters[0], "listener filter")["name"] != "envoy.filters.listener.tls_inspector" {
+		t.Fatalf("tls-inspect listener_filters = %#v, want exactly the tls_inspector listener filter", tlsInspect["listener_filters"])
+	}
+	chains, _ := tlsInspect["filter_chains"].([]any)
+	if len(chains) != 1 {
+		t.Fatalf("tls-inspect filter_chains = %#v, want exactly 1 (SNI-gated) chain", chains)
+	}
+	chain := asMap(t, chains[0], "filter_chain")
+	match := asMap(t, chain["filter_chain_match"], "filter_chain_match")
+	if match["transport_protocol"] != "tls" {
+		t.Fatalf("filter_chain_match.transport_protocol = %v, want \"tls\" (non-TLS tunnels must match nothing)", match["transport_protocol"])
+	}
+	snNames, _ := match["server_names"].([]any)
+	if len(snNames) != 8 || snNames[0] != "*.wildcard.example" {
+		t.Fatalf("filter_chain_match.server_names = %#v, want the merged allowlist (wildcard entry included)", match["server_names"])
+	}
+	filters, _ := chain["filters"].([]any)
+	if len(filters) != 2 {
+		t.Fatalf("tls-inspect chain filters = %#v, want sni_dynamic_forward_proxy + tcp_proxy", filters)
+	}
+	sniFilter := asMap(t, filters[0], "network filter")
+	if sniFilter["name"] != "envoy.filters.network.sni_dynamic_forward_proxy" {
+		t.Fatalf("first tls-inspect network filter = %v, want envoy.filters.network.sni_dynamic_forward_proxy", sniFilter["name"])
+	}
+	sniCfg := asMap(t, sniFilter["typed_config"], "sni_dynamic_forward_proxy typed_config")
+	if sniCfg["port_value"] != float64(443) {
+		t.Fatalf("sni_dynamic_forward_proxy port_value = %v, want 443", sniCfg["port_value"])
+	}
+	sniCache := asMap(t, sniCfg["dns_cache_config"], "dns_cache_config")
+	if sniCache["name"] != "egress-dns-cache" || sniCache["dns_lookup_family"] != "V4_ONLY" {
+		t.Fatalf("sni_dynamic_forward_proxy dns_cache_config = %#v, want the shared egress-dns-cache (V4_ONLY)", sniCache)
+	}
+	tcpFilter := asMap(t, filters[1], "network filter")
+	if tcpFilter["name"] != "envoy.filters.network.tcp_proxy" {
+		t.Fatalf("second tls-inspect network filter = %v, want envoy.filters.network.tcp_proxy", tcpFilter["name"])
+	}
+	tcpCfg := asMap(t, tcpFilter["typed_config"], "tcp_proxy typed_config")
+	if tcpCfg["cluster"] != "dynamic_forward_proxy_cluster" {
+		t.Fatalf("tls-inspect tcp_proxy cluster = %v, want dynamic_forward_proxy_cluster", tcpCfg["cluster"])
+	}
+
+	// CONNECT allow routes target the tls-inspect internal listener instead of
+	// dialing the upstream directly; the plain-HTTP allow route still uses the
+	// dynamic_forward_proxy_cluster; and the ratified 403 deny convention
+	// (direct_response + EGRESS_HOST_NOT_ALLOWED) is preserved everywhere.
+	for _, want := range []string{
+		"cluster: tls-inspect\n                            upgrade_configs:",
+		"allow-sink.example.com-plain-http\n                          match:\n                            prefix: \"/\"\n",
+	} {
+		if !strings.Contains(bootstrap, want) {
+			t.Fatalf("static bootstrap missing %q:\n%s", want, bootstrap)
+		}
+	}
+	if n := strings.Count(bootstrap, "cluster: dynamic_forward_proxy_cluster"); n != 2 {
+		t.Fatalf("static bootstrap references dynamic_forward_proxy_cluster %d times (plain-HTTP route + tls-inspect tcp_proxy), want 2\n%s", n, bootstrap)
+	}
+	for _, want := range []string{
+		"direct_response:",
+		"inline_string: \"403 egress host not allowed: EGRESS_HOST_NOT_ALLOWED\"",
+		"value: EGRESS_HOST_NOT_ALLOWED",
+		"allow-api.github.com-connect-deny\n",
+		"deny-all-connect\n",
+	} {
+		if !strings.Contains(bootstrap, want) {
+			t.Fatalf("static bootstrap missing ratified 403 deny convention %q:\n%s", want, bootstrap)
+		}
+	}
+}
+
+// TestStaticEnvoyPinnedPortRemapWarning pins the EGR-11 render-time WARNING
+// note for endpoint-pinned non-443 HTTPS ports: the CONNECT route grants the
+// pinned port (EGR-10a), but the tls-inspect chain's sni_dynamic_forward_proxy
+// (fixed port_value: 443) ignores it on the data path, so the generated
+// bootstrap must carry a per-host WARNING comment above the affected host's
+// CONNECT route. Hosts without a pinned non-443 HTTPS port get no note, and
+// a host pinning a non-443 port renders exactly one note.
+func TestStaticEnvoyPinnedPortRemapWarning(t *testing.T) {
+	// sampleInputs pins https://agent-gateway.internal:8443 as the gateway
+	// endpoint, so its CONNECT route must carry the warning note.
+	dep, tc := sampleInputs()
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	bootstrap := staticEgressBootstrap(t, bundle)
+	for _, want := range []string{
+		"# WARNING (EGR-11): endpoint URLs pin non-443 HTTPS port(s) for this host",
+		"# (agent-gateway.internal:8443). The CONNECT route below grants those ports",
+		"# revisit this route once sni_dynamic_forward_proxy can express a dynamic",
+	} {
+		if !strings.Contains(bootstrap, want) {
+			t.Fatalf("static bootstrap missing pinned-port warning note %q:\n%s", want, bootstrap)
+		}
+	}
+	// Exactly one note (only the gateway pins a non-443 HTTPS port), it sits
+	// above the affected host's CONNECT route, and unaffected hosts render
+	// none.
+	if n := strings.Count(bootstrap, "# WARNING (EGR-11):"); n != 1 {
+		t.Fatalf("static bootstrap has %d pinned-port warning notes, want 1 (only agent-gateway.internal pins :8443)\n%s", n, bootstrap)
+	}
+	wantBlock := "                        # WARNING (EGR-11): endpoint URLs pin non-443 HTTPS port(s) for this host\n" +
+		"                        # (agent-gateway.internal:8443). The CONNECT route below grants those ports (EGR-10a), but the\n"
+	idx := strings.Index(bootstrap, wantBlock)
+	if idx < 0 {
+		t.Fatalf("pinned-port warning note not indented above the CONNECT route:\n%s", bootstrap)
+	}
+	if after := bootstrap[idx:]; !strings.Contains(after, "allow-agent-gateway.internal-connect\n") {
+		t.Fatalf("warning note must sit above the agent-gateway.internal CONNECT route:\n%s", after[:2000])
+	}
+	for _, host := range []string{"github.com", "api.github.com", "proxy.golang.org", "sum.golang.org"} {
+		seg := "allow-" + host + "-connect\n"
+		i := strings.Index(bootstrap, seg)
+		if i < 0 {
+			t.Fatalf("static bootstrap missing CONNECT route %q", seg)
+		}
+		// The 400 chars above each unaffected route must not contain a note.
+		start := i - 400
+		if start < 0 {
+			start = 0
+		}
+		if strings.Contains(bootstrap[start:i], "# WARNING (EGR-11):") {
+			t.Fatalf("unaffected host %s must not carry a pinned-port warning note", host)
+		}
+	}
+
+	// A deployment with no pinned non-443 HTTPS endpoint ports renders no
+	// warning note at all.
+	dep2, tc2 := sampleInputs()
+	dep2.Spec.Agent.Gateway.Endpoint = "https://agent-gateway.internal/v1"
+	bundle2, err := Render(dep2, tc2, Options{})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	if bootstrap2 := staticEgressBootstrap(t, bundle2); strings.Contains(bootstrap2, "# WARNING (EGR-11):") {
+		t.Fatalf("deployment without pinned non-443 HTTPS ports must render no warning note:\n%s", bootstrap2)
 	}
 }
 

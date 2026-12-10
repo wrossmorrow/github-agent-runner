@@ -48,6 +48,29 @@ import (
 //   - keeps a final catch-all domains: ["*"] virtual host whose routes
 //     return the ratified 403 direct_response (x-agentrunner-egress-reason
 //     header + EGRESS_HOST_NOT_ALLOWED body) for everything else.
+//
+// EGR-11 (static mode): allowed CONNECT tunnels no longer go straight to
+// dynamic_forward_proxy_cluster. The CONNECT route now targets the in-process
+// "tls-inspect" internal listener (reached through an envoy_internal_address
+// cluster, enabled by the envoy.bootstrap.internal_listener bootstrap
+// extension), which runs the tls_inspector listener filter and matches
+// filter_chain_match transport_protocol: "tls" + server_names: [<merged
+// allowlist>]. The tunnel's TLS ClientHello SNI must therefore be an
+// allowlisted host: a matching SNI is forwarded via sni_dynamic_forward_proxy
+// (port_value: 443, shared egress-dns-cache) + tcp_proxy on
+// dynamic_forward_proxy_cluster, while an SNI mismatch, a missing SNI, or raw
+// non-TLS tunnel bytes (SSH/C2 over CONNECT :443) match no filter chain and
+// are closed fail-closed inside Envoy without any upstream connection. The
+// ratified 403 EGRESS_HOST_NOT_ALLOWED direct_response routes are unchanged
+// for everything rejected at the outer HttpConnectionManager (an established
+// CONNECT tunnel is raw bytes and cannot carry an HTTP response body).
+// Endpoint-pinned non-443 HTTPS ports stay route-allowed (EGR-10a), but the
+// fixed port_value: 443 sni hop ignores them on the data path; the generated
+// bootstrap emits a per-host WARNING comment above each affected CONNECT
+// route so the mismatch is visible at deploy time.
+// Trade-offs (docs/SECURITY.md Pitfall #4): IP-literal HTTPS through the
+// proxy is rejected (RFC 6066 — IP-literal ClientHellos carry no SNI);
+// domain-based HTTPS/HTTP2/gRPC/wss:// keep working with no TLS MITM certs.
 
 // denyResponseYAML is the shared direct_response denial action: the
 // EGRESS_HOST_NOT_ALLOWED status token travels in both the body and the
@@ -348,6 +371,15 @@ func buildStaticEnvoyBootstrapYAML(dep *v1alpha1.AgenticRunnerDeployment, tc *v1
 # the 403 EGRESS_HOST_NOT_ALLOWED direct_response for everything else. No
 # ext_proc filter and no decision-point cluster: static mode needs no
 # external proctor, no EgressGrant CRD, and no Kubernetes API access.
+#
+# EGR-11: the envoy.bootstrap.internal_listener bootstrap extension is
+# enabled so allowed CONNECT tunnels can be chained into the tls-inspect
+# internal listener, which inspects the tunnel's TLS ClientHello SNI (see
+# the tls-inspect listener below).
+bootstrap_extensions:
+  - name: envoy.bootstrap.internal_listener
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.bootstrap.internal_listener.v3.InternalListener
 static_resources:
   clusters:
     # Upstream cluster for both plain-HTTP and CONNECT traffic. Its
@@ -366,6 +398,20 @@ static_resources:
           dns_cache_config:
             name: egress-dns-cache
             dns_lookup_family: V4_ONLY
+    # EGR-11: cluster that carries every allowed CONNECT tunnel into the
+    # tls-inspect internal listener below. The endpoint is an internal
+    # address (server_listener_name), so the tunnel bytes never leave the
+    # Envoy process — no loopback port, no NetworkPolicy rule.
+    - name: tls-inspect
+      type: STATIC
+      load_assignment:
+        cluster_name: tls-inspect
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    envoy_internal_address:
+                      server_listener_name: tls-inspect
   listeners:
     - name: egress
       address:
@@ -452,6 +498,16 @@ static_resources:
 		// ports (see egressDomainsAndPorts).
 		fmt.Fprintf(&b, "                      domains: %s\n", yamlDomainList(vhostDomains(host, extra, pins.plain[host])))
 		fmt.Fprintf(&b, "                      routes:\n")
+		if len(extra) > 0 {
+			// EGR-11 data-path caveat, surfaced at deploy time: the CONNECT
+			// route grants the pinned non-443 HTTPS ports (EGR-10a), but the
+			// tls-inspect chain's sni_dynamic_forward_proxy forwards EVERY
+			// accepted tunnel to port 443 of the SNI host, so the pinned
+			// ports are ignored on the data path. Emit a WARNING comment
+			// (visible in the generated envoy-bootstrap ConfigMap) so the
+			// failure mode is visible at deploy time, not at agent runtime.
+			b.WriteString(indentBlock(connectPortRemapNoteYAML(host, extra), 24))
+		}
 		// EGR-10a: CONNECT tunnels are scoped to :443 plus any explicit
 		// external HTTPS endpoint port for this host. The regex requires an
 		// explicit allowed port (no port-less alternative), so a CONNECT to
@@ -468,7 +524,11 @@ static_resources:
 		fmt.Fprintf(&b, "                                  safe_regex:\n")
 		fmt.Fprintf(&b, "                                    regex: %s\n", yamlSingleQuoted(regex))
 		fmt.Fprintf(&b, "                          route:\n")
-		fmt.Fprintf(&b, "                            cluster: dynamic_forward_proxy_cluster\n")
+		// EGR-11: the tunnel is chained into the tls-inspect internal
+		// listener (envoy_internal_address cluster) instead of straight to
+		// dynamic_forward_proxy_cluster, so the tunnel's TLS ClientHello SNI
+		// is checked against the merged allowlist before any upstream dial.
+		fmt.Fprintf(&b, "                            cluster: %s\n", staticTLSInspectListenerName)
 		fmt.Fprintf(&b, "                            upgrade_configs:\n")
 		fmt.Fprintf(&b, "                              - upgrade_type: \"CONNECT\"\n")
 		fmt.Fprintf(&b, "                                connect_config: {}\n")
@@ -514,7 +574,104 @@ static_resources:
 	b.WriteString(indentBlock(denyRouteYAML("deny-all-connect", "{ connect_matcher: {} }"), 24))
 	b.WriteString(indentBlock(denyRouteYAML("deny-all-plain-http", "{ prefix: \"/\" }"), 24))
 
+	// EGR-11: the tls-inspect internal listener that terminates every
+	// allowed CONNECT tunnel and enforces the tunnel's TLS SNI.
+	b.WriteString(buildStaticTLSInspectListenerYAML(domains))
+
 	return b.String()
+}
+
+// staticTLSInspectListenerName is the shared name of the EGR-11 internal
+// listener and of the envoy_internal_address cluster that carries allowed
+// CONNECT tunnels into it.
+const staticTLSInspectListenerName = "tls-inspect"
+
+// buildStaticTLSInspectListenerYAML renders the EGR-11 tls-inspect internal
+// listener for the merged allowlist (domains): a tls_inspector-listener-
+// filtered chain that only matches TLS tunnels whose ClientHello SNI is on
+// the allowlist (server_names; "*.example.com" wildcards match any
+// subdomain), forwarding them via sni_dynamic_forward_proxy (port_value: 443)
+// + tcp_proxy on the shared dynamic_forward_proxy_cluster. Chains that match
+// nothing — SNI mismatch, missing SNI, or raw non-TLS tunnel bytes — are
+// closed by Envoy without opening any upstream connection (fail-closed; an
+// established CONNECT tunnel carries raw bytes, so an HTTP 403 body cannot
+// ride it back — the ratified 403 EGRESS_HOST_NOT_ALLOWED direct_response
+// stays at the outer HttpConnectionManager, unchanged).
+func buildStaticTLSInspectListenerYAML(domains []string) string {
+	return fmt.Sprintf(`    # EGR-11: in-process internal listener that terminates every allowed
+    # CONNECT tunnel (cluster tls-inspect above) and inspects the tunnel's
+    # TLS ClientHello SNI, so the CONNECT :authority allowlist check (EGR-10a)
+    # and the tunnel's TLS identity are both inside the merged allowlist.
+    # The tls_inspector listener filter detects TLS and extracts SNI;
+    # filter_chain_match then requires transport_protocol "tls" (set by the
+    # inspector; raw non-TLS tunnel bytes such as SSH/C2 match nothing) AND
+    # an SNI on the merged allowlist (server_names; "*.example.com" matches
+    # any subdomain). A tunnel whose SNI mismatches, carries no SNI, or is
+    # not TLS matches no filter chain: Envoy closes it before any upstream
+    # connection is opened (fail-closed domain-fronting / non-TLS block; an
+    # already-established CONNECT tunnel is raw bytes and cannot carry an
+    # HTTP 403 body, so the ratified EGRESS_HOST_NOT_ALLOWED direct_response
+    # stays at the outer HttpConnectionManager). Matching tunnels are
+    # forwarded on port 443 of the SNI host through the same
+    # dynamic_forward_proxy_cluster + egress-dns-cache as plain-HTTP egress.
+    # Trade-offs (docs/SECURITY.md Pitfall #4): IP-literal HTTPS through the
+    # proxy is rejected (RFC 6066 — IP-literal ClientHellos carry no SNI);
+    # domain-based HTTPS/HTTP2/gRPC/wss:// need no TLS MITM certificates.
+    - name: %s
+      internal_listener: {}
+      listener_filters:
+        - name: envoy.filters.listener.tls_inspector
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+      filter_chains:
+        - filter_chain_match:
+            transport_protocol: "tls"
+            server_names: %s
+          filters:
+            - name: envoy.filters.network.sni_dynamic_forward_proxy
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.sni_dynamic_forward_proxy.v3.FilterConfig
+                # INVARIANT: this dns_cache_config must match
+                # dynamic_forward_proxy_cluster's dns_cache_config (same-name
+                # caches are shared and must agree, including
+                # dns_lookup_family: V4_ONLY).
+                port_value: 443
+                dns_cache_config:
+                  name: egress-dns-cache
+                  dns_lookup_family: V4_ONLY
+            - name: envoy.filters.network.tcp_proxy
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+                stat_prefix: egress-sni-tunnel
+                cluster: dynamic_forward_proxy_cluster
+`, staticTLSInspectListenerName, yamlDomainList(domains))
+}
+
+// connectPortRemapNoteYAML renders the render-time WARNING note that
+// buildStaticEnvoyBootstrapYAML emits above a host's CONNECT route when that
+// host's endpoint URLs pin explicit non-443 HTTPS ports (EGR-10a pinning).
+// The CONNECT route grants those ports, but the EGR-11 tls-inspect chain's
+// sni_dynamic_forward_proxy (fixed port_value: 443) forwards every accepted
+// tunnel to port 443 of the SNI host, so the data path ignores the pinned
+// port: an accepted CONNECT host:<p> tunnels to whatever TLS service listens
+// on :443 for that hostname (SNI/cert validation still passes for the same
+// hostname), or fails if none does. Until sni_dynamic_forward_proxy can
+// express a dynamic port, the note keeps that mismatch visible at deploy
+// time instead of letting it surface only at agent runtime.
+func connectPortRemapNoteYAML(host string, ports []int) string {
+	parts := make([]string, 0, len(ports))
+	for _, p := range ports {
+		parts = append(parts, host+":"+strconv.Itoa(p))
+	}
+	return fmt.Sprintf(`# WARNING (EGR-11): endpoint URLs pin non-443 HTTPS port(s) for this host
+# (%s). The CONNECT route below grants those ports (EGR-10a), but the
+# tls-inspect chain's sni_dynamic_forward_proxy forwards EVERY accepted
+# tunnel to port 443 of the SNI host: the pinned ports are ignored on the
+# data path. A CONNECT to a pinned port therefore tunnels to whatever TLS
+# service listens on :443 for this hostname (SNI/cert validation still
+# passes for the same hostname), or fails if none does. Drop the pin, or
+# revisit this route once sni_dynamic_forward_proxy can express a dynamic
+# port.`, strings.Join(parts, ", "))
 }
 
 func sortedInts(set map[int]struct{}) []int {
