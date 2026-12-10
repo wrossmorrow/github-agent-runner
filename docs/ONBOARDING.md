@@ -346,7 +346,11 @@ denial conventions, and topology in
     gateways, `.internal` hostnames): each allowed CIDR is subtracted from the
     deny list via CIDR splitting (allowing `10.1.0.0/16` keeps `10.0.0.0/8`
     excepted minus `10.1.0.0/16`), while the cloud-metadata `/32`s are never
-    carved out (IMDS stays blocked). In-cluster `<svc>.<ns>.svc...` endpoints
+    carved out (IMDS stays blocked). Malformed entries (e.g. `10.0.0.0/33`)
+    are ignored — fail-closed, the corresponding ranges stay blocked — so a
+    typo silently keeps the endpoint unreachable; check the rendered
+    `except` list if an allowed range still appears blocked. In-cluster
+    `<svc>.<ns>.svc...` endpoints
     need neither: `EGR-06` gives them dedicated `namespaceSelector` rules.
     Since EGR-00 the block applies to **all** renders, including the default
     static mode; static renders have no Kubernetes-API-CIDR exception, so a

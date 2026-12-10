@@ -48,7 +48,8 @@ controller:
   # strict mode (escape hatch for non-K8s private endpoints: private-VPC
   # gateways, .internal hostnames on NO_PROXY). Each allowed CIDR is carved
   # out of the strict deny list; cloud-metadata CIDRs are never carved out.
-  # No-op when egressStrictPrivateBlock=false.
+  # No-op when egressStrictPrivateBlock=false. Invalid entries are ignored
+  # (fail-closed: the corresponding ranges stay blocked).
   egressPrivateAllowCIDRs: []
   # Blocks RFC1918, link-local 169.254.0.0/16 (incl. 169.254.169.254/32
   # cloud metadata), and CGNAT 100.64.0.0/10 egress. Default on (EGR-05b):

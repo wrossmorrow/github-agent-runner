@@ -1893,30 +1893,6 @@ func egressProctorPort(address string) int {
 	return p
 }
 
-// buildNetworkPolicy renders the runner egress NetworkPolicy with
-// policyTypes [Ingress, Egress] and no ingress rules: all pod-to-pod ingress
-// is default-denied (EGR-07a; K8s CNIs exempt node-local kubelet probes). The
-// envoy-shaped
-// policy (443 + endpoint ports, always scoped to exclude the cloud-metadata
-// CIDRs and, under strict mode, additionally RFC1918) applies to every
-// render. The UDP/TCP 53 rule is scoped to cluster DNS (kube-dns pods via
-// namespaceSelector + podSelector, plus the GKE NodeLocal DNSCache
-// 169.254.20.10/32 link-local address and any --egress-dns-allow-cidrs
-// overrides) so raw :53 sockets cannot use external attacker-controlled
-// nameservers as an exfiltration/C2 channel that never touches Envoy
-// (EGR-02). DNS tunneling through legit cluster DNS resolution is the
-// separate EGR-03 architectural item, not solved here. The internet-facing
-// rule stays IPv4-scoped (0.0.0.0/0): no ::/0 egress is ever added, matching
-// Envoy's V4_ONLY resolver — IPv6 egress is denied by absence. Dynamic mode
-// additionally renders: (a) TCP 443 egress to each configured Kubernetes-API
-// CIDR (grant watch) — empty list renders nothing unless strict mode, which
-// gets the fail-closed unroutable placeholder 192.0.2.1/32; and (b) TCP
-// egress to the proctor namespace via namespaceSelector (+ podSelector for the
-// proctor pods). In-cluster gateway/session-sink/MCP endpoints
-// (<svc>.<ns>.svc...) get dedicated namespaceSelector rules for their ports
-// (EGR-06), so the internet-wide rule carries only 443 + genuinely external
-// endpoint ports. In strict mode the proctor port stays out of the generic
-// internet rule so the namespaceSelector proctor rule is its only egress path.
 // strictPrivateBlockEnabled reports whether the strict private block (EGR-05b)
 // applies to opts: default-on unless EgressStrictPrivateBlock is explicitly
 // set to false. Must be called on defaulted options (Render applies
@@ -1997,8 +1973,17 @@ func splitCIDRInHalf(p *net.IPNet) (*net.IPNet, *net.IPNet) {
 }
 
 // ipNetContains reports whether outer fully covers inner (same family only).
+// The base-address check alone is insufficient: an allow CIDR with a longer
+// prefix (e.g. 10.0.0.0/16) contains the base address of a larger block
+// (10.0.0.0/8) without covering it, so outer's prefix must be at least as
+// long as inner's for full containment.
 func ipNetContains(outer, inner *net.IPNet) bool {
 	if (outer.IP.To4() == nil) != (inner.IP.To4() == nil) {
+		return false
+	}
+	outerOnes, _ := outer.Mask.Size()
+	innerOnes, _ := inner.Mask.Size()
+	if outerOnes > innerOnes {
 		return false
 	}
 	return outer.Contains(inner.IP)
@@ -2011,6 +1996,30 @@ func ipNetsIntersect(a, b *net.IPNet) bool {
 	return ipNetContains(a, b) || ipNetContains(b, a)
 }
 
+// buildNetworkPolicy renders the runner egress NetworkPolicy with
+// policyTypes [Ingress, Egress] and no ingress rules: all pod-to-pod ingress
+// is default-denied (EGR-07a; K8s CNIs exempt node-local kubelet probes). The
+// envoy-shaped
+// policy (443 + endpoint ports, always scoped to exclude the cloud-metadata
+// CIDRs and, under strict mode, additionally RFC1918) applies to every
+// render. The UDP/TCP 53 rule is scoped to cluster DNS (kube-dns pods via
+// namespaceSelector + podSelector, plus the GKE NodeLocal DNSCache
+// 169.254.20.10/32 link-local address and any --egress-dns-allow-cidrs
+// overrides) so raw :53 sockets cannot use external attacker-controlled
+// nameservers as an exfiltration/C2 channel that never touches Envoy
+// (EGR-02). DNS tunneling through legit cluster DNS resolution is the
+// separate EGR-03 architectural item, not solved here. The internet-facing
+// rule stays IPv4-scoped (0.0.0.0/0): no ::/0 egress is ever added, matching
+// Envoy's V4_ONLY resolver — IPv6 egress is denied by absence. Dynamic mode
+// additionally renders: (a) TCP 443 egress to each configured Kubernetes-API
+// CIDR (grant watch) — empty list renders nothing unless strict mode, which
+// gets the fail-closed unroutable placeholder 192.0.2.1/32; and (b) TCP
+// egress to the proctor namespace via namespaceSelector (+ podSelector for the
+// proctor pods). In-cluster gateway/session-sink/MCP endpoints
+// (<svc>.<ns>.svc...) get dedicated namespaceSelector rules for their ports
+// (EGR-06), so the internet-wide rule carries only 443 + genuinely external
+// endpoint ports. In strict mode the proctor port stays out of the generic
+// internet rule so the namespaceSelector proctor rule is its only egress path.
 func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpointPorts []int, clusterEndpoints []clusterEgressEndpoint, opts Options) K8sObject {
 	dynamic := dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic
 

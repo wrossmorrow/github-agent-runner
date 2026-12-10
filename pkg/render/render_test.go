@@ -3246,6 +3246,51 @@ func TestNetworkPolicyEgressPrivateAllowCIDRs(t *testing.T) {
 		}
 	})
 
+	t.Run("allow covering the block base only carves the allowed range", func(t *testing.T) {
+		// Regression guard: an allow whose prefix is longer than the strict
+		// block but which contains its base address (10.0.0.0/16 inside
+		// 10.0.0.0/8) must carve out only the /16, never drop the whole /8.
+		except := portsExcept(t, Options{EgressPrivateAllowCIDRs: []string{"10.0.0.0/16"}})
+		if containsString(except, "10.0.0.0/8") {
+			t.Fatalf("partial allow must not drop the whole strict CIDR 10.0.0.0/8: %#v", except)
+		}
+		var siblings []*net.IPNet
+		for _, e := range except {
+			if !strings.HasPrefix(e, "10.") || e == "169.254.169.254/32" {
+				continue
+			}
+			_, n, err := net.ParseCIDR(e)
+			if err != nil {
+				t.Fatalf("carve-out produced an invalid CIDR %q: %v", e, err)
+			}
+			siblings = append(siblings, n)
+		}
+		if len(siblings) < 2 {
+			t.Fatalf("allow 10.0.0.0/16 must split 10.0.0.0/8 into sibling CIDRs, got %#v", except)
+		}
+		covered := func(ip string) bool {
+			addr := net.ParseIP(ip)
+			for _, n := range siblings {
+				if n.Contains(addr) {
+					return true
+				}
+			}
+			return false
+		}
+		// The remainder of the /8 must stay excepted.
+		for _, outside := range []string{"10.1.0.1", "10.2.3.4", "10.128.0.1", "10.255.255.255"} {
+			if !covered(outside) {
+				t.Fatalf("carve-out siblings must still except %s (10.0.0.0/8 minus 10.0.0.0/16): %#v", outside, except)
+			}
+		}
+		// Only the allowed /16 is re-opened.
+		for _, inside := range []string{"10.0.0.0", "10.0.0.10", "10.0.128.1", "10.0.255.255"} {
+			if covered(inside) {
+				t.Fatalf("allowed %s must not stay excepted: %#v", inside, except)
+			}
+		}
+	})
+
 	t.Run("metadata /32s survive an over-broad allow", func(t *testing.T) {
 		except := portsExcept(t, Options{EgressPrivateAllowCIDRs: []string{"169.254.0.0/16"}})
 		for _, imds := range []string{"169.254.169.254/32", "169.254.170.2/32", "169.254.170.23/32"} {
