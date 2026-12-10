@@ -77,6 +77,12 @@ containerize-controller tag="latest":
 check-usage-sink:
     cd addons/usage-sink && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
 
+# build the optional Envoy ALS usage-sink add-on image
+containerize-usage-sink tag="latest":
+    docker build -f addons/usage-sink/Dockerfile \
+        -t {{ image_repository }}/{{ image_name_prefix }}-usage-sink:{{ tag }} \
+        addons/usage-sink
+
 # run formatting, static, build, and test checks for the config-validator-mcp add-on
 check-config-validator:
     cd addons/config-validator-mcp && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
@@ -87,11 +93,9 @@ containerize-config-validator tag="latest":
         -t {{ image_repository }}/{{ image_name_prefix }}-config-validator-mcp:{{ tag }} \
         .
 
-# build the optional Envoy ALS usage-sink add-on image
-containerize-usage-sink tag="latest":
-    docker build -f addons/usage-sink/Dockerfile \
-        -t {{ image_repository }}/{{ image_name_prefix }}-usage-sink:{{ tag }} \
-        addons/usage-sink
+# run formatting, static, build, and test checks for the optional egress-gate add-on
+check-egress-gate:
+    cd addons/egress-gate && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
 
 # copy canonical CRDs into the Helm chart crds/ directory
 sync-chart-crds:
