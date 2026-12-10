@@ -199,8 +199,9 @@ prefix:
 | `x-agentrunner-egress-escalation` | the escalation / denied CR ref (`namespace/name`) | omitted unless the escalation was recorded |
 | `x-agentrunner-egress-guidance` | the single-line guidance string | never — present on every 403 |
 
-**Static-mode scope** — this header suite (and the `<REASON_CODE>: <host>.
-<guidance>.` body shape above) describes the decision-point's denials. The
+**Static-mode scope** — this header suite (and the
+`<REASON_CODE>: <host>. <guidance>.` body shape above) describes the
+decision-point's denials. The
 static-mode bootstrap's own 403s are fixed `direct_response` replies: they
 carry only the `x-agentrunner-egress-reason: EGRESS_HOST_NOT_ALLOWED` header
 plus the compact `EGRESS_HOST_NOT_ALLOWED` body token (no host, escalation,
