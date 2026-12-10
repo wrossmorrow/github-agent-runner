@@ -280,8 +280,10 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 	checkBuildCacheWritability(kc, matching, report)
 	for _, dep := range matching {
 		checkDeploymentRefs(kc, dep, report)
+		checkEgressNetworkPolicy(kc, dep, report)
 		checkDeploymentGuardrails(dep, report)
 	}
+	checkEgressPolicyConfig(kc, opts, report)
 	checkEnvoyEgress(kc, matching, opts, report)
 }
 
@@ -593,6 +595,69 @@ func checkDeploymentRefs(kc *k8sChecker, dep v1alpha1.AgenticRunnerDeployment, r
 		Status:   StatusPass,
 		Message:  fmt.Sprintf("%s/%s toolchain, secrets, configmaps, and MCP refs all exist", ns, dep.Metadata.Name),
 	})
+}
+
+// checkEgressNetworkPolicy verifies the per-deployment egress NetworkPolicy
+// rendered by pkg/render (<deployment>-egress, built by buildNetworkPolicy)
+// exists in the deployment's namespace. A missing policy leaves the runner
+// pods with zero egress restrictions, so this is a hard failure rather than a
+// warning.
+func checkEgressNetworkPolicy(kc *k8sChecker, dep v1alpha1.AgenticRunnerDeployment, report *Report) {
+	ns := dep.Metadata.Namespace
+	name := dep.Metadata.Name + "-egress"
+	if kc.namespacedExists("networkpolicy", ns, name) {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.netpol." + dep.Metadata.Name,
+			Status:   StatusPass,
+			Message:  fmt.Sprintf("egress NetworkPolicy %s/%s exists in namespace %s", ns, name, ns),
+		})
+		return
+	}
+	report.Add(Check{
+		Category: CategoryKubernetes,
+		ID:       "k8s.netpol." + dep.Metadata.Name,
+		Status:   StatusFail,
+		Message:  fmt.Sprintf("egress NetworkPolicy %s was not found in namespace %s; the deployment's runner pods run with no egress restrictions", name, ns),
+		Hint:     fmt.Sprintf("Apply the %s NetworkPolicy rendered by pkg/render (agentrunner-render output) for %s/%s, or let the agentrunner-controller reconcile it.", name, dep.Metadata.Namespace, dep.Metadata.Name),
+	})
+}
+
+// checkEgressPolicyConfig warns about configurations where egress policy is
+// silently ineffective: --egress-strict-private-block disabled (RFC1918 :443
+// egress stays open per EGR-05b in docs/SECURITY.md) and CNIs known not to
+// enforce NetworkPolicy (kindnet on default kind; unconfigured AWS VPC CNI
+// has the same gap but is not detectable generically, so enforcement is
+// never confirmed by doctor alone).
+func checkEgressPolicyConfig(kc *k8sChecker, opts Options, report *Report) {
+	if !opts.EgressStrictPrivateBlock {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.egress_strict_private_block",
+			Status:   StatusWarn,
+			Message:  "--egress-strict-private-block is disabled: RFC1918 private-network egress on :443 remains allowed (see EGR-05b in docs/SECURITY.md)",
+			Hint:     "Enable --egress-strict-private-block (or the controller's egressStrictPrivateBlock value) once in-cluster gateway/CIDR allowlists cover the private networks you rely on.",
+		})
+	}
+	if kc.kindnetDetected() {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.netpol.enforcement",
+			Status:   StatusWarn,
+			Message:  "kindnet (default kind CNI) detected in kube-system: kindnet does not enforce NetworkPolicy by default, so egress policies may be accepted but ignored; doctor cannot confirm NetworkPolicy enforcement on CNIs it does not know either (e.g. an unconfigured AWS VPC CNI)",
+			Hint:     "Enable NetworkPolicy enforcement in your CNI (NetworkPolicy support in kindnet/kind, or policy enforcement in the AWS VPC CNI) before relying on runner egress policies.",
+		})
+	}
+}
+
+// kindnetDetected reports whether the kindnet CNI DaemonSets are present in
+// kube-system. This is a presence heuristic only (no CNI probing): kindnet
+// ships as either the in-tree kindnetd DaemonSet or the kindnet-cni chart's
+// kindnet-agent DaemonSet, neither of which enforces NetworkPolicy by
+// default.
+func (k *k8sChecker) kindnetDetected() bool {
+	return k.namespacedExists("daemonset", "kube-system", "kindnetd") ||
+		k.namespacedExists("daemonset", "kube-system", "kindnet-agent")
 }
 
 func secretName(ref *v1alpha1.SecretRef) string {
