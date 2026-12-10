@@ -1,0 +1,86 @@
+# Hardened reference Deployment for config-validator-mcp.
+#
+# - Fully air-gapped: no ServiceAccount token (automountServiceAccountToken:
+#   false), no Secrets, read-only root filesystem, /tmp backed by a size-limited
+#   emptyDir (subprocess temp dirs + HOME).
+# - Runs as nonroot (UID/GID 65532, debian:bookworm-slim base carrying glibc +
+#   libstdc++6 for the baked envoy binary); logs and metrics go to stdout /
+#   :9090 only.
+# - NetworkPolicy (networkpolicy.yaml) admits ingress on :8080 from
+#   agentrunner-managed pods only and denies ALL egress.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: config-validator-mcp
+  namespace: config-validator-mcp
+  labels:
+    app.kubernetes.io/name: config-validator-mcp
+    app.kubernetes.io/part-of: agentrunner
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: config-validator-mcp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: config-validator-mcp
+        app.kubernetes.io/part-of: agentrunner
+    spec:
+      # Air-gapped contract: no Kubernetes API access, no RBAC, no Secrets.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: config-validator-mcp
+          # Operator note: replace :latest with a versioned tag or digest
+          # before production use; with IfNotPresent, nodes that already
+          # pulled agentrunner-config-validator-mcp:latest would never pick
+          # up a newer build.
+          image: ghcr.io/wrossmorrow/agentrunner-config-validator-mcp:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: mcp
+              containerPort: 8080
+              protocol: TCP
+            - name: health
+              containerPort: 9090
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            # Subprocess temp dirs and HOME land here; readOnlyRootFilesystem
+            # makes this the only writable path in the container.
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9090
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9090
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

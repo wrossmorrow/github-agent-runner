@@ -1,0 +1,26 @@
+# ClusterIP Service fronting config-validator-mcp:
+#   :8080  Streamable HTTP MCP endpoint (/mcp)
+#   :9090  unauthenticated /healthz + /metrics
+# Agent runners reference it via the AgenticRunnerMCPServer example in
+# mcpserver.yaml (http://config-validator-mcp.config-validator-mcp.svc.cluster.local:8080/mcp).
+apiVersion: v1
+kind: Service
+metadata:
+  name: config-validator-mcp
+  namespace: config-validator-mcp
+  labels:
+    app.kubernetes.io/name: config-validator-mcp
+    app.kubernetes.io/part-of: agentrunner
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: config-validator-mcp
+  ports:
+    - name: mcp
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+    - name: health
+      port: 9090
+      targetPort: 9090
+      protocol: TCP

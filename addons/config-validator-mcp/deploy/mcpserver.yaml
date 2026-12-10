@@ -1,0 +1,39 @@
+# Example AgenticRunnerMCPServer wiring agent runners to the shared
+# config-validator-mcp service. Apply in the same namespace as the
+# AgenticRunnerDeployments that should reference it (referenced via
+# `spec.agent.mcpServerRefs[].name` or inlined under `spec.agent.mcpServers`).
+#
+# Replace `config-validator-mcp` in the URL with the namespace the
+# Deployment/Service from this directory was installed into.
+apiVersion: agentrunner.wrossmorrow.org/v1alpha1
+kind: AgenticRunnerMCPServer
+metadata:
+  name: config-validator
+  namespace: agentrunner-system
+spec:
+  # Remote Streamable-HTTP endpoint of the in-cluster service.
+  url: http://config-validator-mcp.config-validator-mcp.svc.cluster.local:8080/mcp
+  # Optional bearer-token auth: create a Secret in the runner namespace with
+  # the token under key `token`, then uncomment:
+  # authSecretRef:
+  #   name: config-validator-mcp-token
+  #   key: token
+  agentsMd: |
+    ## Config validators (config-validator MCP server)
+
+    Before finalizing any infrastructure edit in this repository, validate it
+    with the `config-validator` MCP server tools instead of assuming correctness:
+
+    - Envoy bootstrap/config changes (`*.yaml` consumed by Envoy or Envoy
+      Gateway): call `validate_envoy_bootstrap` with the candidate YAML.
+    - Kubernetes manifests (Deployments, Services, NetworkPolicies, CRs): call
+      `validate_k8s_manifests` with the full multi-document YAML.
+    - Helm charts: call `validate_helm_chart` with the chart files (and
+      overrides via `values_yaml`).
+    - GitHub Actions workflows: call `validate_github_workflow` with the
+      workflow YAML.
+
+    Fix every reported finding and re-validate until each tool reports the
+    manifest/config as valid; do not finalize an edit that still fails
+    validation. A result containing `"unavailable": true` means the validator
+    binary is missing in the MCP image — report it rather than retrying.
