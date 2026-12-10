@@ -159,9 +159,9 @@ runs:
         fi
 
         if [ "$force_with_lease_bool" = "true" ] && [ -d "$GITHUB_WORKSPACE/.git" ]; then
-          git -C "$GITHUB_WORKSPACE" config user.name "agentrunner-bot"
-          git -C "$GITHUB_WORKSPACE" config user.email "agentrunner-bot@users.noreply.github.com"
-          git -C "$GITHUB_WORKSPACE" config core.editor "true"
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$GITHUB_WORKSPACE" config user.name "agentrunner-bot"
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$GITHUB_WORKSPACE" config user.email "agentrunner-bot@users.noreply.github.com"
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$GITHUB_WORKSPACE" config core.editor "true"
         fi
 
         # Grant group-write on the checkout so the agent sidecar (UID 1000) can edit
@@ -171,6 +171,37 @@ runs:
           write_output=true
           chmod -R g+w "$GITHUB_WORKSPACE"
         fi
+
+        # EGR-13a: snapshot .git/config OUTSIDE the shared /home/runner/_work
+        # workspace before agentrunnerd runs. The agent sidecar gets group-write
+        # on the checkout (chmod -R g+w above, fsGroup 1001) and can plant
+        # runner-side code there (core.fsmonitor / diff.external / hooks) that
+        # post-run runner steps would execute. The EXIT trap restores the
+        # snapshot and purges .git/hooks. Fail-open: a failed snapshot only
+        # warns and never fails the job.
+        git_config_snapshot=""
+        git_config_restore=false
+        if [ -f "$GITHUB_WORKSPACE/.git/config" ]; then
+          git_config_snapshot="$(mktemp -d "${RUNNER_TEMP:-/tmp}/agentrunnerd-git-config.XXXXXX" 2>/dev/null || true)"
+          if [ -n "$git_config_snapshot" ] && cp "$GITHUB_WORKSPACE/.git/config" "$git_config_snapshot/config" 2>/dev/null; then
+            git_config_restore=true
+          else
+            echo "::warning::EGR-13a: could not snapshot $GITHUB_WORKSPACE/.git/config; skipping post-run restore"
+            git_config_snapshot=""
+          fi
+        fi
+
+        trap '
+          rm -f "$tmp_out"
+          if [ "$git_config_restore" = "true" ] && [ -f "$git_config_snapshot/config" ]; then
+            cp "$git_config_snapshot/config" "$GITHUB_WORKSPACE/.git/config" \
+              || echo "::warning::EGR-13a: could not restore .git/config after the run"
+          fi
+          if [ -n "$git_config_snapshot" ]; then
+            rm -rf "$git_config_snapshot"
+          fi
+          rm -rf "$GITHUB_WORKSPACE/.git/hooks"
+        ' EXIT
 
         jq -n \
           --arg workspace "$GITHUB_WORKSPACE" \

@@ -11,7 +11,12 @@ The patch is produced by copying ``.git/index`` to a temp file (cleaned up in a
 with ``GIT_INDEX_FILE`` pointed at the temp copy — the real ``.git/index`` is
 never touched, so this works even with a read-only ``.git/``. Every git call
 passes ``-c safe.directory=<workdir>`` so the agent (UID 1000) -> runner (UID 1001)
-ownership gap in the ARC pod topology still resolves.
+ownership gap in the ARC pod topology still resolves, plus
+``-c core.hooksPath=/dev/null -c core.fsmonitor=false`` (EGR-13a) so a
+prompt-injected agent cannot pivot into the unproxied runner container via
+planted git hooks or a ``core.fsmonitor`` command in the agent-writable
+``.git/config``, and ``--no-ext-diff`` on every diff invocation so a planted
+``diff.external`` program cannot execute (or blank out the patch) mid-run.
 
 Fail-open: git errors, missing/non-git workdir, read-only failures, or a patch
 exceeding the size cap all print ``::warning::`` and exit 0 with
@@ -49,6 +54,9 @@ from typing import Any
 from gh_api import write_github_output, append_step_summary
 
 DEFAULT_MAX_PATCH_BYTES = 5 * 1024 * 1024  # 5 MiB
+# EGR-13a: runner-side git invocations must never execute hooks or an
+# fsmonitor/diff.external program from the (agent-writable) checkout's .git.
+SANDBOX_GIT_FLAGS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
 WIP_PATCH_NAME = "wip.patch"
 # Well-known git empty-tree object id (diff base when HEAD cannot resolve).
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -155,7 +163,7 @@ class SnapshotError(Exception):
 
 
 def _git_cmd(workdir: str, *args: str) -> list[str]:
-    return ["git", "-c", f"safe.directory={workdir}", *args]
+    return ["git", "-c", f"safe.directory={workdir}", *SANDBOX_GIT_FLAGS, *args]
 
 
 def _git_env(workdir: str, index_file: str | None = None, object_dir: str | None = None, alt_object_dir: str | None = None) -> dict[str, str]:
@@ -456,7 +464,7 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
         os.close(fd)
         with open(tmp_patch, "wb") as patch_fp:
             proc = subprocess.run(
-                _git_cmd(abs_workdir, "diff", "--cached", "--binary", base_ref),
+                _git_cmd(abs_workdir, "diff", "--cached", "--binary", "--no-ext-diff", base_ref),
                 cwd=abs_workdir,
                 stdout=patch_fp,
                 stderr=subprocess.PIPE,
@@ -470,8 +478,7 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
             )
 
         porcelain_proc = subprocess.run(
-            ["git", "-c", f"safe.directory={abs_workdir}", "-c", "core.quotePath=false",
-             "status", "--porcelain"],
+            _git_cmd(abs_workdir, "-c", "core.quotePath=false", "status", "--porcelain"),
             cwd=abs_workdir,
             capture_output=True,
             text=False,
@@ -482,7 +489,7 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
             result["porcelain"] = [ln for ln in status_text.splitlines() if ln.strip()]
             result["files"] = _porcelain_paths(result["porcelain"])
 
-        stat_proc = _git(abs_workdir, ["diff", "--cached", "--stat", base_ref], env=env_idx, text=True)
+        stat_proc = _git(abs_workdir, ["diff", "--cached", "--stat", "--no-ext-diff", base_ref], env=env_idx, text=True)
         if stat_proc.returncode == 0:
             result["diff_stat"] = stat_proc.stdout.strip()
 

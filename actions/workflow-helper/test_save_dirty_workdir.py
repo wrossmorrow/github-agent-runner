@@ -276,6 +276,53 @@ class TestSafetyFlag(TestHelpers):
             self.assertEqual(cmd[1], "-c")
             self.assertEqual(cmd[2], f"safe.directory={os.path.abspath(repo)}")
 
+    def test_every_git_call_disables_hooks_and_fsmonitor(self) -> None:
+        """EGR-13a: runner-side git must not run hooks or fsmonitor from the
+        agent-writable .git (planted core.fsmonitor / diff.external / hooks
+        would execute code in the unproxied runner container)."""
+        repo = make_repo(self.tmp)
+        out_dir = os.path.join(self.tmp, "out")
+        with open(os.path.join(repo, "file.txt"), "w") as fh:
+            fh.write("dirty\n")
+        calls = []
+        real_run = subprocess.run
+
+        def spy(cmd: Any, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess:
+            calls.append(list(cmd))
+            return real_run(cmd, *args, **kwargs)
+
+        with patch.object(save_dirty_workdir.subprocess, "run", spy):
+            result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok")
+        git_calls = [c for c in calls if isinstance(c, list) and c and c[0] == "git"]
+        self.assertTrue(git_calls)
+        for cmd in git_calls:
+            self.assertIn("core.hooksPath=/dev/null", cmd)
+            self.assertIn("core.fsmonitor=false", cmd)
+            # The disabling flags must be actual -c config assignments, not
+            # free-floating arguments.
+            for i in range(1, len(cmd) - 1):
+                if cmd[i] in ("core.hooksPath=/dev/null", "core.fsmonitor=false"):
+                    self.assertEqual(cmd[i - 1], "-c")
+
+    def test_planted_fsmonitor_in_git_config_does_not_execute(self) -> None:
+        """EGR-13a regression: a core.fsmonitor / diff.external program planted
+        by the agent in .git/config must never run during snapshot."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        # Agent-planted execution hooks in .git/config (valid config entries).
+        git_cmd(repo, "config", "core.fsmonitor", f"/bin/touch {marker}")
+        git_cmd(repo, "config", "diff.external", f"/bin/touch {marker}")
+        with open(os.path.join(repo, "file.txt"), "w") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(os.path.exists(marker))
+        # The planted diff.external must not blank out the captured patch.
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
     def test_workdir_owned_by_different_uid_succeeds(self) -> None:
         if os.geteuid() != 0:
             self.skipTest("requires root to chown the workdir to another UID")
