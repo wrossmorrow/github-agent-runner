@@ -3323,6 +3323,21 @@ func TestNetworkPolicyEgressPrivateAllowCIDRs(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("IPv4-mapped IPv6 allow CIDRs are ignored, not carved", func(t *testing.T) {
+		// ::ffff:10.0.0.0/104 parses and passes the To4() family check, but
+		// its 16-byte mask with Ones()>32 breaks the bisection in
+		// subtractOne (index out of range). Non-pure-IPv4 allows must be
+		// ignored per the documented fail-closed contract.
+		except := portsExcept(t, Options{
+			EgressPrivateAllowCIDRs: []string{"::ffff:10.0.0.0/104", "2001:db8::/32"},
+		})
+		for _, c := range strictPrivateBlockCIDRs {
+			if !containsString(except, c) {
+				t.Fatalf("IPv4-mapped/IPv6 allows must not drop %s from except: %#v", c, except)
+			}
+		}
+	})
 }
 
 func containsString(vals []string, v string) bool {

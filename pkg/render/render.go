@@ -1905,14 +1905,21 @@ func strictPrivateBlockEnabled(opts Options) bool {
 // block, splitting block entries via CIDR math when an allow only overlaps
 // them partially (allowing 10.1.0.0/16 replaces 10.0.0.0/8 with the /8-minus-
 // /16 sibling CIDRs; an allow covering a whole block CIDR drops it entirely).
-// Invalid allow entries are ignored; when no allow parses, block is returned
+// Invalid allow entries — and entries whose mask is not pure IPv4 (IPv4-mapped
+// IPv6 forms like ::ffff:10.0.0.0/104 carry a 16-byte mask that breaks the
+// bisection math) — are ignored; when no allow parses, block is returned
 // unchanged (caller-visible CIDR strings are preserved verbatim).
 func carveAllowedCIDRs(block, allow []string) []string {
 	allows := make([]*net.IPNet, 0, len(allow))
 	for _, a := range allow {
-		if _, ipNet, err := net.ParseCIDR(strings.TrimSpace(a)); err == nil {
-			allows = append(allows, ipNet)
+		// Skip non-IPv4 masks: IPv4-mapped forms such as ::ffff:10.0.0.0/104
+		// parse fine and pass the To4() family check but carry a 16-byte mask
+		// with Ones()>32, which breaks the bisection in subtractOne.
+		_, ipNet, err := net.ParseCIDR(strings.TrimSpace(a))
+		if err != nil || len(ipNet.Mask) != net.IPv4len {
+			continue
 		}
+		allows = append(allows, ipNet)
 	}
 	if len(allows) == 0 {
 		return block
