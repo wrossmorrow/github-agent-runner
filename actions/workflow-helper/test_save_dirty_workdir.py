@@ -52,7 +52,7 @@ def capture_main(argv: list[str], env_overrides: dict[str, str] | None = None) -
     """Run main() capturing exit code, stdout and stderr."""
     out = io.StringIO()
     env_overrides = env_overrides or {}
-    keys = ["WORKDIR", "OUT_DIR", "MAX_PATCH_BYTES", "GITHUB_WORKSPACE", "RUNNER_TEMP", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"]
+    keys = ["WORKDIR", "OUT_DIR", "MAX_PATCH_BYTES", "GITHUB_WORKSPACE", "RUNNER_TEMP", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", save_dirty_workdir.REDACT_TOKENS_ENV]
     saved = {k: os.environ.get(k) for k in keys}
     for k in keys:
         os.environ.pop(k, None)
@@ -438,6 +438,175 @@ class TestGitAddErrorMessage(TestHelpers):
         self.assertTrue(result["error"])
         self.assertNotIn("b'", result["error"])
         self.assertIn("fatal:", result["error"].lower())
+
+
+def ghp_token(seed: str = "A") -> str:
+    """Build a syntactically valid classic PAT (ghp_ + 36 alphanumerics)."""
+    return "ghp_" + (seed * 36)[:36]
+
+
+class TestRedaction(TestHelpers):
+    def _dirty_repo_with(self, tmp: str, content: str) -> tuple[str, str]:
+        repo = make_repo(tmp)
+        out_dir = os.path.join(tmp, "out")
+        with open(os.path.join(repo, "notes.txt"), "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return repo, out_dir
+
+    def test_classic_ghp_token_is_redacted_with_warning(self) -> None:
+        token = ghp_token("B")
+        repo, out_dir = self._dirty_repo_with(self.tmp, f"token={token}\n")
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::", stdout)
+        self.assertIn("github-token", stdout)
+        self.assertNotIn(token, stdout)
+        with open(os.path.join(out_dir, "wip.patch"), "rb") as fh:
+            patch = fh.read()
+        self.assertNotIn(token.encode(), patch)
+        self.assertIn(b"[REDACTED:github-token]", patch)
+        with open(os.path.join(out_dir, "manifest.json")) as fh:
+            manifest = json.load(fh)
+        self.assertEqual(manifest["redacted_kinds"], ["github-token"])
+
+    def test_ghs_server_token_is_redacted(self) -> None:
+        token = "ghs_" + ("C" * 36)
+        repo, out_dir = self._dirty_repo_with(self.tmp, f"server={token}\n")
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        self.assertIn("github-token", stdout)
+        with open(os.path.join(out_dir, "wip.patch"), "rb") as fh:
+            patch = fh.read()
+        self.assertNotIn(token.encode(), patch)
+        self.assertIn(b"[REDACTED:github-token]", patch)
+
+    def test_fine_grained_github_pat_is_redacted(self) -> None:
+        token = "github_pat_" + "11ABCdefGHIjklmnopqrstuv_WxYz0123456789abcdefghijklmnop"
+        repo, out_dir = self._dirty_repo_with(self.tmp, f"pat={token}\n")
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        self.assertIn("github-pat", stdout)
+        self.assertNotIn(token, stdout)
+        with open(os.path.join(out_dir, "wip.patch"), "rb") as fh:
+            patch = fh.read()
+        self.assertNotIn(token.encode(), patch)
+        self.assertIn(b"[REDACTED:github-pat]", patch)
+
+    def test_aws_access_key_is_redacted(self) -> None:
+        key = "AKIA" + ("D" * 16)
+        repo, out_dir = self._dirty_repo_with(self.tmp, f"aws_access_key_id = {key}\n")
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        self.assertIn("aws-access-key", stdout)
+        with open(os.path.join(out_dir, "wip.patch"), "rb") as fh:
+            patch = fh.read()
+        self.assertNotIn(key.encode(), patch)
+        self.assertIn(b"[REDACTED:aws-access-key]", patch)
+
+    def test_configured_token_env_values_are_redacted(self) -> None:
+        gw_token = "gw-super-secret-token-value-123"
+        sink_token = "sink-secret-token-value-456"
+        repo, out_dir = self._dirty_repo_with(
+            self.tmp, f"gateway: {gw_token}\nsink: {sink_token}\n"
+        )
+        code, stdout = run_helper(
+            repo, out_dir,
+            env_overrides={save_dirty_workdir.REDACT_TOKENS_ENV: f"gateway={gw_token}\n{sink_token}\n"},
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("configured-token", stdout)
+        self.assertNotIn(gw_token, stdout)
+        self.assertNotIn(sink_token, stdout)
+        with open(os.path.join(out_dir, "wip.patch"), "rb") as fh:
+            patch = fh.read()
+        self.assertNotIn(gw_token.encode(), patch)
+        self.assertNotIn(sink_token.encode(), patch)
+        self.assertIn(b"[REDACTED:configured-token]", patch)
+
+    def test_short_configured_tokens_are_ignored(self) -> None:
+        repo, out_dir = self._dirty_repo_with(self.tmp, "short: abc123\n")
+        code, stdout = run_helper(
+            repo, out_dir,
+            env_overrides={save_dirty_workdir.REDACT_TOKENS_ENV: "abc123"},
+        )
+        self.assertEqual(code, 0)
+        self.assertNotIn("::warning::wip.patch", stdout)
+        with open(os.path.join(out_dir, "wip.patch"), "rb") as fh:
+            patch = fh.read()
+        self.assertIn(b"abc123", patch)
+
+    def test_clean_patch_is_untouched(self) -> None:
+        repo, out_dir = self._dirty_repo_with(self.tmp, "nothing secret here\n")
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        self.assertNotIn("credential pattern", stdout)
+        self.assertNotIn("[REDACTED:", stdout)
+        with open(os.path.join(out_dir, "wip.patch"), "rb") as fh:
+            patch = fh.read()
+        self.assertNotIn(b"[REDACTED:", patch)
+        self.assertIn(b"nothing secret here", patch)
+        with open(os.path.join(out_dir, "manifest.json")) as fh:
+            manifest = json.load(fh)
+        self.assertNotIn("redacted_kinds", manifest)
+
+    def test_redacted_patch_still_applies_with_framing_preserved(self) -> None:
+        token = ghp_token("E")
+        repo, out_dir = self._dirty_repo_with(self.tmp, f"deploy_key={token}\nextra=ok\n")
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        patch_path = os.path.join(out_dir, "wip.patch")
+        with open(patch_path, "rb") as fh:
+            patch = fh.read()
+        # Patch framing is intact: diff header + git-style hunk markers.
+        self.assertIn(b"diff --git a/notes.txt b/notes.txt", patch)
+        self.assertIn(b"@@", patch)
+        self.assertIn(b"+++ b/notes.txt", patch)
+        # Applies cleanly onto a pristine clone; redacted content lands.
+        clone = os.path.join(self.tmp, "clone")
+        git_cmd(repo, "clone", "-q", repo, clone)
+        apply_check = git_cmd(clone, "apply", "--check", patch_path)
+        self.assertEqual(apply_check.returncode, 0, apply_check.stderr)
+        apply_result = git_cmd(clone, "apply", patch_path)
+        self.assertEqual(apply_result.returncode, 0, apply_result.stderr)
+        with open(os.path.join(clone, "notes.txt"), encoding="utf-8") as fh:
+            applied = fh.read()
+        self.assertNotIn(token, applied)
+        self.assertIn("[REDACTED:github-token]", applied)
+
+    def test_cap_exceeded_still_wins_over_redaction(self) -> None:
+        repo = make_repo(self.tmp)
+        out_dir = os.path.join(self.tmp, "out")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write(f"{ghp_token('F')}\n" + "x" * 4096)
+        code, stdout = run_helper(repo, out_dir, max_bytes=1024)
+        self.assertEqual(code, 0)
+        self.assertIn("cap", stdout)
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "wip.patch")))
+
+    def test_redaction_helper_kinds_are_deduplicated_and_ordered(self) -> None:
+        data = (
+            f"a {ghp_token('7')} b github_pat_11ABCDEFGHIJKLMNOPQRSTUVwxYZ012 c AKIA{'9' * 16} d {ghp_token('7')}\n"
+        ).encode("utf-8")
+        redacted, kinds = save_dirty_workdir.redact_patch_bytes(data)
+        self.assertEqual(kinds, ["github-pat", "github-token", "aws-access-key"])
+        self.assertNotIn(b"ghp_", redacted)
+        self.assertNotIn(b"AKIA", redacted)
+
+    def test_redaction_failure_discards_patch_failing_open(self) -> None:
+        repo = make_repo(self.tmp)
+        out_dir = os.path.join(self.tmp, "out")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+
+        def boom(data: bytes):
+            raise RuntimeError("redaction blew up")
+
+        with patch.object(save_dirty_workdir, "redact_patch_bytes", boom):
+            result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "error")
+        self.assertFalse(result["has_changes"])
+        self.assertIn("redaction", result["warning"])
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "wip.patch")))
 
 
 class TestGitOutput(TestHelpers):

@@ -22,6 +22,16 @@ diffed against git's empty tree and ``base_ref``/``head_sha`` are reported as
 ``empty-tree``/blank. When the run does not write a patch (clean, cap_exceeded,
 or an error), any pre-existing ``wip.patch`` left in the out dir by an earlier
 run is removed so consumers never apply stale content.
+
+Before ``wip.patch`` is written, its body is scanned for known credential
+patterns (``ghs_``/``ghp_`` GitHub tokens, ``github_pat_`` fine-grained PATs,
+``AKIA``-style AWS access key ids, plus any bearer/token values listed in the
+``AGENTRUNNER_REDACT_TOKENS`` env var — newline/semicolon/comma separated,
+each entry either a bare token value or ``name=value``) and every match is
+replaced with a ``[REDACTED:<kind>]`` marker. A ``::warning::`` names the
+redacted pattern kinds (never the values). If redaction itself fails, the
+snapshot is discarded (no patch written) with a ``::warning::`` so credentials
+are never uploaded — the fail-open contract (exit 0) is preserved.
 """
 
 from __future__ import annotations
@@ -43,6 +53,68 @@ WIP_PATCH_NAME = "wip.patch"
 # Well-known git empty-tree object id (diff base when HEAD cannot resolve).
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 MANIFEST_NAME = "manifest.json"
+
+# Env var listing extra token values to redact from the patch, separated by
+# newlines, semicolons, or commas. Each entry is either a bare token value or
+# ``name=value`` (the value half is redacted). Entries shorter than
+# _MIN_CONFIGURED_TOKEN_LEN bytes are ignored to avoid corrupting benign text.
+REDACT_TOKENS_ENV = "AGENTRUNNER_REDACT_TOKENS"
+_MIN_CONFIGURED_TOKEN_LEN = 8
+
+# Known credential patterns matched against the raw patch bytes (the prefixes
+# are ASCII, so byte-level matching is safe even for binary patches; the
+# base85-encoded GIT binary patch payloads cannot contain these plaintext
+# shapes). Order matters: the fine-grained-PAT pattern must be tried before
+# the classic ghp_/ghs_ pattern in case of overlap.
+_KNOWN_CREDENTIAL_PATTERNS: list[tuple[str, re.Pattern[bytes]]] = [
+    ("github-pat", re.compile(rb"github_pat_[0-9A-Za-z_]{22,250}")),
+    ("github-token", re.compile(rb"gh[ps]_[A-Za-z0-9]{36}")),
+    ("aws-access-key", re.compile(rb"AKIA[0-9A-Z]{16}")),
+]
+_CONFIGURED_TOKEN_KIND = "configured-token"
+
+
+def _redaction_marker(kind: str) -> bytes:
+    return b"[REDACTED:" + kind.encode("utf-8") + b"]"
+
+
+def _configured_tokens() -> list[bytes]:
+    """Parse configured token values from ``$AGENTRUNNER_REDACT_TOKENS``."""
+    raw = os.environ.get(REDACT_TOKENS_ENV, "")
+    tokens: list[bytes] = []
+    for chunk in re.split(r"[\n;,]", raw):
+        entry = chunk.strip()
+        if not entry:
+            continue
+        if "=" in entry:
+            # ``name=value`` form: redact the value half only.
+            entry = entry.split("=", 1)[1].strip()
+        if len(entry) < _MIN_CONFIGURED_TOKEN_LEN:
+            continue
+        tokens.append(entry.encode("utf-8"))
+    return tokens
+
+
+def redact_patch_bytes(data: bytes) -> tuple[bytes, list[str]]:
+    """Replace known credential patterns in a patch with ``[REDACTED:<kind>]``.
+
+    Returns the redacted bytes and the ordered, de-duplicated list of pattern
+    kinds that were redacted. Patch framing (diff headers, ``@@`` hunk counts,
+    ``+``/``-``/context markers) is preserved byte-for-byte apart from the
+    replaced credential substrings, so the patch keeps its ``git apply`` shape.
+    """
+    kinds: list[str] = []
+    for kind, pattern in _KNOWN_CREDENTIAL_PATTERNS:
+        data, count = pattern.subn(_redaction_marker(kind), data)
+        if count and kind not in kinds:
+            kinds.append(kind)
+    marker = _redaction_marker(_CONFIGURED_TOKEN_KIND)
+    for token in _configured_tokens():
+        if token in data:
+            data = data.replace(token, marker)
+            if _CONFIGURED_TOKEN_KIND not in kinds:
+                kinds.append(_CONFIGURED_TOKEN_KIND)
+    return data, kinds
 
 
 class SnapshotError(Exception):
@@ -115,6 +187,7 @@ def _result() -> dict[str, Any]:
         "cap_exceeded": False,
         "diff_stat": "",
         "error": "",
+        "redacted_kinds": [],
     }
 
 
@@ -192,6 +265,8 @@ def _write_manifest(result: dict[str, Any], out_dir: str) -> None:
     }
     if result["cap_exceeded"]:
         manifest["cap_exceeded"] = True
+    if result.get("redacted_kinds"):
+        manifest["redacted_kinds"] = result["redacted_kinds"]
     if result["error"]:
         manifest["error"] = result["error"]
     if result["warning"]:
@@ -386,6 +461,19 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
                 f"({patch_bytes} bytes); see manifest.json for details"
             )
         else:
+            # Redact known credential patterns before the patch is written; a
+            # redaction failure discards the snapshot (fail-open: warn + no
+            # patch) so credentials are never uploaded to artifact storage.
+            try:
+                with open(tmp_patch, "rb") as fh:
+                    patch_data = fh.read()
+                redacted, kinds = redact_patch_bytes(patch_data)
+                if kinds:
+                    with open(tmp_patch, "wb") as fh:
+                        fh.write(redacted)
+                    result["redacted_kinds"] = kinds
+            except Exception as exc:  # noqa: BLE001 - fail-open, never block on redaction
+                raise SnapshotError(f"credential redaction failed; snapshot discarded: {exc}")
             result["status"] = "ok"
             result["has_changes"] = True
             patch_path = os.path.join(out_dir_abs, WIP_PATCH_NAME)
@@ -490,6 +578,11 @@ def main(argv: list[str] | None = None) -> int:
             f"::notice::captured dirty workdir "
             f"({result['patch_bytes']} bytes, {len(result['files'])} file(s)) -> {result['patch_path']}"
         )
+        if result.get("redacted_kinds"):
+            print(
+                "::warning::wip.patch contained credential pattern(s) that were redacted "
+                f"before upload: {', '.join(result['redacted_kinds'])} (values withheld)"
+            )
     elif result["status"] == "clean":
         print("::notice::no changes detected in the workdir; no patch written")
     elif result["status"] == "cap_exceeded":

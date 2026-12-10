@@ -277,6 +277,7 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 
 	checkSeparationOfPowers(matching, report)
 	checkGitHubCredentialScope(matching, report)
+	checkBuildCacheWritability(kc, matching, report)
 	for _, dep := range matching {
 		checkDeploymentRefs(kc, dep, report)
 		checkDeploymentGuardrails(dep, report)
@@ -632,6 +633,74 @@ func checkDeploymentGuardrails(dep v1alpha1.AgenticRunnerDeployment, report *Rep
 		Status:   StatusPass,
 		Message:  fmt.Sprintf("%s/%s write-branch guardrails look healthy", dep.Metadata.Namespace, dep.Metadata.Name),
 	})
+}
+
+// checkBuildCacheWritability warns when a read-only (non-write-branch)
+// deployment references an AgenticRunnerBuildCache that would be mounted
+// writable: the referenced cache's spec.readOnly applies unless overridden by
+// spec.buildCacheRef.readOnly, and cache backends such as hostPath or a
+// ReadWriteMany PVC imply shared writes across pods. A read-only agent session
+// that can write the cache could stage data into it — or poison cached
+// packages consumed by other pods (including write-branch authors).
+func checkBuildCacheWritability(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, report *Report) {
+	for _, dep := range deps {
+		if effectiveMode(dep.Spec.Agent.Mode) == v1alpha1.AgentModeWriteBranch {
+			continue
+		}
+		ref := dep.Spec.BuildCacheRef
+		if ref == nil {
+			continue
+		}
+		name := strings.TrimSpace(ref.Name)
+		if name == "" {
+			continue
+		}
+		ns := dep.Metadata.Namespace
+		out, _, err := kc.kubectl("get", "agenticrunnerbuildcache", name, "-n", ns, "-o", "json")
+		if err != nil {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       "k8s.build_cache." + dep.Metadata.Name,
+				Status:   StatusWarn,
+				Message:  fmt.Sprintf("read-only deployment %s/%s references AgenticRunnerBuildCache %q, but it could not be inspected to verify its mount is read-only", ns, dep.Metadata.Name, name),
+				Hint:     fmt.Sprintf("Ensure the AgenticRunnerBuildCache %s/%s exists and mount it read-only (spec.readOnly=true or spec.buildCacheRef.readOnly=true) so a compromised review session cannot write shared cache storage.", ns, name),
+			})
+			continue
+		}
+		var cache v1alpha1.AgenticRunnerBuildCache
+		if err := json.Unmarshal(out, &cache); err != nil {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       "k8s.build_cache." + dep.Metadata.Name,
+				Status:   StatusWarn,
+				Message:  fmt.Sprintf("read-only deployment %s/%s references AgenticRunnerBuildCache %q, but its spec could not be parsed: %v", ns, dep.Metadata.Name, name, err),
+				Hint:     "Mount the cache read-only (spec.readOnly=true or spec.buildCacheRef.readOnly=true) so a compromised review session cannot write shared cache storage.",
+			})
+			continue
+		}
+		readOnly := cache.Spec.ReadOnly
+		if ref.ReadOnly != nil {
+			readOnly = *ref.ReadOnly
+		}
+		if readOnly {
+			continue
+		}
+		backend := "persistentVolumeClaim"
+		switch {
+		case cache.Spec.HostPath != nil:
+			backend = "hostPath"
+		case cache.Spec.PersistentVolumeClaim != nil:
+			backend = "persistentVolumeClaim"
+		}
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.build_cache." + dep.Metadata.Name,
+			Status:   StatusWarn,
+			Message: fmt.Sprintf("read-only deployment %s/%s mounts the AgenticRunnerBuildCache %q writable (backend=%s, readOnly unset): a compromised review session could stage data into, or poison cached packages consumed by, other pods sharing this cache",
+				ns, dep.Metadata.Name, name, backend),
+			Hint: "Set spec.buildCacheRef.readOnly=true (or spec.readOnly=true on the AgenticRunnerBuildCache), or give the deployment a deployment-private build cache.",
+		})
+	}
 }
 
 func effectiveMode(mode string) string {
