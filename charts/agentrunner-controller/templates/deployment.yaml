@@ -58,9 +58,10 @@ spec:
             {{- if .Values.controller.egressDNSAllowCIDRs }}
             - --egress-dns-allow-cidrs={{ join "," .Values.controller.egressDNSAllowCIDRs }}
             {{- end }}
-            {{- if .Values.controller.egressStrictPrivateBlock }}
-            - --egress-strict-private-block
+            {{- if .Values.controller.egressPrivateAllowCIDRs }}
+            - --egress-private-allow-cidrs={{ join "," .Values.controller.egressPrivateAllowCIDRs }}
             {{- end }}
+            - --egress-strict-private-block={{ .Values.controller.egressStrictPrivateBlock }}
             {{- if .Values.controller.leaderElect }}
             - --leader-elect
             {{- end }}

@@ -31,8 +31,9 @@ controller:
   # decision-point / proctor / grant-watch options only apply to
   # spec.agent.egress.mode=dynamic deployments).
   # Empty envoyImage/decisionPointImage/egressProctorAddress keep the
-  # controller binary defaults; empty kubernetesAPIEgressCIDRs and
-  # egressStrictPrivateBlock=false are the render defaults.
+  # controller binary defaults; empty kubernetesAPIEgressCIDRs is the render
+  # default, and egressStrictPrivateBlock defaults to true (default-on
+  # strict private block, EGR-05b).
   # Pinned to the smoke-tested v1.40 line (matches render.DefaultEnvoyImage).
   envoyImage: envoyproxy/envoy:v1.40-latest
   decisionPointImage: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest
@@ -43,12 +44,21 @@ controller:
   # (kube-dns pods + GKE NodeLocal DNSCache 169.254.20.10/32). Use for custom
   # upstream resolvers (e.g. outside-cluster resolvers on a VPC).
   egressDNSAllowCIDRs: []
+  # CIDRs allowed for the internet :443/endpoint-port egress rule despite
+  # strict mode (escape hatch for non-K8s private endpoints: private-VPC
+  # gateways, .internal hostnames on NO_PROXY). Each allowed CIDR is carved
+  # out of the strict deny list; cloud-metadata CIDRs are never carved out.
+  # No-op when egressStrictPrivateBlock=false.
+  egressPrivateAllowCIDRs: []
   # Blocks RFC1918, link-local 169.254.0.0/16 (incl. 169.254.169.254/32
-  # cloud metadata), and CGNAT 100.64.0.0/10 egress. Caveat: static renders
-  # have no kubernetesAPIEgressCIDRs exception, so with strict mode on an
-  # internal (NO_PROXY, RFC1918) http endpoint loses NetworkPolicy egress
-  # (fail-closed) until automatic endpoint-exception derivation lands.
-  egressStrictPrivateBlock: false
+  # cloud metadata), and CGNAT 100.64.0.0/10 egress. Default on (EGR-05b):
+  # set false only as an explicit opt-out. Behavior changes for existing
+  # deployments: dynamic mode with empty kubernetesAPIEgressCIDRs renders
+  # the fail-closed 192.0.2.1/32 placeholder (set the API CIDRs), and strict
+  # mode with a non-cluster DNS proctor address renders no proctor egress
+  # path. Prefer egressPrivateAllowCIDRs to re-allow specific private
+  # networks instead of opting out.
+  egressStrictPrivateBlock: true
 
 podAnnotations: {}
 

@@ -627,19 +627,20 @@ func checkEgressNetworkPolicy(kc *k8sChecker, dep v1alpha1.AgenticRunnerDeployme
 }
 
 // checkEgressPolicyConfig warns about configurations where egress policy is
-// silently ineffective: --egress-strict-private-block disabled (RFC1918 :443
-// egress stays open per EGR-05b in docs/SECURITY.md) and CNIs known not to
-// enforce NetworkPolicy (kindnet on default kind; unconfigured AWS VPC CNI
-// has the same gap but is not detectable generically, so enforcement is
-// never confirmed by doctor alone).
+// silently ineffective: --egress-strict-private-block explicitly disabled
+// (the RFC1918 :443 block is default-on per EGR-05b in docs/SECURITY.md, so
+// a WARN here signals an operator opt-out) and CNIs known not to enforce
+// NetworkPolicy (kindnet on default kind; unconfigured AWS VPC CNI has the
+// same gap but is not detectable generically, so enforcement is never
+// confirmed by doctor alone).
 func checkEgressPolicyConfig(kc *k8sChecker, opts Options, report *Report) {
 	if !opts.EgressStrictPrivateBlock {
 		report.Add(Check{
 			Category: CategoryKubernetes,
 			ID:       "k8s.egress_strict_private_block",
 			Status:   StatusWarn,
-			Message:  "--egress-strict-private-block is disabled: RFC1918 private-network egress on :443 remains allowed (see EGR-05b in docs/SECURITY.md)",
-			Hint:     "Enable --egress-strict-private-block (or the controller's egressStrictPrivateBlock value) once in-cluster gateway/CIDR allowlists cover the private networks you rely on.",
+			Message:  "--egress-strict-private-block is explicitly disabled (opt-out): RFC1918 private-network egress on :443 remains allowed (default-on block per EGR-05b in docs/SECURITY.md)",
+			Hint:     "Re-enable --egress-strict-private-block (or the controller's egressStrictPrivateBlock value); to keep specific private networks reachable (private-VPC gateways, .internal hostnames on NO_PROXY), carve them out with --egress-private-allow-cidrs (egressPrivateAllowCIDRs) instead of disabling the whole block.",
 		})
 	}
 	if kc.kindnetDetected() {
