@@ -463,8 +463,8 @@ func paragraphCapped(text string, i int) string {
 // paragraphBreakLine reports whether line cannot continue an open paragraph
 // under CommonMark: a blank line (only spaces/tabs), or a line beginning a
 // block that interrupts a paragraph — an ATX heading, a thematic break, a
-// blockquote marker, an unordered list marker, an ordered list marker
-// starting at 1, or an HTML block start that may interrupt a paragraph
+// setext H1 underline, a blockquote marker, an unordered list marker, an
+// ordered list marker starting at 1, or an HTML block start that may interrupt a paragraph
 // (comment/processing-instruction/CDATA declarations, `<!` + uppercase, or a
 // block-level tag name). Lines indented four or more spaces/tabs are paragraph
 // continuation content (indented code cannot interrupt a paragraph) and never
@@ -497,6 +497,14 @@ func paragraphBreakLine(line string) bool {
 		// Thematic break (3+ of -, _, * with only spaces/tabs) or unordered
 		// list marker (bullet followed by a space, tab, or end of line).
 		return isThematicBreak(line[i:]) || len(line) == i+1 || line[i+1] == ' ' || line[i+1] == '\t'
+	case '=':
+		// Setext H1 underline: one or more '=' followed only by spaces/tabs
+		// terminates the open paragraph, so a code span cannot span it.
+		j := i
+		for j < len(line) && line[j] == '=' {
+			j++
+		}
+		return j > i && strings.Trim(line[j:], " \t") == ""
 	default:
 		if line[i] >= '0' && line[i] <= '9' {
 			return interruptsAsOrderedListOne(line[i:])

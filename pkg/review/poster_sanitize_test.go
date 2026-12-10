@@ -397,6 +397,9 @@ func TestSanitizeOutboundMarkdownBlockInterruptSpanBound(t *testing.T) {
 		"1) one",
 		"<div>",
 		"<!-- comment -->",
+		"===",
+		"===== ",
+		"   ===",
 	}
 	for _, head := range interrupters {
 		in := "`x\n" + head + "\n![leak](https://attacker.com/x.png)\n`"
@@ -404,6 +407,15 @@ func TestSanitizeOutboundMarkdownBlockInterruptSpanBound(t *testing.T) {
 		if got := SanitizeOutboundMarkdown(in); got != want {
 			t.Fatalf("interrupting line %q bypassed span bound:\ngot:\n%q\nwant:\n%q", head, got, want)
 		}
+	}
+
+	// Regression: the reviewer-reported bypass — a setext H1 underline
+	// terminates the paragraph (the '`open' line becomes an H1), so the
+	// backticks must not pair across it and the image must be defanged.
+	in := "`open\n===\n![leak](https://attacker.com/x.png)\n`\n"
+	got := SanitizeOutboundMarkdown(in)
+	if strings.Contains(got, "attacker.com/x.png") {
+		t.Fatalf("setext H1 underline bypassed span bound:\n%q", got)
 	}
 
 	// CommonMark-correct pass-throughs: constructs that do NOT interrupt a
@@ -417,6 +429,11 @@ func TestSanitizeOutboundMarkdownBlockInterruptSpanBound(t *testing.T) {
 		"a `b\n<span>\n![alt](https://attacker.com/x.png)\nc` end\n",
 		// A lone dash or hash run without the heading/bullet shape continues.
 		"a `b\n-hashtag\n![alt](https://attacker.com/x.png)\nc` end\n",
+		// A run of '=' with trailing non-whitespace is not a setext underline,
+		// and neither is an '=' run interrupted by whitespace in the middle.
+		"a `b\n===x\n![alt](https://attacker.com/x.png)\nc` end\n",
+		"a `b\n= =\n![alt](https://attacker.com/x.png)\nc` end\n",
+		"a `b\n=\t=\n![alt](https://attacker.com/x.png)\nc` end\n",
 	}
 	for _, in := range pass {
 		if got := SanitizeOutboundMarkdown(in); got != in {
