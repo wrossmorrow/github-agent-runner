@@ -74,17 +74,24 @@ const (
 
 // strictPrivateBlockCIDRs are the ranges --egress-strict-private-block denies
 // by absence (deny-by-absence: the egress rules simply exclude them, and
-// Egress-only NetworkPolicy semantics deny anything not allowed). RFC1918 +
-// the cloud metadata IP; the outer DNS-rebinding guardrail. Known friction:
-// blanket blocking breaks private-IP gateway/session-sink/MCP endpoints
-// reached directly (they're on NO_PROXY); automatic endpoint-exception
-// derivation is deferred, so exceptions must be covered by the configured
-// Kubernetes-API CIDRs and the proctor namespace rule.
+// Egress-only NetworkPolicy semantics deny anything not allowed). RFC1918,
+// the full link-local range 169.254.0.0/16 (cloud metadata plus vCenter/ESXi
+// hosts, router UIs, other metadata variants), and CGNAT 100.64.0.0/10
+// (RFC 6598, common EKS/GKE/Cilium pod and service CIDRs); the outer
+// DNS-rebinding guardrail. Known friction: blanket blocking breaks
+// private-IP gateway/session-sink/MCP endpoints reached directly (they're on
+// NO_PROXY). Static renders have no --kubernetes-api-egress-cidrs exception,
+// so such internal endpoints lose NetworkPolicy egress (fail-closed) there
+// until automatic endpoint-exception derivation lands; in dynamic mode
+// exceptions must be covered by the configured Kubernetes-API CIDRs and the
+// proctor namespace rule.
 var strictPrivateBlockCIDRs = []string{
 	"10.0.0.0/8",
 	"172.16.0.0/12",
 	"192.168.0.0/16",
-	"169.254.169.254/32",
+	"169.254.169.254/32", // cloud metadata IMDS (subsumed by 169.254.0.0/16, kept for intent)
+	"169.254.0.0/16",     // remaining link-local ranges (vCenter/ESXi, router UIs, metadata variants)
+	"100.64.0.0/10",      // CGNAT (RFC 6598): common EKS/GKE/Cilium pod and service CIDRs
 }
 
 // metadataBlockCIDRs are excluded from the internet-facing egress rule in
@@ -254,8 +261,11 @@ type Options struct {
 	// in envoy-backend deployments. Empty means the render (and doctor)
 	// treat Kubernetes API egress as fail-closed/unroutable.
 	KubernetesAPIEgressCIDRs []string
-	// EgressStrictPrivateBlock opts in to blocking RFC1918 and
-	// 169.254.169.254/32 (cloud metadata) egress in envoy-backend renders.
+	// EgressStrictPrivateBlock opts in to blocking RFC1918, link-local
+	// 169.254.0.0/16 (cloud metadata included), and CGNAT 100.64.0.0/10
+	// egress in all renders. Static renders have no Kubernetes-API CIDR
+	// exception, so internal NO_PROXY endpoints break (fail-closed) there
+	// until automatic endpoint-exception derivation lands.
 	EgressStrictPrivateBlock bool
 	// EgressDNSAllowCIDRs lists additional CIDRs allowed for DNS egress on
 	// top of the cluster DNS (kube-dns pods + the GKE NodeLocal DNSCache

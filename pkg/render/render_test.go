@@ -2833,9 +2833,9 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 			t.Fatalf("non-strict except must include %s: %#v", imds, except)
 		}
 	}
-	for _, rfc1918 := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
-		if containsString(except, rfc1918) {
-			t.Fatalf("non-strict except must not block RFC1918 %s: %#v", rfc1918, except)
+	for _, nonStrictBlock := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"} {
+		if containsString(except, nonStrictBlock) {
+			t.Fatalf("non-strict except must not block %s: %#v", nonStrictBlock, except)
 		}
 	}
 
@@ -2857,7 +2857,7 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 		t.Fatalf("strict ipBlock cidr = %v, want 0.0.0.0/0", block["cidr"])
 	}
 	except, _ = block["except"].([]string)
-	want := append(append([]string{}, metadataBlockCIDRs...), "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+	want := append(append([]string{}, metadataBlockCIDRs...), "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10")
 	if len(except) != len(want) {
 		t.Fatalf("strict except = %#v, want %#v", except, want)
 	}
@@ -2868,6 +2868,11 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 	}
 	if !containsString(except, "169.254.169.254/32") {
 		t.Fatalf("strict except must include the cloud metadata IP: %#v", except)
+	}
+	for _, cgnatLinkLocal := range []string{"169.254.0.0/16", "100.64.0.0/10"} {
+		if !containsString(except, cgnatLinkLocal) {
+			t.Fatalf("strict except must include %s (EGR-05a): %#v", cgnatLinkLocal, except)
+		}
 	}
 
 	// Static renders get the same envoy-shaped strict scoping (EGR-00: the
@@ -2887,6 +2892,14 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 	}
 	if to := staticRules[1]["to"]; to == nil {
 		t.Fatal("strict static ports rule must be scoped like the envoy-shaped rule")
+	}
+	staticTo, _ := staticRules[1]["to"].([]K8sObject)
+	staticBlock := asMap(t, staticTo[0]["ipBlock"], "strict static ipBlock")
+	staticExcept, _ := staticBlock["except"].([]string)
+	for _, cgnatLinkLocal := range []string{"169.254.0.0/16", "100.64.0.0/10"} {
+		if !containsString(staticExcept, cgnatLinkLocal) {
+			t.Fatalf("strict static except must include %s (EGR-05a): %#v", cgnatLinkLocal, staticExcept)
+		}
 	}
 }
 

@@ -57,7 +57,7 @@ func main() {
 	flag.Var(&kubernetesAPIEgressCIDRs, "kubernetes-api-egress-cidrs", "Comma-separated CIDRs allowed for Kubernetes API server egress in dynamic-mode renders (empty + strict renders the fail-closed 192.0.2.1/32 placeholder).")
 	var egressDNSAllowCIDRs multiStringFlag
 	flag.Var(&egressDNSAllowCIDRs, "egress-dns-allow-cidrs", "Comma-separated CIDRs allowed for DNS (port 53) egress on top of cluster DNS (kube-dns + GKE NodeLocal DNSCache 169.254.20.10/32).")
-	egressStrictPrivateBlock := flag.Bool("egress-strict-private-block", false, "Opt in to blocking RFC1918 and 169.254.169.254/32 (cloud metadata) egress.")
+	egressStrictPrivateBlock := flag.Bool("egress-strict-private-block", false, "Opt in to blocking private egress: RFC1918, link-local 169.254.0.0/16 (including 169.254.169.254/32 cloud metadata), and CGNAT 100.64.0.0/10.")
 	flag.Parse()
 
 	var tc *v1alpha1.AgenticRunnerToolchain
