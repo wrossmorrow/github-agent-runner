@@ -296,7 +296,11 @@ denial conventions, and topology in
   session-sink, and MCP endpoints reached directly over NO_PROXY, and automatic
   endpoint-exception derivation is tracked follow-up work, not part of this
   rollout. Enable only once your endpoint set is known to be non-private or the
-  exception work lands.
+  exception work lands. Since EGR-00 the flag applies to **all** renders,
+  including the default static mode; note that static renders have no
+  Kubernetes-API-CIDR exception, so with the flag on, internal (`NO_PROXY`,
+  RFC1918) http endpoints lose NetworkPolicy egress in static mode
+  (fail-closed).
 
 ## 7. Verify with agentrunner-doctor
 
