@@ -178,11 +178,15 @@ jobs:
 
 If the agent step fails or times out with uncommitted changes in the workspace, `solve` captures `wip.patch` + `manifest.json` (`save-dirty-workdir`, fail-open, 5 MiB cap) and uploads it as a 7-day Actions artifact (`agent-wip-issue-<issue>-<run_id>-<attempt>`), linked as `[WIP patch]` in the sticky status comment's `failed` row.
 
+Before `wip.patch` is written, its body is scanned for known credential patterns (`ghs_`/`ghp_`, `github_pat_`, `AKIA`-style AWS keys) and any configured token values, and matches are replaced with `[REDACTED:<kind>]` markers. Configured tokens are operator opt-in: no reusable workflow in this repo sets the env var, so a consuming workflow that wants them redacted must add a step-level `env:` with `AGENTRUNNER_REDACT_TOKENS` (newline/semicolon/comma separated, each entry a bare token value or `name=value`) to its `save-dirty-workdir` helper step. If redaction rewrites context/removed lines, `manifest.json` sets `redacted_non_addition_lines: true` (see "Resuming a failed run" below).
+
 The solve run reports `status` (see the writer run-status contract above): `COMPLETED` when the branch is pushed and the PR opened, `NOOP` when the issue is already fully implemented (success, no PR churn), or `BLOCKED`/`FAILED` with a non-zero exit when guardrails or the push fail.
 
 ### Resuming a failed run
 
 Comment triggers support `/solve resume [run-id] [extra guidance]` (and `workflow_dispatch` supports `resume-run-id`). When present, hydration lists the repo's WIP artifacts (paginated, `agent-wip-issue-<issue>-*`, non-expired), pins the match to the given run id when provided, downloads and applies `wip.patch` fail-open via `actions/download-artifact` + `git apply`, and passes `allow-dirty: "true"` to the agent step. `actions: read` is required for artifact discovery and download (403 fails open with a warning and falls back to clean-slate).
+
+Manual recovery for redaction-damaged patches: when credential redaction rewrote context/removed lines (`manifest.json` has `redacted_non_addition_lines: true`), a clean `git apply` cannot succeed and resume falls back to clean-slate. Recover by hand instead: download the artifact, check out the `base_ref`/`head_sha` recorded in `manifest.json`, and apply with `git apply --reject wip.patch`, then resolve the `.rej` files (each holds one rejected hunk, with the redacted context visible) and commit the result.
 
 ## 3. Reusable Agent Fix PR (`reusable-fix-pr.yml`)
 
@@ -230,7 +234,7 @@ jobs:
       review-body: ${{ github.event.review.body }}
 ```
 
-If the agent step fails or times out with uncommitted changes in the workspace, `fix` captures `wip.patch` + `manifest.json` (`save-dirty-workdir`, fail-open, 5 MiB cap) and uploads it as a 7-day Actions artifact (`agent-wip-pr-<pr>-<run_id>-<attempt>`), linked as `[WIP patch]` in the sticky status comment's `failed` row.
+If the agent step fails or times out with uncommitted changes in the workspace, `fix` captures `wip.patch` + `manifest.json` (`save-dirty-workdir`, fail-open, 5 MiB cap) and uploads it as a 7-day Actions artifact (`agent-wip-pr-<pr>-<run_id>-<attempt>`), linked as `[WIP patch]` in the sticky status comment's `failed` row. The same credential-pattern redaction and the opt-in `AGENTRUNNER_REDACT_TOKENS` wiring described in the solve section apply here.
 
 The fix run reports `status` (see the writer run-status contract above): `COMPLETED` when fixes are pushed, `NOOP` when the PR already satisfies the feedback (success), or `BLOCKED`/`FAILED` (guardrail, base-ref validation, or push failure; non-zero exit).
 
@@ -277,6 +281,8 @@ inputs.
 ### Resuming a failed run
 
 Comment triggers support `/fix resume [run-id] [extra guidance]` (and `workflow_dispatch` supports `resume-run-id`). When present, hydration lists the repo's WIP artifacts (paginated, `agent-wip-pr-<pr>-*`, non-expired), pins the match to the given run id when provided, downloads and applies `wip.patch` fail-open via `actions/download-artifact` + `git apply`, and passes `allow-dirty: "true"` to the agent step. `actions: read` is required for artifact discovery and download (403 fails open with a warning and falls back to clean-slate).
+
+Manual recovery for redaction-damaged patches: when `manifest.json` has `redacted_non_addition_lines: true`, a clean `git apply` cannot succeed and resume falls back to clean-slate. Recover by hand instead: download the artifact, check out the `base_ref`/`head_sha` recorded in `manifest.json`, and apply with `git apply --reject wip.patch`, then resolve the `.rej` files and commit the result.
 
 ### Resolving merge conflicts
 

@@ -22,6 +22,16 @@ diffed against git's empty tree and ``base_ref``/``head_sha`` are reported as
 ``empty-tree``/blank. When the run does not write a patch (clean, cap_exceeded,
 or an error), any pre-existing ``wip.patch`` left in the out dir by an earlier
 run is removed so consumers never apply stale content.
+
+Before ``wip.patch`` is written, its body is scanned for known credential
+patterns (``ghs_``/``ghp_`` GitHub tokens, ``github_pat_`` fine-grained PATs,
+``AKIA``-style AWS access key ids, plus any bearer/token values listed in the
+``AGENTRUNNER_REDACT_TOKENS`` env var — newline/semicolon/comma separated,
+each entry either a bare token value or ``name=value``) and every match is
+replaced with a ``[REDACTED:<kind>]`` marker. A ``::warning::`` names the
+redacted pattern kinds (never the values). If redaction itself fails, the
+snapshot is discarded (no patch written) with a ``::warning::`` so credentials
+are never uploaded — the fail-open contract (exit 0) is preserved.
 """
 
 from __future__ import annotations
@@ -43,6 +53,101 @@ WIP_PATCH_NAME = "wip.patch"
 # Well-known git empty-tree object id (diff base when HEAD cannot resolve).
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 MANIFEST_NAME = "manifest.json"
+
+# Env var listing extra token values to redact from the patch, separated by
+# newlines, semicolons, or commas. Each entry is either a bare token value or
+# ``name=value`` (the value half is redacted; if that value half is too short
+# to be a token — e.g. base64 padding on a bare token — the whole entry is
+# kept as a bare token so padded secrets are never silently dropped).
+# Entries shorter than _MIN_CONFIGURED_TOKEN_LEN bytes are ignored to avoid
+# corrupting benign text.
+REDACT_TOKENS_ENV = "AGENTRUNNER_REDACT_TOKENS"
+_MIN_CONFIGURED_TOKEN_LEN = 8
+
+# Known credential patterns matched against the raw patch bytes (the prefixes
+# are ASCII, so byte-level matching is safe even for binary patches; a
+# credential-shaped run inside a base85-encoded GIT binary payload is
+# overwhelmingly unlikely to occur by chance, and if one ever did match, the
+# affected binary hunk would simply fail to apply — a fail-closed outcome for
+# that file). Order matters: the fine-grained-PAT pattern must be tried before
+# the classic ghp_/ghs_ pattern in case of overlap.
+_KNOWN_CREDENTIAL_PATTERNS: list[tuple[str, re.Pattern[bytes]]] = [
+    ("github-pat", re.compile(rb"github_pat_[0-9A-Za-z_]{22,250}")),
+    ("github-token", re.compile(rb"gh[ps]_[A-Za-z0-9]{36}")),
+    ("aws-access-key", re.compile(rb"AKIA[0-9A-Z]{16}")),
+]
+_CONFIGURED_TOKEN_KIND = "configured-token"
+
+
+def _redaction_marker(kind: str) -> bytes:
+    return b"[REDACTED:" + kind.encode("utf-8") + b"]"
+
+
+def _configured_tokens() -> list[bytes]:
+    """Parse configured token values from ``$AGENTRUNNER_REDACT_TOKENS``."""
+    raw = os.environ.get(REDACT_TOKENS_ENV, "")
+    tokens: list[bytes] = []
+    for chunk in re.split(r"[\n;,]", raw):
+        entry = chunk.strip()
+        if not entry:
+            continue
+        if "=" in entry:
+            # ``name=value`` form: redact the value half only. If the part
+            # after the first '=' is too short to be a token (e.g. base64
+            # padding on a bare token like a Fernet key), keep the whole
+            # entry as a bare token value instead of dropping it.
+            value = entry.split("=", 1)[1].strip()
+            if len(value) >= _MIN_CONFIGURED_TOKEN_LEN:
+                entry = value
+        if len(entry) < _MIN_CONFIGURED_TOKEN_LEN:
+            continue
+        tokens.append(entry.encode("utf-8"))
+    return tokens
+
+
+def redact_patch_bytes(data: bytes) -> tuple[bytes, list[str]]:
+    """Replace known credential patterns in a patch with ``[REDACTED:<kind>]``.
+
+    Returns the redacted bytes and the ordered, de-duplicated list of pattern
+    kinds that were redacted. Patch framing (diff headers, ``@@`` hunk counts,
+    ``+``/``-``/context markers) is preserved byte-for-byte apart from the
+    replaced credential substrings. Matches on ``+`` (added) lines therefore
+    still apply cleanly, but a match on a context or ``-`` (removed) line
+    rewrites the hunk's pre-image: a clean ``git apply`` then fails for that
+    file and recovery needs ``git apply --reject`` or manual fixes. Callers
+    detect the latter case via :func:`_redaction_touched_non_addition` and
+    warn accordingly.
+    """
+    kinds: list[str] = []
+    for kind, pattern in _KNOWN_CREDENTIAL_PATTERNS:
+        data, count = pattern.subn(_redaction_marker(kind), data)
+        if count and kind not in kinds:
+            kinds.append(kind)
+    marker = _redaction_marker(_CONFIGURED_TOKEN_KIND)
+    for token in _configured_tokens():
+        if token in data:
+            data = data.replace(token, marker)
+            if _CONFIGURED_TOKEN_KIND not in kinds:
+                kinds.append(_CONFIGURED_TOKEN_KIND)
+    return data, kinds
+
+
+def _redaction_touched_non_addition(data: bytes, configured: list[bytes]) -> bool:
+    """Return True when a credential match sits on a context or removal line.
+
+    A match on a ``+`` (added) line leaves ``git apply`` happy — there is no
+    pre-image to mismatch. A match on a context (`` ``) or removal (``-``)
+    line rewrites the hunk's pre-image, so a clean ``git apply`` fails for
+    that file; recovery then needs ``git apply --reject`` or manual fixes.
+    """
+    for line in data.split(b"\n"):
+        if not line or line[:1] not in (b" ", b"-"):
+            continue
+        if any(pattern.search(line) for _, pattern in _KNOWN_CREDENTIAL_PATTERNS):
+            return True
+        if any(token in line for token in configured):
+            return True
+    return False
 
 
 class SnapshotError(Exception):
@@ -115,6 +220,8 @@ def _result() -> dict[str, Any]:
         "cap_exceeded": False,
         "diff_stat": "",
         "error": "",
+        "redacted_kinds": [],
+        "redacted_non_addition_lines": False,
     }
 
 
@@ -192,6 +299,10 @@ def _write_manifest(result: dict[str, Any], out_dir: str) -> None:
     }
     if result["cap_exceeded"]:
         manifest["cap_exceeded"] = True
+    if result.get("redacted_kinds"):
+        manifest["redacted_kinds"] = result["redacted_kinds"]
+    if result.get("redacted_non_addition_lines"):
+        manifest["redacted_non_addition_lines"] = True
     if result["error"]:
         manifest["error"] = result["error"]
     if result["warning"]:
@@ -211,7 +322,14 @@ def _append_summary(result: dict[str, Any]) -> None:
             lines.append("```")
             lines.append("")
         base = result["head_short_sha"] or "the manifest's HEAD"
-        lines.append(f"Recovery: `git apply wip.patch` in a fresh checkout at {base}")
+        if result.get("redacted_non_addition_lines"):
+            lines.append(
+                "Recovery: `git apply --reject wip.patch` in a fresh checkout at "
+                f"{base} (credential redaction rewrote context/removed lines, so a "
+                "clean apply will fail — resolve the `.rej` files by hand)"
+            )
+        else:
+            lines.append(f"Recovery: `git apply wip.patch` in a fresh checkout at {base}")
         append_step_summary("\n".join(lines) + "\n")
     elif result["status"] == "clean":
         append_step_summary("### Dirty workdir capture — no changes detected\n")
@@ -386,6 +504,25 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
                 f"({patch_bytes} bytes); see manifest.json for details"
             )
         else:
+            # Redact known credential patterns before the patch is written; a
+            # redaction failure discards the snapshot (fail-open: warn + no
+            # patch) so credentials are never uploaded to artifact storage.
+            try:
+                with open(tmp_patch, "rb") as fh:
+                    patch_data = fh.read()
+                redacted, kinds = redact_patch_bytes(patch_data)
+                if kinds:
+                    with open(tmp_patch, "wb") as fh:
+                        fh.write(redacted)
+                    result["redacted_kinds"] = kinds
+                    # Manifest/notice sizes must match the on-disk artifact:
+                    # redaction can shrink it below the pre-redaction size.
+                    result["patch_bytes"] = len(redacted)
+                    result["redacted_non_addition_lines"] = (
+                        _redaction_touched_non_addition(patch_data, _configured_tokens())
+                    )
+            except Exception as exc:  # noqa: BLE001 - fail-open, never block on redaction
+                raise SnapshotError(f"credential redaction failed; snapshot discarded: {exc}")
             result["status"] = "ok"
             result["has_changes"] = True
             patch_path = os.path.join(out_dir_abs, WIP_PATCH_NAME)
@@ -490,6 +627,16 @@ def main(argv: list[str] | None = None) -> int:
             f"::notice::captured dirty workdir "
             f"({result['patch_bytes']} bytes, {len(result['files'])} file(s)) -> {result['patch_path']}"
         )
+        if result.get("redacted_kinds"):
+            print(
+                "::warning::wip.patch contained credential pattern(s) that were redacted "
+                f"before upload: {', '.join(result['redacted_kinds'])} (values withheld)"
+            )
+            if result.get("redacted_non_addition_lines"):
+                print(
+                    "::warning::redaction also rewrote context/removed lines of wip.patch; "
+                    "a clean `git apply` may fail — recover with `git apply --reject` or by hand"
+                )
     elif result["status"] == "clean":
         print("::notice::no changes detected in the workdir; no patch written")
     elif result["status"] == "cap_exceeded":

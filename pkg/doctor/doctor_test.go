@@ -1105,3 +1105,145 @@ func TestRunRepoLevelGitHubAppTokenScopeNoWarning(t *testing.T) {
 		}
 	}
 }
+
+func withBuildCacheRef(t *testing.T, m *mockRunner, cacheRef string) {
+	t.Helper()
+	const depsKey = "kubectl get agenticrunnerdeployments -A -o json"
+	deps := m.responses[depsKey]
+	// Attach the build cache ref to the read-only review-runner deployment.
+	deps.stdout = strings.Replace(deps.stdout,
+		`        "toolchainRef": {"name": "go-toolchain"},
+        "agent": {
+          "mode": "read-only",`,
+		`        "toolchainRef": {"name": "go-toolchain"},
+`+cacheRef+`
+        "agent": {
+          "mode": "read-only",`, 1)
+	m.responses[depsKey] = deps
+}
+
+func TestRunReadOnlyDeploymentWritableBuildCacheWarns(t *testing.T) {
+	m := healthyMockRunner()
+	withBuildCacheRef(t, m, `"buildCacheRef": {"name": "shared-cache"},`)
+	m.responses["kubectl get agenticrunnerbuildcache shared-cache -n actions-runners -o json"] = mockResp{
+		stdout: `{
+  "metadata": {"name": "shared-cache", "namespace": "actions-runners"},
+  "spec": {
+    "hostPath": {"path": "/var/lib/agentrunner-cache", "type": "DirectoryOrCreate"}
+  }
+}`,
+	}
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	got := findCheck(t, report, "k8s.build_cache.review-runner")
+	if got.Status != StatusWarn {
+		t.Fatalf("expected k8s.build_cache.review-runner WARN, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "shared-cache") || !strings.Contains(got.Message, "writable") {
+		t.Fatalf("expected writable-cache warning message, got %q", got.Message)
+	}
+	if !strings.Contains(got.Hint, "readOnly") {
+		t.Fatalf("expected readOnly hint, got %q", got.Hint)
+	}
+}
+
+func TestRunReadOnlyDeploymentCacheReadOnlyNoWarning(t *testing.T) {
+	m := healthyMockRunner()
+	withBuildCacheRef(t, m, `"buildCacheRef": {"name": "shared-cache"},`)
+	m.responses["kubectl get agenticrunnerbuildcache shared-cache -n actions-runners -o json"] = mockResp{
+		stdout: `{
+  "metadata": {"name": "shared-cache", "namespace": "actions-runners"},
+  "spec": {
+    "readOnly": true,
+    "persistentVolumeClaim": {"claimName": "shared-cache-pvc", "size": "10Gi"}
+  }
+}`,
+	}
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if hasCheck(report, "k8s.build_cache.review-runner") {
+		t.Fatalf("expected no build-cache warning for read-only cache mount, got %+v", report.Checks)
+	}
+}
+
+func TestRunReadOnlyDeploymentRefReadOnlyOverrideNoWarning(t *testing.T) {
+	m := healthyMockRunner()
+	withBuildCacheRef(t, m, `"buildCacheRef": {"name": "shared-cache", "readOnly": true},`)
+	m.responses["kubectl get agenticrunnerbuildcache shared-cache -n actions-runners -o json"] = mockResp{
+		stdout: `{
+  "metadata": {"name": "shared-cache", "namespace": "actions-runners"},
+  "spec": {
+    "hostPath": {"path": "/var/lib/agentrunner-cache"}
+  }
+}`,
+	}
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if hasCheck(report, "k8s.build_cache.review-runner") {
+		t.Fatalf("expected no build-cache warning when ref overrides readOnly=true, got %+v", report.Checks)
+	}
+}
+
+func TestRunWriteBranchDeploymentWritableBuildCacheNoWarning(t *testing.T) {
+	m := healthyMockRunner()
+	// Attach a writable cache to the write-branch author-runner deployment
+	// instead of the review runner.
+	const depsKey = "kubectl get agenticrunnerdeployments -A -o json"
+	deps := m.responses[depsKey]
+	deps.stdout = strings.Replace(deps.stdout,
+		`        "toolchainRef": {"name": "go-toolchain"},
+        "agent": {
+          "mode": "write-branch",`,
+		`        "toolchainRef": {"name": "go-toolchain"},
+        "buildCacheRef": {"name": "shared-cache"},
+        "agent": {
+          "mode": "write-branch",`, 1)
+	m.responses[depsKey] = deps
+	m.responses["kubectl get agenticrunnerbuildcache shared-cache -n actions-runners -o json"] = mockResp{
+		stdout: `{
+  "metadata": {"name": "shared-cache", "namespace": "actions-runners"},
+  "spec": {
+    "persistentVolumeClaim": {"claimName": "shared-cache-pvc", "size": "10Gi", "accessModes": ["ReadWriteOnce"]}
+  }
+}`,
+	}
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if hasCheck(report, "k8s.build_cache.author-runner") {
+		t.Fatalf("expected no build-cache warning for write-branch deployment, got %+v", report.Checks)
+	}
+}
+
+func TestRunReadOnlyDeploymentUninspectableBuildCacheWarns(t *testing.T) {
+	m := healthyMockRunner()
+	withBuildCacheRef(t, m, `"buildCacheRef": {"name": "shared-cache"},`)
+	m.responses["kubectl get agenticrunnerbuildcache shared-cache -n actions-runners -o json"] = mockResp{
+		stderr: `Error from server (NotFound): agenticrunnertoolchains "shared-cache" not found`,
+		err:    errors.New("exit status 1"),
+	}
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.build_cache.review-runner")
+	if got.Status != StatusWarn {
+		t.Fatalf("expected k8s.build_cache.review-runner WARN, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "could not be inspected") {
+		t.Fatalf("expected uninspectable-cache warning, got %q", got.Message)
+	}
+}
