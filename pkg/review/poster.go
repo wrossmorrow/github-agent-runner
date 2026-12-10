@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -25,6 +26,318 @@ const (
 	OutputRevertPR         = "revert-pr"
 	OutputSuggest          = "suggest"
 )
+
+// removedImagePlaceholder replaces external image references defanged by
+// SanitizeOutboundMarkdown. The '#'-only destination is a local fragment, so
+// GitHub's Camo proxy never fetches it, while the visible alt text lets
+// reviewers know something was stripped (EGR-15a).
+const removedImagePlaceholder = "![image removed by agentrunner](#)"
+
+// trustedImageHostSuffixes are the GitHub-owned hosts whose images Camo
+// already serves from GitHub storage; image URLs on these hosts (or their
+// subdomains) are never external and pass through unchanged. Every other
+// absolute host is treated as external: once posted, Camo would fetch the URL
+// server-side, leaking anything encoded in it to whoever controls the host.
+var trustedImageHostSuffixes = []string{"github.com", "githubusercontent.com", "githubassets.com"}
+
+// SanitizeOutboundMarkdown defangs external image references in
+// agent-produced Markdown/HTML so a prompt-injected agent cannot smuggle a
+// Camo image fetch (EGR-15a) through any GhPoster output body or the
+// $GITHUB_STEP_SUMMARY trailer summary. Markdown images `![alt](url)` and raw
+// HTML `<img ...>` tags whose URL points at a host outside the trusted GitHub
+// domains are rewritten to removedImagePlaceholder. Content inside fenced code
+// blocks (``` and ~~~ fences) and inline code spans is left byte-identical so
+// code samples render unchanged. Strings with no image syntax at all are
+// returned untouched (byte-identical fast path).
+func SanitizeOutboundMarkdown(md string) string {
+	if !strings.Contains(md, "!") && !strings.Contains(strings.ToLower(md), "<img") {
+		return md
+	}
+	lines := strings.Split(md, "\n")
+	var b strings.Builder
+	b.Grow(len(md))
+	inFence := false
+	fenceChar := byte(0)
+	fenceLen := 0
+	for idx, line := range lines {
+		if idx > 0 {
+			b.WriteByte('\n')
+		}
+		if ch, n, ok := fenceMarker(line); ok {
+			switch {
+			case !inFence:
+				inFence = true
+				fenceChar = ch
+				fenceLen = n
+			case ch == fenceChar && n >= fenceLen:
+				inFence = false
+			}
+			// Fence delimiter lines never contain image syntax worth rewriting.
+		} else if !inFence {
+			line = sanitizeMarkdownLine(line)
+		}
+		b.WriteString(line)
+	}
+	return b.String()
+}
+
+// fenceMarker reports whether line opens/closes a fenced code block, returning
+// the fence character ('`' or '~') and its run length. Up to three leading
+// spaces are tolerated, per CommonMark.
+func fenceMarker(line string) (byte, int, bool) {
+	i := 0
+	for i < len(line) && i < 3 && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) || (line[i] != '`' && line[i] != '~') {
+		return 0, 0, false
+	}
+	ch := line[i]
+	n := 0
+	for i+n < len(line) && line[i+n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	return ch, n, true
+}
+
+// sanitizeMarkdownLine rewrites external Markdown/HTML images on a single
+// line of non-code content, copying inline code spans through verbatim.
+func sanitizeMarkdownLine(line string) string {
+	var b strings.Builder
+	b.Grow(len(line))
+	for i := 0; i < len(line); {
+		switch {
+		case line[i] == '`':
+			n := backtickRunLen(line, i)
+			end := closingBacktickRun(line, i+n, n)
+			if end < 0 {
+				// Unterminated code span: copy the rest of the line verbatim.
+				b.WriteString(line[i:])
+				return b.String()
+			}
+			b.WriteString(line[i:end])
+			i = end
+		case strings.HasPrefix(line[i:], "!["):
+			if consumed, repl, ok := parseMarkdownImage(line[i:]); ok {
+				b.WriteString(repl)
+				i += consumed
+			} else {
+				b.WriteString(line[i : i+2])
+				i += 2
+			}
+		case len(line)-i >= 4 && strings.EqualFold(line[i:i+4], "<img") && isHTMLTagNameBoundary(line, i+4):
+			if consumed, repl, ok := parseHTMLImgTag(line[i:]); ok {
+				b.WriteString(repl)
+				i += consumed
+			} else {
+				b.WriteString(line[i : i+4])
+				i += 4
+			}
+		default:
+			b.WriteByte(line[i])
+			i++
+		}
+	}
+	return b.String()
+}
+
+func backtickRunLen(s string, i int) int {
+	n := 0
+	for i+n < len(s) && s[i+n] == '`' {
+		n++
+	}
+	return n
+}
+
+// closingBacktickRun finds the end offset of a backtick run of exactly length
+// n starting at or after i, or returns -1.
+func closingBacktickRun(s string, i, n int) int {
+	for i < len(s) {
+		if s[i] == '`' {
+			if backtickRunLen(s, i) == n {
+				return i + n
+			}
+			i += backtickRunLen(s, i)
+			continue
+		}
+		i++
+	}
+	return -1
+}
+
+// parseMarkdownImage parses a `![alt](dest "title")` image at the start of s.
+// When the destination URL is external it returns the consumed byte length and
+// the placeholder replacement; otherwise ok is false and the caller leaves the
+// original text untouched.
+func parseMarkdownImage(s string) (consumed int, replacement string, ok bool) {
+	// Find the unescaped ']' closing the alt text.
+	j := 2
+	for j < len(s) {
+		switch s[j] {
+		case '\\':
+			j += 2
+			continue
+		case ']':
+		default:
+			j++
+			continue
+		}
+		break
+	}
+	if j >= len(s) || j+1 >= len(s) || s[j] != ']' || s[j+1] != '(' {
+		return 0, "", false
+	}
+	// Scan the parenthesized destination/title, honoring balanced parens.
+	depth := 0
+	k := j + 1
+	for ; k < len(s); k++ {
+		switch s[k] {
+		case '\\':
+			k++
+			continue
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				goto dest
+			}
+		}
+	}
+	return 0, "", false
+dest:
+	inner := s[j+2 : k]
+	dest := imageDestination(inner)
+	if isExternalImageURL(dest) {
+		return k + 1, removedImagePlaceholder, true
+	}
+	return 0, "", false
+}
+
+// imageDestination extracts the URL destination from the inside of a Markdown
+// image's parens, dropping any trailing "title" and surrounding <> brackets.
+func imageDestination(inner string) string {
+	dest := strings.TrimLeft(inner, " \t")
+	if strings.HasPrefix(dest, "<") {
+		if end := strings.IndexByte(dest, '>'); end >= 0 {
+			return dest[1:end]
+		}
+		return strings.TrimRight(dest, ">")
+	}
+	if end := strings.IndexAny(dest, " \t\n"); end >= 0 {
+		dest = dest[:end]
+	}
+	return strings.TrimSpace(dest)
+}
+
+// parseHTMLImgTag parses a raw `<img ...>` tag at the start of s. When the
+// tag's src URL is external it returns the consumed byte length and the
+// placeholder replacement; otherwise ok is false.
+func parseHTMLImgTag(s string) (consumed int, replacement string, ok bool) {
+	// Scan to the closing '>' while skipping quoted attribute values (which
+	// may legally contain '>').
+	j := 4
+	quote := byte(0)
+	for ; j < len(s); j++ {
+		c := s[j]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '>':
+			goto end
+		}
+	}
+	return 0, "", false
+end:
+	tag := s[:j+1]
+	src := extractHTMLAttr(tag[4:], "src")
+	if src != "" && isExternalImageURL(src) {
+		return j + 1, removedImagePlaceholder, true
+	}
+	return 0, "", false
+}
+
+func isHTMLTagNameBoundary(s string, i int) bool {
+	return i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '>' || s[i] == '/')
+}
+
+// extractHTMLAttr returns the value of the first `name=` attribute in a tag
+// body (the text after the tag name), handling double-quoted, single-quoted,
+// and unquoted values. Returns "" when the attribute is absent or empty.
+func extractHTMLAttr(tagBody, name string) string {
+	lower := strings.ToLower(tagBody)
+	nameLower := strings.ToLower(name)
+	for i := 0; i < len(tagBody); {
+		// Advance to the next occurrence of the attribute name.
+		idx := strings.Index(lower[i:], nameLower)
+		if idx < 0 {
+			return ""
+		}
+		start := i + idx
+		beforeOK := start == 0 || tagBody[start-1] == ' ' || tagBody[start-1] == '\t' || tagBody[start-1] == '\n' || tagBody[start-1] == '\f' || tagBody[start-1] == '/'
+		after := start + len(name)
+		afterOK := after >= len(tagBody) || tagBody[after] == ' ' || tagBody[after] == '\t' || tagBody[after] == '\n' || tagBody[after] == '\f' || tagBody[after] == '='
+		if beforeOK && afterOK {
+			// Skip whitespace, require '=', skip whitespace.
+			k := after
+			for k < len(tagBody) && (tagBody[k] == ' ' || tagBody[k] == '\t' || tagBody[k] == '\n') {
+				k++
+			}
+			if k < len(tagBody) && tagBody[k] == '=' {
+				k++
+				for k < len(tagBody) && (tagBody[k] == ' ' || tagBody[k] == '\t' || tagBody[k] == '\n') {
+					k++
+				}
+				if k < len(tagBody) && (tagBody[k] == '"' || tagBody[k] == '\'') {
+					q := tagBody[k]
+					k++
+					if end := strings.IndexByte(tagBody[k:], q); end >= 0 {
+						return tagBody[k : k+end]
+					}
+					return ""
+				}
+				// Unquoted value: runs until whitespace or '>'.
+				vStart := k
+				for k < len(tagBody) && tagBody[k] != ' ' && tagBody[k] != '\t' && tagBody[k] != '\n' && tagBody[k] != '\f' && tagBody[k] != '>' && tagBody[k] != '"' {
+					k++
+				}
+				return tagBody[vStart:k]
+			}
+		}
+		i = start + 1
+	}
+	return ""
+}
+
+// isExternalImageURL reports whether a Markdown/HTML image destination points
+// at an absolute URL on a host outside the trusted GitHub image domains. A
+// parse failure, empty host (relative path, fragment, data: URI), or trusted
+// host is not external.
+func isExternalImageURL(dest string) bool {
+	dest = strings.TrimSpace(dest)
+	if dest == "" {
+		return false
+	}
+	u, err := url.Parse(dest)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	host = strings.TrimSuffix(host, ".")
+	for _, suffix := range trustedImageHostSuffixes {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return false
+		}
+	}
+	return true
+}
 
 // ErrOutputNotImplemented marks planned output publishers that are not yet implemented.
 var ErrOutputNotImplemented = errors.New("output mode not yet implemented")
@@ -123,7 +436,7 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 		if issueNum <= 0 {
 			return fmt.Errorf("issueNumber is required to post output %q", req.Output)
 		}
-		issueBody := appendSessionFooter(formatReviewMarkdown(res), req.SessionID)
+		issueBody := appendSessionFooter(SanitizeOutboundMarkdown(formatReviewMarkdown(res)), req.SessionID)
 		args := []string{"issue", "comment", strconv.Itoa(issueNum), "--repo", req.Repo, "--body", issueBody}
 		_, err := runGH(ctx, ghBin, token, args, nil)
 		return err
@@ -131,7 +444,7 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 		if req.PRNumber <= 0 {
 			return fmt.Errorf("repo and prNumber are required to post output %q", req.Output)
 		}
-		commentBody := appendSessionFooter(formatReviewMarkdown(res), req.SessionID)
+		commentBody := appendSessionFooter(SanitizeOutboundMarkdown(formatReviewMarkdown(res)), req.SessionID)
 		args := []string{"pr", "comment", strconv.Itoa(req.PRNumber), "--repo", req.Repo, "--body", commentBody}
 		_, err := runGH(ctx, ghBin, token, args, nil)
 		return err
@@ -151,7 +464,7 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 
 		payload, err := json.Marshal(map[string]any{
 			"event":    mapEvent(res.Verdict),
-			"body":     appendSessionFooter(formatPRReviewBody(res, inline, offDiff), req.SessionID),
+			"body":     appendSessionFooter(SanitizeOutboundMarkdown(formatPRReviewBody(res, inline, offDiff)), req.SessionID),
 			"comments": inlineGH,
 		})
 		if err != nil {
@@ -162,7 +475,7 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 		if err != nil && len(inlineGH) > 0 && isHTTP422(out) {
 			fallbackPayload, merr := json.Marshal(map[string]any{
 				"event":    mapEvent(res.Verdict),
-				"body":     appendSessionFooter(formatReviewMarkdown(res), req.SessionID),
+				"body":     appendSessionFooter(SanitizeOutboundMarkdown(formatReviewMarkdown(res)), req.SessionID),
 				"comments": []map[string]any{},
 			})
 			if merr != nil {
@@ -292,7 +605,7 @@ func (p *GhPoster) postFixRoundFeedback(ctx context.Context, ghBin, token string
 	if logOut == nil {
 		logOut = os.Stderr
 	}
-	commentBody := appendSessionFooter(formatFixRoundComment(res), req.SessionID)
+	commentBody := appendSessionFooter(SanitizeOutboundMarkdown(formatFixRoundComment(res)), req.SessionID)
 	args := []string{"pr", "comment", strconv.Itoa(req.PRNumber), "--repo", req.Repo, "--body", commentBody}
 	if _, err := runGH(ctx, ghBin, token, args, nil); err != nil {
 		_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not post fix-round comment to PR #%d: %v\n", req.PRNumber, err)
@@ -319,7 +632,7 @@ func (p *GhPoster) postThreadReplies(ctx context.Context, ghBin, token string, r
 	seen := make(map[string]bool, len(res.ThreadReplies))
 	for _, reply := range res.ThreadReplies {
 		id := strings.TrimSpace(reply.CommentID)
-		body := strings.TrimSpace(reply.Body)
+		body := SanitizeOutboundMarkdown(strings.TrimSpace(reply.Body))
 		switch {
 		case id == "":
 			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: dropping thread reply with blank comment ID\n")
@@ -389,6 +702,7 @@ func (p *GhPoster) postReleaseDraft(ctx context.Context, ghBin, token string, re
 	if notes == "" {
 		notes = formatReviewMarkdown(res)
 	}
+	notes = SanitizeOutboundMarkdown(notes)
 
 	viewArgs := []string{"release", "view", tag, "--repo", req.Repo, "--json", "isDraft"}
 	if out, err := runGH(ctx, ghBin, token, viewArgs, nil); err == nil {
@@ -697,7 +1011,7 @@ func toGitHubComments(comments []Comment) []map[string]any {
 		if c.Path == "" || c.Line <= 0 {
 			continue
 		}
-		body := fmt.Sprintf("[%s] %s", strings.ToUpper(c.Severity), c.Body)
+		body := SanitizeOutboundMarkdown(fmt.Sprintf("[%s] %s", strings.ToUpper(c.Severity), c.Body))
 		if c.Suggestion != "" {
 			body += "\n\n" + fenceSuggestion(c.Suggestion)
 		}

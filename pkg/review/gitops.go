@@ -296,7 +296,7 @@ func (p *GhPoster) maybeCreatePR(ctx context.Context, ghBin, token string, req R
 	if base == "" {
 		base = "main"
 	}
-	prBody := formatWriteRunMarkdown(res)
+	prBody := SanitizeOutboundMarkdown(formatWriteRunMarkdown(res))
 	args := []string{
 		"pr", "create",
 		"--repo", req.Repo,

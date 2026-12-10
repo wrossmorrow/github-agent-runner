@@ -279,12 +279,14 @@ func handleRun(exec reviewExecutor, cfg review.Config) http.HandlerFunc {
 				verdict = outcome.Result.Verdict
 			}
 			trailer = resultTrailer{
-				SessionID:                outcome.SessionID,
-				PRNumber:                 outcome.PRNumber,
-				ExitCode:                 outcome.ExitCode,
-				Status:                   status,
-				Verdict:                  verdict,
-				Summary:                  outcome.Result.Summary,
+				SessionID: outcome.SessionID,
+				PRNumber:  outcome.PRNumber,
+				ExitCode:  outcome.ExitCode,
+				Status:    status,
+				Verdict:   verdict,
+				// Sanitize the summary the composite action appends to
+				// $GITHUB_STEP_SUMMARY: strip external Camo image tags (EGR-15a).
+				Summary:                  review.SanitizeOutboundMarkdown(outcome.Result.Summary),
 				Findings:                 len(outcome.Result.Comments),
 				Turns:                    outcome.Turns,
 				PendingResolvedThreadIds: outcome.PendingResolvedThreadIds,
