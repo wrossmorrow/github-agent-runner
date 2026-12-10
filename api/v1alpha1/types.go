@@ -20,7 +20,16 @@ const (
 	AgentModeSuggest     = "suggest"
 	AgentModeWriteBranch = "write-branch"
 
-	// Egress backend selections for spec.agent.egress.backend.
+	// Egress mode selections for spec.agent.egress.mode: static renders the
+	// always-on Envoy forward proxy with an allowlist baked into its route
+	// config (the default); dynamic additionally runs the decision-point
+	// ext_proc sidecar for centrally-managed EgressGrants (opt-in).
+	EgressModeStatic  = "static"
+	EgressModeDynamic = "dynamic"
+
+	// Egress backend selections for the deprecated spec.agent.egress.backend
+	// field: "envoy" is a deprecated alias for mode: dynamic, "squid" was
+	// removed with Squid (EGR-00) and is rejected by Validate().
 	EgressBackendSquid = "squid"
 	EgressBackendEnvoy = "envoy"
 )
@@ -156,24 +165,33 @@ type AgentSpec struct {
 	Egress                *EgressSpec           `json:"egress,omitempty"`
 }
 
-// EgressSpec selects the agent egress backend rendered alongside the runner.
+// EgressSpec selects the agent egress mode rendered alongside the runner.
 type EgressSpec struct {
-	// Backend selects the egress proxy implementation: "squid" (default)
-	// renders the squid sidecar; "envoy" selects the Envoy forward proxy +
-	// decision-point ext_proc sidecar. Empty defaults to "squid".
+	// Mode selects the Envoy egress mode: "static" (default) renders the
+	// always-on Envoy forward proxy with the merged allowlist enforced in
+	// its route config; "dynamic" additionally renders the decision-point
+	// ext_proc sidecar for centrally-managed EgressGrants.
+	Mode string `json:"mode,omitempty"`
+
+	// Backend is deprecated (EGR-00): the legacy squid/envoy selector.
+	// backend: envoy is a deprecated alias for mode: dynamic; backend: squid
+	// was removed with Squid and is rejected by Validate().
 	Backend string `json:"backend,omitempty"`
 }
 
-// EgressBackend returns the selected egress backend, defaulting to
-// EgressBackendSquid when unset.
-func (s AgentSpec) EgressBackend() string {
-	if s.Egress == nil {
-		return EgressBackendSquid
+// EgressMode returns the selected egress mode. Resolution order: an explicit
+// spec.agent.egress.mode wins; otherwise the deprecated backend: envoy maps
+// to EgressModeDynamic; otherwise the default is EgressModeStatic.
+func (s AgentSpec) EgressMode() string {
+	if s.Egress != nil {
+		if mode := strings.TrimSpace(s.Egress.Mode); mode != "" {
+			return mode
+		}
+		if strings.TrimSpace(s.Egress.Backend) == EgressBackendEnvoy {
+			return EgressModeDynamic
+		}
 	}
-	if backend := strings.TrimSpace(s.Egress.Backend); backend != "" {
-		return backend
-	}
-	return EgressBackendSquid
+	return EgressModeStatic
 }
 
 // AgenticRunnerMCPServer is a namespace-scoped resource defining a reusable MCP server
@@ -263,8 +281,32 @@ func (t *AgenticRunnerToolchain) Validate() error {
 func validateEgressAllowlist(field string, hosts []string) []error {
 	var errs []error
 	for _, host := range hosts {
-		if strings.TrimSpace(host) == "" || strings.ContainsAny(host, " \t\n\r/") {
+		trimmed := strings.TrimSpace(host)
+		if trimmed == "" || strings.ContainsAny(host, " \t\n\r/") {
 			errs = append(errs, fmt.Errorf("invalid %s entry %q", field, host))
+			continue
+		}
+		if strings.HasPrefix(trimmed, ".") {
+			errs = append(errs, fmt.Errorf("invalid %s entry %q: leading-dot entries are not supported; use the wildcard form %q", field, host, "*"+trimmed))
+			continue
+		}
+		if trimmed == "*" {
+			errs = append(errs, fmt.Errorf("invalid %s entry %q: bare wildcard \"*\" is not allowed", field, host))
+			continue
+		}
+		if strings.Contains(trimmed, ":") {
+			errs = append(errs, fmt.Errorf("invalid %s entry %q: ports and schemes are not allowed (specify hostname only)", field, host))
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if rest, ok := strings.CutPrefix(lower, "*."); ok {
+			if !strings.Contains(rest, ".") || !isDNS1123Subdomain(rest) {
+				errs = append(errs, fmt.Errorf("invalid %s wildcard entry %q: must be \"*.<domain>\" with a multi-label DNS domain", field, host))
+			}
+			continue
+		}
+		if !isDNS1123Subdomain(lower) {
+			errs = append(errs, fmt.Errorf("invalid %s entry %q: must be a valid DNS hostname or \"*.<domain>\" wildcard", field, host))
 		}
 	}
 	return errs
@@ -471,12 +513,28 @@ func (d *AgenticRunnerDeployment) Validate() error {
 		errs = append(errs, fmt.Errorf("unsupported spec.agent.mode %q", d.Spec.Agent.Mode))
 	}
 	errs = append(errs, validateEgressAllowlist("spec.agent.egressAllowlist", d.Spec.Agent.EgressAllowlist)...)
-	if d.Spec.Agent.Egress != nil {
-		switch backend := strings.TrimSpace(d.Spec.Agent.Egress.Backend); backend {
-		case "", EgressBackendSquid, EgressBackendEnvoy:
+	if egress := d.Spec.Agent.Egress; egress != nil {
+		if mode := strings.TrimSpace(egress.Mode); mode != "" {
+			switch mode {
+			case EgressModeStatic, EgressModeDynamic:
+			default:
+				errs = append(errs, fmt.Errorf("unsupported spec.agent.egress.mode %q (supported: %q, %q)",
+					mode, EgressModeStatic, EgressModeDynamic))
+			}
+		}
+		switch backend := strings.TrimSpace(egress.Backend); backend {
+		case "":
+		case EgressBackendSquid:
+			errs = append(errs, fmt.Errorf("spec.agent.egress.backend: %q is no longer supported (Squid was removed; EGR-00): remove spec.agent.egress.backend to use the default %q Envoy mode, or set mode: %q",
+				EgressBackendSquid, EgressModeStatic, EgressModeStatic))
+		case EgressBackendEnvoy:
+			if mode := strings.TrimSpace(egress.Mode); mode != "" && mode != EgressModeDynamic {
+				errs = append(errs, fmt.Errorf("conflicting spec.agent.egress settings: backend: %q maps to mode: %q but mode is set to %q",
+					EgressBackendEnvoy, EgressModeDynamic, mode))
+			}
 		default:
-			errs = append(errs, fmt.Errorf("unsupported spec.agent.egress.backend %q (supported: %q, %q)",
-				backend, EgressBackendSquid, EgressBackendEnvoy))
+			errs = append(errs, fmt.Errorf("unsupported spec.agent.egress.backend %q (deprecated; only %q remains, as an alias for mode: %q)",
+				backend, EgressBackendEnvoy, EgressModeDynamic))
 		}
 	}
 	if d.Spec.Agent.ProtectedBranches != nil {

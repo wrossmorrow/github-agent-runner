@@ -43,12 +43,12 @@ func main() {
 	flag.StringVar(&arcControllerSA, "arc-controller-sa", render.DefaultARCControllerSA, "ARC controller ServiceAccount name.")
 	flag.StringVar(&githubAuthImage, "github-auth-image", render.DefaultGitHubAuthImage, "Image used for the github-auth sidecar.")
 	flag.StringVar(&imagePullPolicy, "image-pull-policy", render.DefaultImagePullPolicy, "ImagePullPolicy applied to agentrunner sidecars.")
-	flag.StringVar(&envoyImage, "envoy-image", render.DefaultEnvoyImage, "Image used for the Envoy forward proxy when spec.agent.egress.backend=envoy.")
-	flag.StringVar(&decisionPointImage, "decision-point-image", render.DefaultDecisionPointImage, "Image used for the decision-point ext_proc sidecar when spec.agent.egress.backend=envoy.")
-	flag.IntVar(&egressProxyPort, "egress-proxy-port", render.DefaultEgressProxyPort, "Port the Envoy egress forward proxy listens on (Envoy egress contract port).")
-	flag.StringVar(&egressProctorAddress, "egress-proctor-address", render.DefaultEgressProctorAddress, "host:port of the central Envoy egress proctor the decision-point sidecar reports to.")
-	flag.StringVar(&kubernetesAPIEgressCIDRs, "kubernetes-api-egress-cidrs", "", "Comma-separated CIDRs allowed for Kubernetes API server egress in envoy-backend deployments.")
-	flag.BoolVar(&egressStrictPrivateBlock, "egress-strict-private-block", false, "Opt in to blocking RFC1918 and 169.254.169.254/32 (cloud metadata) egress in envoy-backend deployments.")
+	flag.StringVar(&envoyImage, "envoy-image", render.DefaultEnvoyImage, "Image used for the Envoy egress forward proxy sidecar (all egress modes).")
+	flag.StringVar(&decisionPointImage, "decision-point-image", render.DefaultDecisionPointImage, "Image used for the decision-point ext_proc sidecar when spec.agent.egress.mode=dynamic.")
+	flag.IntVar(&egressProxyPort, "egress-proxy-port", render.DefaultEgressProxyPort, "Port the Envoy egress forward proxy listens on (must stay 10000: the rendered bootstrap hard-codes its loopback listener).")
+	flag.StringVar(&egressProctorAddress, "egress-proctor-address", render.DefaultEgressProctorAddress, "host:port of the central Envoy egress proctor the decision-point sidecar reports to (dynamic mode only).")
+	flag.StringVar(&kubernetesAPIEgressCIDRs, "kubernetes-api-egress-cidrs", "", "Comma-separated CIDRs allowed for Kubernetes API server egress in dynamic-mode deployments.")
+	flag.BoolVar(&egressStrictPrivateBlock, "egress-strict-private-block", false, "Opt in to blocking RFC1918 and 169.254.169.254/32 (cloud metadata) egress.")
 
 	zapOpts := zap.Options{Development: true}
 	zapOpts.BindFlags(flag.CommandLine)

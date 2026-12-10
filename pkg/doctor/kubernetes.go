@@ -283,15 +283,17 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 	checkEnvoyEgress(kc, matching, opts, report)
 }
 
-// checkEnvoyEgress verifies envoy-backend prerequisites for deployments with
-// spec.agent.egress.backend=envoy: the EgressGrant CRD must exist in-cluster
-// (it ships with the proctor install; the decision-point informer fails closed
-// without it), Kubernetes API egress CIDRs must be configured, and the egress
-// proctor address must be a valid host:port.
+// checkEnvoyEgress verifies dynamic-mode prerequisites for deployments with
+// spec.agent.egress.mode=dynamic (or the deprecated backend: envoy alias): the
+// EgressGrant CRD must exist in-cluster (it ships with the proctor install;
+// the decision-point informer fails closed without it), Kubernetes API egress
+// CIDRs must be configured, and the egress proctor address must be a valid
+// host:port. Static-mode deployments (the default) need no in-cluster egress
+// infrastructure and are skipped.
 func checkEnvoyEgress(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
 	var envoyDeps []v1alpha1.AgenticRunnerDeployment
 	for _, dep := range deps {
-		if dep.Spec.Agent.EgressBackend() == v1alpha1.EgressBackendEnvoy {
+		if dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic {
 			envoyDeps = append(envoyDeps, dep)
 		}
 	}
@@ -308,7 +310,7 @@ func checkEnvoyEgress(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, o
 			Category: CategoryKubernetes,
 			ID:       "k8s.egress_grant_crd",
 			Status:   StatusFail,
-			Message:  fmt.Sprintf("envoy egress deployment(s) (%s) require the %s CRD, which was not found in-cluster", strings.Join(names, ", "), egressGrantsCRD),
+			Message:  fmt.Sprintf("dynamic egress deployment(s) (%s) require the %s CRD, which was not found in-cluster", strings.Join(names, ", "), egressGrantsCRD),
 			Hint:     "Install the agentrunner-envoyegress proctor (it ships the EgressGrant CRD); the decision-point grant-watch informer fails closed without it.",
 		})
 	} else {
@@ -316,7 +318,7 @@ func checkEnvoyEgress(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, o
 			Category: CategoryKubernetes,
 			ID:       "k8s.egress_grant_crd",
 			Status:   StatusPass,
-			Message:  fmt.Sprintf("%s CRD present for envoy egress deployment(s): %s", egressGrantsCRD, strings.Join(names, ", ")),
+			Message:  fmt.Sprintf("%s CRD present for dynamic egress deployment(s): %s", egressGrantsCRD, strings.Join(names, ", ")),
 		})
 	}
 

@@ -35,8 +35,8 @@ func main() {
 	resolveThreads := flag.Bool("resolve-threads", false, "include the opt-in Path B resolve_threads job in generated agent-review.yml")
 	writeWorkflowsDir := flag.String("write-workflows-dir", "", "directory into which to write generated .github/workflows and automerge-policy.json")
 	force := flag.Bool("force", false, "allow overwriting existing generated workflow/policy files")
-	egressProctorAddress := flag.String("egress-proctor-address", render.DefaultEgressProctorAddress, "host:port of the central Envoy egress proctor (validated for deployments with spec.agent.egress.backend=envoy)")
-	kubernetesAPIEgressCIDRs := flag.String("kubernetes-api-egress-cidrs", "", "comma-separated CIDRs for Kubernetes API server egress (warns when empty and envoy-backend deployments are present)")
+	egressProctorAddress := flag.String("egress-proctor-address", render.DefaultEgressProctorAddress, "host:port of the central Envoy egress proctor (validated for dynamic-mode deployments with spec.agent.egress.mode=dynamic)")
+	kubernetesAPIEgressCIDRs := flag.String("kubernetes-api-egress-cidrs", "", "comma-separated CIDRs for Kubernetes API server egress (warns when empty and dynamic-mode deployments are present)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

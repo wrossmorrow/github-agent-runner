@@ -20,14 +20,12 @@ import (
 
 const (
 	DefaultRunnerImage            = "ghcr.io/actions/actions-runner:latest"
-	DefaultProxyImage             = "ubuntu/squid:latest"
 	DefaultGitHubAuthImage        = "ghcr.io/agentrunner/github-auth:latest"
 	DefaultImagePullPolicy        = "IfNotPresent"
 	DefaultARCVersion             = "0.15.1"
 	DefaultARCControllerNamespace = "arc-systems"
 	DefaultARCControllerSA        = "arc-gha-rs-controller"
 	DefaultAgentRunnerPort        = 8788
-	DefaultProxyPort              = 3128
 	DefaultEgressProxyPort        = 10000
 	DefaultEgressProctorAddress   = "agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443"
 	DefaultEnvoyImage             = "envoyproxy/envoy:v1.40-latest"
@@ -105,25 +103,24 @@ var decisionPointServerOptionsYAML string
 // Options customizes defaults during manifest rendering.
 type Options struct {
 	DefaultRunnerImage          string
-	DefaultProxyImage           string
 	DefaultGitHubAuthImage      string
 	ImagePullPolicy             string
 	ARCVersion                  string
 	ARCControllerNamespace      string
 	ARCControllerServiceAccount string
 	AgentRunnerPort             int
-	ProxyPort                   int
 	ClusterEgressAllowlist      []string
 	MCPServers                  []*v1alpha1.AgenticRunnerMCPServer
 	BuildCache                  *v1alpha1.AgenticRunnerBuildCache
-	// DefaultEnvoyImage is the Envoy forward-proxy image used when
-	// spec.agent.egress.backend=envoy.
+	// DefaultEnvoyImage is the Envoy forward-proxy image used by every
+	// render (static and dynamic egress modes).
 	DefaultEnvoyImage string
 	// DefaultDecisionPointImage is the decision-point ext_proc sidecar image
-	// used when spec.agent.egress.backend=envoy.
+	// used when spec.agent.egress.mode=dynamic.
 	DefaultDecisionPointImage string
 	// EgressProxyPort is the port the Envoy forward proxy listens on
-	// (Envoy egress contract port 10000; separate from squid's ProxyPort).
+	// (Envoy egress contract port 10000). Renders must pin it: the Envoy
+	// bootstrap (vendored or generated) hard-codes the loopback listener.
 	EgressProxyPort int
 	// EgressProctorAddress is the host:port of the central Envoy egress
 	// proctor that the decision-point sidecar reports to.
@@ -140,9 +137,6 @@ type Options struct {
 func (o Options) withDefaults() Options {
 	if o.DefaultRunnerImage == "" {
 		o.DefaultRunnerImage = DefaultRunnerImage
-	}
-	if o.DefaultProxyImage == "" {
-		o.DefaultProxyImage = DefaultProxyImage
 	}
 	if o.DefaultGitHubAuthImage == "" {
 		o.DefaultGitHubAuthImage = DefaultGitHubAuthImage
@@ -161,9 +155,6 @@ func (o Options) withDefaults() Options {
 	}
 	if o.AgentRunnerPort == 0 {
 		o.AgentRunnerPort = DefaultAgentRunnerPort
-	}
-	if o.ProxyPort == 0 {
-		o.ProxyPort = DefaultProxyPort
 	}
 	if o.DefaultEnvoyImage == "" {
 		o.DefaultEnvoyImage = DefaultEnvoyImage
@@ -193,24 +184,24 @@ type K8sObject = map[string]any
 
 // Bundle holds all Kubernetes manifests derived from one deployment + toolchain.
 type Bundle struct {
-	AgentConfigMap  K8sObject
-	EgressConfigMap K8sObject
-	// EnvoyBootstrapConfigMap and DecisionPointServerOptionsConfigMap are set
-	// only when spec.agent.egress.backend=envoy (in which case
-	// EgressConfigMap is nil and the squid egress-config is not emitted).
-	EnvoyBootstrapConfigMap             K8sObject
+	AgentConfigMap K8sObject
+	// EnvoyBootstrapConfigMap is the per-deployment Envoy bootstrap payload:
+	// the generated allowlist-enforcing bootstrap in static mode (default),
+	// the vendored policy-free bootstrap in dynamic mode.
+	EnvoyBootstrapConfigMap K8sObject
+	// DecisionPointServerOptionsConfigMap, DecisionPointServiceAccount,
+	// DecisionPointRole, and DecisionPointRoleBinding are set only when
+	// spec.agent.egress.mode=dynamic: the decision-point server-options CM and
+	// the namespace-scoped SA/Role/Binding granting the decision-point
+	// get/list/watch on egressgrants.
 	DecisionPointServerOptionsConfigMap K8sObject
-	// DecisionPointServiceAccount, DecisionPointRole, and
-	// DecisionPointRoleBinding are set only when
-	// spec.agent.egress.backend=envoy: the namespace-scoped SA/Role/Binding
-	// granting the decision-point get/list/watch on egressgrants.
-	DecisionPointServiceAccount K8sObject
-	DecisionPointRole           K8sObject
-	DecisionPointRoleBinding    K8sObject
-	ARCControllerRole           K8sObject
-	ARCControllerRoleBinding    K8sObject
-	AutoscalingRunnerSet        K8sObject
-	NetworkPolicy               K8sObject
+	DecisionPointServiceAccount         K8sObject
+	DecisionPointRole                   K8sObject
+	DecisionPointRoleBinding            K8sObject
+	ARCControllerRole                   K8sObject
+	ARCControllerRoleBinding            K8sObject
+	AutoscalingRunnerSet                K8sObject
+	NetworkPolicy                       K8sObject
 	// MCPServerNames lists the names of the MCP servers resolved into the bundle
 	// (referenced AgenticRunnerMCPServer manifests plus inline spec.agent.mcpServers).
 	MCPServerNames []string
@@ -219,12 +210,11 @@ type Bundle struct {
 }
 
 // Objects returns the bundle resources in recommended apply order, skipping
-// backend-specific resources that are not part of the render (e.g. the squid
-// egress-config ConfigMap for envoy-backend deployments).
+// resources that are not part of the render (the decision-point
+// server-options CM and RBAC trio exist only in dynamic mode).
 func (b *Bundle) Objects() []K8sObject {
 	all := []K8sObject{
 		b.AgentConfigMap,
-		b.EgressConfigMap,
 		b.EnvoyBootstrapConfigMap,
 		b.DecisionPointServerOptionsConfigMap,
 		b.DecisionPointServiceAccount,
@@ -407,23 +397,27 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	}
 
 	agentCMName := dep.Metadata.Name + "-agent-config"
-	egressCMName := dep.Metadata.Name + "-egress-config"
 	envoyBootstrapCMName := dep.Metadata.Name + "-envoy-bootstrap"
+
+	// Envoy renders must pin the loopback listener port: both the vendored
+	// dynamic-mode bootstrap and the generated static-mode bootstrap
+	// hard-code 127.0.0.1:10000, so a custom EgressProxyPort would render an
+	// internally contradictory pod (env/probes target the custom port while
+	// envoy binds 10000).
+	if opts.EgressProxyPort != envoyBootstrapListenerPort {
+		return nil, fmt.Errorf("egress does not support egressProxyPort %d: the Envoy bootstrap hard-codes its loopback listener at 127.0.0.1:%d", opts.EgressProxyPort, envoyBootstrapListenerPort)
+	}
 
 	agentCM, err := buildAgentConfigMap(dep, tc, mcps, ns, agentCMName)
 	if err != nil {
 		return nil, err
 	}
-	var egressCM, envoyBootstrapCM, decisionPointOptionsCM K8sObject
+	var envoyBootstrapCM, decisionPointOptionsCM K8sObject
 	var endpointPorts []int
-	if dep.Spec.Agent.EgressBackend() == v1alpha1.EgressBackendEnvoy {
-		// The vendored static bootstrap hard-codes the loopback listener
-		// (envoyBootstrapListenerPort); honor no custom proxy port for envoy.
-		if opts.EgressProxyPort != envoyBootstrapListenerPort {
-			return nil, fmt.Errorf("egress.backend=envoy does not support egressProxyPort %d: the vendored Envoy bootstrap hard-codes its loopback listener at 127.0.0.1:%d", opts.EgressProxyPort, envoyBootstrapListenerPort)
-		}
-		// Envoy backend: the vendored static bootstrap + decision-point
-		// server-options ConfigMaps replace the squid egress-config.
+	dynamic := dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic
+	if dynamic {
+		// Dynamic mode: the vendored static bootstrap + decision-point
+		// server-options ConfigMaps (enforcement lives in the decision-point).
 		envoyBootstrapCM = buildEnvoyBootstrapConfigMap(dep, ns, envoyBootstrapCMName)
 		decisionPointOptionsCM = buildDecisionPointServerOptionsConfigMap(dep, ns)
 		_, endpointPorts = egressDomainsAndPorts(dep, tc, mcps, opts)
@@ -440,14 +434,18 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 			endpointPorts = append(endpointPorts, pp)
 		}
 	} else {
-		egressCM, endpointPorts = buildEgressConfigMap(dep, tc, mcps, ns, egressCMName, opts)
+		// Static mode (default): the generated Envoy bootstrap enforces the
+		// merged allowlist in its route config — no proctor port plumbed
+		// through the NetworkPolicy.
+		envoyBootstrapCM = buildStaticEnvoyBootstrapConfigMap(dep, tc, mcps, ns, envoyBootstrapCMName, opts)
+		_, endpointPorts = egressDomainsAndPorts(dep, tc, mcps, opts)
 	}
 	var dpSA, dpRole, dpBinding K8sObject
-	if dep.Spec.Agent.EgressBackend() == v1alpha1.EgressBackendEnvoy {
+	if dynamic {
 		dpSA, dpRole, dpBinding = buildDecisionPointRBAC(dep, ns)
 	}
 	arcRole, arcRoleBinding := buildARCRBAC(dep, ns, opts)
-	runnerSet := buildAutoscalingRunnerSet(dep, tc, mcps, ns, agentCMName, egressCMName, opts)
+	runnerSet := buildAutoscalingRunnerSet(dep, tc, mcps, ns, agentCMName, opts)
 	netPol := buildNetworkPolicy(dep, ns, endpointPorts, opts)
 
 	mcpNames := make([]string, 0, len(mcps))
@@ -457,7 +455,6 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 
 	return &Bundle{
 		AgentConfigMap:                      agentCM,
-		EgressConfigMap:                     egressCM,
 		EnvoyBootstrapConfigMap:             envoyBootstrapCM,
 		DecisionPointServerOptionsConfigMap: decisionPointOptionsCM,
 		DecisionPointServiceAccount:         dpSA,
@@ -587,7 +584,8 @@ func buildAgentConfigMap(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.Age
 
 // mergedEgressAllowlist returns the deduped, sorted static allowlist merged
 // from cluster defaults, toolchain, deployment, and MCP egressAllowlists.
-// It feeds both the squid ACL lines and the decision-point --allow args.
+// It feeds both the generated Envoy allowlist entries and the
+// decision-point --allow args.
 func mergedEgressAllowlist(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, opts Options) []string {
 	seen := map[string]struct{}{}
 	var domains []string
@@ -676,40 +674,10 @@ func egressDomainsAndPorts(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 	return domains, ports
 }
 
-func buildEgressConfigMap(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, ns, name string, opts Options) (K8sObject, []int) {
-	domains, ports := egressDomainsAndPorts(dep, tc, mcps, opts)
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "http_port 127.0.0.1:%d\n", opts.ProxyPort)
-	b.WriteString("max_filedescriptors 1024\n")
-	b.WriteString("pid_filename /tmp/squid.pid\n")
-	b.WriteString("access_log stdio:/var/log/squid/access.log\n")
-	b.WriteString("cache_log /var/log/squid/cache.log\n")
-	b.WriteString("cache deny all\n")
-	for _, d := range domains {
-		fmt.Fprintf(&b, "acl allowed_domains dstdomain %s\n", d)
-	}
-	b.WriteString("http_access allow allowed_domains\n")
-	b.WriteString("http_access deny all\n")
-
-	return K8sObject{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
-		"metadata": K8sObject{
-			"name":      name,
-			"namespace": ns,
-			"labels":    commonLabels(dep),
-		},
-		"data": map[string]string{
-			"squid.conf": b.String(),
-		},
-	}, ports
-}
-
-// buildEnvoyBootstrapConfigMap renders the vendored static Envoy bootstrap
-// (upstream deploy/envoy/proctor-bootstrap.yaml payload) as a per-deployment
-// ConfigMap. The bootstrap carries no host policy: enforcement lives in the
-// decision-point sidecar.
+// buildEnvoyBootstrapConfigMap renders the vendored dynamic-mode Envoy
+// bootstrap (upstream deploy/envoy/proctor-bootstrap.yaml payload) as a
+// per-deployment ConfigMap. The bootstrap carries no host policy: enforcement
+// lives in the decision-point sidecar.
 func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, name string) K8sObject {
 	return K8sObject{
 		"apiVersion": "v1",
@@ -776,10 +744,24 @@ func buildDecisionPointServerOptionsConfigMap(dep *v1alpha1.AgenticRunnerDeploym
 	}
 }
 
-// buildEnvoyEgressVolumes returns the pod volumes the envoy-backend sidecar
-// pair needs: the decision-point server-options ConfigMap, the per-deployment
-// Envoy bootstrap ConfigMap (key remapped to the bootstrap.yaml path envoy
-// loads), and the projected kube-api-token volume carrying the full
+// buildEnvoyBootstrapVolume returns the per-deployment Envoy bootstrap
+// volume (key remapped to the bootstrap.yaml path envoy loads).
+func buildEnvoyBootstrapVolume(bootstrapCMName string) K8sObject {
+	return K8sObject{
+		"name": "envoy-bootstrap",
+		"configMap": K8sObject{
+			"name": bootstrapCMName,
+			"items": []K8sObject{
+				{"key": "envoy.yaml", "path": "bootstrap.yaml"},
+			},
+		},
+	}
+}
+
+// buildEnvoyEgressVolumes returns the pod volumes the dynamic-mode envoy
+// sidecar pair needs: the decision-point server-options ConfigMap, the
+// per-deployment Envoy bootstrap ConfigMap (key remapped to the bootstrap.yaml
+// path envoy loads), and the projected kube-api-token volume carrying the full
 // client-go InClusterConfig trio (token + ca.crt + downwardAPI namespace).
 // The projected volume is mounted ONLY in the decision-point container.
 func buildEnvoyEgressVolumes(bootstrapCMName, serverOptionsCMName string) []K8sObject {
@@ -788,15 +770,7 @@ func buildEnvoyEgressVolumes(bootstrapCMName, serverOptionsCMName string) []K8sO
 			"name":      "server-options",
 			"configMap": K8sObject{"name": serverOptionsCMName},
 		},
-		{
-			"name": "envoy-bootstrap",
-			"configMap": K8sObject{
-				"name": bootstrapCMName,
-				"items": []K8sObject{
-					{"key": "envoy.yaml", "path": "bootstrap.yaml"},
-				},
-			},
-		},
+		buildEnvoyBootstrapVolume(bootstrapCMName),
 		{
 			"name": "kube-api-token",
 			"projected": K8sObject{
@@ -998,7 +972,7 @@ func buildAutoscalingRunnerSet(
 	dep *v1alpha1.AgenticRunnerDeployment,
 	tc *v1alpha1.AgenticRunnerToolchain,
 	mcps []resolvedMCPServer,
-	ns, agentCMName, egressCMName string,
+	ns, agentCMName string,
 	opts Options,
 ) K8sObject {
 	runnerImage := dep.Spec.Runner.RunnerImage
@@ -1006,27 +980,25 @@ func buildAutoscalingRunnerSet(
 		runnerImage = opts.DefaultRunnerImage
 	}
 
-	squidBackend := dep.Spec.Agent.EgressBackend() != v1alpha1.EgressBackendEnvoy
+	dynamic := dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic
 	envoyBootstrapCMName := dep.Metadata.Name + "-envoy-bootstrap"
-	serverOptionsCMName := decisionPointServerOptionsConfigMapName(dep)
 
 	volumes := []K8sObject{
 		{"name": "work", "emptyDir": K8sObject{}},
 		{"name": "gh-token", "emptyDir": K8sObject{"medium": "Memory"}},
 		{"name": "agent-config", "configMap": K8sObject{"name": agentCMName}},
 	}
-	if squidBackend {
-		volumes = append(volumes, K8sObject{"name": "egress-config", "configMap": K8sObject{"name": egressCMName}})
+	if dynamic {
+		volumes = append(volumes, buildEnvoyEgressVolumes(envoyBootstrapCMName, decisionPointServerOptionsConfigMapName(dep))...)
 	} else {
-		volumes = append(volumes, buildEnvoyEgressVolumes(envoyBootstrapCMName, serverOptionsCMName)...)
+		// Static mode: the envoy sidecar only mounts its own bootstrap; no
+		// server-options and no kube-api-token volume.
+		volumes = append(volumes, buildEnvoyBootstrapVolume(envoyBootstrapCMName))
 	}
 
-	// Envoy-backend renders point runner-side clients at the Envoy loopback
-	// listener (EgressProxyPort); squid-backend renders keep ProxyPort.
-	proxyPort := opts.ProxyPort
-	if !squidBackend {
-		proxyPort = opts.EgressProxyPort
-	}
+	// Every render points runner-side clients at the Envoy loopback listener
+	// (EgressProxyPort, pinned to the bootstrap's hard-coded 10000).
+	proxyPort := opts.EgressProxyPort
 	proxyAddr := fmt.Sprintf("http://127.0.0.1:%d", proxyPort)
 	noProxyHosts := []string{"localhost", "127.0.0.1", "::1"}
 	javaNonProxyHosts := []string{"localhost", "127.0.0.1"}
@@ -1235,23 +1207,15 @@ func buildAutoscalingRunnerSet(
 	}
 
 	var enforcementSidecars []K8sObject
-	if squidBackend {
-		enforcementSidecars = []K8sObject{
-			{
-				"name":            "egress-proxy",
-				"image":           opts.DefaultProxyImage,
-				"imagePullPolicy": opts.ImagePullPolicy,
-				"restartPolicy":   "Always",
-				"command":         []string{"squid", "-N", "-f", "/etc/squid/conf.d/squid.conf"},
-				"resources":       smallContainerResources("50m", "64Mi", "128Mi", "250m", "256Mi", "256Mi"),
-				"volumeMounts": []K8sObject{
-					{"name": "egress-config", "mountPath": "/etc/squid/conf.d", "readOnly": true},
-				},
-			},
-		}
-	} else {
+	if dynamic {
 		enforcementSidecars = []K8sObject{
 			buildDecisionPointSidecar(mergedEgressAllowlist(dep, tc, mcps, opts), opts),
+			buildEnvoySidecar(opts),
+		}
+	} else {
+		// Static mode: exactly one enforcement native sidecar (envoy); the
+		// allowlist lives in its generated bootstrap route config.
+		enforcementSidecars = []K8sObject{
 			buildEnvoySidecar(opts),
 		}
 	}
@@ -1337,15 +1301,13 @@ func buildAutoscalingRunnerSet(
 		// the pod; buildDecisionPointRBAC binds that SA as a RoleBinding subject
 		// so it keeps its egressgrants get/list/watch access.
 		podSpec["serviceAccountName"] = sa
-	} else if !squidBackend {
+	} else if dynamic {
 		podSpec["serviceAccountName"] = decisionPointServiceAccountName(dep)
 	}
-	if !squidBackend {
-		// The reference pod shape disables automount: the decision-point gets
-		// its credentials from the projected kube-api-token trio volume (the
-		// only consumer), and no other container needs an API token.
-		podSpec["automountServiceAccountToken"] = false
-	}
+	// No container needs an API token in either mode: static mode has no
+	// Kubernetes API consumer at all, and dynamic mode's decision-point gets
+	// its credentials from the projected kube-api-token trio volume.
+	podSpec["automountServiceAccountToken"] = false
 
 	runnerSpec := K8sObject{
 		"githubConfigUrl":    dep.Spec.Runner.GitHubConfigURL,
@@ -1585,19 +1547,17 @@ func egressProctorPort(address string) int {
 	return p
 }
 
-// buildNetworkPolicy renders the egress NetworkPolicy. The envoy backend
+// buildNetworkPolicy renders the egress NetworkPolicy. The envoy-shaped
+// policy (443 + endpoint ports, optionally scoped to exclude RFC1918 + cloud
+// metadata under strict mode) applies to every render. Dynamic mode
 // additionally renders: (a) TCP 443 egress to each configured Kubernetes-API
 // CIDR (grant watch) — empty list renders nothing unless strict mode, which
-// gets the fail-closed unroutable placeholder 192.0.2.1/32; (b) TCP egress to
-// the proctor namespace via namespaceSelector; and (c) when
-// EgressStrictPrivateBlock is on, deny-by-absence for RFC1918 +
-// 169.254.169.254/32: the internet 443/endpoint-port rule excludes those
-// ranges (DNS to the cluster DNS ClusterIP stays unscoped) and the proctor
-// port stays out of that generic rule so the namespaceSelector proctor rule
-// (b) is its only egress path. Default off leaves the squid path and
-// non-strict envoy renders with today's rules.
+// gets the fail-closed unroutable placeholder 192.0.2.1/32; and (b) TCP
+// egress to the proctor namespace via namespaceSelector. In strict mode the
+// proctor port stays out of the generic internet rule so the
+// namespaceSelector proctor rule is its only egress path.
 func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpointPorts []int, opts Options) K8sObject {
-	envoy := dep.Spec.Agent.EgressBackend() == v1alpha1.EgressBackendEnvoy
+	dynamic := dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic
 
 	ports := []K8sObject{
 		{"protocol": "TCP", "port": 443},
@@ -1624,23 +1584,23 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 		portsRule,
 	}
 
-	if envoy {
-		if opts.EgressStrictPrivateBlock {
-			// Deny-by-absence: scope the internet 443/endpoint-port rule to
-			// exclude RFC1918 + cloud metadata. Private endpoints reached
-			// directly (NO_PROXY) break unless covered by the configured
-			// Kubernetes-API CIDRs or the proctor namespace rule below;
-			// automatic endpoint-exception derivation is deferred.
-			portsRule["to"] = []K8sObject{
-				{
-					"ipBlock": K8sObject{
-						"cidr":   "0.0.0.0/0",
-						"except": strictPrivateBlockCIDRs,
-					},
+	if opts.EgressStrictPrivateBlock {
+		// Deny-by-absence: scope the internet 443/endpoint-port rule to
+		// exclude RFC1918 + cloud metadata. Private endpoints reached
+		// directly (NO_PROXY) break unless covered by the configured
+		// Kubernetes-API CIDRs (dynamic mode) or nothing else; automatic
+		// endpoint-exception derivation is deferred.
+		portsRule["to"] = []K8sObject{
+			{
+				"ipBlock": K8sObject{
+					"cidr":   "0.0.0.0/0",
+					"except": strictPrivateBlockCIDRs,
 				},
-			}
+			},
 		}
+	}
 
+	if dynamic {
 		// Kubernetes-API server egress for the grant watch. Unconfigured +
 		// strict: fail-closed unroutable placeholder so an unconfigured
 		// cluster denies grants instead of silently widening access. The
