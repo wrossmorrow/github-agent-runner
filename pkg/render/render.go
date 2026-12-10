@@ -83,6 +83,19 @@ var strictPrivateBlockCIDRs = []string{
 	"169.254.169.254/32",
 }
 
+// metadataBlockCIDRs are excluded from the internet-facing egress rule in
+// every render (regardless of --egress-strict-private-block): the cloud
+// metadata service (IMDS) and the common EKS Pod Identity / AWS NodeLocal
+// link-local endpoints a compromised agent could reach directly, bypassing
+// the Envoy proxy (EGR-04). Keep the list easy to extend; unlike
+// strictPrivateBlockCIDRs this never conflicts with RFC1918 private
+// endpoints.
+var metadataBlockCIDRs = []string{
+	"169.254.169.254/32", // EC2/GCP/Azure IMDS
+	"169.254.170.2/32",   // EKS Pod Identity / AWS NodeLocal pattern
+	"169.254.170.23/32",  // AWS NodeLocal DNS/pod pattern
+}
+
 // Vendored configs from wrossmorrow/agentrunner-envoyegress (kept verbatim in
 // pkg/render/testdata with parity tests; no Go imports from the sibling repo):
 //
@@ -1667,8 +1680,11 @@ func egressProctorPort(address string) int {
 }
 
 // buildNetworkPolicy renders the egress NetworkPolicy. The envoy-shaped
-// policy (443 + endpoint ports, optionally scoped to exclude RFC1918 + cloud
-// metadata under strict mode) applies to every render. Dynamic mode
+// policy (443 + endpoint ports, always scoped to exclude the cloud-metadata
+// CIDRs and, under strict mode, additionally RFC1918) applies to every
+// render. The internet-facing rule stays IPv4-scoped (0.0.0.0/0): no ::/0
+// egress is ever added, matching Envoy's V4_ONLY resolver — IPv6 egress is
+// denied by absence. Dynamic mode
 // additionally renders: (a) TCP 443 egress to each configured Kubernetes-API
 // CIDR (grant watch) — empty list renders nothing unless strict mode, which
 // gets the fail-closed unroutable placeholder 192.0.2.1/32; and (b) TCP
@@ -1703,20 +1719,36 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 		portsRule,
 	}
 
+	// Deny-by-absence: scope the internet 443/endpoint-port rule to exclude
+	// the cloud-metadata CIDRs in every render (EGR-04), so a compromised
+	// agent cannot reach IMDS or the IPv6 IMDS directly, bypassing Envoy.
+	// The rule stays IPv4-scoped (0.0.0.0/0, no ::/0) to match Envoy's
+	// V4_ONLY resolver. Strict mode additionally excludes RFC1918; private
+	// endpoints reached directly (NO_PROXY) then break unless covered by the
+	// configured Kubernetes-API CIDRs (dynamic mode) or nothing else;
+	// automatic endpoint-exception derivation is deferred.
+	except := append([]string{}, metadataBlockCIDRs...)
 	if opts.EgressStrictPrivateBlock {
-		// Deny-by-absence: scope the internet 443/endpoint-port rule to
-		// exclude RFC1918 + cloud metadata. Private endpoints reached
-		// directly (NO_PROXY) break unless covered by the configured
-		// Kubernetes-API CIDRs (dynamic mode) or nothing else; automatic
-		// endpoint-exception derivation is deferred.
-		portsRule["to"] = []K8sObject{
-			{
-				"ipBlock": K8sObject{
-					"cidr":   "0.0.0.0/0",
-					"except": strictPrivateBlockCIDRs,
-				},
-			},
+		for _, c := range strictPrivateBlockCIDRs {
+			dup := false
+			for _, e := range except {
+				if e == c {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				except = append(except, c)
+			}
 		}
+	}
+	portsRule["to"] = []K8sObject{
+		{
+			"ipBlock": K8sObject{
+				"cidr":   "0.0.0.0/0",
+				"except": except,
+			},
+		},
 	}
 
 	if dynamic {

@@ -2773,10 +2773,11 @@ func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
 	}
 }
 
-// TestEnvoyNetworkPolicyStrictPrivateBlock covers the opt-in deny-by-absence
-// for RFC1918 + 169.254.169.254/32: the internet 443/endpoint-port rule is
-// scoped to exclude those ranges (DNS stays unscoped for the cluster DNS
-// ClusterIP). Default off leaves today's rules untouched.
+// TestEnvoyNetworkPolicyStrictPrivateBlock covers the deny-by-absence
+// scoping of the internet 443/endpoint-port rule: every render (strict or
+// not) excludes the cloud-metadata CIDRs (EGR-04), and strict mode
+// additionally excludes RFC1918 (DNS stays unscoped for the cluster DNS
+// ClusterIP).
 func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 	render := func(t *testing.T, opts Options) *Bundle {
 		t.Helper()
@@ -2789,13 +2790,42 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 		return bundle
 	}
 
-	// Default off: the ports rule carries no scoping.
+	// Default off (EGR-04): the ports rule is still scoped to 0.0.0.0/0 but
+	// always carries the metadata exclusions.
 	rules := envoyNetPolicyRules(t, render(t, Options{}))
-	if to := rules[1]["to"]; to != nil {
-		t.Fatalf("non-strict ports rule must be unscoped, got %#v", to)
+	if rules[0]["to"] != nil {
+		t.Fatalf("non-strict DNS rule must stay unscoped, got %#v", rules[0]["to"])
+	}
+	to, _ := rules[1]["to"].([]K8sObject)
+	if len(to) != 1 {
+		t.Fatalf("non-strict ports rule to = %#v, want one ipBlock", to)
+	}
+	block := asMap(t, to[0]["ipBlock"], "non-strict ipBlock")
+	if block["cidr"] != "0.0.0.0/0" {
+		t.Fatalf("non-strict ipBlock cidr = %v, want 0.0.0.0/0", block["cidr"])
+	}
+	except, _ := block["except"].([]string)
+	if len(except) != len(metadataBlockCIDRs) {
+		t.Fatalf("non-strict except = %#v, want %#v", except, metadataBlockCIDRs)
+	}
+	for i, w := range metadataBlockCIDRs {
+		if except[i] != w {
+			t.Fatalf("non-strict except[%d] = %q, want %q", i, except[i], w)
+		}
+	}
+	for _, imds := range []string{"169.254.169.254/32", "169.254.170.2/32", "169.254.170.23/32"} {
+		if !containsString(except, imds) {
+			t.Fatalf("non-strict except must include %s: %#v", imds, except)
+		}
+	}
+	for _, rfc1918 := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
+		if containsString(except, rfc1918) {
+			t.Fatalf("non-strict except must not block RFC1918 %s: %#v", rfc1918, except)
+		}
 	}
 
-	// Strict on: the ports rule excludes RFC1918 + metadata; DNS stays unscoped.
+	// Strict on: the ports rule excludes metadata + RFC1918; DNS stays
+	// unscoped.
 	rules = envoyNetPolicyRules(t, render(t, Options{
 		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/16"},
 		EgressStrictPrivateBlock: true,
@@ -2803,16 +2833,16 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 	if to := rules[0]["to"]; to != nil {
 		t.Fatalf("strict DNS rule must stay unscoped (cluster DNS ClusterIP is private), got %#v", to)
 	}
-	to, _ := rules[1]["to"].([]K8sObject)
+	to, _ = rules[1]["to"].([]K8sObject)
 	if len(to) != 1 {
 		t.Fatalf("strict ports rule to = %#v, want one ipBlock", to)
 	}
-	block := asMap(t, to[0]["ipBlock"], "strict ipBlock")
+	block = asMap(t, to[0]["ipBlock"], "strict ipBlock")
 	if block["cidr"] != "0.0.0.0/0" {
 		t.Fatalf("strict ipBlock cidr = %v, want 0.0.0.0/0", block["cidr"])
 	}
-	except, _ := block["except"].([]string)
-	want := strictPrivateBlockCIDRs
+	except, _ = block["except"].([]string)
+	want := append(append([]string{}, metadataBlockCIDRs...), "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 	if len(except) != len(want) {
 		t.Fatalf("strict except = %#v, want %#v", except, want)
 	}
