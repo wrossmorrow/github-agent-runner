@@ -171,14 +171,22 @@ func TestService(t *testing.T) {
 		t.Fatalf("kind = %q, want Service", kind)
 	}
 	ports := map[float64]bool{}
-	for _, p := range nested(t, doc, "spec")["ports"].([]any) {
+	list, ok := nested(t, doc, "spec")["ports"].([]any)
+	if !ok || len(list) != 1 {
+		t.Fatalf("expected exactly one Service port (:8080 only), got %#v", nested(t, doc, "spec")["ports"])
+	}
+	for _, p := range list {
 		ports[p.(map[string]any)["port"].(float64)] = true
 	}
 	if !ports[8080] {
 		t.Error("Service missing :8080 (MCP) port")
 	}
-	if !ports[9090] {
-		t.Error("Service missing :9090 (health/metrics) port")
+	// :9090 (health/metrics) must NOT be advertised via the Service: the
+	// NetworkPolicy admits no ingress on :9090 from anywhere, so the port
+	// would be unreachable through the Service (only direct kubelet probes
+	// work). The egress-gate Service follows the same precedent.
+	if ports[9090] {
+		t.Error("Service must not advertise :9090; the NetworkPolicy denies all :9090 ingress (kubelet probes hit the pod directly)")
 	}
 }
 
@@ -229,10 +237,34 @@ func TestNetworkPolicyAirGap(t *testing.T) {
 	}
 	found := false
 	for _, f := range from {
-		ps := nested(t, f.(map[string]any), "podSelector", "matchLabels")
-		if ps["app.kubernetes.io/managed-by"] == "agentrunner" {
-			found = true
+		fm, ok := f.(map[string]any)
+		if !ok {
+			t.Errorf("ingress `from` entry is not an object: %#v", f)
+			continue
 		}
+		ps, ok := fm["podSelector"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if nested(t, ps, "matchLabels")["app.kubernetes.io/managed-by"] != "agentrunner" {
+			continue
+		}
+		// The managed-by podSelector must be paired with a
+		// namespaceSelector selecting the runner namespaces: a bare
+		// podSelector would only match pods in the config-validator-mcp
+		// namespace and silently deny every runner pod (which run in
+		// their own namespaces and opt in via the
+		// agentrunner.io/config-validator-peers=true namespace label).
+		nsSel, ok := fm["namespaceSelector"].(map[string]any)
+		if !ok {
+			t.Error("managed-by podSelector must be paired with a namespaceSelector (runner pods run in other namespaces)")
+			continue
+		}
+		nsLabels := nested(t, nsSel, "matchLabels")
+		if len(nsLabels) == 0 {
+			t.Error("ingress namespaceSelector must select the runner namespaces, got empty matchLabels")
+		}
+		found = true
 	}
 	if !found {
 		t.Error("no ingress `from` selector matches app.kubernetes.io/managed-by: agentrunner")
