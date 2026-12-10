@@ -1533,7 +1533,12 @@ func extractRepoName(configURL string) string {
 	if err != nil {
 		return ""
 	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	// Strip a single trailing ".git" so clone-style URLs like
+	// https://github.com/<org>/<repo>.git yield the same repo name as the
+	// canonical form; otherwise github-auth receives GITHUB_REPO_NAME
+	// "<repo>.git" and the per-repo token mint 422s.
+	path := strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git")
+	parts := strings.Split(path, "/")
 	if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
 		return parts[0] + "/" + parts[1]
 	}

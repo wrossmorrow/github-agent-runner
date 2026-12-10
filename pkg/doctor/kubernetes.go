@@ -276,6 +276,7 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 	}
 
 	checkSeparationOfPowers(matching, report)
+	checkGitHubCredentialScope(matching, report)
 	for _, dep := range matching {
 		checkDeploymentRefs(kc, dep, report)
 		checkDeploymentGuardrails(dep, report)
@@ -436,6 +437,61 @@ func checkSeparationOfPowers(deps []v1alpha1.AgenticRunnerDeployment, report *Re
 		Status:   StatusPass,
 		Message:  "review and write-branch deployments use distinct GitHub App identities",
 	})
+}
+
+// checkGitHubCredentialScope warns when an org-level spec.runner.githubConfigUrl
+// (host github.com with a single path segment, i.e. no repo) is paired with
+// GitHub App credentials (spec.agent.githubAppId / githubAppSecretRef /
+// githubAppConfigMapRef): render omits GITHUB_REPO_NAME, so github-auth mints
+// an installation-wide token granting access to every repo in the App
+// installation. Recommends a repo-level githubConfigUrl or a PAT instead.
+func checkGitHubCredentialScope(deps []v1alpha1.AgenticRunnerDeployment, report *Report) {
+	appDeps := 0
+	warned := 0
+	for _, dep := range deps {
+		if deploymentAppIdentity(dep) == "" {
+			continue
+		}
+		appDeps++
+		if !isOrgLevelGitHubConfigURL(dep.Spec.Runner.GitHubConfigURL) {
+			continue
+		}
+		warned++
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.github_token_scope." + dep.Metadata.Name,
+			Status:   StatusWarn,
+			Message: fmt.Sprintf("deployment %s/%s pairs an org-level githubConfigUrl (%s) with GitHub App credentials: the github-auth sidecar mints an installation-wide token granting access to every repository in the installation",
+				dep.Metadata.Namespace, dep.Metadata.Name, dep.Spec.Runner.GitHubConfigURL),
+			Hint: "Use a repo-level githubConfigUrl (https://github.com/<org>/<repo>) so the App token is scoped to a single repo, or use a PAT via spec.runner.githubConfigSecret instead of a GitHub App.",
+		})
+	}
+	if appDeps > 0 && warned == 0 {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.github_token_scope",
+			Status:   StatusPass,
+			Message:  "all deployments with GitHub App credentials use repo-level githubConfigUrl",
+		})
+	}
+}
+
+// isOrgLevelGitHubConfigURL reports whether configURL points at a GitHub org
+// or user rather than a specific repo: host github.com with exactly one non-empty
+// path segment (an optional trailing ".git" or "/" is tolerated).
+func isOrgLevelGitHubConfigURL(configURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(configURL))
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Hostname(), "github.com") {
+		return false
+	}
+	path := strings.Trim(strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git"), "/")
+	if path == "" {
+		return false
+	}
+	return !strings.Contains(path, "/")
 }
 
 func deploymentAppIdentity(dep v1alpha1.AgenticRunnerDeployment) string {
