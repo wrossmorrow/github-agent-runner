@@ -53,6 +53,7 @@ func main() {
 		Poster: &review.GhPoster{
 			TokenFile:         tokenFile,
 			ProtectedBranches: protectedBranches,
+			Redactor:          review.NewSecretRedactor(cfg),
 		},
 	}
 

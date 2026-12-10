@@ -243,6 +243,10 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 
 	sinkEndpoint := strings.TrimSpace(r.Config.SessionSinkEndpoint)
 	sinkToken := os.Getenv("SESSION_SINK_TOKEN")
+	// secretRedactor is immutable per run: it scrubs configured secret values
+	// and common token formats from the wip.patch.gz archive payload before
+	// upload (fail-open: pattern-only when no literals are configured).
+	secretRedactor := NewSecretRedactor(r.Config)
 
 	telemetryCollector := newTelemetryCollector(req.Workspace)
 	if telemetryCollector != nil {
@@ -299,7 +303,7 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 		}
 		activeCtx, activeCancel := context.WithTimeout(context.Background(), sessionSinkActiveTimeout)
 		defer activeCancel()
-		if uerr := uploadSessionArchive(activeCtx, r.SessionSinkClient, sinkEndpoint, sinkToken, meta, sessionFile, nil); uerr != nil {
+		if uerr := uploadSessionArchive(activeCtx, r.SessionSinkClient, sinkEndpoint, sinkToken, meta, sessionFile, nil, secretRedactor); uerr != nil {
 			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: session archive upload failed: %v\n", uerr)
 		}
 		if telemetryCollector != nil && len(snapshot) > 0 {
@@ -464,7 +468,7 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 			}
 			meta.ResourceSummary = resourceSummary
 			uploadCtx, uploadCancel := context.WithTimeout(context.Background(), 15*time.Second)
-			if uerr := uploadSessionArchive(uploadCtx, r.SessionSinkClient, sinkEndpoint, os.Getenv("SESSION_SINK_TOKEN"), meta, sessionFile, wipPatch); uerr != nil {
+			if uerr := uploadSessionArchive(uploadCtx, r.SessionSinkClient, sinkEndpoint, os.Getenv("SESSION_SINK_TOKEN"), meta, sessionFile, wipPatch, secretRedactor); uerr != nil {
 				_, _ = fmt.Fprintf(logOut, "agentrunner: warning: session archive upload failed: %v\n", uerr)
 			}
 			uploadCancel()

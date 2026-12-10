@@ -535,6 +535,74 @@ func TestGhPosterRevertPROpensPR(t *testing.T) {
 	}
 }
 
+func TestGhPosterBranchCommitRedactsTitleAndCommitMessage(t *testing.T) {
+	// The agent-derived PR title (--title) and the git commit message
+	// (title+summary pushed to the bot branch) must be redacted like the PR
+	// body: a secret short enough to fit the 120-rune title cap would
+	// otherwise slip past the body scrub.
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argsFile := filepath.Join(dir, "gh-args.txt")
+	ghScript := filepath.Join(dir, "fake-gh.sh")
+	script := "#!/bin/sh\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"list\" ]; then\n  printf '[]\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"" + argsFile + "\"\nprintf 'https://github.com/org/repo/pull/58\\n'\n"
+	if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(workDir, "fix.go"), []byte("package app\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tok := syntheticGitHubClassicToken("ghs_")
+	poster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: "bot/fix-42",
+		OpenPR:       true,
+	}, &Result{
+		Verdict: "COMMENT",
+		Title:   "fix: rotate " + tok,
+		Summary: "Rotated leaked token " + tok + " and verified.",
+	})
+	if err != nil {
+		t.Fatalf("PostReview branch-commit failed: %v", err)
+	}
+
+	// The pushed commit message must be redacted.
+	commitMsg, err := exec.Command("git", "-C", bareDir, "log", "-1", "--format=%B", "refs/heads/bot/fix-42").CombinedOutput()
+	if err != nil {
+		t.Fatalf("reading pushed commit message: %v (%s)", err, string(commitMsg))
+	}
+	if strings.Contains(string(commitMsg), tok) {
+		t.Fatalf("token survived redaction in commit message:\n%s", string(commitMsg))
+	}
+	if !strings.Contains(string(commitMsg), redactedPlaceholder) {
+		t.Fatalf("expected %q placeholder in commit message:\n%s", redactedPlaceholder, string(commitMsg))
+	}
+
+	// The gh pr create --title argument must be redacted too.
+	ghArgsRaw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghArgs := string(ghArgsRaw)
+	if !strings.Contains(ghArgs, "pr create") {
+		t.Fatalf("expected gh pr create call, got %q", ghArgs)
+	}
+	if strings.Contains(ghArgs, tok) {
+		t.Fatalf("token survived redaction in gh pr create args:\n%s", ghArgs)
+	}
+	if !strings.Contains(ghArgs, redactedPlaceholder) {
+		t.Fatalf("expected %q placeholder in gh pr create args:\n%s", redactedPlaceholder, ghArgs)
+	}
+}
+
 func TestGhPosterOpenPRSkipsCreateWhenExistingOpenPR(t *testing.T) {
 	bareDir, workDir := initTestRepoWithBareRemote(t)
 	dir := t.TempDir()

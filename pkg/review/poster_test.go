@@ -380,6 +380,30 @@ cat > "` + notesLog + `"
 			t.Fatalf("gh should not have been invoked for --help tag, stat err=%v", statErr)
 		}
 	})
+
+	t.Run("redacts secret in agent-derived title", func(t *testing.T) {
+		secret := "gw-" + strings.Repeat("S", 40)
+		t.Setenv("AGENT_GATEWAY_TOKEN", secret)
+		redPoster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript, Redactor: NewSecretRedactor(Config{})}
+		secretRes := &Result{
+			Verdict: "COMMENT",
+			Title:   "v0.1.0 ships token " + secret,
+			Summary: "Initial release",
+			Body:    "Release notes",
+		}
+		_ = os.Remove(argsLog)
+		_ = os.WriteFile(stateFile, []byte("missing"), 0o600)
+		if err := redPoster.PostReview(context.Background(), Request{Repo: "org/repo", Tag: "v0.1.0", Output: OutputReleaseDraft}, secretRes); err != nil {
+			t.Fatalf("PostReview create draft failed: %v", err)
+		}
+		argsRaw, _ := os.ReadFile(argsLog)
+		if strings.Contains(string(argsRaw), secret) {
+			t.Fatalf("secret survived in release --title args: %q", string(argsRaw))
+		}
+		if !strings.Contains(string(argsRaw), "--title v0.1.0 ships token "+redactedPlaceholder+" --notes-file -") {
+			t.Fatalf("expected redacted release title, got %q", string(argsRaw))
+		}
+	})
 }
 
 func TestToGitHubCommentsSuggestions(t *testing.T) {
@@ -436,7 +460,7 @@ func TestToGitHubCommentsSuggestions(t *testing.T) {
 		t.Fatalf("expected off-diff multi-line suggestion preserved cleanly, got %+v", offDiff[0])
 	}
 
-	ghComments := toGitHubComments(inline)
+	ghComments := toGitHubComments(inline, nil)
 	if len(ghComments) != 2 {
 		t.Fatalf("expected 2 GitHub comments, got %d", len(ghComments))
 	}
@@ -471,6 +495,42 @@ func TestToGitHubCommentsSuggestions(t *testing.T) {
 	}
 	if unchanged := appendSessionFooter(reviewBody, ""); unchanged != reviewBody {
 		t.Fatalf("empty session ID should leave body unchanged")
+	}
+}
+
+func TestToGitHubCommentsRedactsSuggestion(t *testing.T) {
+	// A secret embedded in the agent-authored suggestion (e.g. a token the
+	// agent copied from a file it read) must be redacted before fencing, and
+	// a configured literal in the suggestion must be redacted too.
+	tok := syntheticGitHubClassicToken("ghp_")
+	lit := "gw-" + strings.Repeat("S", 40)
+	t.Setenv("AGENT_GATEWAY_TOKEN", lit)
+	red := NewSecretRedactor(Config{})
+
+	comments := []Comment{
+		{
+			Path:     "pkg/a.go",
+			Line:     5,
+			Severity: "error",
+			Body:     "Hardcoded credential",
+			Suggestion: "apiKey := \"" + tok + "\"\n" +
+				"gateway := \"" + lit + "\"",
+		},
+	}
+	ghComments := toGitHubComments(comments, red)
+	if len(ghComments) != 1 {
+		t.Fatalf("expected 1 GitHub comment, got %d", len(ghComments))
+	}
+	body := ghComments[0]["body"].(string)
+	for _, secret := range []string{tok, lit, "aB3", "SSSS"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("secret fragment %q survived suggestion redaction:\n%s", secret, body)
+		}
+	}
+	wantFence := "```suggestion\napiKey := \"" + redactedPlaceholder + "\"\n" +
+		"gateway := \"" + redactedPlaceholder + "\"\n```"
+	if !strings.Contains(body, wantFence) {
+		t.Fatalf("expected redacted suggestion fence %q in body:\n%s", wantFence, body)
 	}
 }
 
