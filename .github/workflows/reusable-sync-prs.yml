@@ -142,7 +142,7 @@ jobs:
           echo "::warning::merge-bot-app-id is unset; update-branch with GITHUB_TOKEN will not dispatch pull_request synchronize workflows (CI/agent-review)."
 
       - id: sync
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.3.0-rc5
         with:
           mode: sync-prs
           repo: ${{ github.repository }}
@@ -174,7 +174,7 @@ jobs:
         pr_number: ${{ fromJSON(needs.sync.outputs.dirty_prs) }}
     steps:
       - id: hydrate
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.3.0-rc5
         with:
           mode: hydrate-pr-fix
           repo: ${{ github.repository }}
@@ -194,7 +194,7 @@ jobs:
 
       - id: run
         if: steps.hydrate.outputs.skip != 'true'
-        uses: wrossmorrow/github-agent-runner/action@main
+        uses: wrossmorrow/github-agent-runner/action@v0.3.0-rc5
         with:
           instructions: ${{ steps.hydrate.outputs.instructions }}
           model: ${{ inputs.model }}
@@ -208,7 +208,7 @@ jobs:
 
       - id: snapshot
         if: ${{ always() && steps.hydrate.outputs.skip != 'true' && steps.run.outcome != 'success' && steps.run.outcome != 'skipped' }}
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.3.0-rc5
         with:
           mode: save-dirty-workdir
           out-dir: ${{ runner.temp }}/agent-dirty-workdir
@@ -339,7 +339,7 @@ jobs:
             printf 'add_labels=%s\n' "$add_labels"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.3.0-rc5
         with:
           mode: status-comment
           repo: ${{ github.repository }}
