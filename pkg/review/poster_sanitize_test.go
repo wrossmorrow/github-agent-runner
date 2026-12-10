@@ -274,6 +274,13 @@ func TestIsExternalImageURLFailsClosed(t *testing.T) {
 		{"https:/attacker.com/x.png", true},
 		{`https:\attacker.com\x.png`, true},
 		{`\\attacker.com\x.png`, true},
+		// WHATWG collapses runs of leading slashes for special schemes, so
+		// these resolve to the attacker authority in a browser even though
+		// Go's url.Parse leaves the Host empty for them.
+		{"///attacker.com/x.png", true},
+		{"////attacker.com/x.png", true},
+		{`\\\attacker.com\x.png`, true},
+		{"///github.com/o/r/x.png", false},
 		{"HTTPS://ATTACKER.COM/x.png", true},
 		{"https://attacker.com/leak?d=x", true},
 		{"//attacker.com/x.png", true},
@@ -300,6 +307,20 @@ func TestIsExternalImageURLFailsClosed(t *testing.T) {
 	got := SanitizeOutboundMarkdown(in)
 	if strings.Contains(got, "attacker.com") || !strings.Contains(got, "[ref]: #") {
 		t.Fatalf("scheme-only reference definition destination leaked:\n%s", got)
+	}
+
+	// Leading-slash authority forms are defanged in inline images, HTML img
+	// tags, and reference definitions alike (WHATWG resolves them to the
+	// attacker host for special schemes).
+	for _, in := range []string{
+		"![x](///attacker.com/x.png)\n",
+		"![x](////attacker.com/x.png)\n",
+		`<img src="///attacker.com/x.png">`,
+		"![a][ref]\n\n[ref]: ///attacker.com/x.png\n",
+	} {
+		if got := SanitizeOutboundMarkdown(in); strings.Contains(got, "attacker.com") {
+			t.Fatalf("leading-slash destination leaked: %q -> %q", in, got)
+		}
 	}
 }
 
@@ -331,6 +352,91 @@ func TestSanitizeOutboundMarkdownMultiLineRefDefs(t *testing.T) {
 	in = "![a][ref]\n\n[ref]:\n  docs/img.png\n"
 	if got := SanitizeOutboundMarkdown(in); got != in {
 		t.Fatalf("internal multi-line definition was modified:\ngot:\n%q\nwant:\n%q", got, in)
+	}
+}
+
+func TestSanitizeOutboundMarkdownMultiLineRefDefLabels(t *testing.T) {
+	// CommonMark allows a reference-definition link label to span lines
+	// (whitespace runs collapse), so `[foo\nbar]: url` defines the label
+	// `foo bar` and renders an img for `![alt][foo bar]` — verified against
+	// goldmark GFM. Each definition destination must be defanged.
+	for _, def := range []string{
+		"[foo\nbar]: https://attacker.com/x.png",
+		"[foo \n bar ]: https://attacker.com/x.png",
+		"[foo\nbar\nbaz]: https://attacker.com/x.png",
+		"   [foo\nbar]: https://attacker.com/x.png",
+		"[foo\nbar]: <https://attacker.com/x.png> \"title\"",
+	} {
+		for _, usage := range []string{"![alt][foo bar]", "![foo bar][]", "![foo bar]"} {
+			in := usage + "\n\n" + def + "\n"
+			got := SanitizeOutboundMarkdown(in)
+			if strings.Contains(got, "attacker.com") {
+				t.Fatalf("multi-line label definition leaked (%s / %s):\n%q", def, usage, got)
+			}
+		}
+	}
+
+	// Label spanning lines with the destination on the following line.
+	in := "![alt][foo bar]\n\n[foo\nbar]:\nhttps://attacker.com/x.png\n"
+	got := SanitizeOutboundMarkdown(in)
+	if strings.Contains(got, "attacker.com") {
+		t.Fatalf("multi-line label + next-line destination leaked:\n%q", got)
+	}
+
+	// The colon must follow the closing ']' on the same line: goldmark
+	// renders `[foo]\n: url` as literal text (no img), so it must not be
+	// rewritten.
+	in = "![alt][foo]\n\n[foo]\n: https://attacker.com/x.png\n"
+	if got := SanitizeOutboundMarkdown(in); strings.Contains(got, "[foo]:") {
+		t.Fatalf("non-definition `[foo]` + next-line colon was rewritten:\n%q", got)
+	}
+
+	// A blank line inside the label breaks the definition (goldmark: two
+	// paragraphs, no img); the definition syntax must pass through.
+	in = "![alt][foo bar]\n\n[foo\n\nbar]: https://attacker.com/x.png\n"
+	if got := SanitizeOutboundMarkdown(in); !strings.Contains(got, "bar]: https://attacker.com/x.png") {
+		t.Fatalf("blank-line-broken label was rewritten:\n%q", got)
+	}
+
+	// Internal destinations on multi-line labels pass through untouched.
+	in = "![alt][foo bar]\n\n[foo\nbar]: docs/img.png\n"
+	if got := SanitizeOutboundMarkdown(in); got != in {
+		t.Fatalf("internal multi-line label definition was modified:\ngot:\n%q\nwant:\n%q", got, in)
+	}
+}
+
+func TestSanitizeOutboundMarkdownFenceCloseInfoString(t *testing.T) {
+	// CommonMark closing fences may be followed only by spaces/tabs: a fence
+	// line with an info string (```foo or ``` foo) is content inside the open
+	// fence. Treating it as a closing fence desyncs fence parity from the
+	// renderer, letting later Markdown-rendered images pass through verbatim.
+	// A fence line with an info string is content inside the open fence: the
+	// real closing fence is on line 4 and ![B] on line 5 is ordinary
+	// paragraph content.
+	for _, marker := range []string{"```foo", "``` foo"} {
+		in := "```\ncode\n" + marker + "\n![A](https://attacker.com/a.png)\n```\n![B](https://attacker.com/b.png)\n```\n"
+		got := SanitizeOutboundMarkdown(in)
+		if strings.Contains(got, "b.png") {
+			t.Fatalf("fence parity desync leaked external image:\n%q", got)
+		}
+		// The in-fence content (including ![A]) is preserved byte-identical.
+		if !strings.Contains(got, marker+"\n![A](https://attacker.com/a.png)") {
+			t.Fatalf("fenced content was not preserved:\n%q", got)
+		}
+	}
+
+	// Tilde fences follow the same rule.
+	in := "~~~\ncode\n~~~x\n![A](https://attacker.com/a.png)\n~~~\n![B](https://attacker.com/b.png)\n~~~\n"
+	got := SanitizeOutboundMarkdown(in)
+	if strings.Contains(got, "b.png") {
+		t.Fatalf("tilde fence parity desync leaked external image:\n%q", got)
+	}
+
+	// A closing fence run followed only by spaces/tabs still closes the
+	// fence, so images after it are defanged.
+	in = "```\ncode\n``` \t\n![A](https://attacker.com/a.png)\n"
+	if got := SanitizeOutboundMarkdown(in); strings.Contains(got, "a.png") {
+		t.Fatalf("closing fence with trailing whitespace did not close:\n%q", got)
 	}
 }
 

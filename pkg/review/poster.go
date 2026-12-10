@@ -50,7 +50,8 @@ var trustedImageHostSuffixes = []string{"github.com", "githubusercontent.com", "
 // HTML `<img ...>` tags whose URL points at a host outside the trusted GitHub
 // domains are rewritten to removedImagePlaceholder (reference definitions with
 // external destinations — including multi-line definitions whose destination
-// sits on the line after `label:` — have their destination replaced by `#`, so
+// sits on the line after `label:` and definitions whose link label itself
+// spans lines (`[foo\nbar]: url`) — have their destination replaced by `#`, so
 // any usage of the reference resolves to a local fragment Camo never fetches).
 // Destination URLs are classified fail-closed against WHATWG URL semantics
 // (browsers and the Node-based Camo proxy), so scheme-only and backslash URL
@@ -102,7 +103,13 @@ func SanitizeOutboundMarkdown(md string) string {
 				inFence = true
 				fenceChar = ch
 				fenceLen = n
-			case ch == fenceChar && n >= fenceLen:
+			case ch == fenceChar && n >= fenceLen &&
+				// CommonMark closing fences may be followed only by spaces or
+				// tabs, never by an info string: ` ```foo ` is fence content,
+				// not a close. Accepting it as a close would desync fence
+				// parity from the renderer and copy Markdown-rendered content
+				// through verbatim.
+				strings.Trim(strings.TrimLeft(line, " ")[n:], " \t") == "":
 				inFence = false
 			}
 			isFence[i] = true
@@ -237,65 +244,60 @@ func sanitizeMarkdownText(text string) string {
 // Definition lines with relative/fragment/trusted destinations pass through.
 // The pass spans line breaks: CommonMark allows the destination of a
 // definition to sit on the line following `label:`, so a just-seen label with
-// an empty destination arms inspection of the next non-blank line. Lines
-// inside inline code spans are left untouched; because CommonMark permits a
-// span to open on one line and close on a later one, span membership is
-// tracked across the whole text (see codeSpanRegions), not just within a
-// single line.
+// an empty destination arms inspection of the next non-blank line. Link
+// labels themselves may span lines too (CommonMark collapses whitespace runs
+// inside a label, making `[foo\nbar]: url` a definition for `foo bar`), so
+// the definition scan operates over the whole chunk rather than one line.
+// Lines inside inline code spans are left untouched; because CommonMark
+// permits a span to open on one line and close on a later one, span
+// membership is tracked across the whole text (see codeSpanRegions), not just
+// within a single line.
 func defangExternalLinkRefDefs(text string) string {
 	regions := codeSpanRegions(text)
 	lines := strings.Split(text, "\n")
-	out := make([]string, len(lines))
-	pendingRef := false // previous non-blank line was `label:` with no destination
+	// Default every line to itself; definition rewrites overwrite the lines
+	// they touch, including label lines skipped over by a multi-line scan.
+	out := append([]string(nil), lines...)
+	lineOffsets := make([]int, len(lines))
 	offset := 0
-	for i, line := range lines {
-		lineStart := offset
-		offset += len(line) + 1
-		if fixed, ok := defangExternalLinkRefDef(line, regions, lineStart); ok {
-			out[i] = fixed
-			pendingRef = false
-			continue
-		}
+	for k := range lines {
+		lineOffsets[k] = offset
+		offset += len(lines[k]) + 1
+	}
+	pendingRef := false // previous non-blank line was `label:` with no destination
+	for i := 0; i < len(lines); {
 		if pendingRef {
 			pendingRef = false
-			if strings.TrimSpace(line) != "" {
-				if fixed, ok := defangExternalLinkRefDestLine(line, regions, lineStart); ok {
+			if strings.TrimSpace(lines[i]) != "" {
+				if fixed, ok := defangExternalLinkRefDestLine(lines[i], regions, lineOffsets[i]); ok {
 					out[i] = fixed
-					continue
 				}
 			}
 		}
-		out[i] = line
-		if afterColon, ok := refDefColonPos(line, regions, lineStart); ok && strings.TrimSpace(line[afterColon:]) == "" {
-			pendingRef = true
+		afterColon, ok := scanRefDefLabel(text, lineOffsets[i], regions)
+		if !ok {
+			i++
+			continue
 		}
+		// The colon sits on the line where the label ends, which may be a
+		// later line than the one the scan started on; skip the label lines.
+		j := i
+		for j+1 < len(lines) && lineOffsets[j+1] <= afterColon {
+			j++
+		}
+		line := lines[j]
+		dest := strings.TrimLeft(line[afterColon-lineOffsets[j]:], " \t")
+		if dest == "" {
+			pendingRef = true
+		} else if raw, ok := refDefDestination(dest); ok && isExternalImageURL(raw) {
+			// Replace the destination with a '#' local fragment, preserving
+			// the label and everything before the destination (including any
+			// inline comment).
+			out[j] = line[:len(line)-len(dest)] + "#"
+		}
+		i = j + 1
 	}
 	return strings.Join(out, "\n")
-}
-
-// defangExternalLinkRefDef checks whether line is a CommonMark link reference
-// definition (`[label]: destination`) whose destination is external, and if so
-// returns the line with the destination replaced by `#`. ok is false when the
-// line is not a definition, the destination is internal, or it is malformed.
-// regions/lineStart locate the line within its enclosing text so definition
-// syntax inside inline code spans is not rewritten.
-func defangExternalLinkRefDef(line string, regions [][2]int, lineStart int) (string, bool) {
-	afterColon, ok := refDefColonPos(line, regions, lineStart)
-	if !ok {
-		return "", false
-	}
-	dest := strings.TrimLeft(line[afterColon:], " \t")
-	if dest == "" {
-		return "", false
-	}
-	raw, ok := refDefDestination(dest)
-	if !ok || !isExternalImageURL(raw) {
-		return "", false
-	}
-	// Replace the destination with a '#' local fragment, preserving the label
-	// and everything before the destination (including any inline comment).
-	destStart := len(line) - len(dest)
-	return line[:destStart] + "#", true
 }
 
 // defangExternalLinkRefDestLine defangs the destination carried by the line
@@ -323,29 +325,45 @@ func defangExternalLinkRefDestLine(line string, regions [][2]int, lineStart int)
 	return line[:i] + "#", true
 }
 
-// refDefColonPos reports whether line (starting at byte offset lineStart in
-// the enclosing text) begins with a link reference definition label and colon,
-// returning the offset just past the colon. ok is false when line does not
-// start with one or the label sits inside an inline code span.
-func refDefColonPos(line string, regions [][2]int, lineStart int) (int, bool) {
-	i := 0
-	for i < len(line) && i < 3 && (line[i] == ' ' || line[i] == '\t') {
+// scanRefDefLabel reports whether a link reference definition begins at byte
+// offset start (the first byte of a line in text), returning the offset just
+// past the definition's colon. The label may span lines: CommonMark collapses
+// whitespace runs inside a label, so `[foo\nbar]: url` is a valid definition
+// for the label `foo bar`. ok is false when the line does not begin with a
+// definition, the label contains an unescaped '[', the label crosses a blank
+// line (a paragraph — and therefore a definition — cannot), or the label sits
+// inside an inline code span. The colon must follow the closing ']' on the
+// same line: `[foo]\n: url` is not a definition.
+func scanRefDefLabel(text string, start int, regions [][2]int) (int, bool) {
+	i := start
+	for i < start+3 && i < len(text) && (text[i] == ' ' || text[i] == '\t') {
 		i++
 	}
-	if i >= len(line) || line[i] != '[' || coveredByCodeSpan(regions, lineStart+i) {
+	if i >= len(text) || text[i] != '[' || coveredByCodeSpan(regions, i) {
 		return 0, false
 	}
 	// Label: brackets up to the first unescaped ']'; a nested '[' is not
-	// allowed in a label.
+	// allowed in a label. Line breaks inside the label are allowed, but a
+	// blank line (or a line of only spaces/tabs) ends the paragraph the
+	// definition lives in, so a label cannot span one.
 	labelEnd := -1
-	for j := i + 1; j < len(line); j++ {
-		switch {
-		case line[j] == '\\':
+	for j := i + 1; j < len(text); j++ {
+		switch text[j] {
+		case '\\':
 			j++
 			continue
-		case line[j] == '[':
+		case '[':
 			return 0, false
-		case line[j] == ']':
+		case '\n':
+			k := j + 1
+			for k < len(text) && (text[k] == ' ' || text[k] == '\t') {
+				k++
+			}
+			if k >= len(text) || text[k] == '\n' {
+				return 0, false
+			}
+			continue
+		case ']':
 			labelEnd = j
 		}
 		if labelEnd >= 0 {
@@ -355,12 +373,14 @@ func refDefColonPos(line string, regions [][2]int, lineStart int) (int, bool) {
 	if labelEnd <= i+1 {
 		return 0, false
 	}
-	rest := line[labelEnd+1:]
+	// Only spaces/tabs may sit between the ']' and the ':'; a newline makes
+	// the line ordinary paragraph text (per the reference renderer).
+	rest := text[labelEnd+1:]
 	trimmed := strings.TrimLeft(rest, " \t")
 	if !strings.HasPrefix(trimmed, ":") {
 		return 0, false
 	}
-	return len(line) - len(trimmed) + 1, true
+	return labelEnd + 1 + (len(rest) - len(trimmed)) + 1, true
 }
 
 // refDefDestination extracts the raw destination from the text after a
@@ -810,9 +830,12 @@ func isHTMLSpaceOrEq(c byte) bool { return isHTMLSpace(c) || c == '=' }
 // `https:\attacker.com\x` and `\\attacker.com\x` — to real external
 // authority hosts, so any destination carrying a scheme outside the internal
 // safe list is external unless it parses to a trusted host. Backslashes are
-// normalized to '/' first, matching WHATWG special-scheme handling. Schemeless
-// destinations (relative paths, fragments, protocol-relative `//host`) go
-// through the ordinary host check.
+// normalized to '/' first, matching WHATWG special-scheme handling, and runs
+// of leading slashes are collapsed to a protocol-relative `//` authority:
+// WHATWG resolution collapses `///attacker.com/x.png` to
+// `https://attacker.com/x.png`, while Go's url.Parse leaves the Host empty
+// for such forms. Schemeless destinations (relative paths, fragments,
+// protocol-relative `//host`) go through the ordinary host check.
 func isExternalImageURL(dest string) bool {
 	// Decode HTML character references before classifying: CommonMark output
 	// and GitHub's HTML sanitizer both decode entities in destinations
@@ -831,7 +854,19 @@ func isExternalImageURL(dest string) bool {
 	// WHATWG treats "\" as "/" in special-scheme URLs, so normalize before
 	// parsing: `https:\attacker.com\x.png` becomes `https://attacker.com/x.png`
 	// and `\\attacker.com\x.png` becomes protocol-relative `//attacker.com/x.png`.
-	u, err := url.Parse(strings.ReplaceAll(dest, `\`, "/"))
+	norm := strings.ReplaceAll(dest, `\`, "/")
+	// WHATWG also collapses runs of leading slashes to a single `//` for
+	// special schemes, so `///attacker.com/x.png` resolves to the attacker
+	// authority in a browser (and in the Node-based Camo proxy). Go's
+	// url.Parse leaves the Host empty for 3+ leading slashes and no scheme,
+	// which would slip past the host check, so collapse the run to exactly
+	// two slashes (protocol-relative authority) before parsing.
+	if strings.HasPrefix(norm, "//") {
+		if rest := strings.TrimLeft(norm, "/"); rest != "" {
+			norm = "//" + rest
+		}
+	}
+	u, err := url.Parse(norm)
 	if err != nil {
 		return true
 	}
