@@ -105,6 +105,12 @@ func TestSanitizeOutboundMarkdownHTMLImgTags(t *testing.T) {
 		{name: "quoted attribute containing gt", in: `<img alt="a > b" src="https://attacker.com/leak">`, wantChanged: true},
 		{name: "protocol-relative src", in: `<img src="//attacker.com/leak.png">`, wantChanged: true},
 		{name: "self-closing", in: `<img src="https://attacker.com/leak"/>`, wantChanged: true},
+		{name: "newline after tag name", in: "<img\nsrc=\"https://attacker.com/leak\">", wantChanged: true},
+		{name: "carriage return after tag name", in: "<img\rsrc=\"https://attacker.com/leak\">", wantChanged: true},
+		{name: "form feed after tag name", in: "<img\fsrc=\"https://attacker.com/leak\">", wantChanged: true},
+		{name: "CR between attribute and equals", in: "<img src\r= \"https://attacker.com/leak\">", wantChanged: true},
+		{name: "newline around equals", in: "<img src =\n\"https://attacker.com/leak\">", wantChanged: true},
+		{name: "CRLF in unquoted src terminator", in: "<img src=https://attacker.com/leak.png\r>", wantChanged: true},
 		{name: "trusted src", in: `<img src="https://user-images.githubusercontent.com/1/2.png">`, wantChanged: false},
 		{name: "relative src", in: `<img src="/docs/img.png">`, wantChanged: false},
 		{name: "no src attribute", in: `<img alt="attacker.com/x.png">`, wantChanged: false},
@@ -208,6 +214,129 @@ func TestSanitizeOutboundMarkdownMultiLineImages(t *testing.T) {
 	in = "![alt text\nmore words](https://attacker.com/leak)\n"
 	if got := SanitizeOutboundMarkdown(in); strings.Contains(got, "attacker.com") {
 		t.Fatalf("multi-line alt image not defanged: %q", got)
+	}
+}
+
+func TestSanitizeOutboundMarkdownUnterminatedBacktickRun(t *testing.T) {
+	// CommonMark treats an unmatched opening backtick run as literal text and
+	// keeps parsing the rest as normal inline content, so images (and
+	// reference definitions) after it must still be sanitized.
+	in := "Literal ` run, then ![](https://attacker.com/leak.png) is defanged.\n"
+	want := "Literal ` run, then " + removedImagePlaceholder + " is defanged.\n"
+	if got := SanitizeOutboundMarkdown(in); got != want {
+		t.Fatalf("unterminated backtick bypassed sanitization:\ngot:\n%q\nwant:\n%q", got, want)
+	}
+
+	// Same for a reference definition line following an unterminated run.
+	in = "` unterminated\n[ref]: https://attacker.com/x.png\n![a][ref]\n"
+	got := SanitizeOutboundMarkdown(in)
+	if strings.Contains(got, "attacker.com") || !strings.Contains(got, "[ref]: #") {
+		t.Fatalf("reference definition after unterminated backtick leaked:\n%s", got)
+	}
+}
+
+func TestSanitizeOutboundMarkdownTabIndentedFence(t *testing.T) {
+	// A tab-indented ``` line is indented code in CommonMark, not a fence
+	// opener: the rest of the document must stay sanitized.
+	in := "\t```\n![](https://attacker.com/leak.png)\n"
+	want := "\t```\n" + removedImagePlaceholder + "\n"
+	if got := SanitizeOutboundMarkdown(in); got != want {
+		t.Fatalf("tab-indented fence opened bogus code block:\ngot:\n%q\nwant:\n%q", got, want)
+	}
+
+	// Closing direction: a tab-indented ``` must not close an open fence
+	// (CommonMark allows at most 3 spaces of indent), so the following image
+	// stays inside the fenced block and passes through byte-identical.
+	in = "```\n\t```\n![](https://attacker.com/leak.png)\n"
+	if got := SanitizeOutboundMarkdown(in); got != in {
+		t.Fatalf("tab-indented closing fence misparsed:\ngot:\n%q\nwant:\n%q", got, in)
+	}
+}
+
+func TestIsExternalImageURLFailsClosed(t *testing.T) {
+	// WHATWG (browser / Node-based Camo) resolves scheme-only and backslash
+	// URL forms to real external authority hosts even though Go's url.Parse
+	// yields an empty Host for them.
+	cases := []struct {
+		dest     string
+		external bool
+	}{
+		{"https:attacker.com/x.png", true},
+		{"https:/attacker.com/x.png", true},
+		{`https:\attacker.com\x.png`, true},
+		{`\\attacker.com\x.png`, true},
+		{"HTTPS://ATTACKER.COM/x.png", true},
+		{"https://attacker.com/leak?d=x", true},
+		{"//attacker.com/x.png", true},
+		{"data:image/png;base64,AAA", false},
+		{"DATA:image/png;base64,AAA", false},
+		{"mailto:someone@example.com", false},
+		{"", false},
+		{"#anchor", false},
+		{"docs/img.png", false},
+		{"/docs/img.png", false},
+		{"https://github.com/o/r/x.png", false},
+		{"https://user-images.githubusercontent.com/1/2.png", false},
+		{"https://github.com.evil.com/x.png", true},
+	}
+	for _, tc := range cases {
+		if got := isExternalImageURL(tc.dest); got != tc.external {
+			t.Errorf("isExternalImageURL(%q) = %v, want %v", tc.dest, got, tc.external)
+		}
+	}
+
+	// The same fail-closed classification applies to reference definition
+	// destinations.
+	in := "![a][ref]\n\n[ref]: https:attacker.com/x.png\n"
+	got := SanitizeOutboundMarkdown(in)
+	if strings.Contains(got, "attacker.com") || !strings.Contains(got, "[ref]: #") {
+		t.Fatalf("scheme-only reference definition destination leaked:\n%s", got)
+	}
+}
+
+func TestSanitizeOutboundMarkdownMultiLineRefDefs(t *testing.T) {
+	// CommonMark allows the destination of a link reference definition on the
+	// line following `label:` (verified: blackfriday renders the img).
+	in := "![a][ref]\n\n[ref]:\n  https://attacker.com/leak.png\n"
+	got := SanitizeOutboundMarkdown(in)
+	if strings.Contains(got, "attacker.com") || !strings.Contains(got, "[ref]:\n  #\n") {
+		t.Fatalf("multi-line reference definition leaked:\n%q", got)
+	}
+
+	// Angle-bracket destination plus optional title on the continuation line.
+	in = "![a][ref]\n\n[ref]:\n  <https://attacker.com/leak.png> \"title\"\n"
+	got = SanitizeOutboundMarkdown(in)
+	if strings.Contains(got, "attacker.com") {
+		t.Fatalf("multi-line angle definition leaked:\n%q", got)
+	}
+
+	// A blank line ends the definition: a later bare URL line is not a
+	// definition continuation and must not be rewritten.
+	in = "![a][ref]\n\n[ref]:\n\nplain text https://attacker.com/leak.png here\n"
+	got = SanitizeOutboundMarkdown(in)
+	if !strings.Contains(got, "https://attacker.com/leak.png here") {
+		t.Fatalf("non-definition line was rewritten:\n%q", got)
+	}
+
+	// Internal destinations on the continuation line pass through.
+	in = "![a][ref]\n\n[ref]:\n  docs/img.png\n"
+	if got := SanitizeOutboundMarkdown(in); got != in {
+		t.Fatalf("internal multi-line definition was modified:\ngot:\n%q\nwant:\n%q", got, in)
+	}
+}
+
+func TestSanitizeOutboundMarkdownMultiLineCodeSpanPassthrough(t *testing.T) {
+	// Inline code spans may open on one line and close on a later line
+	// (CommonMark converts the line break to a space). Definition-looking
+	// lines and image syntax inside such spans are code content and must stay
+	// byte-identical.
+	in := "Raw sample:\n``\n[ref]: https://attacker.com/x.png\n`` done\n"
+	if got := SanitizeOutboundMarkdown(in); got != in {
+		t.Fatalf("multi-line code span content was rewritten:\ngot:\n%q\nwant:\n%q", got, in)
+	}
+	in = "a `b\n![alt](https://attacker.com/x.png)\nc` end\n"
+	if got := SanitizeOutboundMarkdown(in); got != in {
+		t.Fatalf("multi-line code span content was rewritten:\ngot:\n%q\nwant:\n%q", got, in)
 	}
 }
 
