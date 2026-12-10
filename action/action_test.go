@@ -28,11 +28,13 @@ func extractRunScript(t *testing.T) string {
 }
 
 // stubCurl writes a fake curl executable into dir that captures stdin (the
-// JSON request payload) into capturePath and prints a canned result trailer.
+// JSON request payload) into capturePath, the curl argument vector into
+// capturePath+".args", and prints a canned result trailer.
 func stubCurl(t *testing.T, dir, capturePath string) {
 	t.Helper()
 	script := `#!/bin/bash
 cat > "$FAKE_CURL_CAPTURE"
+printf '%s\n' "$@" > "${FAKE_CURL_CAPTURE}.args"
 cat <<'OUT'
 AGENTRUNNER_RESULT={"verdict":"APPROVE","summary":"ok","findings":0,"turns":1,"exitCode":0,"sessionId":"sess-test"}
 OUT
@@ -692,4 +694,95 @@ func TestActionStatusOutputExposed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestActionRunTokenBearer verifies that the composite action presents
+// AGENTRUNNER_RUN_TOKEN_FILE as an "Authorization: Bearer <token>" header on
+// the POST /run request when the deployment mounts a run-auth token
+// (spec.agent.runAuthSecretRef), and omits the header when no token file is
+// configured (legacy unauthenticated behavior).
+func TestActionRunTokenBearer(t *testing.T) {
+	runWithTokenFile := func(t *testing.T, tokenFile string) string {
+		t.Helper()
+		script := extractRunScript(t)
+		bin := t.TempDir()
+		wrap := t.TempDir()
+		capture := filepath.Join(wrap, "payload.json")
+		stubCurl(t, bin, capture)
+
+		workspace := filepath.Join(wrap, "workspace")
+		if err := os.MkdirAll(workspace, 0o755); err != nil {
+			t.Fatalf("mkdir workspace: %v", err)
+		}
+
+		env := []string{
+			"AGENT_INSTRUCTIONS=test instruction",
+			"AGENT_FAIL_ON=error",
+			"AGENT_OUTPUT=stdout",
+			"AGENT_BRANCH=",
+			"AGENT_OPEN_PR=false",
+			"AGENT_ALLOW_DIRTY=false",
+			"AGENT_FORCE_WITH_LEASE=false",
+			"AGENT_BASE_REF=",
+			"AGENT_TAG=",
+			"AGENT_PR_NUMBER=",
+			"AGENT_ISSUE_NUMBER=",
+			"AGENT_POST_ON_FAIL=false",
+			"AGENT_MODEL=",
+			"AGENT_ENDPOINT=http://127.0.0.1:8788/run",
+			"GITHUB_WORKSPACE=" + workspace,
+			"GITHUB_EVENT_PATH=" + filepath.Join(wrap, "event.json"),
+			"GITHUB_EVENT_NAME=workflow_dispatch",
+			"GITHUB_REPOSITORY=octo/repo",
+			"GITHUB_RUN_ID=123",
+			"GITHUB_REF_TYPE=",
+			"FAKE_CURL_CAPTURE=" + capture,
+			"PATH=" + bin + ":" + os.Getenv("PATH"),
+		}
+		if tokenFile != "" {
+			env = append(env, "AGENTRUNNER_RUN_TOKEN_FILE="+tokenFile)
+		}
+
+		cmd := exec.Command("bash", "-c", script)
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("run script: %v\n%s", err, out)
+		}
+		raw, err := os.ReadFile(capture + ".args")
+		if err != nil {
+			t.Fatalf("read captured curl args: %v", err)
+		}
+		return string(raw)
+	}
+
+	t.Run("no token file omits Authorization header", func(t *testing.T) {
+		args := runWithTokenFile(t, "")
+		if strings.Contains(args, "Authorization") {
+			t.Fatalf("unexpected Authorization header without run token:\n%s", args)
+		}
+	})
+
+	t.Run("token file presented as bearer token with whitespace trimmed", func(t *testing.T) {
+		dir := t.TempDir()
+		tokenFile := filepath.Join(dir, "token")
+		if err := os.WriteFile(tokenFile, []byte("s3cr3t\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := runWithTokenFile(t, tokenFile)
+		if !strings.Contains(args, "Authorization: Bearer s3cr3t") {
+			t.Fatalf("missing bearer Authorization header:\n%s", args)
+		}
+	})
+
+	t.Run("empty token file omits Authorization header", func(t *testing.T) {
+		dir := t.TempDir()
+		tokenFile := filepath.Join(dir, "token")
+		if err := os.WriteFile(tokenFile, []byte{}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := runWithTokenFile(t, tokenFile)
+		if strings.Contains(args, "Authorization") {
+			t.Fatalf("unexpected Authorization header for empty token file:\n%s", args)
+		}
+	})
 }

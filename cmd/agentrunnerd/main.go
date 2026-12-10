@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,11 @@ func main() {
 	cfgPath := envOr("AGENTRUNNER_CONFIG", "/etc/agentrunner/config.json")
 	tokenFile := envOr("AGENTRUNNER_GH_TOKEN_FILE", "/tokens/token")
 
+	runToken, err := loadRunToken()
+	if err != nil {
+		log.Fatalf("loading run token: %v", err)
+	}
+
 	cfg, err := loadConfig(cfgPath)
 	if err != nil {
 		log.Fatalf("loading config: %v", err)
@@ -52,7 +58,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           newMux(runner, cfg),
+		Handler:           newMuxWithToken(runner, cfg, runToken),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -116,13 +122,59 @@ func applyConfigEnvOverrides(cfg *review.Config) {
 	}
 }
 
+// loadRunToken resolves the optional bearer token required on POST /run and
+// POST /review. When AGENTRUNNER_RUN_TOKEN_FILE is set, the token is read
+// from that file (trailing whitespace trimmed); otherwise the value of
+// AGENTRUNNER_RUN_TOKEN is used directly. When neither is set the endpoints
+// remain unauthenticated (the daemon then relies on its 127.0.0.1 bind and
+// the pod network boundary, as before).
+func loadRunToken() (string, error) {
+	if path := os.Getenv("AGENTRUNNER_RUN_TOKEN_FILE"); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("reading %s: %w", path, err)
+		}
+		token := strings.TrimSpace(string(raw))
+		if token == "" {
+			return "", fmt.Errorf("%s is empty", path)
+		}
+		return token, nil
+	}
+	return os.Getenv("AGENTRUNNER_RUN_TOKEN"), nil
+}
+
+// requireBearer gates a handler behind an "Authorization: Bearer <token>"
+// check, comparing tokens in constant time. The readiness probe (GET
+// /healthz) is intentionally not wrapped.
+func requireBearer(next http.HandlerFunc, token string) http.HandlerFunc {
+	want := []byte(token)
+	return func(w http.ResponseWriter, r *http.Request) {
+		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || subtle.ConstantTimeCompare([]byte(got), want) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="agentrunnerd"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// newMux builds the daemon HTTP handler without run-token auth; main wires
+// production through newMuxWithToken to enforce the optional bearer token.
 func newMux(exec reviewExecutor, cfg review.Config) http.Handler {
+	return newMuxWithToken(exec, cfg, "")
+}
+
+func newMuxWithToken(exec reviewExecutor, cfg review.Config, runToken string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "ok\n")
 	})
 	handler := handleRun(exec, cfg)
+	if runToken != "" {
+		handler = requireBearer(handler, runToken)
+	}
 	mux.HandleFunc("POST /run", handler)
 	mux.HandleFunc("POST /review", handler)
 	return mux

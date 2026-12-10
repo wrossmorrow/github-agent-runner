@@ -553,3 +553,114 @@ func TestSuccessTrailerPendingResolvedThreadIds(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadRunToken(t *testing.T) {
+	t.Run("unset returns empty (unauthenticated default)", func(t *testing.T) {
+		t.Setenv("AGENTRUNNER_RUN_TOKEN", "")
+		t.Setenv("AGENTRUNNER_RUN_TOKEN_FILE", "")
+		token, err := loadRunToken()
+		if err != nil {
+			t.Fatalf("loadRunToken: %v", err)
+		}
+		if token != "" {
+			t.Fatalf("token = %q, want empty", token)
+		}
+	})
+
+	t.Run("env token used directly", func(t *testing.T) {
+		t.Setenv("AGENTRUNNER_RUN_TOKEN", "s3cr3t")
+		t.Setenv("AGENTRUNNER_RUN_TOKEN_FILE", "")
+		token, err := loadRunToken()
+		if err != nil || token != "s3cr3t" {
+			t.Fatalf("loadRunToken = (%q, %v), want (s3cr3t, nil)", token, err)
+		}
+	})
+
+	t.Run("token file takes precedence and trims whitespace", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(path, []byte("file-token\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AGENTRUNNER_RUN_TOKEN", "ignored")
+		t.Setenv("AGENTRUNNER_RUN_TOKEN_FILE", path)
+		token, err := loadRunToken()
+		if err != nil || token != "file-token" {
+			t.Fatalf("loadRunToken = (%q, %v), want (file-token, nil)", token, err)
+		}
+	})
+
+	t.Run("missing token file fails", func(t *testing.T) {
+		t.Setenv("AGENTRUNNER_RUN_TOKEN_FILE", filepath.Join(t.TempDir(), "missing"))
+		if _, err := loadRunToken(); err == nil {
+			t.Fatal("expected error for missing token file")
+		}
+	})
+
+	t.Run("empty token file fails", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "token")
+		if err := os.WriteFile(path, []byte("  \n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AGENTRUNNER_RUN_TOKEN_FILE", path)
+		if _, err := loadRunToken(); err == nil {
+			t.Fatal("expected error for empty token file")
+		}
+	})
+}
+
+func TestRunTokenAuth(t *testing.T) {
+	newAuthedMux := func(token string) http.Handler {
+		return newMuxWithToken(&stubExecutor{
+			outcome: &review.Outcome{SessionID: "sess-auth", ExitCode: 0, Turns: 1, Result: &review.Result{Verdict: "APPROVE", Summary: "ok"}},
+		}, review.Config{Mode: v1alpha1.AgentModeReadOnly}, token)
+	}
+	post := func(h http.Handler, path string, authHeader string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"workspace":"/w","instructions":"check tests"}`))
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("run and review reject missing or wrong token", func(t *testing.T) {
+		mux := newAuthedMux("s3cr3t")
+		for _, path := range []string{"/run", "/review"} {
+			for _, hdr := range []string{"", "Bearer wrong", "Basic s3cr3t", "Bears s3cr3t"} {
+				rec := post(mux, path, hdr)
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("%s with header %q: status = %d, want 401: %s", path, hdr, rec.Code, rec.Body.String())
+				}
+			}
+		}
+	})
+
+	t.Run("correct bearer token is accepted", func(t *testing.T) {
+		mux := newAuthedMux("s3cr3t")
+		for _, path := range []string{"/run", "/review"} {
+			rec := post(mux, path, "Bearer s3cr3t")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s with valid token: status = %d: %s", path, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("healthz stays open", func(t *testing.T) {
+		mux := newAuthedMux("s3cr3t")
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("healthz status = %d, want 200", rec.Code)
+		}
+	})
+
+	t.Run("empty token leaves endpoints unauthenticated", func(t *testing.T) {
+		mux := newAuthedMux("")
+		rec := post(mux, "/run", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+	})
+}

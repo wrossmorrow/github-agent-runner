@@ -376,6 +376,7 @@ ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
 | `spec.agent.egress.mode` | no | `static` | Egress enforcement mode: `static` (default; Envoy enforces the merged allowlist in its generated route config — no external dependency) or `dynamic` (Envoy + decision-point sidecar pair; requires the external proctor + `EgressGrant` CRD — see [Egress modes](#egress-modes)). |
 | `spec.agent.egress.backend` | no | — | **Deprecated** (EGR-00). `envoy` is an alias for `mode: dynamic`; `squid` is rejected (Squid was removed). |
 | `spec.agent.sessionSink` | no | — | Fail-open session transcript archival (`endpoint` + `authSecretRef`). |
+| `spec.agent.runAuthSecretRef` | no | — | Optional shared bearer token (`name` + `key`) that `agentrunnerd` requires on `POST /run` / `POST /review` (`AGENTRUNNER_RUN_TOKEN_FILE`, mounted read-only into `agent` and `runner`; the composite action presents it automatically). When unset, the endpoints rely on the `127.0.0.1` bind and the pod network boundary. |
 | `spec.agent.systemPromptRef` | no | — | `configMapName` + `key` for the base prompt (e.g. `00-base.md`). |
 | `spec.agent.agentsMd` | no | — | Extra AGENTS.md-style instructions appended as `20-deployment.md`. |
 | `spec.agent.githubAppSecretRef` / `githubAppConfigMapRef` | no | — | Repo-scoped GitHub App App-side wiring (private key, app id / installation id). |
