@@ -87,6 +87,12 @@ containerize-usage-sink tag="latest":
         -t {{ image_repository }}/{{ image_name_prefix }}-usage-sink:{{ tag }} \
         addons/usage-sink
 
+# build the optional egress-gate add-on image
+containerize-egress-gate tag="latest":
+    docker build -f addons/egress-gate/Dockerfile \
+        -t {{ image_repository }}/{{ image_name_prefix }}-egress-gate:{{ tag }} \
+        addons/egress-gate
+
 # copy canonical CRDs into the Helm chart crds/ directory
 sync-chart-crds:
     cp config/crd/agenticrunnerdeployments.yaml charts/agentrunner-controller/crds/agenticrunnerdeployments.yaml

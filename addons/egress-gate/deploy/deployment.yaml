@@ -1,0 +1,102 @@
+# Hardened reference Deployment for egress-gate.
+#
+# - Runs as nonroot (UID/GID 65532, distroless/static image) with a
+#   read-only root filesystem; logs and metrics go to stdout/:9090 only.
+# - TLS cert material is expected at /etc/egress-gate/certs via the
+#   `egress-gate-tls` Secret (see README.md `gen-cert` bootstrap for
+#   cert-manager-free clusters); an emptyDir backs /tmp.
+# - automountServiceAccountToken: true is required: the in-cluster
+#   TokenReview client authenticates with the projected ServiceAccount
+#   token and its CA bundle.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egress-gate
+  namespace: egress-gate
+  labels:
+    app.kubernetes.io/name: egress-gate
+    app.kubernetes.io/part-of: agentrunner-egress
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: egress-gate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: egress-gate
+        app.kubernetes.io/part-of: agentrunner-egress
+    spec:
+      serviceAccountName: egress-gate
+      # Required so the in-cluster TokenReview client can read its
+      # projected ServiceAccount token and CA bundle.
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: egress-gate
+          # Operator note: replace :latest with a versioned tag or digest before
+          # production use; with IfNotPresent, nodes that already pulled any
+          # agentrunner-egress-gate:latest would never pick up a newer build.
+          image: ghcr.io/wrossmorrow/agentrunner-egress-gate:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - --tls-cert=/etc/egress-gate/certs/tls.crt
+            - --tls-key=/etc/egress-gate/certs/tls.key
+            - --allowed-ports=443
+          ports:
+            - name: connect
+              containerPort: 8443
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          env:
+            - name: EGRESS_GATE_AUDIENCE
+              value: agentrunner-egress-gate
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tls-certs
+              mountPath: /etc/egress-gate/certs
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9090
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9090
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+      volumes:
+        # Cert material (ca.crt, tls.crt, tls.key) minted via
+        # `egress-gate gen-cert` or cert-manager (see README.md).
+        # defaultMode 0400: tls.key stays owner-read-only; the single
+        # nonroot container runs as the owner (UID 65532).
+        - name: tls-certs
+          secret:
+            secretName: egress-gate-tls
+            defaultMode: 0400
+        - name: tmp
+          emptyDir: {}

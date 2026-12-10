@@ -1,0 +1,19 @@
+# ClusterIP Service fronting egress-gate. In-pod Envoy sidecars dial
+# `egress-gate.egress-gate.svc:8443` over TLS HTTP/2 CONNECT.
+apiVersion: v1
+kind: Service
+metadata:
+  name: egress-gate
+  namespace: egress-gate
+  labels:
+    app.kubernetes.io/name: egress-gate
+    app.kubernetes.io/part-of: agentrunner-egress
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: egress-gate
+  ports:
+    - name: connect
+      port: 8443
+      targetPort: 8443
+      protocol: TCP
