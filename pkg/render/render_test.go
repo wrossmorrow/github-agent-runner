@@ -249,11 +249,130 @@ func TestRenderARCv2AndSidecars(t *testing.T) {
 		t.Fatalf("unexpected GITHUB_REPO_NAME: %v", envMap)
 	}
 
-	// Verify NetworkPolicy includes custom gateway port 8443
+	// Verify NetworkPolicy includes custom gateway port 8443: the sample
+	// gateway host (agent-gateway.internal) is external, so 8443 belongs in
+	// the internet-wide ports rule (EGR-06 keeps external endpoints there).
 	npEgress := bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
 	portList := npEgress[1]["ports"].([]K8sObject)
 	if len(portList) != 2 || portList[1]["port"] != 8443 {
 		t.Fatalf("expected NetworkPolicy to allow 443 and 8443, got %#v", portList)
+	}
+}
+
+// TestNetworkPolicyClusterEndpointScoping covers EGR-06: gateway,
+// sessionSink, and MCP endpoints whose host is a cluster service DNS name
+// (<svc>.<ns>.svc...) must get dedicated namespaceSelector-scoped egress
+// rules carrying exactly the endpoint's port, instead of joining the
+// internet-wide portsRule. The global rule keeps only 443 + genuinely
+// external endpoint ports.
+func TestNetworkPolicyClusterEndpointScoping(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Gateway.Endpoint = "https://agent-gateway.actions-runners.svc.cluster.local:8443/v1"
+	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+		Endpoint:      "http://session-hub.session-system.svc.cluster.local:8090/v1/sessions",
+		AuthSecretRef: &v1alpha1.SecretRef{Name: "session-sink-secret", Key: "bearer"},
+	}
+
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+
+	// Global ports rule: only 443 (8443/8090 are in-cluster endpoints now).
+	globalPorts := bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)[1]["ports"].([]K8sObject)
+	if len(globalPorts) != 1 || globalPorts[0]["port"] != 443 {
+		t.Fatalf("global ports rule must carry only 443 for in-cluster endpoints, got %#v", globalPorts)
+	}
+
+	if !netPolicyHasScopedPort(t, bundle, "actions-runners", 8443) {
+		t.Fatal("in-cluster gateway must get a namespaceSelector rule for actions-runners:8443")
+	}
+	if !netPolicyHasScopedPort(t, bundle, "session-system", 8090) {
+		t.Fatal("in-cluster sessionSink must get a namespaceSelector rule for session-system:8090")
+	}
+
+	// Static and dynamic renders scope in-cluster endpoints identically.
+	dynDep, dynTC := sampleInputs()
+	dynDep.Spec.Agent.Gateway.Endpoint = "https://agent-gateway.actions-runners.svc.cluster.local:8443/v1"
+	dynDep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
+	dynBundle, err := Render(dynDep, dynTC, Options{})
+	if err != nil {
+		t.Fatalf("dynamic Render failed: %v", err)
+	}
+	if !netPolicyHasScopedPort(t, dynBundle, "actions-runners", 8443) {
+		t.Fatal("dynamic render must scope the in-cluster gateway port too")
+	}
+	if portListContains(dynBundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)[1]["ports"].([]K8sObject), 8443) {
+		t.Fatal("dynamic global ports rule must not carry the in-cluster gateway port")
+	}
+
+	// A port shared by an in-cluster and an external endpoint stays in the
+	// global rule (the external host still needs it) AND gets the scoped rule.
+	sharedDep, sharedTC := sampleInputs()
+	sharedDep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+		Endpoint:      "https://external-sink.example.com:8443/v1",
+		AuthSecretRef: &v1alpha1.SecretRef{Name: "session-sink-secret", Key: "bearer"},
+	}
+	sharedBundle, err := Render(sharedDep, sharedTC, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	if ports := netPolicyTCPPorts(sharedBundle); !containsInt(ports, 8443) {
+		t.Fatalf("external endpoint on :8443 must stay in the global ports rule, got %v", ports)
+	}
+
+	// Review follow-up: trailing-dot FQDN spellings (valid, common) and the
+	// bare <svc>.<ns>.svc form must also scope to a namespaceSelector rule
+	// instead of silently falling back into the internet-wide portsRule.
+	for _, tc := range []struct{ name, endpoint string }{
+		{"trailing-dot-fqdn", "https://agent-gateway.actions-runners.svc.cluster.local.:8443/v1"},
+		{"bare-svc-form", "https://agent-gateway.actions-runners.svc:8443/v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			variant, variantTC := sampleInputs()
+			variant.Spec.Agent.Gateway.Endpoint = tc.endpoint
+			variantBundle, err := Render(variant, variantTC, Options{})
+			if err != nil {
+				t.Fatalf("Render failed: %v", err)
+			}
+			if !netPolicyHasScopedPort(t, variantBundle, "actions-runners", 8443) {
+				t.Fatalf("endpoint %q must get a namespaceSelector rule for actions-runners:8443", tc.endpoint)
+			}
+			if portListContains(variantBundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)[1]["ports"].([]K8sObject), 8443) {
+				t.Fatalf("global ports rule must not carry the in-cluster %q port", tc.endpoint)
+			}
+		})
+	}
+}
+
+// TestClusterServiceNamespace pins the recognized cluster service DNS
+// spellings: canonical <svc>.<ns>.svc[.<cluster-domain>...] with any number
+// of trailing labels, the bare <svc>.<ns>.svc form, trailing-dot FQDNs
+// (normalized), and the deliberate rejects (single-label cluster domains,
+// empty namespace labels, non-cluster hosts).
+func TestClusterServiceNamespace(t *testing.T) {
+	tests := []struct{ host, want string }{
+		{"gw.agentrunner-egress.svc.cluster.local", "agentrunner-egress"},
+		{"GW.Agentrunner-Egress.SVC.Cluster.Local", "agentrunner-egress"},
+		{"gw.agentrunner-egress.svc.cluster.local.", "agentrunner-egress"},
+		{" gw.agentrunner-egress.svc.cluster.local ", "agentrunner-egress"},
+		{"gw.ns.svc.custom.domain", "ns"},
+		{"gw.ns.svc", "ns"},
+		{"gw.ns.svc.", "ns"},
+		{"gw.ns.svc.local", ""},        // "svc" not in suffix position: unsupported
+		{"svc.ns.svc", "ns"},           // "svc" in suffix position; ambiguous but scoped
+		{"svc..svc.cluster.local", ""}, // empty namespace label
+		{"gw..svc", ""},                // empty namespace label (bare form)
+		{"ns.svc", ""},                 // too few labels
+		{"gw.ns.internal", ""},
+		{"example.com", ""},
+		{"svc", ""},
+		{"", ""},
+	}
+	for _, tc := range tests {
+		if got := clusterServiceNamespace(tc.host); got != tc.want {
+			t.Errorf("clusterServiceNamespace(%q) = %q, want %q", tc.host, got, tc.want)
+		}
 	}
 }
 
@@ -594,16 +713,17 @@ func TestRenderSessionSink(t *testing.T) {
 		t.Fatalf("static envoy bootstrap missing sessionSink domain:\n%s", staticEgressBootstrap(t, bundle))
 	}
 
+	// The session sink is an in-cluster endpoint (EGR-06): its port gets a
+	// namespaceSelector-scoped rule instead of the internet-wide ports rule.
 	egressRules := bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
 	ports := egressRules[1]["ports"].([]K8sObject)
-	has8090 := false
 	for _, p := range ports {
 		if p["port"] == 8090 {
-			has8090 = true
+			t.Fatalf("sessionSink port 8090 must not ride the global ports rule (EGR-06): %#v", ports)
 		}
 	}
-	if !has8090 {
-		t.Fatalf("NetworkPolicy missing sessionSink port 8090: %#v", ports)
+	if !netPolicyHasScopedPort(t, bundle, "session-system", 8090) {
+		t.Fatalf("NetworkPolicy missing namespaceSelector rule for session-system:8090, egress=%#v", egressRules)
 	}
 
 	findAgentEnv := func(b *Bundle, name string) (K8sObject, bool) {
@@ -777,16 +897,17 @@ func TestRenderMCPServers(t *testing.T) {
 		wantStaticEgressHost(t, bootstrapYAML, want)
 	}
 
+	// The MCP endpoint is an in-cluster endpoint (EGR-06): its port gets a
+	// namespaceSelector-scoped rule instead of the internet-wide ports rule.
 	egressRules := bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
 	ports := egressRules[1]["ports"].([]K8sObject)
-	has8095 := false
 	for _, p := range ports {
 		if p["port"] == 8095 {
-			has8095 = true
+			t.Fatalf("MCP port 8095 must not ride the global ports rule (EGR-06): %#v", ports)
 		}
 	}
-	if !has8095 {
-		t.Fatalf("NetworkPolicy missing MCP port 8095: %#v", ports)
+	if !netPolicyHasScopedPort(t, bundle, "platform", 8095) {
+		t.Fatalf("NetworkPolicy missing namespaceSelector rule for platform:8095, egress=%#v", egressRules)
 	}
 
 	findAgentEnv := func(name string) (K8sObject, bool) {
@@ -2208,6 +2329,63 @@ func containsInt(vals []int, v int) bool {
 	return false
 }
 
+// netPolicyHasScopedPort reports whether any egress rule of the rendered
+// NetworkPolicy carries the TCP port scoped to the namespace
+// kubernetes.io/metadata.name=ns via namespaceSelector (EGR-06 in-cluster
+// endpoint and proctor rules).
+func netPolicyHasScopedPort(t *testing.T, bundle *Bundle, ns string, port int) bool {
+	t.Helper()
+	for _, rule := range bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject) {
+		to, _ := rule["to"].([]K8sObject)
+		if len(to) != 1 {
+			continue
+		}
+		sel, ok := to[0]["namespaceSelector"].(K8sObject)
+		if !ok {
+			continue
+		}
+		labels, _ := sel["matchLabels"].(map[string]string)
+		if labels["kubernetes.io/metadata.name"] != ns {
+			continue
+		}
+		ports, _ := rule["ports"].([]K8sObject)
+		if len(ports) == 1 && ports[0]["port"] == port && ports[0]["protocol"] == "TCP" {
+			return true
+		}
+	}
+	return false
+}
+
+// netPolicyProctorRule returns the namespaceSelector+podSelector-scoped
+// proctor egress rule (EGR-06) and whether it exists. The DNS rule also
+// combines namespaceSelector + podSelector, so this skips kube-system;
+// in-cluster endpoint rules carry a namespaceSelector but no podSelector.
+func netPolicyProctorRule(t *testing.T, bundle *Bundle) (K8sObject, bool) {
+	t.Helper()
+	for _, rule := range envoyNetPolicyRules(t, bundle) {
+		to, _ := rule["to"].([]K8sObject)
+		for _, entry := range to {
+			sel, ok := entry["namespaceSelector"].(K8sObject)
+			if !ok {
+				continue
+			}
+			pod, ok := entry["podSelector"].(K8sObject)
+			if !ok {
+				continue
+			}
+			nsLabels, _ := sel["matchLabels"].(map[string]string)
+			if nsLabels["kubernetes.io/metadata.name"] == "kube-system" {
+				continue
+			}
+			podLabels, _ := pod["matchLabels"].(map[string]string)
+			if podLabels["app.kubernetes.io/name"] == "agentrunner-envoyegress" {
+				return rule, true
+			}
+		}
+	}
+	return nil, false
+}
+
 // TestEnvoyNetworkPolicyAllowsProctorPort guards the review finding that the
 // decision-point sidecar reports to the central proctor (default port 8443)
 // from the agent pod: with only 443 endpoints, a dynamic-mode NetworkPolicy
@@ -2226,8 +2404,28 @@ func TestEnvoyNetworkPolicyAllowsProctorPort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Render failed: %v", err)
 	}
-	if ports := netPolicyTCPPorts(bundle); !containsInt(ports, 8443) {
-		t.Fatalf("envoy-backend NetworkPolicy missing default proctor port 8443: %v", ports)
+	// EGR-06: the proctor port no longer rides the internet-wide ports rule
+	// (the default proctor address is a cluster DNS name, so the
+	// namespaceSelector+podSelector-scoped proctor rule is its only egress
+	// path — in both strict and non-strict modes).
+	if ports := netPolicyTCPPorts(bundle); containsInt(ports, 8443) {
+		t.Fatalf("proctor port must not ride the global ports rule (EGR-06): %v", ports)
+	}
+	rule, found := netPolicyProctorRule(t, bundle)
+	if !found {
+		t.Fatal("envoy-backend NetworkPolicy missing the scoped proctor rule")
+	}
+	proctorPorts := rule["ports"].([]K8sObject)
+	if len(proctorPorts) != 1 || proctorPorts[0]["port"] != 8443 || proctorPorts[0]["protocol"] != "TCP" {
+		t.Fatalf("scoped proctor rule missing default proctor port 8443: %#v", proctorPorts)
+	}
+	sel := asMap(t, rule["to"].([]K8sObject)[0]["namespaceSelector"], "namespaceSelector")
+	if labels, _ := sel["matchLabels"].(map[string]string); labels["kubernetes.io/metadata.name"] != "agentrunner-egress" {
+		t.Fatalf("proctor namespaceSelector = %#v, want agentrunner-egress", sel)
+	}
+	pod := asMap(t, rule["to"].([]K8sObject)[0]["podSelector"], "podSelector")
+	if labels, _ := pod["matchLabels"].(map[string]string); labels["app.kubernetes.io/name"] != "agentrunner-envoyegress" || labels["app.kubernetes.io/component"] != "proctor" {
+		t.Fatalf("proctor podSelector = %#v, want upstream agentrunner-envoyegress proctor labels (EGR-06)", pod)
 	}
 
 	// Static renders are unchanged: no proctor port added.
@@ -2242,8 +2440,9 @@ func TestEnvoyNetworkPolicyAllowsProctorPort(t *testing.T) {
 }
 
 // TestEnvoyNetworkPolicyCustomProctorPort covers a non-default
-// EgressProctorAddress: its port must appear in the egress policy (and only
-// once when it collides with an endpoint port).
+// EgressProctorAddress: its port must appear in the namespaceSelector-scoped
+// proctor rule (EGR-06: never in the global ports rule for cluster addresses),
+// and must appear only once when it collides with an endpoint port.
 func TestEnvoyNetworkPolicyCustomProctorPort(t *testing.T) {
 	dep, tc := sampleInputs()
 	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
@@ -2251,11 +2450,21 @@ func TestEnvoyNetworkPolicyCustomProctorPort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Render failed: %v", err)
 	}
-	if ports := netPolicyTCPPorts(bundle); !containsInt(ports, 9443) {
-		t.Fatalf("envoy-backend NetworkPolicy missing custom proctor port 9443: %v", ports)
+	if ports := netPolicyTCPPorts(bundle); containsInt(ports, 9443) {
+		t.Fatalf("cluster proctor port must not ride the global ports rule (EGR-06): %v", ports)
+	}
+	rule, found := netPolicyProctorRule(t, bundle)
+	if !found {
+		t.Fatal("envoy-backend NetworkPolicy missing the scoped proctor rule")
+	}
+	proctorPorts := rule["ports"].([]K8sObject)
+	if len(proctorPorts) != 1 || proctorPorts[0]["port"] != 9443 {
+		t.Fatalf("scoped proctor rule missing custom proctor port 9443: %#v", proctorPorts)
 	}
 
-	// Dedup: default proctor port 8443 collides with the sample gateway port.
+	// Dedup: the sample gateway endpoint already uses 8443 (external, so it
+	// stays in the global rule); the scoped proctor rule adds the proctor's
+	// own 8443 without duplicating the global entry.
 	dep, tc = sampleInputs()
 	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 	bundle, err = Render(dep, tc, Options{})
@@ -2269,7 +2478,10 @@ func TestEnvoyNetworkPolicyCustomProctorPort(t *testing.T) {
 		}
 	}
 	if occurrences != 1 {
-		t.Fatalf("expected exactly one 8443 egress port entry, got %d", occurrences)
+		t.Fatalf("expected exactly one 8443 entry in the global ports rule, got %d", occurrences)
+	}
+	if rule, found := netPolicyProctorRule(t, bundle); !found || !portListContains(rule["ports"].([]K8sObject), 8443) {
+		t.Fatal("scoped proctor rule must carry the default proctor port 8443")
 	}
 }
 
@@ -2690,18 +2902,7 @@ func TestEnvoyNetworkPolicyKubernetesAPIEgress(t *testing.T) {
 // that non-cluster proctor addresses skip the selector rule.
 func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
 	proctorRule := func(t *testing.T, bundle *Bundle) (K8sObject, bool) {
-		t.Helper()
-		for _, rule := range envoyNetPolicyRules(t, bundle) {
-			to, _ := rule["to"].([]K8sObject)
-			for _, entry := range to {
-				// The DNS rule also uses a namespaceSelector, but combines
-				// it with a podSelector; the proctor rule is selector-only.
-				if entry["namespaceSelector"] != nil && entry["podSelector"] == nil {
-					return rule, true
-				}
-			}
-		}
-		return nil, false
+		return netPolicyProctorRule(t, bundle)
 	}
 
 	bundle := func(t *testing.T, opts Options) *Bundle {
@@ -2729,6 +2930,13 @@ func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
 	if len(ports) != 1 || ports[0]["port"] != 8443 || ports[0]["protocol"] != "TCP" {
 		t.Fatalf("proctor rule ports = %#v, want TCP 8443", ports)
 	}
+	// EGR-06: the proctor rule also carries a podSelector (labels verified
+	// against the upstream agentrunner-envoyegress proctor-deployment.yaml)
+	// so egress lands only on proctor pods, not every pod in the namespace.
+	pod := asMap(t, rule["to"].([]K8sObject)[0]["podSelector"], "podSelector")
+	if labels, _ := pod["matchLabels"].(map[string]string); labels["app.kubernetes.io/name"] != "agentrunner-envoyegress" || labels["app.kubernetes.io/component"] != "proctor" {
+		t.Fatalf("proctor podSelector = %#v, want upstream agentrunner-envoyegress proctor labels", pod)
+	}
 
 	// Namespace/port overridable via the proctor-address option.
 	rule, found = proctorRule(t, bundle(t, Options{EgressProctorAddress: "proctor.custom-ns.svc.cluster.local:9443"}))
@@ -2748,12 +2956,14 @@ func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
 		t.Fatal("non-cluster proctor address must not emit a namespaceSelector rule")
 	}
 
-	// Non-strict: a proctor-only port rides the generic internet ports rule
-	// (unchanged behavior). The sample gateway endpoint already uses 8443, so
-	// a distinct custom proctor port isolates the proctor-specific append.
+	// EGR-06: the proctor address is a cluster DNS name, so even in
+	// non-strict mode the proctor port must NOT ride the generic internet
+	// ports rule — the namespaceSelector+podSelector proctor rule is its
+	// only egress path in both modes. The sample gateway endpoint already
+	// uses 8443, so a distinct custom proctor port isolates the assertion.
 	custom := Options{EgressProctorAddress: "proctor.agentrunner-egress.svc.cluster.local:9443"}
-	if !portListContains(envoyNetPolicyRules(t, bundle(t, custom))[1]["ports"].([]K8sObject), 9443) {
-		t.Fatal("non-strict generic ports rule must carry the proctor port (unchanged)")
+	if portListContains(envoyNetPolicyRules(t, bundle(t, custom))[1]["ports"].([]K8sObject), 9443) {
+		t.Fatal("cluster proctor port must not ride the generic ports rule (EGR-06)")
 	}
 
 	// Strict: the proctor port must NOT ride the generic internet ports
