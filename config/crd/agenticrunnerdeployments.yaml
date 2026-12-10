@@ -247,6 +247,14 @@ spec:
                       type: string
                     githubAppInstallationId:
                       type: string
+                    runAuthSecretRef:
+                      type: object
+                      required: [name]
+                      properties:
+                        name:
+                          type: string
+                        key:
+                          type: string
             status:
               type: object
               properties:

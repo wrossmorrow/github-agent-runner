@@ -1328,6 +1328,32 @@ func buildAutoscalingRunnerSet(
 		{"name": "agent-config", "mountPath": "/etc/agentrunner", "readOnly": true},
 	}
 
+	// Optional run-token auth (spec.agent.runAuthSecretRef): mount the Secret
+	// read-only into both `agent` (agentrunnerd verifies the bearer token) and
+	// `runner` (the composite action reads it to authenticate), pointing both
+	// containers at the same file via AGENTRUNNER_RUN_TOKEN_FILE.
+	runAuthTokenPath := ""
+	if ref := dep.Spec.Agent.RunAuthSecretRef; ref != nil {
+		key := ref.Key
+		if key == "" {
+			key = "token"
+		}
+		runAuthTokenPath = "/etc/agentrunner/run-token/" + key
+		volumes = append(volumes, K8sObject{
+			"name":   "run-token",
+			"secret": K8sObject{"secretName": ref.Name},
+		})
+		agentEnv = append(agentEnv, K8sObject{
+			"name":  "AGENTRUNNER_RUN_TOKEN_FILE",
+			"value": runAuthTokenPath,
+		})
+		agentMounts = append(agentMounts, K8sObject{
+			"name":      "run-token",
+			"mountPath": "/etc/agentrunner/run-token",
+			"readOnly":  true,
+		})
+	}
+
 	if dep.Spec.BuildCacheRef != nil && opts.BuildCache != nil {
 		cacheReadOnly := opts.BuildCache.Spec.ReadOnly
 		if dep.Spec.BuildCacheRef.ReadOnly != nil {
@@ -1510,28 +1536,40 @@ func buildAutoscalingRunnerSet(
 			"fsGroupChangePolicy": "OnRootMismatch",
 		},
 		"initContainers": append(append([]K8sObject{}, enforcementSidecars...), ghAuthSidecar, agentSidecar),
-		"containers": []K8sObject{
-			{
-				"name":    "runner",
-				"image":   runnerImage,
-				"command": []string{"/home/runner/run.sh"},
-				// Fixed and intentionally small (not configurable per
-				// deployment): the stock runner only waits for jobs and runs the
-				// thin `uses: ./action` step — the build/toolchain work happens in
-				// the agent sidecar, whose headroom comes from the
-				// AgenticRunnerToolchain resources (see docs/ONBOARDING.md sizing).
-				"resources": smallContainerResources("100m", "512Mi", "1Gi", "1", "2Gi", "1Gi"),
-				// EGR-09: harden the stock ARC runner container (user `runner`,
-				// UID 1001). Not readOnlyRootFilesystem: ARC writes /home/runner/_diag
-				// and /tmp (Pitfall #3).
-				"securityContext": agentrunnerContainerSecurityContext(runnerContainerUID),
-				"volumeMounts": []K8sObject{
-					{"name": "work", "mountPath": SharedWorkPath},
-				},
-			},
-		},
-		"volumes": volumes,
+		"volumes":        volumes,
 	}
+
+	runnerContainer := K8sObject{
+		"name":    "runner",
+		"image":   runnerImage,
+		"command": []string{"/home/runner/run.sh"},
+		// Fixed and intentionally small (not configurable per
+		// deployment): the stock runner only waits for jobs and runs the
+		// thin `uses: ./action` step — the build/toolchain work happens in
+		// the agent sidecar, whose headroom comes from the
+		// AgenticRunnerToolchain resources (see docs/ONBOARDING.md sizing).
+		"resources": smallContainerResources("100m", "512Mi", "1Gi", "1", "2Gi", "1Gi"),
+		// EGR-09: harden the stock ARC runner container (user `runner`,
+		// UID 1001). Not readOnlyRootFilesystem: ARC writes /home/runner/_diag
+		// and /tmp (Pitfall #3).
+		"securityContext": agentrunnerContainerSecurityContext(runnerContainerUID),
+		"volumeMounts": []K8sObject{
+			{"name": "work", "mountPath": SharedWorkPath},
+		},
+	}
+	if runAuthTokenPath != "" {
+		// The composite action presents the run token to agentrunnerd when
+		// the file is present (AGENTRUNNER_RUN_TOKEN_FILE).
+		runnerContainer["env"] = []K8sObject{
+			{"name": "AGENTRUNNER_RUN_TOKEN_FILE", "value": runAuthTokenPath},
+		}
+		runnerContainer["volumeMounts"] = append(runnerContainer["volumeMounts"].([]K8sObject), K8sObject{
+			"name":      "run-token",
+			"mountPath": "/etc/agentrunner/run-token",
+			"readOnly":  true,
+		})
+	}
+	podSpec["containers"] = []K8sObject{runnerContainer}
 	if sa := strings.TrimSpace(dep.Spec.Runner.ServiceAccountName); sa != "" {
 		// An explicit runner SA takes precedence over the decision-point SA on
 		// the pod; buildDecisionPointRBAC binds that SA as a RoleBinding subject

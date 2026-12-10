@@ -163,6 +163,15 @@ type AgentSpec struct {
 	GitHubAppID           string                `json:"githubAppId,omitempty"`
 	GitHubInstallID       string                `json:"githubAppInstallationId,omitempty"`
 	Egress                *EgressSpec           `json:"egress,omitempty"`
+
+	// RunAuthSecretRef optionally requires callers to present a shared bearer
+	// token on POST /run and POST /review requests to agentrunnerd. The Secret
+	// key is mounted read-only into both the `agent` and `runner` containers
+	// and exposed as AGENTRUNNER_RUN_TOKEN_FILE so the render also lets the
+	// composite action authenticate automatically. When unset, the endpoints
+	// remain protected only by the 127.0.0.1 bind and the pod network boundary
+	// (legacy behavior).
+	RunAuthSecretRef *SecretRef `json:"runAuthSecretRef,omitempty"`
 }
 
 // EgressSpec selects the agent egress mode rendered alongside the runner.
@@ -543,6 +552,9 @@ func (d *AgenticRunnerDeployment) Validate() error {
 				errs = append(errs, fmt.Errorf("invalid spec.agent.protectedBranches entry %q", b))
 			}
 		}
+	}
+	if d.Spec.Agent.RunAuthSecretRef != nil && strings.TrimSpace(d.Spec.Agent.RunAuthSecretRef.Name) == "" {
+		errs = append(errs, errors.New("spec.agent.runAuthSecretRef.name is required"))
 	}
 	if strings.TrimSpace(d.Spec.Agent.Model) == "" {
 		errs = append(errs, errors.New("spec.agent.model is required"))

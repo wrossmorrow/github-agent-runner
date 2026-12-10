@@ -217,6 +217,12 @@ func TestDeploymentValidate(t *testing.T) {
 		t.Fatalf("expected sessionSink with zero flushIntervalSeconds (default) to pass validation, got %v", err)
 	}
 
+	withRunAuth := validDeployment()
+	withRunAuth.Spec.Agent.RunAuthSecretRef = &SecretRef{Name: "run-token"}
+	if err := withRunAuth.Validate(); err != nil {
+		t.Fatalf("expected valid runAuthSecretRef to pass validation, got %v", err)
+	}
+
 	negRetries := -1
 	badProtected := []string{"main", "bad branch"}
 	cases := []struct {
@@ -304,6 +310,13 @@ func TestDeploymentValidate(t *testing.T) {
 			name:    "unsupported agent mode",
 			mutate:  func(d *AgenticRunnerDeployment) { d.Spec.Agent.Mode = "autonomous" },
 			wantErr: "spec.agent.mode",
+		},
+		{
+			name: "runAuthSecretRef missing name",
+			mutate: func(d *AgenticRunnerDeployment) {
+				d.Spec.Agent.RunAuthSecretRef = &SecretRef{}
+			},
+			wantErr: "spec.agent.runAuthSecretRef.name is required",
 		},
 		{
 			name: "invalid agent egressAllowlist",

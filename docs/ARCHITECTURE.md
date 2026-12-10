@@ -48,7 +48,7 @@ proxy that allowlists only the configured domains.
 
 | Component | Trust | Notes |
 |---|---|---|
-| `runner` (stock) | trusted-ish (runs thin `uses: ./action`) | Never holds agent credentials; `work` volume only; no mounted token files. |
+| `runner` (stock) | trusted-ish (runs thin `uses: ./action`) | Never holds agent credentials; `work` volume only; no mounted token files, except the optional `spec.agent.runAuthSecretRef` bearer token (`/etc/agentrunner/run-token`, read-only) when run-token auth is enabled. |
 | `agent` sidecar | less trusted (holds model + GitHub token) | Reads `/etc/agentrunner/config.json` (RO), token from tmpfs `/tokens` (RO), repo checkout from `work`; `NO_PROXY` scoped to in-cluster hosts only. |
 | `github-auth` sidecar | trusted (holds App key) | Runs only in the pod; mints short-lived repo-scoped tokens via `images/github-auth/github-token.sh`; never writes key material into the repo checkout or the stock runner. |
 | `envoy` sidecar | trusted (holds allowlist) | Holds the allowlist (static mode route config, or the static `--allow` base the decision-point evaluates on top of in dynamic mode); only the agent sidecar is proxied (HTTP_PROXY env) — the stock runner has no proxy configuration and never talks to it. |
@@ -376,6 +376,7 @@ ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
 | `spec.agent.egress.mode` | no | `static` | Egress enforcement mode: `static` (default; Envoy enforces the merged allowlist in its generated route config — no external dependency) or `dynamic` (Envoy + decision-point sidecar pair; requires the external proctor + `EgressGrant` CRD — see [Egress modes](#egress-modes)). |
 | `spec.agent.egress.backend` | no | — | **Deprecated** (EGR-00). `envoy` is an alias for `mode: dynamic`; `squid` is rejected (Squid was removed). |
 | `spec.agent.sessionSink` | no | — | Fail-open session transcript archival (`endpoint` + `authSecretRef`). |
+| `spec.agent.runAuthSecretRef` | no | `key: token` | Optional shared bearer token (`name` + `key`; `key` defaults to `token` when omitted) that `agentrunnerd` requires on `POST /run` / `POST /review` (`AGENTRUNNER_RUN_TOKEN_FILE`, mounted read-only into `agent` and `runner`; the composite action presents it automatically). When unset, the endpoints rely on the `127.0.0.1` bind and the pod network boundary. |
 | `spec.agent.systemPromptRef` | no | — | `configMapName` + `key` for the base prompt (e.g. `00-base.md`). |
 | `spec.agent.agentsMd` | no | — | Extra AGENTS.md-style instructions appended as `20-deployment.md`. |
 | `spec.agent.githubAppSecretRef` / `githubAppConfigMapRef` | no | — | Repo-scoped GitHub App App-side wiring (private key, app id / installation id). |
@@ -479,6 +480,7 @@ replaces `v0.0.x` and must be recreated under the new group.
 | `SESSION_SINK_TOKEN` | `spec.agent.sessionSink.authSecretRef` → env `SESSION_SINK_TOKEN` (agent sidecar only). The ARC stack filters this from the repo checkout. | Posts session archives (`metadata.json` + gzipped `transcript.jsonl.gz`) to the configured sink endpoint — an initial `status="active"` snapshot, incremental gzipped transcript flushes (default ~5s, tunable per deployment via `spec.agent.sessionSink.flushIntervalSeconds`, clamped 1–60) as the pi JSONL session file grows, and a final `status="closed"` upload on completion/error/timeout; fail-open (errors logged, run never loses the result). |
 | Session sink flush interval | `spec.agent.sessionSink.flushIntervalSeconds` (default 5, clamped 1–60) → rendered by pkg/render as agent container env `AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS`, read at runtime by `agentrunnerd` | Per-deployment knob for the active `status="active"` transcript flush cadence, set via the CRD and picked up on the next reconcile/re-render; unset falls back to the 5s default. |
 | Repo-scoped RO MCP token | `spec.agent.mcpServers[]` / `mcpServerRefs[].authSecretRef` → env `AGENTRUNNER_MCP_TOKEN_<NAME>` (agent sidecar only). | Authenticates an MCP server (e.g. read-only issue/PR lookup); no write scope; filtered out of the child env and never widened by the agent. |
+| Agent run token (optional) | `spec.agent.runAuthSecretRef` → Secret mounted read-only at `/etc/agentrunner/run-token` in **both** the `agent` and `runner` containers, pointed to by `AGENTRUNNER_RUN_TOKEN_FILE` (Secret `key` defaults to `token`). | Authenticates the composite action's `POST /run` / `POST /review` calls to `agentrunnerd` with a constant-time bearer check; when unset, the endpoints stay unauthenticated and no file is mounted. |
 
 ## Session hub internal API
 

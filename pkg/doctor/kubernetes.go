@@ -527,6 +527,7 @@ func checkDeploymentRefs(kc *k8sChecker, dep v1alpha1.AgenticRunnerDeployment, r
 		{"gateway.authSecretRef", secretName(dep.Spec.Agent.Gateway.AuthSecretRef)},
 		{"githubAppSecretRef", secretName(dep.Spec.Agent.GitHubAppSecretRef)},
 		{"runner.githubConfigSecret", strings.TrimSpace(dep.Spec.Runner.GitHubConfigSecret)},
+		{"runAuthSecretRef", secretName(dep.Spec.Agent.RunAuthSecretRef)},
 	}
 	if dep.Spec.Agent.SessionSink != nil {
 		secretRefs = append(secretRefs, struct {

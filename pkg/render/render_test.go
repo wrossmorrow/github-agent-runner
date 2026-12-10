@@ -3765,3 +3765,116 @@ func TestWorkloadContainerSecurityContext(t *testing.T) {
 		})
 	}
 }
+
+func TestRenderRunAuthSecretRef(t *testing.T) {
+	podSpecOf := func(b *Bundle) K8sObject {
+		return b.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+	}
+	findContainer := func(pod K8sObject, listKey, name string) (K8sObject, bool) {
+		for _, c := range pod[listKey].([]K8sObject) {
+			if c["name"] == name {
+				return c, true
+			}
+		}
+		return nil, false
+	}
+
+	t.Run("unset renders no run-token wiring", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		pod := podSpecOf(bundle)
+		for _, v := range pod["volumes"].([]K8sObject) {
+			if v["name"] == "run-token" {
+				t.Fatal("unexpected run-token volume when runAuthSecretRef is unset")
+			}
+		}
+		agent, _ := findContainer(pod, "initContainers", "agent")
+		for _, e := range agent["env"].([]K8sObject) {
+			if e["name"] == "AGENTRUNNER_RUN_TOKEN_FILE" {
+				t.Fatal("unexpected AGENTRUNNER_RUN_TOKEN_FILE env when runAuthSecretRef is unset")
+			}
+		}
+		runner, _ := findContainer(pod, "containers", "runner")
+		if _, ok := runner["env"]; ok {
+			t.Fatalf("runner container must have no env when runAuthSecretRef is unset: %#v", runner["env"])
+		}
+	})
+
+	t.Run("secret ref wires agent and runner containers", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.RunAuthSecretRef = &v1alpha1.SecretRef{Name: "run-token-secret", Key: "bearer"}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		pod := podSpecOf(bundle)
+
+		var runTokenVol *K8sObject
+		for i, v := range pod["volumes"].([]K8sObject) {
+			if v["name"] == "run-token" {
+				runTokenVol = &pod["volumes"].([]K8sObject)[i]
+			}
+		}
+		if runTokenVol == nil {
+			t.Fatal("missing run-token volume")
+		}
+		if sec := (*runTokenVol)["secret"].(K8sObject); sec["secretName"] != "run-token-secret" {
+			t.Fatalf("unexpected run-token volume secret: %#v", sec)
+		}
+
+		agent, _ := findContainer(pod, "initContainers", "agent")
+		var agentEnvVal string
+		found := false
+		for _, e := range agent["env"].([]K8sObject) {
+			if e["name"] == "AGENTRUNNER_RUN_TOKEN_FILE" {
+				agentEnvVal, found = e["value"].(string), true
+			}
+		}
+		if !found || agentEnvVal != "/etc/agentrunner/run-token/bearer" {
+			t.Fatalf("agent AGENTRUNNER_RUN_TOKEN_FILE = (%q, %v)", agentEnvVal, found)
+		}
+		var agentMountOK bool
+		for _, m := range agent["volumeMounts"].([]K8sObject) {
+			if m["name"] == "run-token" && m["mountPath"] == "/etc/agentrunner/run-token" && m["readOnly"] == true {
+				agentMountOK = true
+			}
+		}
+		if !agentMountOK {
+			t.Fatalf("agent missing read-only run-token mount: %#v", agent["volumeMounts"])
+		}
+
+		runner, _ := findContainer(pod, "containers", "runner")
+		runnerEnv, ok := runner["env"].([]K8sObject)
+		if !ok || len(runnerEnv) != 1 || runnerEnv[0]["name"] != "AGENTRUNNER_RUN_TOKEN_FILE" || runnerEnv[0]["value"] != "/etc/agentrunner/run-token/bearer" {
+			t.Fatalf("unexpected runner env: %#v", runner["env"])
+		}
+		var runnerMountOK bool
+		for _, m := range runner["volumeMounts"].([]K8sObject) {
+			if m["name"] == "run-token" && m["mountPath"] == "/etc/agentrunner/run-token" && m["readOnly"] == true {
+				runnerMountOK = true
+			}
+		}
+		if !runnerMountOK {
+			t.Fatalf("runner missing read-only run-token mount: %#v", runner["volumeMounts"])
+		}
+	})
+
+	t.Run("key defaults to token", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.RunAuthSecretRef = &v1alpha1.SecretRef{Name: "run-token-secret"}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		pod := podSpecOf(bundle)
+		agent, _ := findContainer(pod, "initContainers", "agent")
+		for _, e := range agent["env"].([]K8sObject) {
+			if e["name"] == "AGENTRUNNER_RUN_TOKEN_FILE" && e["value"] != "/etc/agentrunner/run-token/token" {
+				t.Fatalf("AGENTRUNNER_RUN_TOKEN_FILE = %q, want default key 'token' path", e["value"])
+			}
+		}
+	})
+}

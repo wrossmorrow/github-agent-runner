@@ -150,6 +150,14 @@ runs:
 
         base_ref_val="${AGENT_BASE_REF:-}"
 
+        # When the deployment mounts a run-auth token (spec.agent.runAuthSecretRef
+        # -> AGENTRUNNER_RUN_TOKEN_FILE), present it to agentrunnerd as a bearer
+        # token on the POST /run request.
+        curl_auth_args=()
+        if [ -n "${AGENTRUNNER_RUN_TOKEN_FILE:-}" ] && [ -s "${AGENTRUNNER_RUN_TOKEN_FILE}" ]; then
+          curl_auth_args=(-H "Authorization: Bearer $(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "${AGENTRUNNER_RUN_TOKEN_FILE}")")
+        fi
+
         if [ "$force_with_lease_bool" = "true" ] && [ -d "$GITHUB_WORKSPACE/.git" ]; then
           git -C "$GITHUB_WORKSPACE" config user.name "agentrunner-bot"
           git -C "$GITHUB_WORKSPACE" config user.email "agentrunner-bot@users.noreply.github.com"
@@ -186,6 +194,7 @@ runs:
           '{workspace:$workspace, eventPath:$eventPath, eventName:$eventName, instructions:$instructions, failOn:$failOn, output:$output, targetBranch:$targetBranch, openPr:$openPr, allowDirty:$allowDirty, forceWithLease:$forceWithLease, tag:$tag, repo:$repo, runId:$runId} + (if $prNumber == null then {} else {prNumber:$prNumber} end) + (if $issueNumber == null then {} else {issueNumber:$issueNumber} end) + (if $postOnFail then {postOnFail:true} else {} end) + (if $model == "" then {} else {model:$model} end) + (if $baseRef == "" then {} else {baseRef:$baseRef} end)' \
         | curl --fail-with-body -sSN -X POST \
             -H 'Content-Type: application/json' \
+            ${curl_auth_args[@]+"${curl_auth_args[@]}"} \
             --data-binary @- \
             "$AGENT_ENDPOINT" \
         | tee "$tmp_out"
