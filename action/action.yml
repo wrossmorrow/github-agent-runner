@@ -172,13 +172,20 @@ runs:
           chmod -R g+w "$GITHUB_WORKSPACE"
         fi
 
-        # EGR-13a: snapshot .git/config OUTSIDE the shared /home/runner/_work
-        # workspace before agentrunnerd runs. The agent sidecar gets group-write
-        # on the checkout (chmod -R g+w above, fsGroup 1001) and can plant
-        # runner-side code there (core.fsmonitor / diff.external / hooks) that
-        # post-run runner steps would execute. The EXIT trap restores the
-        # snapshot and purges .git/hooks. Fail-open: a failed snapshot only
-        # warns and never fails the job.
+        # EGR-13a: snapshot .git/config before agentrunnerd runs, into a
+        # 'mktemp -d' directory. The security rationale is the mktemp
+        # permissions, not the location: mktemp -d creates the directory mode
+        # 0700 owned by the runner, so the agent sidecar (UID 1000, fsGroup
+        # 1001) cannot enter or swap the snapshotted config before the trap
+        # restores it. Note RUNNER_TEMP usually resolves *under* the runner
+        # work folder (e.g. /home/runner/_work/_temp in this ARC topology), so
+        # the snapshot normally lands on the shared volume, not outside it.
+        # The agent sidecar gets group-write on the checkout (chmod -R g+w
+        # above, fsGroup 1001) and can plant runner-side code there
+        # (core.fsmonitor / diff.external / hooks) that post-run runner steps
+        # would execute. The EXIT trap restores the snapshot and purges
+        # .git/hooks. Fail-open: a failed snapshot only warns and never fails
+        # the job.
         git_config_snapshot=""
         git_config_restore=false
         if [ -f "$GITHUB_WORKSPACE/.git/config" ]; then

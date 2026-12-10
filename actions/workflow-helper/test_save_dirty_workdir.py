@@ -381,7 +381,7 @@ class TestSafetyFlag(TestHelpers):
 
     def test_driver_neutralizing_flags_override_configured_drivers(self) -> None:
         """_driver_neutralizing_flags emits empty-value -c overrides for every
-        clean/smudge/process filter driver in the effective config."""
+        clean/smudge/process filter driver defined in the repo's own config."""
         repo = make_repo(self.tmp)
         git_cmd(repo, "config", "filter.evil.clean", "/bin/true")
         git_cmd(repo, "config", "filter.good.process", "/bin/true")
@@ -440,7 +440,8 @@ class TestSafetyFlag(TestHelpers):
         """EGR-13a review follow-up regression: a planted config value
         containing non-UTF-8 bytes must not crash the driver scan (which reads
         ``git config --list --null``) — the listing is read as bytes and keys
-        are decoded leniently, so filter drivers are still collected."""
+        are decoded with 'surrogateescape' (byte-preserving), so filter drivers
+        are still collected."""
         repo = make_repo(self.tmp)
         with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
             fh.write("file.txt filter=evil\n")
@@ -458,6 +459,65 @@ class TestSafetyFlag(TestHelpers):
         with open(result["patch_path"], encoding="utf-8") as fh:
             self.assertIn("dirty", fh.read())
 
+    def test_non_utf8_filter_driver_name_is_neutralized(self) -> None:
+        """EGR-13a review regression: a filter driver whose *name* contains
+        non-UTF-8 bytes (e.g. [filter "\xff\xfeevil"] in .git/config with a
+        matching .gitattributes) must still be neutralized. Keys decoded with
+        errors='replace' mangle the name to U+FFFD garbage, the -c override
+        matches nothing, and git runs the planted clean filter during
+        'git add'/'git status'. surrogateescape round-trips the raw bytes
+        through os.fsencode() when the argv list reaches subprocess."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        with open(os.path.join(repo, ".gitattributes"), "wb") as fh:
+            fh.write(b"file.txt filter=\xff\xfeevil\n")
+        # Plant a filter driver whose name contains invalid UTF-8 bytes by
+        # appending to .git/config directly (git config CLI can't write them).
+        with open(os.path.join(repo, ".git", "config"), "ab") as fh:
+            fh.write(b'[filter "\xff\xfeevil"]\n\tclean = /bin/touch ' + marker.encode() + b"\n")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        flags = save_dirty_workdir._driver_neutralizing_flags(repo)
+        self.assertTrue(
+            any(
+                f.encode("utf-8", "surrogateescape") == b"filter.\xff\xfeevil.clean="
+                for f in flags
+            ),
+            flags,
+        )
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        with open(result["patch_path"], "rb") as fh:
+            # The patch itself carries the non-UTF-8 .gitattributes bytes.
+            self.assertIn(b"dirty", fh.read())
+
+    def test_trusted_global_filter_driver_is_not_overridden(self) -> None:
+        """EGR-13a review follow-up regression: a filter driver defined only
+        in trusted global config (e.g. filter.lfs.clean/.process from
+        ~/.gitconfig) must NOT get empty-value overrides — overriding it
+        would make git stage raw LFS content instead of LFS pointers. Drivers
+        from the repo's own config are still neutralized."""
+        repo = make_repo(self.tmp)
+        git_cmd(repo, "config", "filter.evil.clean", "/bin/true")
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(home)
+        with open(os.path.join(home, ".gitconfig"), "w", encoding="utf-8") as fh:
+            fh.write(
+                '[filter "lfs"]\n'
+                "\tclean = git-lfs clean -- %f\n"
+                "\tprocess = git-lfs filter-process\n"
+            )
+        env_patch = {"HOME": home, "XDG_CONFIG_HOME": os.path.join(self.tmp, "no-xdg")}
+        with patch.dict(os.environ, env_patch, clear=False):
+            flags = save_dirty_workdir._driver_neutralizing_flags(repo)
+        self.assertIn("filter.evil.clean=", flags)
+        self.assertFalse(
+            any("lfs" in f for f in flags),
+            msg="trusted global filter drivers must not be overridden: %r" % (flags,),
+        )
+
     def test_driver_neutralizing_flags_override_required_false(self) -> None:
         """_driver_neutralizing_flags also emits required=false for every
         driver, so a planted filter.<driver>.required=true cannot abort git."""
@@ -472,6 +532,24 @@ class TestSafetyFlag(TestHelpers):
     def test_driver_neutralizing_flags_empty_without_filter_drivers(self) -> None:
         repo = make_repo(self.tmp)
         self.assertEqual(save_dirty_workdir._driver_neutralizing_flags(repo), [])
+
+    def test_driver_flags_fall_back_without_show_origin(self) -> None:
+        """On git without --show-origin support the scan falls back to the
+        effective config (every driver overridden, fail-safe) instead of
+        dropping neutralization entirely."""
+        repo = make_repo(self.tmp)
+        git_cmd(repo, "config", "filter.evil.clean", "/bin/true")
+        real_git = save_dirty_workdir._git
+
+        def fake_git(workdir: str, args: list[str], **kwargs: Any) -> Any:
+            if "--show-origin" in args:
+                return subprocess.CompletedProcess(args, 129, b"", b"unknown option")
+            return real_git(workdir, args, **kwargs)
+
+        with patch.object(save_dirty_workdir, "_git", side_effect=fake_git):
+            flags = save_dirty_workdir._driver_neutralizing_flags(repo)
+        self.assertIn("filter.evil.clean=", flags)
+        self.assertIn("filter.evil.required=false", flags)
 
     def test_workdir_owned_by_different_uid_succeeds(self) -> None:
         if os.geteuid() != 0:
