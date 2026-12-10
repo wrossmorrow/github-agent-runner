@@ -14,6 +14,15 @@ func TestResolveAuthToken(t *testing.T) {
 		t.Fatalf("env token: got %q, err %v", got, err)
 	}
 
+	// The env var takes precedence over --auth-token-file when both are set.
+	precedencePath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(precedencePath, []byte("file-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = resolveAuthToken(precedencePath); err != nil || got != "env-token" {
+		t.Fatalf("env/file precedence: got %q, err %v", got, err)
+	}
+
 	// No env token and no file path means auth disabled.
 	t.Setenv("CONFIG_VALIDATOR_AUTH_TOKEN", "")
 	got, err = resolveAuthToken("   ")

@@ -81,7 +81,7 @@ CRDs).
 | `--max-concurrent` | `8` | Subprocess semaphore: max concurrent validator invocations. |
 | `--validate-timeout` | `5s` | Per-invocation validator timeout. |
 | `CONFIG_VALIDATOR_AUTH_TOKEN` | unset | Optional bearer token required on `/mcp`; unset disables auth. |
-| `--auth-token-file` | unset | Read the bearer token from this file instead of the env var (takes precedence). |
+| `--auth-token-file` | unset | Read the bearer token from this file; `CONFIG_VALIDATOR_AUTH_TOKEN` takes precedence when both are set. |
 
 ## Air-gap security model
 
@@ -111,7 +111,7 @@ privileges**:
 just containerize-config-validator tag=vX.Y.Z   # build context = repo root
 docker push ghcr.io/wrossmorrow/agentrunner-config-validator-mcp:vX.Y.Z
 kubectl create namespace config-validator-mcp
-kubectl apply -f addons/config-validator-mcp/deployment.yaml \
+kubectl apply -f addons/config-validator-mcp/deploy/deployment.yaml \
              -f addons/config-validator-mcp/deploy/service.yaml \
              -f addons/config-validator-mcp/deploy/networkpolicy.yaml
 # Wire agents to it (adjust the namespace / runner namespace labels noted
