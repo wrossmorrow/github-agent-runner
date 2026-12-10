@@ -46,18 +46,18 @@ An `AgenticRunnerDeployment` compiles into an ARC v2 `AutoscalingRunnerSet` whos
 |    thin action step  <=====>     reads /etc/agentrunner & /tokens:ro  |
 |                      _work         |                |                 |
 |                                    v                v                 |
-|                            egress-proxy      github-auth              |
-|                            (Squid allowlist) (App RBAC -> /tokens)    |
+|                            envoy (loopback)  github-auth             |
+|                            (allowlist)       (App RBAC -> /tokens)   |
 +------------------------------------|----------------|-----------------+
                                      v                v
                         External Model Gateway    GitHub API
 ```
 
 - **Dedicated GitHub App RBAC**: The `github-auth` sidecar mints short-lived, repo-scoped tokens to a `tmpfs` mounted read-only into `agent` (never into `runner`), bounded by a dedicated review-bot App (`Contents: Read`, `Pull requests: Write`).
-- **Per-pod Egress Control**: `egress-proxy` (Squid) + a generated `NetworkPolicy` restrict outbound traffic to GitHub, the configured model gateway, and `AgenticRunnerToolchain.spec.egressAllowlist`.
+- **Per-pod Egress Control**: the always-on `envoy` egress sidecar (`127.0.0.1:10000`) + a generated `NetworkPolicy` restrict outbound traffic to GitHub, the configured model gateway, and `AgenticRunnerToolchain.spec.egressAllowlist` (static mode by default; opt-in `dynamic` mode adds the decision-point ext_proc sidecar for centrally-managed `EgressGrant` access requests).
 - **Gateway Separation of Concerns**: `pi` configuration (`models.json`, limits, CI attribution headers, and layered `AGENTS.md`) is rendered per deployment/run and assumes an external Model Gateway / Agent Router owns upstream LLM credentials and usage accounting.
 - **Container-scoped metrics telemetry** — `pkg/telemetry` samples the job container's cgroup/pid-namespace/statfs on a ticker (default 5s, `AGENTRUNNER_METRICS_INTERVAL_SECONDS`, clamped 1–60; `AGENTRUNNER_METRICS_ENABLED=0/false/no/off` disables) and appends versioned JSONL records (`v: 1`, RFC3339 `ts`) to `metrics.jsonl` in the job workspace (final sample on shutdown). These env vars are read at runtime by `agentrunnerd` but are not exposed as AgenticRunnerDeployment fields; they apply only where the agent container env is directly controllable (e.g. bare agentrunnerd or a manual ARC override). Optional fail-open upload of the history as `sessions/<id>/metrics.jsonl.gz` to the session hub when `sessionSink` is configured (`resource_summary` roll-up included in metadata).
-- **Fail-Open Transcript Archival (`spec.agent.sessionSink`)**: Optional HTTP archival endpoint (`endpoint` + `authSecretRef`) wired into Squid `allowed_domains` and `NetworkPolicy` (with `NO_PROXY` scoped to internal/in-cluster endpoints only, so external endpoints route through Squid); `agentrunnerd` posts `metadata.json` + gzipped `transcript.jsonl.gz` — an initial `status="active"` snapshot, incremental gzipped transcript flushes (default ~5s; tune per deployment with `spec.agent.sessionSink.flushIntervalSeconds`, rendered as `AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS`, clamped 1–60) as the pi JSONL session file grows, and a final `status="closed"` upload on completion, error, or timeout — without failing the run or adding cloud IAM to runner pods.
+- **Fail-Open Transcript Archival (`spec.agent.sessionSink`)**: Optional HTTP archival endpoint (`endpoint` + `authSecretRef`) wired into the Envoy allowlist and `NetworkPolicy` (with `NO_PROXY` scoped to internal/in-cluster endpoints only, so external endpoints route through the Envoy proxy); `agentrunnerd` posts `metadata.json` + gzipped `transcript.jsonl.gz` — an initial `status="active"` snapshot, incremental gzipped transcript flushes (default ~5s; tune per deployment with `spec.agent.sessionSink.flushIntervalSeconds`, rendered as `AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS`, clamped 1–60) as the pi JSONL session file grows, and a final `status="closed"` upload on completion, error, or timeout — without failing the run or adding cloud IAM to runner pods.
 - **Allowlisted Per-Run Model Overrides (`spec.agent.allowedModels`)**: An optional list of additional model IDs this deployment is allowed to run on. Requests carrying a per-run `model` override (via the Action input) are validated fail-closed against this list — an override that is not an exact match is rejected with HTTP `403`; a blank entry, a leading `-`, or whitespace inside an entry is rejected at render/validation time. An empty or omitted `allowedModels` disables overrides completely and every run uses the deployment's fixed `spec.agent.model`.
 
 ---
@@ -73,7 +73,7 @@ An `AgenticRunnerDeployment` compiles into an ARC v2 `AutoscalingRunnerSet` whos
   2. **Review bot (`review-bot-app-key`)**: A dedicated GitHub App with **`Contents: Read-only`** and **`Pull requests: Read & write`** so the review agent pod cannot push commits even if prompt-injected.
   3. **Author bot (`author-bot-app-key` — only for `write-branch` author deployments)**: A separate GitHub App with **`Contents: Read & write`** and **`Pull requests: Read & write`** and **no `Workflows` permission** so author pods cannot touch workflow files.
 - **Model Gateway / Endpoint**: An OpenAI-compatible (`/v1/chat/completions`) endpoint or AI gateway serving a tool-calling model capable of code review. Gateways include [Agent Router](https://theagentrouter.ai/), [LiteLLM](https://www.litellm.ai/), [OpenRouter](https://openrouter.ai/), or a local [vLLM](https://vllm.ai/)/[llama.cpp](https://github.com/ggml-org/llama.cpp) server for testing.
-- **Container Images**: Cluster pull access (or preloaded `kind` images) for stock `ghcr.io/actions/actions-runner:latest`, `ubuntu/squid:latest`, and the `agentrunner-*` images.
+- **Container Images**: Cluster pull access (or preloaded `kind` images) for stock `ghcr.io/actions/actions-runner:latest`, `envoyproxy/envoy:v1.40-latest`, and the `agentrunner-*` images.
 
 ---
 

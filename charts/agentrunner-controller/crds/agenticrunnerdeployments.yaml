@@ -138,13 +138,16 @@ spec:
                       items:
                         type: string
                     egress:
-                      description: Selects the agent egress backend rendered alongside the runner. Omitted or empty defaults to squid; envoy selects the Envoy forward proxy + decision-point ext_proc sidecar (pre-deployed central proctor required).
+                      description: "Selects the agent egress mode rendered alongside the runner. Envoy is the always-on in-pod egress proxy in every mode. Omitted or empty defaults to static (allowlist enforced in the Envoy route config); dynamic additionally runs the decision-point ext_proc sidecar for centrally-managed EgressGrants. NOTE: mode deliberately carries no API-server default so the deprecated backend: envoy alias (mode: dynamic) survives a write that omits mode; defaulting to static in the CRD would make the alias unrepresentable."
                       type: object
                       properties:
+                        mode:
+                          type: string
+                          enum: [static, dynamic]
                         backend:
+                          description: "Deprecated (EGR-00). Legacy squid/envoy selector; backend: envoy is a deprecated alias for mode: dynamic and backend: squid is rejected (Squid was removed). Prefer mode."
                           type: string
                           enum: [squid, envoy]
-                          default: squid
                     protectedBranches:
                       type: array
                       default: [main, master, HEAD]

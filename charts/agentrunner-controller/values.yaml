@@ -27,10 +27,12 @@ controller:
   leaderElect: false
   metricsBindAddress: ":8080"
   healthProbeBindAddress: ":8081"
-  # Envoy egress backend (spec.agent.egress.backend=envoy) plumbing.
+  # Envoy egress plumbing (Envoy is the always-on egress proxy in every mode;
+  # decision-point / proctor / grant-watch options only apply to
+  # spec.agent.egress.mode=dynamic deployments).
   # Empty envoyImage/decisionPointImage/egressProctorAddress keep the
   # controller binary defaults; empty kubernetesAPIEgressCIDRs and
-  # egressStrictPrivateBlock=false are the envoy render defaults.
+  # egressStrictPrivateBlock=false are the render defaults.
   # Pinned to the smoke-tested v1.40 line (matches render.DefaultEnvoyImage).
   envoyImage: envoyproxy/envoy:v1.40-latest
   decisionPointImage: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest

@@ -256,11 +256,11 @@ class DocsAccuracyTest(unittest.TestCase):
         self.assertIn("32768", text)
         self.assertIn("maxDuration", text)
         self.assertIn("15m", text)
-        # egress quirks from the issue
+        # egress quirks from the issue (Squid is gone; Envoy owns the allowlist)
         self.assertIn("storage.googleapis.com", text)
         self.assertIn("proxy.golang.org", text)
-        self.assertIn("Squid", text)
-        self.assertIn("dstdomain", text)
+        self.assertIn("Envoy allowlist", text)
+        self.assertIn("*.example.com", text)
         # automerge ramp-up from the issue
         self.assertIn("dryRun: true", text)
         self.assertIn("dryRun: false", text)
@@ -308,9 +308,10 @@ class DocsAccuracyTest(unittest.TestCase):
     def test_architecture_diagram_proxy_annotations(self) -> None:
         with open(ARCHITECTURE, encoding="utf-8") as fh:
             lines = fh.read().splitlines()
-        egress_lines = [l for l in lines if l.lstrip().startswith("|  egress-proxy")]
-        self.assertTrue(egress_lines, "diagram missing egress-proxy row")
-        for l in egress_lines:
+        # EGR-00 replaced Squid with Envoy: the diagram row is now the envoy sidecar.
+        envoy_lines = [l for l in lines if l.lstrip().startswith("|  envoy (sidecar)")]
+        self.assertTrue(envoy_lines, "diagram missing envoy (sidecar) row")
+        for l in envoy_lines:
             # the stock runner is never proxy-configured; HTTP_PROXY lives on the agent sidecar
             self.assertNotIn("HTTP_PROXY", l)
         self.assertTrue(any("HTTP_PROXY" in l and "agent" in l for l in lines))
@@ -319,12 +320,12 @@ class DocsAccuracyTest(unittest.TestCase):
         self.assertIn("gateway/session-sink endpoint hosts", joined)
 
     def test_onboarding_egress_note_no_instead(self) -> None:
-        # addEndpoint adds the host to the Squid allowlist whether or not the
+        # addEndpoint adds the host to the Envoy allowlist whether or not the
         # endpoint is in-cluster; NO_PROXY is only the *additional* in-cluster handling.
         with open(ONBOARDING, encoding="utf-8") as fh:
             text = fh.read()
         self.assertIn(
-            "added to the Squid allowlist automatically whether the endpoint is external or in-cluster",
+            "added to the Envoy allowlist automatically whether the endpoint is external or in-cluster",
             text,
         )
         self.assertNotIn("go into `NO_PROXY` instead", text)

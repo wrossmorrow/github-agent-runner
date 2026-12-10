@@ -159,10 +159,11 @@ type Options struct {
 	KubeContext string
 	SkipK8s     bool
 	// EgressProctorAddress is the host:port of the central Envoy egress
-	// proctor; validated for deployments with spec.agent.egress.backend=envoy.
+	// proctor; validated for dynamic-mode deployments
+	// (spec.agent.egress.mode=dynamic).
 	EgressProctorAddress string
 	// KubernetesAPIEgressCIDRs lists CIDRs for Kubernetes API server egress;
-	// warned when empty and envoy-backend deployments are present.
+	// warned when empty and dynamic-mode deployments are present.
 	KubernetesAPIEgressCIDRs []string
 }
 

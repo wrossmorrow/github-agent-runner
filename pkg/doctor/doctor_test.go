@@ -971,7 +971,7 @@ func envoyHealthyMockRunner() *mockRunner {
 		stdout: strings.Replace(depsStdout,
 			`"mode": "read-only",`,
 			`"mode": "read-only",
-          "egress": {"backend": "envoy"},`, 1),
+          "egress": {"mode": "dynamic"},`, 1),
 	}
 	m.responses["kubectl get crd egressgrants.egress.agentrunner.dev -o name"] = mockResp{
 		stdout: "customresourcedefinition.apiextensions.k8s.io/egressgrants.egress.agentrunner.dev\n",
@@ -1042,15 +1042,19 @@ func TestRunEnvoyEgressInvalidProctorAddress(t *testing.T) {
 	}
 }
 
-func TestRunSquidBackendNoEnvoyChecks(t *testing.T) {
+func TestRunStaticEgressModeNoEnvoyChecks(t *testing.T) {
 	m := healthyMockRunner()
-	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	report, err := Run(context.Background(), m, Options{
+		Repo:                     "acme/demo",
+		EgressProctorAddress:     "proctor.example.com:8443",
+		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/32"},
+	})
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
 	for _, id := range []string{"k8s.egress_grant_crd", "k8s.egress_proctor_address", "k8s.kubernetes_api_egress_cidrs"} {
 		if hasCheck(report, id) {
-			t.Fatalf("expected no %s check for squid-backend deployments", id)
+			t.Fatalf("expected no %s check for static-mode deployments", id)
 		}
 	}
 }
