@@ -188,3 +188,32 @@ func TestK8sAllowsSeparatorInsideBlockScalar(t *testing.T) {
 		t.Fatalf("expected kubeconform invocation, got %d calls", len(fr.calls))
 	}
 }
+
+func TestCappedBufferWriteHonorsWriterContract(t *testing.T) {
+	var b cappedBuffer
+
+	// First write stays within the cap: full length, nil error.
+	n, err := b.Write([]byte("hello"))
+	if err != nil || n != 5 {
+		t.Fatalf("Write(hello) = (%d, %v), want (5, nil)", n, err)
+	}
+
+	// Write crossing the truncation boundary must still report the full
+	// consumed length with nil error (io.Writer contract), otherwise
+	// io.Copy in os/exec reports ErrShortWrite for a successful process.
+	payload := make([]byte, maxOutputBytes) // exactly fills the buffer
+	n, err = b.Write(payload)
+	if err != nil || n != maxOutputBytes {
+		t.Fatalf("Write(%d bytes) = (%d, %v), want (%d, nil)", maxOutputBytes, n, err, maxOutputBytes)
+	}
+
+	// Overflowing write: truncates but reports the original length.
+	big := make([]byte, maxOutputBytes+4096)
+	n, err = b.Write(big)
+	if err != nil || n != len(big) {
+		t.Fatalf("Write(%d bytes) = (%d, %v), want (%d, nil)", len(big), n, err, len(big))
+	}
+	if b.buf.Len() > maxOutputBytes {
+		t.Fatalf("buffer grew past cap: %d > %d", b.buf.Len(), maxOutputBytes)
+	}
+}

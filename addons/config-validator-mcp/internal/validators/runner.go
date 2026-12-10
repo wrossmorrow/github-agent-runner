@@ -124,11 +124,12 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 		return len(p), nil // silently drop overflow
 	}
 	if len(p) > room {
-		p = p[:room]
+		// Drop the overflow but report the full length consumed so the
+		// io.Writer contract holds (n == len(p) with nil error even when
+		// output is truncated). Reporting a short write would make
+		// io.Copy fail with ErrShortWrite for a successful process.
+		_, _ = b.buf.Write(p[:room])
+		return len(p), nil
 	}
-	n, err := b.buf.Write(p)
-	if err != nil {
-		return n, err
-	}
-	return len(p), nil
+	return b.buf.Write(p)
 }

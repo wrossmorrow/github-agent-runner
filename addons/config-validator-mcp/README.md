@@ -8,7 +8,8 @@ need cluster RBAC.
 
 This is an isolated Go module following the same pattern as
 `addons/usage-sink/`: own `go.mod`, `cmd/`, and `internal/` trees. Dependencies
-are limited to the standard library plus `sigs.k8s.io/yaml`.
+are limited to the standard library plus `sigs.k8s.io/yaml` and
+`gopkg.in/yaml.v3`.
 
 ## Tools
 
