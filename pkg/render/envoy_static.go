@@ -358,7 +358,7 @@ func yamlSingleQuoted(s string) string {
 // the merged allowlist (cluster defaults + toolchain + deployment + MCP
 // egressAllowlists) plus the gateway/session-sink/MCP endpoint hosts.
 func buildStaticEnvoyBootstrapYAML(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, opts Options) string {
-	domains, _ := egressDomainsAndPorts(dep, tc, mcps, opts)
+	domains, _, _ := egressDomainsAndPorts(dep, tc, mcps, opts)
 	pins := endpointPortsByHost(dep, mcps)
 
 	var b strings.Builder
