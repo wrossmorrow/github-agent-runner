@@ -123,7 +123,7 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 		if issueNum <= 0 {
 			return fmt.Errorf("issueNumber is required to post output %q", req.Output)
 		}
-		issueBody := appendSessionFooter(formatReviewMarkdown(res), req.SessionID)
+		issueBody := appendSessionFooter(SanitizeOutboundMarkdown(formatReviewMarkdown(res)), req.SessionID)
 		args := []string{"issue", "comment", strconv.Itoa(issueNum), "--repo", req.Repo, "--body", issueBody}
 		_, err := runGH(ctx, ghBin, token, args, nil)
 		return err
@@ -131,7 +131,7 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 		if req.PRNumber <= 0 {
 			return fmt.Errorf("repo and prNumber are required to post output %q", req.Output)
 		}
-		commentBody := appendSessionFooter(formatReviewMarkdown(res), req.SessionID)
+		commentBody := appendSessionFooter(SanitizeOutboundMarkdown(formatReviewMarkdown(res)), req.SessionID)
 		args := []string{"pr", "comment", strconv.Itoa(req.PRNumber), "--repo", req.Repo, "--body", commentBody}
 		_, err := runGH(ctx, ghBin, token, args, nil)
 		return err
@@ -151,7 +151,7 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 
 		payload, err := json.Marshal(map[string]any{
 			"event":    mapEvent(res.Verdict),
-			"body":     appendSessionFooter(formatPRReviewBody(res, inline, offDiff), req.SessionID),
+			"body":     appendSessionFooter(SanitizeOutboundMarkdown(formatPRReviewBody(res, inline, offDiff)), req.SessionID),
 			"comments": inlineGH,
 		})
 		if err != nil {
@@ -162,7 +162,7 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 		if err != nil && len(inlineGH) > 0 && isHTTP422(out) {
 			fallbackPayload, merr := json.Marshal(map[string]any{
 				"event":    mapEvent(res.Verdict),
-				"body":     appendSessionFooter(formatReviewMarkdown(res), req.SessionID),
+				"body":     appendSessionFooter(SanitizeOutboundMarkdown(formatReviewMarkdown(res)), req.SessionID),
 				"comments": []map[string]any{},
 			})
 			if merr != nil {
@@ -292,7 +292,7 @@ func (p *GhPoster) postFixRoundFeedback(ctx context.Context, ghBin, token string
 	if logOut == nil {
 		logOut = os.Stderr
 	}
-	commentBody := appendSessionFooter(formatFixRoundComment(res), req.SessionID)
+	commentBody := appendSessionFooter(SanitizeOutboundMarkdown(formatFixRoundComment(res)), req.SessionID)
 	args := []string{"pr", "comment", strconv.Itoa(req.PRNumber), "--repo", req.Repo, "--body", commentBody}
 	if _, err := runGH(ctx, ghBin, token, args, nil); err != nil {
 		_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not post fix-round comment to PR #%d: %v\n", req.PRNumber, err)
@@ -319,7 +319,7 @@ func (p *GhPoster) postThreadReplies(ctx context.Context, ghBin, token string, r
 	seen := make(map[string]bool, len(res.ThreadReplies))
 	for _, reply := range res.ThreadReplies {
 		id := strings.TrimSpace(reply.CommentID)
-		body := strings.TrimSpace(reply.Body)
+		body := SanitizeOutboundMarkdown(strings.TrimSpace(reply.Body))
 		switch {
 		case id == "":
 			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: dropping thread reply with blank comment ID\n")
@@ -389,6 +389,7 @@ func (p *GhPoster) postReleaseDraft(ctx context.Context, ghBin, token string, re
 	if notes == "" {
 		notes = formatReviewMarkdown(res)
 	}
+	notes = SanitizeOutboundMarkdown(notes)
 
 	viewArgs := []string{"release", "view", tag, "--repo", req.Repo, "--json", "isDraft"}
 	if out, err := runGH(ctx, ghBin, token, viewArgs, nil); err == nil {
@@ -697,7 +698,7 @@ func toGitHubComments(comments []Comment) []map[string]any {
 		if c.Path == "" || c.Line <= 0 {
 			continue
 		}
-		body := fmt.Sprintf("[%s] %s", strings.ToUpper(c.Severity), c.Body)
+		body := SanitizeOutboundMarkdown(fmt.Sprintf("[%s] %s", strings.ToUpper(c.Severity), c.Body))
 		if c.Suggestion != "" {
 			body += "\n\n" + fenceSuggestion(c.Suggestion)
 		}
