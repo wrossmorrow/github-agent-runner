@@ -11,6 +11,9 @@ on:
       - 'images/controller/**'
       - 'images/github-auth/**'
       - 'addons/usage-sink/**'
+      - 'addons/egress-gate/**'
+      - 'addons/config-validator-mcp/**'
+      - 'config/crd/**'
       - 'api/**'
       - 'pkg/render/**'
       - 'pkg/controller/**'
@@ -312,6 +315,152 @@ jobs:
           set -euo pipefail
           amd64_digest="$(cat /tmp/digests/usage-sink-amd64.txt)"
           arm64_digest="$(cat /tmp/digests/usage-sink-arm64.txt)"
+          tag_args=()
+          while IFS= read -r t; do
+            [ -n "$t" ] && tag_args+=(-t "$t")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${tag_args[@]}" \
+            "${IMAGE}@${amd64_digest}" \
+            "${IMAGE}@${arm64_digest}"
+
+  egress-gate:
+    name: Egress Gate image
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: needs.plan.outputs.push_images == 'true'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-egress-gate
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: addons/egress-gate
+          file: addons/egress-gate/Dockerfile
+          platforms: ${{ needs.plan.outputs.push_images == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          push: ${{ needs.plan.outputs.push_images == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=egress-gate
+          cache-to: type=gha,mode=max,scope=egress-gate
+
+  config-validator-mcp-build:
+    name: Config Validator MCP (${{ matrix.arch }})
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.arch_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: needs.plan.outputs.push_images == 'true'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        if: needs.plan.outputs.push_images == 'true'
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-config-validator-mcp
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - id: build
+        name: Build Config Validator MCP (${{ matrix.arch }})
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: addons/config-validator-mcp/Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: ${{ needs.plan.outputs.push_images == 'true' && format('type=image,name={0}/{1}/agentrunner-config-validator-mcp,push-by-digest=true,name-canonical=true,push=true', env.REGISTRY, needs.plan.outputs.owner_lc) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=config-validator-mcp-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=config-validator-mcp-${{ matrix.arch }}
+
+      - if: needs.plan.outputs.push_images == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p /tmp/digests
+          test -n "$DIGEST" || { echo "::error::digest output empty"; exit 1; }
+          printf '%s' "$DIGEST" > "/tmp/digests/config-validator-mcp-${ARCH}.txt"
+
+      - if: needs.plan.outputs.push_images == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-config-validator-mcp-${{ matrix.arch }}
+          path: /tmp/digests/config-validator-mcp-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  config-validator-mcp-merge:
+    name: Publish multi-arch Config Validator MCP
+    needs: [plan, config-validator-mcp-build]
+    if: ${{ !cancelled() && needs.plan.outputs.push_images == 'true' && needs.config-validator-mcp-build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-config-validator-mcp-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-config-validator-mcp
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Create multi-arch manifest
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-config-validator-mcp
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          amd64_digest="$(cat /tmp/digests/config-validator-mcp-amd64.txt)"
+          arm64_digest="$(cat /tmp/digests/config-validator-mcp-arm64.txt)"
           tag_args=()
           while IFS= read -r t; do
             [ -n "$t" ] && tag_args+=(-t "$t")
