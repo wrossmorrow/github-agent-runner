@@ -56,8 +56,11 @@ MANIFEST_NAME = "manifest.json"
 
 # Env var listing extra token values to redact from the patch, separated by
 # newlines, semicolons, or commas. Each entry is either a bare token value or
-# ``name=value`` (the value half is redacted). Entries shorter than
-# _MIN_CONFIGURED_TOKEN_LEN bytes are ignored to avoid corrupting benign text.
+# ``name=value`` (the value half is redacted; if that value half is too short
+# to be a token — e.g. base64 padding on a bare token — the whole entry is
+# kept as a bare token so padded secrets are never silently dropped).
+# Entries shorter than _MIN_CONFIGURED_TOKEN_LEN bytes are ignored to avoid
+# corrupting benign text.
 REDACT_TOKENS_ENV = "AGENTRUNNER_REDACT_TOKENS"
 _MIN_CONFIGURED_TOKEN_LEN = 8
 
@@ -89,8 +92,13 @@ def _configured_tokens() -> list[bytes]:
         if not entry:
             continue
         if "=" in entry:
-            # ``name=value`` form: redact the value half only.
-            entry = entry.split("=", 1)[1].strip()
+            # ``name=value`` form: redact the value half only. If the part
+            # after the first '=' is too short to be a token (e.g. base64
+            # padding on a bare token like a Fernet key), keep the whole
+            # entry as a bare token value instead of dropping it.
+            value = entry.split("=", 1)[1].strip()
+            if len(value) >= _MIN_CONFIGURED_TOKEN_LEN:
+                entry = value
         if len(entry) < _MIN_CONFIGURED_TOKEN_LEN:
             continue
         tokens.append(entry.encode("utf-8"))

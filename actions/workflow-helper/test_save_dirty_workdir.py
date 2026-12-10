@@ -526,6 +526,40 @@ class TestRedaction(TestHelpers):
         self.assertNotIn(sink_token.encode(), patch)
         self.assertIn(b"[REDACTED:configured-token]", patch)
 
+    def test_bare_token_containing_equals_is_not_dropped(self) -> None:
+        # A padded base64 secret (e.g. a Fernet key) passed as a bare entry:
+        # split("=", 1)[1] yields only padding, so the entry must be kept as a
+        # whole bare token instead of being silently dropped.
+        padded = "c2VjcmV0LWJhcmUtdG9rZW4tdmFsdWUtpu=="
+        self.assertIn("=", padded)
+        self.assertLess(len(padded.split("=", 1)[1].strip()), 8)
+        repo, out_dir = self._dirty_repo_with(self.tmp, f"key: {padded}\n")
+        code, stdout = run_helper(
+            repo, out_dir,
+            env_overrides={save_dirty_workdir.REDACT_TOKENS_ENV: padded},
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("configured-token", stdout)
+        with open(os.path.join(out_dir, "wip.patch"), "rb") as fh:
+            patch = fh.read()
+        self.assertNotIn(padded.encode(), patch)
+        self.assertIn(b"[REDACTED:configured-token]", patch)
+
+    def test_name_value_form_still_redacts_only_the_value(self) -> None:
+        gw_token = "gw-super-secret-token-value-789"
+        repo, out_dir = self._dirty_repo_with(
+            self.tmp, f"gateway: {gw_token}\n"
+        )
+        code, stdout = run_helper(
+            repo, out_dir,
+            env_overrides={save_dirty_workdir.REDACT_TOKENS_ENV: f"gateway={gw_token}"},
+        )
+        self.assertEqual(code, 0)
+        with open(os.path.join(out_dir, "wip.patch"), "rb") as fh:
+            patch = fh.read()
+        self.assertNotIn(gw_token.encode(), patch)
+        self.assertIn(b"[REDACTED:configured-token]", patch)
+
     def test_short_configured_tokens_are_ignored(self) -> None:
         repo, out_dir = self._dirty_repo_with(self.tmp, "short: abc123\n")
         code, stdout = run_helper(
