@@ -1357,17 +1357,18 @@ func TestConnectDomainsEnumerateAllowedPorts(t *testing.T) {
 
 // TestStaticEnvoyPlainHTTPPosture pins the plain-HTTP posture of the
 // generated static-mode bootstrap (EGR-10a):
-//   - a host that is the target of an http:// endpoint keeps the
-//     absolute-form allow route and gets a host:<port> vhost domain per
-//     explicit http endpoint port, so the http://host:8080/ authority
-//     matches the vhost (and the NetworkPolicy port egressDomainsAndPorts
-//     opens for it is not dead weight),
-//   - an allowlisted host without an http:// endpoint never gets the
-//     plain-HTTP allow route; it gets a per-host 403 deny route instead.
+//   - an external host that is the target of an http:// endpoint keeps the
+//     absolute-form allow route — :authority-scoped to the implicit :80 plus
+//     the host's explicitly pinned http ports — and gets a host:<port> vhost
+//     domain per explicit http endpoint port, so the http://host:8080/
+//     authority matches the vhost (and the NetworkPolicy port
+//     egressDomainsAndPorts opens for it is not dead weight),
+//   - an allowlisted host without an external http:// endpoint never gets
+//     the plain-HTTP allow route; it gets a per-host 403 deny route instead.
 func TestStaticEnvoyPlainHTTPPosture(t *testing.T) {
 	dep, tc := sampleInputs()
 	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
-		Endpoint: "http://sink.internal:8080/ingest",
+		Endpoint: "http://sink.example.com:8080/ingest",
 	}
 	bundle, err := Render(dep, tc, Options{})
 	if err != nil {
@@ -1376,21 +1377,23 @@ func TestStaticEnvoyPlainHTTPPosture(t *testing.T) {
 	y := staticEgressBootstrap(t, bundle)
 
 	// http endpoint host: explicit port gets its own vhost domain, keeps the
-	// absolute-form allow route, and CONNECT stays scoped to :443 only (an
-	// http endpoint port must not open a CONNECT tunnel on that port).
+	// :authority-scoped absolute-form allow route, and CONNECT stays scoped to
+	// :443 only (an http endpoint port must not open a CONNECT tunnel on that
+	// port).
 	for _, want := range []string{
-		"domains: ['sink.internal', 'sink.internal:443', 'sink.internal:8080']",
-		"allow-sink.internal-plain-http\n",
-		"regex: '(?i)^sink\\.internal:443$'",
+		"domains: ['sink.example.com', 'sink.example.com:443', 'sink.example.com:8080']",
+		"allow-sink.example.com-plain-http\n",
+		`regex: '(?i)^sink\.example\.com(?::80|:8080)?$'`,
+		"regex: '(?i)^sink\\.example\\.com:443$'",
 	} {
 		if !strings.Contains(y, want) {
 			t.Fatalf("static bootstrap missing %q:\n%s", want, y)
 		}
 	}
 
-	// Hosts with no http endpoint: no plain-HTTP allow route (the trailing
-	// newline keeps the check from matching the -deny route name below), and
-	// the per-host 403 deny route stands in its place.
+	// Hosts with no external http endpoint: no plain-HTTP allow route (the
+	// trailing newline keeps the check from matching the -deny route name
+	// below), and the per-host 403 deny route stands in its place.
 	for _, gone := range []string{
 		"name: allow-agent-gateway.internal-plain-http\n",
 		"name: allow-proxy.golang.org-plain-http\n",
@@ -1425,13 +1428,14 @@ func TestStaticEnvoyPlainHTTPPosture(t *testing.T) {
 	}
 }
 
-// TestStaticEnvoyPlainHTTPImplicitPort pins that an implicit-port http://
-// endpoint (port 80) keeps the plain-HTTP allow route on the bare-host
-// vhost domain (authority "host") without emitting an :80-suffixed domain.
+// TestStaticEnvoyPlainHTTPImplicitPort pins that an implicit-port external
+// http:// endpoint (port 80) keeps the plain-HTTP allow route on the
+// bare-host vhost domain (authority "host") without emitting an
+// :80-suffixed domain.
 func TestStaticEnvoyPlainHTTPImplicitPort(t *testing.T) {
 	dep, tc := sampleInputs()
 	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
-		Endpoint: "http://sink.internal/ingest",
+		Endpoint: "http://sink.example.com/ingest",
 	}
 	bundle, err := Render(dep, tc, Options{})
 	if err != nil {
@@ -1439,15 +1443,60 @@ func TestStaticEnvoyPlainHTTPImplicitPort(t *testing.T) {
 	}
 	y := staticEgressBootstrap(t, bundle)
 	for _, want := range []string{
-		"domains: ['sink.internal', 'sink.internal:443']",
-		"allow-sink.internal-plain-http\n",
+		"domains: ['sink.example.com', 'sink.example.com:443']",
+		"allow-sink.example.com-plain-http\n",
+		`regex: '(?i)^sink\.example\.com(?::80)?$'`,
 	} {
 		if !strings.Contains(y, want) {
 			t.Fatalf("static bootstrap missing %q:\n%s", want, y)
 		}
 	}
-	if strings.Contains(y, "'sink.internal:80'") {
+	if strings.Contains(y, "'sink.example.com:80'") {
 		t.Fatalf("implicit-port http endpoint must not emit a host:80 vhost domain:\n%s", y)
+	}
+}
+
+// TestStaticEnvoyPlainHTTPInternalHostDeny pins that an internal (NO_PROXY
+// class) http:// endpoint host does NOT get the plain-HTTP allow route
+// (docs/SECURITY.md EGR-10a omits it for non-external endpoints): internal
+// http traffic goes direct, so the vhost only carries the 403 deny route for
+// absolute-form requests to that host.
+func TestStaticEnvoyPlainHTTPInternalHostDeny(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+		Endpoint: "http://sink.internal:8080/ingest",
+	}
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	y := staticEgressBootstrap(t, bundle)
+	if strings.Contains(y, "name: allow-sink.internal-plain-http\n") {
+		t.Fatalf("internal http endpoint must not get a plain-HTTP allow route (EGR-10a):\n%s", y)
+	}
+	if !strings.Contains(y, "allow-sink.internal-plain-http-deny\n") {
+		t.Fatalf("static bootstrap missing %q:\n%s", "allow-sink.internal-plain-http-deny\n", y)
+	}
+}
+
+// TestPlainAuthorityRegex pins the :authority constraint for plain-HTTP
+// allow routes: the implicit :80 is always allowed alongside each explicitly
+// pinned http port (deduped, sorted), and wildcard hosts expand like the
+// CONNECT regex does.
+func TestPlainAuthorityRegex(t *testing.T) {
+	for _, tc := range []struct {
+		host      string
+		ports     []int
+		wantRegex string
+	}{
+		{"api.github.com", nil, `(?i)^api\.github\.com(?::80)?$`},
+		{"api.github.com", []int{8080, 80}, `(?i)^api\.github\.com(?::80|:8080)?$`},
+		{"api.github.com", []int{9000, 443, 8443}, `(?i)^api\.github\.com(?::80|:443|:8443|:9000)?$`},
+		{"*.example.com", []int{8080}, `(?i)^(?:[A-Za-z0-9-]+\.)*example\.com(?::80|:8080)?$`},
+	} {
+		if got := plainAuthorityRegex(tc.host, tc.ports); got != tc.wantRegex {
+			t.Errorf("plainAuthorityRegex(%q, %v) = %q, want %q", tc.host, tc.ports, got, tc.wantRegex)
+		}
 	}
 }
 

@@ -188,8 +188,9 @@ Denial reason codes:
 and `EGRESS_ALLOWED_ESCALATION_APPROVED` are allow-path tokens and never appear
 in a 403 body.)
 
-**Denial headers** — every 403 also carries a compact response-header suite
-under the project-owned `x-agentrunner-` prefix:
+**Denial headers** — decision-point (dynamic-mode) denials also carry a
+compact response-header suite under the project-owned `x-agentrunner-`
+prefix:
 
 | Header | Value | Omit rule |
 |---|---|---|
@@ -197,6 +198,16 @@ under the project-owned `x-agentrunner-` prefix:
 | `x-agentrunner-egress-host` | the normalized denied host | omitted when the host is empty or does not normalize cleanly |
 | `x-agentrunner-egress-escalation` | the escalation / denied CR ref (`namespace/name`) | omitted unless the escalation was recorded |
 | `x-agentrunner-egress-guidance` | the single-line guidance string | never — present on every 403 |
+
+**Static-mode scope** — this header suite (and the `<REASON_CODE>: <host>.
+<guidance>.` body shape above) describes the decision-point's denials. The
+static-mode bootstrap's own 403s are fixed `direct_response` replies: they
+carry only the `x-agentrunner-egress-reason: EGRESS_HOST_NOT_ALLOWED` header
+plus the compact `EGRESS_HOST_NOT_ALLOWED` body token (no host, escalation,
+or guidance headers — static mode has no escalation flow and no per-host
+guidance source). Agents hitting a static-mode 403 should treat
+`EGRESS_HOST_NOT_ALLOWED` as "this host is not in this deployment's static
+allowlist; ask an operator to add it".
 
 **CONNECT caveat** — denied HTTPS requests fail at the `CONNECT` stage, and
 standard HTTPS clients (`curl`, `git`, Go `net/http`, Python
