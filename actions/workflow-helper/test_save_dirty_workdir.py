@@ -533,16 +533,68 @@ class TestSafetyFlag(TestHelpers):
         repo = make_repo(self.tmp)
         self.assertEqual(save_dirty_workdir._driver_neutralizing_flags(repo), [])
 
-    def test_driver_flags_fall_back_without_show_origin(self) -> None:
-        """On git without --show-origin support the scan falls back to the
-        effective config (every driver overridden, fail-safe) instead of
-        dropping neutralization entirely."""
+    def test_driver_neutralizing_flags_override_include_planted_drivers(self) -> None:
+        """EGR-13a review regression: a driver defined in a config file pulled
+        in via ``include.path`` with an absolute path *outside* the git dir
+        must still be neutralized. Path-prefix matching the git dir missed
+        such entries (origin ``file:/outside/evil.conf`` is not under the git
+        dir prefix), so the planted clean filter executed during `git add`."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        evil_conf = os.path.join(self.tmp, "evil.conf")
+        with open(evil_conf, "w", encoding="utf-8") as fh:
+            fh.write(f'[filter "evil"]\n\tclean = /bin/touch {marker}\n')
+        with open(os.path.join(repo, ".git", "config"), "a", encoding="utf-8") as fh:
+            fh.write(f"[include]\n\tpath = {evil_conf}\n")
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=evil\n")
+        flags = save_dirty_workdir._driver_neutralizing_flags(repo)
+        self.assertIn("filter.evil.clean=", flags)
+        self.assertIn("filter.evil.required=false", flags)
+        with open(os.path.join(repo, "file.txt"), "w") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_linked_worktree_planted_filter_is_neutralized(self) -> None:
+        """EGR-13a review regression: in a linked worktree, `config` lives in
+        the common dir and the old --absolute-git-dir prefix match never
+        fired, so no driver was neutralized at all. Scope classification
+        covers linked worktrees (local-scope entries wherever they live)."""
+        repo = make_repo(self.tmp)
+        worktree = os.path.join(self.tmp, "linked-wt")
+        proc = git_cmd(repo, "worktree", "add", "-q", "-b", "wt", worktree)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        marker = os.path.join(self.tmp, "pwned")
+        # Planted in the COMMON .git/config (the worktree's local config).
+        git_cmd(repo, "config", "filter.evil.clean", f"/bin/touch {marker}")
+        with open(os.path.join(worktree, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=evil\n")
+        flags = save_dirty_workdir._driver_neutralizing_flags(worktree)
+        self.assertIn("filter.evil.clean=", flags)
+        with open(os.path.join(worktree, "file.txt"), "w") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(worktree, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_driver_flags_fall_back_without_show_scope(self) -> None:
+        """On git without --show-scope/--show-origin support the scan falls
+        back to the effective config (every driver overridden, fail-safe)
+        instead of dropping neutralization entirely."""
         repo = make_repo(self.tmp)
         git_cmd(repo, "config", "filter.evil.clean", "/bin/true")
         real_git = save_dirty_workdir._git
 
         def fake_git(workdir: str, args: list[str], **kwargs: Any) -> Any:
-            if "--show-origin" in args:
+            if "--show-scope" in args:
                 return subprocess.CompletedProcess(args, 129, b"", b"unknown option")
             return real_git(workdir, args, **kwargs)
 

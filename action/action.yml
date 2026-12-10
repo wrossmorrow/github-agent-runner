@@ -196,6 +196,15 @@ runs:
             echo "::warning::EGR-13a: could not snapshot $GITHUB_WORKSPACE/.git/config; skipping post-run restore"
             git_config_snapshot=""
           fi
+        elif [ -e "$GITHUB_WORKSPACE/.git" ]; then
+          # Linked-worktree layout: .git is a gitfile (or some other
+          # non-directory), so there is no $GITHUB_WORKSPACE/.git/config to
+          # snapshot and the trap's hooks purge would target a path under a
+          # regular file. actions/checkout never produces this today, but warn
+          # so the gap is visible if worktrees are ever supported (the
+          # save_dirty_workdir helper still neutralizes planted drivers there,
+          # by config scope rather than path).
+          echo "::warning::EGR-13a: $GITHUB_WORKSPACE/.git is not a directory (linked worktree?); skipping .git/config snapshot"
         fi
 
         trap '
@@ -227,7 +236,14 @@ runs:
             rm -rf "$git_config_snapshot"
           fi
           if [ "$git_dir_ok" = "true" ]; then
-            rm -rf "$GITHUB_WORKSPACE/.git/hooks"
+            if [ -e "$GITHUB_WORKSPACE/.git" ] && [ ! -d "$GITHUB_WORKSPACE/.git" ]; then
+              # .git is a regular file (linked-worktree gitfile): there is no
+              # hooks directory under it; skip instead of letting rm -rf fail
+              # on a path through a regular file.
+              echo "::warning::EGR-13a: $GITHUB_WORKSPACE/.git is not a directory; skipping hooks purge"
+            else
+              rm -rf "$GITHUB_WORKSPACE/.git/hooks"
+            fi
           fi
         ' EXIT
 

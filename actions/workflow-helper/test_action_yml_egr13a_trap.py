@@ -129,5 +129,25 @@ class ExitTrapTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.snapshot_dir))
 
 
+    def test_gitfile_git_dir_warns_and_skips_purge(self) -> None:
+        # Linked-worktree layout: .git is a regular gitfile, so the hooks
+        # path sits under a regular file; the trap must warn and skip the
+        # purge instead of failing on a path through a regular file.
+        gitfile = os.path.join(self.workspace, ".git")
+        with open(gitfile, "w", encoding="utf-8") as fh:
+            fh.write("gitdir: /somewhere/else/.git/worktrees/wt\n")
+
+        proc = self._run_trap()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("::warning::", proc.stdout)
+        self.assertIn("EGR-13a", proc.stdout)
+        # The gitfile itself must be untouched.
+        with open(gitfile, encoding="utf-8") as fh:
+            self.assertTrue(fh.read().startswith("gitdir: "))
+        # The trap still cleans up its own temp files.
+        self.assertFalse(os.path.exists(self.tmp_out))
+        self.assertFalse(os.path.exists(self.snapshot_dir))
+
+
 if __name__ == "__main__":
     unittest.main()

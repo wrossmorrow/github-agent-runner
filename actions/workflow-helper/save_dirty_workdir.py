@@ -18,11 +18,12 @@ planted git hooks or a ``core.fsmonitor`` command in the agent-writable
 ``.git/config``; ``--no-ext-diff --no-textconv`` on every diff invocation so a
 planted ``diff.external`` or ``diff.<driver>.textconv`` program cannot execute
 (or blank out the patch) mid-run; and empty-value ``-c filter.<driver>.clean=``
-/ ``.smudge=`` / ``.process=`` overrides (computed from the config files under
-the repo's own git dir, so trusted system/global drivers like ``filter.lfs.*``
-are left intact) so a ``filter.<driver>.clean``/``.process`` command planted via
-``.git/config`` + a worktree ``.gitattributes`` cannot execute during
-``git add`` / ``git status`` either.
+/ ``.smudge=`` / ``.process=`` overrides (classified by git config *scope*: a
+driver defined in a non-system/non-global scope — including via files pulled
+in with ``include.path`` — is overridden, so trusted system/global drivers
+like ``filter.lfs.*`` are left intact) so a ``filter.<driver>.clean``/``.process``
+command planted via ``.git/config`` + a worktree ``.gitattributes`` cannot
+execute during ``git add`` / ``git status`` either.
 
 Fail-open: git errors, missing/non-git workdir, read-only failures, or a patch
 exceeding the size cap all print ``::warning::`` and exit 0 with
@@ -215,21 +216,12 @@ def _git_stdout(workdir: str, args: list[str], env: dict[str, str] | None = None
     return proc.stdout.strip()
 
 
-def _origin_under_git_dir(origin: bytes, git_dir_prefix: str, workdir: str) -> bool:
-    """Return True when a ``--show-origin`` origin refers to a file under the
-    repo's git dir. Origins look like ``file:/path/to/config`` (path relative
-    or absolute), ``command line``, ``blob:<path>`` or ``standard input``;
-    only ``file:`` origins have a path we can scope."""
-    if not git_dir_prefix or not origin.startswith(b"file:"):
-        return False
-    path = origin[len(b"file:"):].decode("utf-8", "surrogateescape")
-    if not os.path.isabs(path):
-        path = os.path.join(workdir, path)
-    return os.path.normpath(path).startswith(git_dir_prefix)
-
-
-# Origin prefixes emitted by 'git config --list --show-origin'.
-_CONFIG_ORIGIN_PREFIXES = (b"file:", b"blob:", b"command line", b"standard input")
+# Scopes emitted by 'git config --list --show-scope'. Filter drivers whose
+# listing entry carries any *other* scope (e.g. 'local') are treated as
+# untrusted and neutralized; entries pulled in via include.path/includeIf
+# inherit the scope of the file that included them, so a repo-local config
+# that includes a file anywhere on disk is covered automatically.
+_TRUSTED_CONFIG_SCOPES = frozenset({b"system", b"global"})
 
 
 def _driver_neutralizing_flags(workdir: str) -> list[str]:
@@ -249,74 +241,79 @@ def _driver_neutralizing_flags(workdir: str) -> list[str]:
     required filter with a missing command is a fatal error; a driver that
     exists only as ``required=true`` is collected the same way).
 
-    The scan is scoped with ``--show-origin`` to config files under the repo's
-    git dir (``.git/config``, ``.git/config.worktree`` for linked worktrees,
-    and ``include`` files that resolve inside it): drivers defined only in
-    trusted system/global config (e.g. ``filter.lfs.clean``/``.process`` from
-    ``/etc/gitconfig`` or ``~/.gitconfig``) are deliberately left alone,
-    because overriding them with empty values would make git stage raw LFS
-    file content instead of LFS pointers. If the git dir cannot be resolved,
-    fall back to overriding every driver in the effective config (fail-safe:
-    nothing planted can run, at the cost of the LFS behavior for that run).
+    The scan is scoped by git config *scope* (``--show-scope``), not by
+    origin path prefixing: an agent that controls ``.git/config`` also controls
+    any file ``include.path`` pulls in, and for linked worktrees ``config``
+    lives in the common dir, so prefix-matching the git dir was bypassable.
+    Includes inherit the scope of the file that included them, so every entry
+    reachable from a non-system/non-global config is neutralized — including
+    includes with absolute paths outside the git dir and per-worktree configs.
+    Drivers defined only in trusted system/global config (e.g.
+    ``filter.lfs.clean``/``.process`` from ``/etc/gitconfig`` or
+    ``~/.gitconfig``) are deliberately left alone, because overriding them
+    with empty values would make git stage raw LFS file content instead of LFS
+    pointers. On git without ``--show-scope``/``--show-origin``, fall back to
+    overriding every driver in the effective config (fail-safe: nothing
+    planted can run, at the cost of the LFS behavior for that run).
     """
     try:
         # Read as bytes: a planted config value may contain arbitrary
         # non-UTF-8 bytes, and decoding stdout as text would raise
         # UnicodeDecodeError (which is neither OSError nor SubprocessError
         # and would escape this fail-open handler).
-        proc = _git(workdir, ["config", "--list", "--show-origin", "--null"], text=False)
-        show_origin = proc.returncode == 0 and isinstance(proc.stdout, bytes)
-        if not show_origin:
-            # Older git without --show-origin: fall back to the effective
-            # config (fail-safe: trusted drivers get overridden too, but a
-            # planted driver can never run).
+        proc = _git(
+            workdir,
+            ["config", "--list", "--show-scope", "--show-origin", "--null"],
+            text=False,
+        )
+        scope_aware = proc.returncode == 0 and isinstance(proc.stdout, bytes)
+        if not scope_aware:
+            # Older git without --show-scope/--show-origin: fall back to the
+            # effective config (fail-safe: trusted drivers get overridden
+            # too, but a planted driver can never run).
             proc = _git(workdir, ["config", "--list", "--null"], text=False)
     except (OSError, subprocess.SubprocessError):
         return []
     if proc.returncode != 0 or not isinstance(proc.stdout, bytes):
         return []
-    try:
-        git_dir = _git_stdout(workdir, ["rev-parse", "--absolute-git-dir"], env=_git_env(workdir))
-    except SnapshotError:
-        git_dir = ""  # fail-safe: fall back to overriding every driver
-    git_dir_prefix = os.path.normpath(git_dir) + os.sep if git_dir else ""
     drivers: set[str] = set()
-    # Entries are NUL-terminated; with --show-origin git emits them as
-    # 'origin' \0 'key\nvalue' \0 pairs (git >= ~2.36) or, in older versions,
-    # as a combined 'origin\tkey\nvalue' entry. Decode keys with
-    # 'surrogateescape', not 'replace': git matches filter driver names as raw
-    # bytes, and a planted driver whose name contains non-UTF-8 bytes (e.g.
-    # [filter "\xff\xfeevil"]) would otherwise be mangled to U+FFFD garbage
-    # and its -c override would match nothing — letting the planted filter
-    # run. The surrogate-escaped name round-trips the original bytes through
-    # os.fsencode() when the argv list is passed to subprocess on POSIX.
-    pending_origin: bytes | None = None
-    for field in proc.stdout.split(b"\0"):
-        if not field:
-            pending_origin = None
-            continue
-        origin = pending_origin
-        raw_key = field
-        if show_origin and origin is None:
-            # Two possibilities: the field is a combined '<origin>\t<key>\n
-            # <value>' entry, or it is the origin of the next entry. Only a
-            # field with a real origin prefix and a tab counts as combined.
-            prefix = field.split(b"\t", 1)[0]
-            if prefix.startswith(_CONFIG_ORIGIN_PREFIXES) and b"\t" in field:
-                origin, _, rest = field.partition(b"\t")
-                raw_key = rest
-            else:
-                pending_origin = field
+    fields = proc.stdout.split(b"\0")
+    if scope_aware:
+        # With --show-scope --show-origin --null, git emits each entry as a
+        # NUL-terminated triple: 'scope' \0 'origin' \0 'key\nvalue' \0. The
+        # origin is positional and deliberately unused: only the scope
+        # decides trust (see _TRUSTED_CONFIG_SCOPES). Decode keys with
+        # 'surrogateescape', not 'replace': git matches filter driver names
+        # as raw bytes, and a planted driver whose name contains non-UTF-8
+        # bytes (e.g. [filter "\xff\xfeevil"]) would otherwise be mangled to
+        # U+FFFD garbage and its -c override would match nothing — letting the
+        # planted filter run. The surrogate-escaped name round-trips the
+        # original bytes through os.fsencode() when the argv list is passed
+        # to subprocess on POSIX.
+        i = 0
+        while i + 2 < len(fields):
+            scope = fields[i]
+            raw_key = fields[i + 2]
+            i += 3
+            if scope in _TRUSTED_CONFIG_SCOPES:
                 continue
-        pending_origin = None
-        key = raw_key.split(b"\n", 1)[0].decode("utf-8", "surrogateescape").strip()
-        if not key:
-            continue
-        if show_origin and git_dir_prefix and not _origin_under_git_dir(origin or b"", git_dir_prefix, workdir):
-            continue
-        match = FILTER_DRIVER_KEY_RE.match(key)
-        if match:
-            drivers.add(match.group(1))
+            key = raw_key.split(b"\n", 1)[0].decode("utf-8", "surrogateescape").strip()
+            if not key:
+                continue
+            match = FILTER_DRIVER_KEY_RE.match(key)
+            if match:
+                drivers.add(match.group(1))
+    else:
+        # Effective-config fallback: each field is 'key\nvalue'.
+        for raw_key in fields:
+            if not raw_key:
+                continue
+            key = raw_key.split(b"\n", 1)[0].decode("utf-8", "surrogateescape").strip()
+            if not key:
+                continue
+            match = FILTER_DRIVER_KEY_RE.match(key)
+            if match:
+                drivers.add(match.group(1))
     flags: list[str] = []
     for driver in sorted(drivers):
         for var in FILTER_DRIVER_VARS:
