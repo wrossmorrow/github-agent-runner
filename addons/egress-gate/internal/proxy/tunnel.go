@@ -113,10 +113,17 @@ func (p *Proxy) serveStreamed(w http.ResponseWriter, r *http.Request, upstream n
 
 	stop := make(chan struct{})
 	var breakOnce sync.Once
+	// fired is closed when the idle watchdog tears the tunnel down. The
+	// handler must not block on upDone after that: a client that never
+	// disconnects but stops consuming (HTTP/2 flow-control window exhausted,
+	// no WINDOW_UPDATE) parks copyUp inside w.Write, and an unconditional
+	// wait would leak the goroutine and the serve() semaphore slot forever.
+	fired := make(chan struct{})
 	breakFn := func() {
 		breakOnce.Do(func() {
 			upstream.Close()
 			r.Body.Close() // unblocks the request-body reader with an error
+			close(fired)
 		})
 	}
 	wg := newIdleWatchdog(p.idleTimeout, breakFn)
@@ -130,14 +137,23 @@ func (p *Proxy) serveStreamed(w http.ResponseWriter, r *http.Request, upstream n
 		for {
 			n, err := upstream.Read(buf)
 			if n > 0 {
-				mu.Lock()
 				_, werr := w.Write(buf[:n])
-				mu.Unlock()
 				if werr != nil {
-					// The downstream client is gone; stop reading upstream
-					// so the tunnel unwinds instead of leaking the
-					// upstream connection and starving the idle watchdog.
+					// The downstream client is gone; stop reading
+					// upstream so the tunnel unwinds instead of
+					// leaking the upstream connection and starving
+					// the idle watchdog.
 					return
+				}
+				// The watchdog may have torn the tunnel down (and
+				// the handler returned) just as this write
+				// completed; never touch the writer again after
+				// teardown started, since net/http panics on writes
+				// after the handler finished.
+				select {
+				case <-fired:
+					return
+				default:
 				}
 				flusher.Flush()
 				mu.Lock()
@@ -177,7 +193,24 @@ func (p *Proxy) serveStreamed(w http.ResponseWriter, r *http.Request, upstream n
 	if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
 		cw.CloseWrite()
 	}
-	<-upDone
+	select {
+	case <-upDone:
+	case <-fired:
+		// copyUp is wedged in w.Write because the downstream client
+		// stopped consuming without disconnecting. Best-effort reset
+		// the response stream — a write deadline in the past resets the
+		// stream immediately, failing any write already in flight — and
+		// give the copy goroutine a bounded grace period to unwind.
+		// If it stays wedged, return anyway to release the tunnel slot;
+		// the in-flight chunk's byte count is lost on this path.
+		if sd, ok := w.(interface{ SetWriteDeadline(time.Time) error }); ok {
+			_ = sd.SetWriteDeadline(time.Now().Add(-time.Nanosecond))
+		}
+		select {
+		case <-upDone:
+		case <-time.After(p.idleTimeout):
+		}
+	}
 	mu.Lock()
 	rec.BytesTx, rec.BytesRx = tx, rx
 	mu.Unlock()

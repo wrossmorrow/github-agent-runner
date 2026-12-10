@@ -90,3 +90,51 @@ func TestCONNECTHTTP2IdleTeardown(t *testing.T) {
 	// Stay silent: the idle watchdog must tear the stream down.
 	c.awaitRSTOrClose(t, 3*time.Second)
 }
+
+func TestCONNECTHTTP2FlowControlStallReleasesTunnelSlot(t *testing.T) {
+	// The downstream client never disconnects but also never reads or
+	// sends WINDOW_UPDATE, so the gateway's writes stall on the HTTP/2
+	// flow-control window and the copy goroutine parks in w.Write. When
+	// the idle watchdog fires, the handler must return and release the
+	// tunnel slot; with maxTunnels=1 a second CONNECT must be admitted
+	// instead of getting a 503 from the leaked semaphore slot.
+	upAddr, upClosed := startStreamUpstream(t)
+	e := newEnv(t, envOptions{
+		nextProtos:   []string{"h2", "http/1.1"},
+		allowedPorts: []int{443, portOf(t, upAddr)},
+		maxTunnels:   1,
+		idleTimeout:  300 * time.Millisecond,
+	})
+	c := e.dialH2(t)
+
+	c.connect(t, upAddr, testToken)
+	if !c.awaitResponse(t) {
+		t.Fatal("expected 200 response on HTTP/2 CONNECT")
+	}
+	// From here the client reads nothing: the flow-control window fills
+	// and the tunnel stalls. The watchdog must still tear the upstream
+	// down.
+	select {
+	case <-upClosed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("idle watchdog did not tear down the stalled tunnel")
+	}
+
+	// The audit line is logged when the handler returns; it must return
+	// rather than park on the stalled copy goroutine.
+	deadline := time.Now().Add(3 * time.Second)
+	for !strings.Contains(e.logs.String(), ReasonTunnel) {
+		if time.Now().After(deadline) {
+			t.Fatal("handler did not return after the watchdog fired")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// The semaphore slot must be free: a second CONNECT gets a 200,
+	// not a 503 (reason tunnel_limit).
+	c2 := e.dialH2(t)
+	c2.connect(t, upAddr, testToken)
+	if !c2.awaitResponse(t) {
+		t.Fatal("second CONNECT rejected: tunnel slot leaked after flow-control stall")
+	}
+}
