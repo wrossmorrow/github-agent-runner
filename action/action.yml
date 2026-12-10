@@ -155,7 +155,7 @@ runs:
         # token on the POST /run request.
         curl_auth_args=()
         if [ -n "${AGENTRUNNER_RUN_TOKEN_FILE:-}" ] && [ -s "${AGENTRUNNER_RUN_TOKEN_FILE}" ]; then
-          curl_auth_args=(-H "Authorization: Bearer $(tr -d '\r\n' < "${AGENTRUNNER_RUN_TOKEN_FILE}")")
+          curl_auth_args=(-H "Authorization: Bearer $(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "${AGENTRUNNER_RUN_TOKEN_FILE}")")
         fi
 
         if [ "$force_with_lease_bool" = "true" ] && [ -d "$GITHUB_WORKSPACE/.git" ]; then

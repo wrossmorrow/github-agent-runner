@@ -774,6 +774,28 @@ func TestActionRunTokenBearer(t *testing.T) {
 		}
 	})
 
+	t.Run("leading and trailing spaces/tabs trimmed like daemon strings.TrimSpace", func(t *testing.T) {
+		dir := t.TempDir()
+		tokenFile := filepath.Join(dir, "token")
+		if err := os.WriteFile(tokenFile, []byte("  \ts3cr3t \t\r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := runWithTokenFile(t, tokenFile)
+		wantLine := "Authorization: Bearer s3cr3t"
+		found := false
+		for _, line := range strings.Split(args, "\n") {
+			if strings.HasPrefix(line, "Authorization: Bearer ") {
+				if line != wantLine {
+					t.Fatalf("Authorization header line = %q, want %q (client-side trim must match daemon TrimSpace)", line, wantLine)
+				}
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("missing bearer Authorization header:\n%s", args)
+		}
+	})
+
 	t.Run("empty token file omits Authorization header", func(t *testing.T) {
 		dir := t.TempDir()
 		tokenFile := filepath.Join(dir, "token")
