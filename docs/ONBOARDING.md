@@ -277,8 +277,17 @@ denial conventions, and topology in
   ```sh
   agentrunner-doctor --repo <org>/<repo> \
     --egress-proctor-address <host:port> \
-    --kubernetes-api-egress-cidrs <cidr>[,<cidr>...]
+    --kubernetes-api-egress-cidrs <cidr>[,<cidr>...] \
+    --egress-strict-private-block
   ```
+
+  `--egress-strict-private-block` mirrors the render/controller flag: without
+  it, doctor emits the `k8s.egress_strict_private_block` WARN (RFC1918 :443
+  egress stays open per EGR-05b in `docs/SECURITY.md`), and it also warns
+  (`k8s.netpol.enforcement`) when `kindnet` is detected in `kube-system`
+  because kindnet does not enforce `NetworkPolicy` by default. A missing
+  render-managed `<deployment>-egress` `NetworkPolicy` is a FAIL
+  (`k8s.netpol.<deployment>`).
 
 ### GKE Autopilot runbook
 

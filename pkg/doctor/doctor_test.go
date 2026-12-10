@@ -162,6 +162,8 @@ jobs:
 			"kubectl get secret arc-app-secret -n actions-runners -o name":                  {stdout: "secret/arc-app-secret\n"},
 			"kubectl get secret sink-auth -n actions-runners -o name":                       {stdout: "secret/sink-auth\n"},
 			"kubectl get agenticrunnermcpserver session-history -n actions-runners -o name": {stdout: "agenticrunnermcpserver.agentrunner.wrossmorrow.org/session-history\n"},
+			"kubectl get networkpolicy review-runner-egress -n actions-runners -o name":     {stdout: "networkpolicy.networking.k8s.io/review-runner-egress\n"},
+			"kubectl get networkpolicy author-runner-egress -n actions-runners -o name":     {stdout: "networkpolicy.networking.k8s.io/author-runner-egress\n"},
 		},
 	}
 }
@@ -179,7 +181,9 @@ func findCheck(t *testing.T, report *Report, id string) Check {
 
 func TestRunHealthyRepo(t *testing.T) {
 	m := healthyMockRunner()
-	report, err := Run(context.Background(), m, Options{})
+	// Strict private block is on so the EGR-05b warning is not emitted here;
+	// the warning path is covered by TestRunEgressStrictPrivateBlockWarning.
+	report, err := Run(context.Background(), m, Options{EgressStrictPrivateBlock: true})
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
@@ -1103,6 +1107,119 @@ func TestRunRepoLevelGitHubAppTokenScopeNoWarning(t *testing.T) {
 		if strings.HasPrefix(c.ID, "k8s.github_token_scope.") && c.Status == StatusWarn {
 			t.Fatalf("unexpected token-scope warning %s: %s", c.ID, c.Message)
 		}
+	}
+}
+
+// ---- Egress NetworkPolicy checks (EGR-18) ----
+
+func TestRunEgressNetworkPolicyPresent(t *testing.T) {
+	m := healthyMockRunner()
+	report, err := Run(context.Background(), m, Options{
+		Repo:                     "acme/demo",
+		EgressStrictPrivateBlock: true,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	for _, name := range []string{"review-runner", "author-runner"} {
+		got := findCheck(t, report, "k8s.netpol."+name)
+		if got.Status != StatusPass {
+			t.Fatalf("expected k8s.netpol.%s PASS, got %s (msg=%q)", name, got.Status, got.Message)
+		}
+		if !strings.Contains(got.Message, "-egress") {
+			t.Fatalf("expected policy name in message, got %q", got.Message)
+		}
+	}
+}
+
+func TestRunEgressNetworkPolicyMissingFails(t *testing.T) {
+	m := healthyMockRunner()
+	delete(m.responses, "kubectl get networkpolicy review-runner-egress -n actions-runners -o name")
+
+	report, err := Run(context.Background(), m, Options{
+		Repo:                     "acme/demo",
+		EgressStrictPrivateBlock: true,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.netpol.review-runner")
+	if got.Status != StatusFail {
+		t.Fatalf("expected k8s.netpol.review-runner FAIL for missing policy, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "review-runner-egress") || !strings.Contains(got.Message, "no egress restrictions") {
+		t.Fatalf("expected missing policy details in message, got %q", got.Message)
+	}
+	if !strings.Contains(got.Hint, "pkg/render") {
+		t.Fatalf("expected hint pointing at pkg/render output, got %q", got.Hint)
+	}
+	// author-runner still has its policy: no FAIL for it.
+	if got := findCheck(t, report, "k8s.netpol.author-runner"); got.Status != StatusPass {
+		t.Fatalf("expected k8s.netpol.author-runner PASS, got %s (msg=%q)", got.Status, got.Message)
+	}
+}
+
+func TestRunEgressStrictPrivateBlockWarning(t *testing.T) {
+	m := healthyMockRunner()
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.egress_strict_private_block")
+	if got.Status != StatusWarn {
+		t.Fatalf("expected k8s.egress_strict_private_block WARN when flag disabled, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "EGR-05b") || !strings.Contains(got.Message, "RFC1918") {
+		t.Fatalf("expected EGR-05b RFC1918 warning details, got %q", got.Message)
+	}
+	if report.HasFailures(false) {
+		t.Fatal("expected no FAIL when only the strict-private-block warning is present")
+	}
+
+	report2, err := Run(context.Background(), healthyMockRunner(), Options{
+		Repo:                     "acme/demo",
+		EgressStrictPrivateBlock: true,
+	})
+	if err != nil {
+		t.Fatalf("Run 2 failed: %v", err)
+	}
+	if hasCheck(report2, "k8s.egress_strict_private_block") {
+		t.Fatal("expected no k8s.egress_strict_private_block warning when the flag is enabled")
+	}
+}
+
+func TestRunKindnetEnforcementWarning(t *testing.T) {
+	m := healthyMockRunner()
+	m.responses["kubectl get daemonset kindnetd -n kube-system -o name"] = mockResp{
+		stdout: "daemonset.apps/kindnetd\n",
+	}
+	report, err := Run(context.Background(), m, Options{
+		Repo:                     "acme/demo",
+		EgressStrictPrivateBlock: true,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.netpol.enforcement")
+	if got.Status != StatusWarn {
+		t.Fatalf("expected k8s.netpol.enforcement WARN on kindnet, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "kindnet") {
+		t.Fatalf("expected kindnet mentioned in warning, got %q", got.Message)
+	}
+}
+
+func TestRunNoEnforcementWarningWithoutKindnet(t *testing.T) {
+	m := healthyMockRunner()
+	report, err := Run(context.Background(), m, Options{
+		Repo:                     "acme/demo",
+		EgressStrictPrivateBlock: true,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if hasCheck(report, "k8s.netpol.enforcement") {
+		t.Fatal("expected no k8s.netpol.enforcement warning when kindnet is absent")
 	}
 }
 

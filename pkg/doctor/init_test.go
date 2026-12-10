@@ -222,6 +222,65 @@ func TestInitApply(t *testing.T) {
 	}
 }
 
+// TestInitApplyEgressStrictPrivateBlockPlumbing verifies that
+// InitOptions.EgressStrictPrivateBlock reaches the final verification
+// report: with the flag enabled the EGR-05b warning must not fire, and with
+// it disabled the warning appears (and never flips the report to FAIL).
+func TestInitApplyEgressStrictPrivateBlockPlumbing(t *testing.T) {
+	dir := t.TempDir()
+
+	newMock := func() *mockRunner {
+		m := initFullMock()
+		m.responses["gh api -X PATCH repos/acme/demo -f allow_auto_merge=true -f delete_branch_on_merge=true"] = mockResp{stdout: "{}"}
+		for _, label := range []string{"do-not-merge", "skip-automerge", "agent-autoloop", "skip-agent-review", "skip-agent-fix"} {
+			m.responses["gh label create --repo acme/demo --force "+label] = mockResp{stdout: "{}"}
+		}
+		m.responses["gh variable set MERGE_BOT_APP_ID --repo acme/demo --body 333333"] = mockResp{stdout: ""}
+		return m
+	}
+
+	runInit := func(t *testing.T, strict bool) *InitResult {
+		t.Helper()
+		result, err := RunInit(context.Background(), newMock(), InitOptions{
+			Repo:                     "acme/demo",
+			Init:                     true,
+			Apply:                    true,
+			WorkflowRef:              "v0",
+			ReviewBotLogin:           "acme-review[bot]",
+			MergeBotAppID:            "333333",
+			WriteWorkflowsDir:        dir,
+			EgressStrictPrivateBlock: strict,
+		})
+		if err != nil {
+			t.Fatalf("RunInit failed: %v", err)
+		}
+		if result.Report == nil {
+			t.Fatal("expected verification report in apply mode")
+		}
+		return result
+	}
+
+	strict := runInit(t, true)
+	if hasCheck(strict.Report, "k8s.egress_strict_private_block") {
+		t.Fatal("expected no k8s.egress_strict_private_block warning when the init flag is enabled")
+	}
+
+	loose := runInit(t, false)
+	got := findCheck(t, loose.Report, "k8s.egress_strict_private_block")
+	if got.Status != StatusWarn {
+		t.Fatalf("expected k8s.egress_strict_private_block WARN when the init flag is disabled, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "EGR-05b") {
+		t.Fatalf("expected EGR-05b reference in warning, got %q", got.Message)
+	}
+	// The warning itself must not register as a failure (the mock leaves
+	// repo.allow_auto_merge stale after apply, so HasFailures is not
+	// meaningful here; only the warning check status matters).
+	if got.Status == StatusFail {
+		t.Fatal("k8s.egress_strict_private_block must be a WARN, not a FAIL")
+	}
+}
+
 func TestScaffoldRefusesOverwriteWithoutForce(t *testing.T) {
 	dir := t.TempDir()
 	sentinel := "sentinel\n"

@@ -165,6 +165,10 @@ type Options struct {
 	// KubernetesAPIEgressCIDRs lists CIDRs for Kubernetes API server egress;
 	// warned when empty and dynamic-mode deployments are present.
 	KubernetesAPIEgressCIDRs []string
+	// EgressStrictPrivateBlock mirrors the --egress-strict-private-block
+	// render/controller flag; when disabled, doctor warns that RFC1918 :443
+	// egress stays open (see EGR-05b in docs/SECURITY.md).
+	EgressStrictPrivateBlock bool
 }
 
 // CmdRunner executes external CLI commands (`gh`, `kubectl`) for inspection.

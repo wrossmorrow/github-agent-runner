@@ -37,6 +37,7 @@ func main() {
 	force := flag.Bool("force", false, "allow overwriting existing generated workflow/policy files")
 	egressProctorAddress := flag.String("egress-proctor-address", render.DefaultEgressProctorAddress, "host:port of the central Envoy egress proctor (validated for dynamic-mode deployments with spec.agent.egress.mode=dynamic)")
 	kubernetesAPIEgressCIDRs := flag.String("kubernetes-api-egress-cidrs", "", "comma-separated CIDRs for Kubernetes API server egress (warns when empty and dynamic-mode deployments are present)")
+	egressStrictPrivateBlock := flag.Bool("egress-strict-private-block", false, "mirror of the render/controller flag: warns when disabled because RFC1918 :443 egress stays open (EGR-05b)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -69,6 +70,8 @@ func main() {
 			ResolveThreads:    *resolveThreads,
 			WriteWorkflowsDir: *writeWorkflowsDir,
 			Force:             *force,
+
+			EgressStrictPrivateBlock: *egressStrictPrivateBlock,
 		})
 		if err != nil {
 			// Print the plan even on hard failure so partial apply state and
@@ -123,6 +126,7 @@ func main() {
 		SkipK8s:                  *skipK8s,
 		EgressProctorAddress:     *egressProctorAddress,
 		KubernetesAPIEgressCIDRs: splitCSV(*kubernetesAPIEgressCIDRs),
+		EgressStrictPrivateBlock: *egressStrictPrivateBlock,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agentrunner-doctor: %v\n", err)
