@@ -292,7 +292,7 @@ Per-request fields (`log_format.json_format` on the HttpConnectionManager's
 | `response_flags` | `%RESPONSE_FLAGS%` | Envoy response flags (`-` when none; denials via `direct_response` carry flags such as `NR`). |
 | `bytes_received` / `bytes_sent` | `%BYTES_RECEIVED%` / `%BYTES_SENT%` | Byte counts for the request/response. |
 | `duration` | `%DURATION%` | Total request duration in milliseconds. |
-| `upstream_host` | `%UPSTREAM_HOST%` | The upstream host Envoy dialed. With no upstream (e.g. a `403` denial via `direct_response`), `json_format` with `preserve_types` renders an absent value as JSON `null`, so denials emit `"upstream_host":null` — not `-`. |
+| `upstream_host` | `%UPSTREAM_HOST%` | The upstream host Envoy dialed. With no upstream (e.g. a `403` denial via `direct_response`), an absent value renders as JSON `null` in `json_format`, so denials emit `"upstream_host":null` — not `-`. |
 | `egress` | `%DYNAMIC_METADATA(egress)%` | **Dynamic mode only** — see below. |
 
 Sample line (dynamic mode):
