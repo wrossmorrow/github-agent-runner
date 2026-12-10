@@ -64,6 +64,10 @@ import (
 // ratified 403 EGRESS_HOST_NOT_ALLOWED direct_response routes are unchanged
 // for everything rejected at the outer HttpConnectionManager (an established
 // CONNECT tunnel is raw bytes and cannot carry an HTTP response body).
+// Endpoint-pinned non-443 HTTPS ports stay route-allowed (EGR-10a), but the
+// fixed port_value: 443 sni hop ignores them on the data path; the generated
+// bootstrap emits a per-host WARNING comment above each affected CONNECT
+// route so the mismatch is visible at deploy time.
 // Trade-offs (docs/SECURITY.md Pitfall #4): IP-literal HTTPS through the
 // proxy is rejected (RFC 6066 — IP-literal ClientHellos carry no SNI);
 // domain-based HTTPS/HTTP2/gRPC/wss:// keep working with no TLS MITM certs.
@@ -494,6 +498,16 @@ static_resources:
 		// ports (see egressDomainsAndPorts).
 		fmt.Fprintf(&b, "                      domains: %s\n", yamlDomainList(vhostDomains(host, extra, pins.plain[host])))
 		fmt.Fprintf(&b, "                      routes:\n")
+		if len(extra) > 0 {
+			// EGR-11 data-path caveat, surfaced at deploy time: the CONNECT
+			// route grants the pinned non-443 HTTPS ports (EGR-10a), but the
+			// tls-inspect chain's sni_dynamic_forward_proxy forwards EVERY
+			// accepted tunnel to port 443 of the SNI host, so the pinned
+			// ports are ignored on the data path. Emit a WARNING comment
+			// (visible in the generated envoy-bootstrap ConfigMap) so the
+			// failure mode is visible at deploy time, not at agent runtime.
+			b.WriteString(indentBlock(connectPortRemapNoteYAML(host, extra), 24))
+		}
 		// EGR-10a: CONNECT tunnels are scoped to :443 plus any explicit
 		// external HTTPS endpoint port for this host. The regex requires an
 		// explicit allowed port (no port-less alternative), so a CONNECT to
@@ -631,6 +645,33 @@ func buildStaticTLSInspectListenerYAML(domains []string) string {
                 stat_prefix: egress-sni-tunnel
                 cluster: dynamic_forward_proxy_cluster
 `, staticTLSInspectListenerName, yamlDomainList(domains))
+}
+
+// connectPortRemapNoteYAML renders the render-time WARNING note that
+// buildStaticEnvoyBootstrapYAML emits above a host's CONNECT route when that
+// host's endpoint URLs pin explicit non-443 HTTPS ports (EGR-10a pinning).
+// The CONNECT route grants those ports, but the EGR-11 tls-inspect chain's
+// sni_dynamic_forward_proxy (fixed port_value: 443) forwards every accepted
+// tunnel to port 443 of the SNI host, so the data path ignores the pinned
+// port: an accepted CONNECT host:<p> tunnels to whatever TLS service listens
+// on :443 for that hostname (SNI/cert validation still passes for the same
+// hostname), or fails if none does. Until sni_dynamic_forward_proxy can
+// express a dynamic port, the note keeps that mismatch visible at deploy
+// time instead of letting it surface only at agent runtime.
+func connectPortRemapNoteYAML(host string, ports []int) string {
+	parts := make([]string, 0, len(ports))
+	for _, p := range ports {
+		parts = append(parts, host+":"+strconv.Itoa(p))
+	}
+	return fmt.Sprintf(`# WARNING (EGR-11): endpoint URLs pin non-443 HTTPS port(s) for this host
+# (%s). The CONNECT route below grants those ports (EGR-10a), but the
+# tls-inspect chain's sni_dynamic_forward_proxy forwards EVERY accepted
+# tunnel to port 443 of the SNI host: the pinned ports are ignored on the
+# data path. A CONNECT to a pinned port therefore tunnels to whatever TLS
+# service listens on :443 for this hostname (SNI/cert validation still
+# passes for the same hostname), or fails if none does. Drop the pin, or
+# revisit this route once sni_dynamic_forward_proxy can express a dynamic
+# port.`, strings.Join(parts, ", "))
 }
 
 func sortedInts(set map[int]struct{}) []int {

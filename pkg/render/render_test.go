@@ -3211,6 +3211,75 @@ func TestStaticEnvoyTLSInspectChain(t *testing.T) {
 	}
 }
 
+// TestStaticEnvoyPinnedPortRemapWarning pins the EGR-11 render-time WARNING
+// note for endpoint-pinned non-443 HTTPS ports: the CONNECT route grants the
+// pinned port (EGR-10a), but the tls-inspect chain's sni_dynamic_forward_proxy
+// (fixed port_value: 443) ignores it on the data path, so the generated
+// bootstrap must carry a per-host WARNING comment above the affected host's
+// CONNECT route. Hosts without a pinned non-443 HTTPS port get no note, and
+// a host pinning a non-443 port renders exactly one note.
+func TestStaticEnvoyPinnedPortRemapWarning(t *testing.T) {
+	// sampleInputs pins https://agent-gateway.internal:8443 as the gateway
+	// endpoint, so its CONNECT route must carry the warning note.
+	dep, tc := sampleInputs()
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	bootstrap := staticEgressBootstrap(t, bundle)
+	for _, want := range []string{
+		"# WARNING (EGR-11): endpoint URLs pin non-443 HTTPS port(s) for this host",
+		"# (agent-gateway.internal:8443). The CONNECT route below grants those ports",
+		"# revisit this route once sni_dynamic_forward_proxy can express a dynamic",
+	} {
+		if !strings.Contains(bootstrap, want) {
+			t.Fatalf("static bootstrap missing pinned-port warning note %q:\n%s", want, bootstrap)
+		}
+	}
+	// Exactly one note (only the gateway pins a non-443 HTTPS port), it sits
+	// above the affected host's CONNECT route, and unaffected hosts render
+	// none.
+	if n := strings.Count(bootstrap, "# WARNING (EGR-11):"); n != 1 {
+		t.Fatalf("static bootstrap has %d pinned-port warning notes, want 1 (only agent-gateway.internal pins :8443)\n%s", n, bootstrap)
+	}
+	wantBlock := "                        # WARNING (EGR-11): endpoint URLs pin non-443 HTTPS port(s) for this host\n" +
+		"                        # (agent-gateway.internal:8443). The CONNECT route below grants those ports (EGR-10a), but the\n"
+	idx := strings.Index(bootstrap, wantBlock)
+	if idx < 0 {
+		t.Fatalf("pinned-port warning note not indented above the CONNECT route:\n%s", bootstrap)
+	}
+	if after := bootstrap[idx:]; !strings.Contains(after, "allow-agent-gateway.internal-connect\n") {
+		t.Fatalf("warning note must sit above the agent-gateway.internal CONNECT route:\n%s", after[:2000])
+	}
+	for _, host := range []string{"github.com", "api.github.com", "proxy.golang.org", "sum.golang.org"} {
+		seg := "allow-" + host + "-connect\n"
+		i := strings.Index(bootstrap, seg)
+		if i < 0 {
+			t.Fatalf("static bootstrap missing CONNECT route %q", seg)
+		}
+		// The 400 chars above each unaffected route must not contain a note.
+		start := i - 400
+		if start < 0 {
+			start = 0
+		}
+		if strings.Contains(bootstrap[start:i], "# WARNING (EGR-11):") {
+			t.Fatalf("unaffected host %s must not carry a pinned-port warning note", host)
+		}
+	}
+
+	// A deployment with no pinned non-443 HTTPS endpoint ports renders no
+	// warning note at all.
+	dep2, tc2 := sampleInputs()
+	dep2.Spec.Agent.Gateway.Endpoint = "https://agent-gateway.internal/v1"
+	bundle2, err := Render(dep2, tc2, Options{})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	if bootstrap2 := staticEgressBootstrap(t, bundle2); strings.Contains(bootstrap2, "# WARNING (EGR-11):") {
+		t.Fatalf("deployment without pinned non-443 HTTPS ports must render no warning note:\n%s", bootstrap2)
+	}
+}
+
 func TestStaticEnvoyBootstrapParsesAsYAML(t *testing.T) {
 	dep, tc := sampleInputs()
 	dep.Spec.Agent.MCPServers = []v1alpha1.InlineMCPServerSpec{
