@@ -292,7 +292,7 @@ Per-request fields (`log_format.json_format` on the HttpConnectionManager's
 | `response_flags` | `%RESPONSE_FLAGS%` | Envoy response flags (`-` when none; denials via `direct_response` carry flags such as `NR`). |
 | `bytes_received` / `bytes_sent` | `%BYTES_RECEIVED%` / `%BYTES_SENT%` | Byte counts for the request/response. |
 | `duration` | `%DURATION%` | Total request duration in milliseconds. |
-| `upstream_host` | `%UPSTREAM_HOST%` | The upstream host Envoy dialed (`-` for denials that never reach an upstream). |
+| `upstream_host` | `%UPSTREAM_HOST%` | The upstream host Envoy dialed. With no upstream (e.g. a `403` denial via `direct_response`), `json_format` with `preserve_types` renders an absent value as JSON `null`, so denials emit `"upstream_host":null` — not `-`. |
 | `egress` | `%DYNAMIC_METADATA(egress)%` | **Dynamic mode only** — see below. |
 
 Sample line (dynamic mode):
@@ -308,12 +308,12 @@ bootstrap's ext_proc filter already accepts that namespace
 (`metadata_options.receiving_namespaces.untyped: [egress]`), so the metadata
 survives to the log. The object's keys are whatever caller identity the
 decision-point attaches (sample above is illustrative). `json_format` always
-emits a parseable JSON line: when the decision-point attached no metadata (or
-an empty one), the field renders as an empty value instead of breaking the
-line. Static mode omits the `egress` field
+emits a parseable JSON line: when the decision-point attached no metadata, the
+field renders as JSON `null` (an attached-but-empty struct renders as `{}`)
+instead of breaking the line. Static mode omits the `egress` field
 entirely — the decision-point never runs there. Static-mode denials are the
 audit trail on their own: a denied host produces a `403` line with
-`EGRESS_HOST_NOT_ALLOWED` semantics and no `upstream_host`.
+`EGRESS_HOST_NOT_ALLOWED` semantics and `"upstream_host":null`.
 
 ## CRD schema summaries
 

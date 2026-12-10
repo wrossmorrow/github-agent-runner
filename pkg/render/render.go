@@ -185,9 +185,20 @@ func injectEnvoyAccessLog(payload string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("vendored envoy bootstrap: first network filter is not a mapping")
 	}
+	// Fail loudly if the first network filter is not the HCM: on a future
+	// upstream re-vendor the filter order could change, and injecting into
+	// the wrong filter would silently lose HCM-level HTTP audit logging.
+	if name, _ := hcm["name"].(string); name != "envoy.filters.network.http_connection_manager" {
+		return "", fmt.Errorf("vendored envoy bootstrap: first network filter is %q, expected envoy.filters.network.http_connection_manager", name)
+	}
 	typedConfig, ok := hcm["typed_config"].(map[string]any)
 	if !ok {
 		return "", fmt.Errorf("vendored envoy bootstrap: HttpConnectionManager typed_config is not a mapping")
+	}
+	// Fail closed rather than silently discarding an upstream-configured
+	// log sink if a re-vendored bootstrap ever gains one.
+	if _, exists := typedConfig["access_log"]; exists {
+		return "", fmt.Errorf("vendored envoy bootstrap: HttpConnectionManager already declares an access_log; refusing to overwrite it")
 	}
 	typedConfig["access_log"] = []any{envoyStdoutAccessLogEntry(true)}
 	out, err := yaml.Marshal(bootstrap)

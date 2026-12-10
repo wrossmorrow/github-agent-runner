@@ -1682,7 +1682,11 @@ func envoyBootstrapHCMTypeConfig(t *testing.T, bootstrap map[string]any) map[str
 	if len(filters) != 1 {
 		t.Fatalf("expected exactly 1 network filter, got %d", len(filters))
 	}
-	return asMap(t, asMap(t, filters[0], "network filter")["typed_config"], "hcm typed_config")
+	first := asMap(t, filters[0], "network filter")
+	if got := first["name"]; got != "envoy.filters.network.http_connection_manager" {
+		t.Fatalf("first network filter name = %v, want envoy.filters.network.http_connection_manager", got)
+	}
+	return asMap(t, first["typed_config"], "hcm typed_config")
 }
 
 // envoyAccessLogFields extracts and validates the stdout JSON access_log
@@ -1775,6 +1779,57 @@ func TestDynamicEnvoyAccessLogInjection(t *testing.T) {
 	}
 	if string(onDisk) != envoyBootstrapYAML {
 		t.Fatal("vendored testdata/envoy-bootstrap.yaml on disk must stay verbatim (parity with upstream agentrunner-envoyegress)")
+	}
+}
+
+// TestInjectEnvoyAccessLogFailsClosed pins the fail-closed posture of
+// injectEnvoyAccessLog: if the vendored bootstrap is ever re-synced such that
+// the first network filter is not the HttpConnectionManager, or the HCM
+// already carries an access_log, the injection must error instead of
+// attaching to the wrong filter or silently overwriting the existing sink.
+func TestInjectEnvoyAccessLogFailsClosed(t *testing.T) {
+	var base map[string]any
+	if err := yaml.Unmarshal([]byte(envoyBootstrapYAML), &base); err != nil {
+		t.Fatalf("vendored envoy bootstrap does not parse as YAML: %v", err)
+	}
+	statics := asMap(t, base["static_resources"], "static_resources")
+	listeners := statics["listeners"].([]any)
+	chains := asMap(t, listeners[0], "listener")["filter_chains"].([]any)
+	filters := asMap(t, chains[0], "filter_chain")["filters"].([]any)
+	hcmFilter := asMap(t, filters[0], "network filter")
+
+	// A re-vendored bootstrap whose first network filter is not the HCM:
+	// the injection must fail loudly, not attach to the wrong filter.
+	renamed := hcmFilter["name"].(string) + "-reordered"
+	mutated := map[string]any{"static_resources": map[string]any{
+		"listeners": []any{map[string]any{
+			"filter_chains": []any{map[string]any{
+				"filters": []any{map[string]any{
+					"name":         renamed,
+					"typed_config": hcmFilter["typed_config"],
+				}},
+			}},
+		}},
+	}}
+	renamedPayload, err := yaml.Marshal(mutated)
+	if err != nil {
+		t.Fatalf("marshal renamed-filter payload: %v", err)
+	}
+	if _, err := injectEnvoyAccessLog(string(renamedPayload)); err == nil || !strings.Contains(err.Error(), "envoy.filters.network.http_connection_manager") {
+		t.Fatalf("injection into a non-HCM first filter must fail loudly, got err=%v", err)
+	}
+
+	// A re-vendored bootstrap whose HCM already declares an access_log:
+	// the injection must refuse to overwrite the existing sink.
+	hcmFilter["typed_config"].(map[string]any)["access_log"] = []any{
+		map[string]any{"name": "envoy.access_loggers.file"},
+	}
+	withLog, err := yaml.Marshal(base)
+	if err != nil {
+		t.Fatalf("marshal pre-existing-access_log payload: %v", err)
+	}
+	if _, err := injectEnvoyAccessLog(string(withLog)); err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
+		t.Fatalf("injection over a pre-existing HCM access_log must fail closed, got err=%v", err)
 	}
 }
 
