@@ -468,6 +468,9 @@ class TestRedaction(TestHelpers):
         with open(os.path.join(out_dir, "manifest.json")) as fh:
             manifest = json.load(fh)
         self.assertEqual(manifest["redacted_kinds"], ["github-token"])
+        # manifest size reflects the post-redaction artifact, not the stale
+        # pre-redaction size.
+        self.assertEqual(manifest["patch_bytes"], os.path.getsize(os.path.join(out_dir, "wip.patch")))
 
     def test_ghs_server_token_is_redacted(self) -> None:
         token = "ghs_" + ("C" * 36)
@@ -572,6 +575,76 @@ class TestRedaction(TestHelpers):
             applied = fh.read()
         self.assertNotIn(token, applied)
         self.assertIn("[REDACTED:github-token]", applied)
+
+    def _tracked_file_with_token_on_context_line(self) -> tuple[str, str, str]:
+        """Repo whose token sits on an unmodified (context) line of a hunk."""
+        repo = make_repo(self.tmp)
+        token = ghp_token("K")
+        path = os.path.join(repo, "f.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(f"alpha\ntoken={token}\nbeta\n")
+        git_cmd(repo, "add", "-A")
+        git_cmd(repo, "commit", "-q", "-m", "add f.txt")
+        # Unrelated edit elsewhere in the file; the token line stays context.
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(f"alpha\ntoken={token}\ngamma\n")
+        return repo, os.path.join(self.tmp, "out"), token
+
+    def test_context_line_redaction_warns_and_clean_apply_fails(self) -> None:
+        repo, out_dir, token = self._tracked_file_with_token_on_context_line()
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        self.assertIn("github-token", stdout)
+        # The warning names the --reject recovery path for non-added-line hits.
+        self.assertIn("--reject", stdout)
+        patch_path = os.path.join(out_dir, "wip.patch")
+        with open(patch_path, "rb") as fh:
+            patch = fh.read()
+        self.assertNotIn(token.encode(), patch)
+        self.assertIn(b"[REDACTED:github-token]", patch)
+        with open(os.path.join(out_dir, "manifest.json")) as fh:
+            manifest = json.load(fh)
+        self.assertTrue(manifest["redacted_non_addition_lines"])
+        self.assertEqual(manifest["patch_bytes"], os.path.getsize(patch_path))
+        # The rewritten pre-image means a clean apply no longer works...
+        clone = os.path.join(self.tmp, "clone")
+        git_cmd(repo, "clone", "-q", repo, clone)
+        check = git_cmd(clone, "apply", "--check", patch_path)
+        self.assertNotEqual(check.returncode, 0)
+        # ...but --reject recovers the unrelated edit and quarantines the hunk.
+        rej = git_cmd(clone, "apply", "--reject", patch_path)
+        self.assertNotEqual(rej.returncode, 0)
+        self.assertTrue(os.path.exists(os.path.join(clone, "f.txt.rej")))
+        with open(os.path.join(clone, "f.txt.rej"), "rb") as fh:
+            rejected_hunk = fh.read()
+        self.assertIn(b"gamma", rejected_hunk)
+        self.assertIn(b"[REDACTED:github-token]", rejected_hunk)
+        with open(os.path.join(clone, "f.txt"), encoding="utf-8") as fh:
+            applied = fh.read()
+        self.assertNotIn("gamma", applied)  # hunk quarantined; workdir untouched
+
+    def test_added_line_redaction_keeps_clean_apply(self) -> None:
+        # Token only on an added (+) line: clean git apply must still work.
+        repo = make_repo(self.tmp)
+        out_dir = os.path.join(self.tmp, "out")
+        token = ghp_token("L")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write(f"hello world\nsecret={token}\n")
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        self.assertIn("github-token", stdout)
+        self.assertNotIn("--reject", stdout)
+        with open(os.path.join(out_dir, "manifest.json")) as fh:
+            manifest = json.load(fh)
+        self.assertNotIn("redacted_non_addition_lines", manifest)
+        clone = os.path.join(self.tmp, "clone")
+        git_cmd(repo, "clone", "-q", repo, clone)
+        apply_res = git_cmd(clone, "apply", os.path.join(out_dir, "wip.patch"))
+        self.assertEqual(apply_res.returncode, 0, apply_res.stderr)
+        with open(os.path.join(clone, "file.txt"), encoding="utf-8") as fh:
+            applied = fh.read()
+        self.assertIn("[REDACTED:github-token]", applied)
+        self.assertNotIn(token, applied)
 
     def test_cap_exceeded_still_wins_over_redaction(self) -> None:
         repo = make_repo(self.tmp)

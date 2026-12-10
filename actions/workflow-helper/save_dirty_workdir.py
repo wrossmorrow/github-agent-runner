@@ -62,9 +62,11 @@ REDACT_TOKENS_ENV = "AGENTRUNNER_REDACT_TOKENS"
 _MIN_CONFIGURED_TOKEN_LEN = 8
 
 # Known credential patterns matched against the raw patch bytes (the prefixes
-# are ASCII, so byte-level matching is safe even for binary patches; the
-# base85-encoded GIT binary patch payloads cannot contain these plaintext
-# shapes). Order matters: the fine-grained-PAT pattern must be tried before
+# are ASCII, so byte-level matching is safe even for binary patches; a
+# credential-shaped run inside a base85-encoded GIT binary payload is
+# overwhelmingly unlikely to occur by chance, and if one ever did match, the
+# affected binary hunk would simply fail to apply — a fail-closed outcome for
+# that file). Order matters: the fine-grained-PAT pattern must be tried before
 # the classic ghp_/ghs_ pattern in case of overlap.
 _KNOWN_CREDENTIAL_PATTERNS: list[tuple[str, re.Pattern[bytes]]] = [
     ("github-pat", re.compile(rb"github_pat_[0-9A-Za-z_]{22,250}")),
@@ -101,7 +103,12 @@ def redact_patch_bytes(data: bytes) -> tuple[bytes, list[str]]:
     Returns the redacted bytes and the ordered, de-duplicated list of pattern
     kinds that were redacted. Patch framing (diff headers, ``@@`` hunk counts,
     ``+``/``-``/context markers) is preserved byte-for-byte apart from the
-    replaced credential substrings, so the patch keeps its ``git apply`` shape.
+    replaced credential substrings. Matches on ``+`` (added) lines therefore
+    still apply cleanly, but a match on a context or ``-`` (removed) line
+    rewrites the hunk's pre-image: a clean ``git apply`` then fails for that
+    file and recovery needs ``git apply --reject`` or manual fixes. Callers
+    detect the latter case via :func:`_redaction_touched_non_addition` and
+    warn accordingly.
     """
     kinds: list[str] = []
     for kind, pattern in _KNOWN_CREDENTIAL_PATTERNS:
@@ -115,6 +122,24 @@ def redact_patch_bytes(data: bytes) -> tuple[bytes, list[str]]:
             if _CONFIGURED_TOKEN_KIND not in kinds:
                 kinds.append(_CONFIGURED_TOKEN_KIND)
     return data, kinds
+
+
+def _redaction_touched_non_addition(data: bytes, configured: list[bytes]) -> bool:
+    """Return True when a credential match sits on a context or removal line.
+
+    A match on a ``+`` (added) line leaves ``git apply`` happy — there is no
+    pre-image to mismatch. A match on a context (`` ``) or removal (``-``)
+    line rewrites the hunk's pre-image, so a clean ``git apply`` fails for
+    that file; recovery then needs ``git apply --reject`` or manual fixes.
+    """
+    for line in data.split(b"\n"):
+        if not line or line[:1] not in (b" ", b"-"):
+            continue
+        if any(pattern.search(line) for _, pattern in _KNOWN_CREDENTIAL_PATTERNS):
+            return True
+        if any(token in line for token in configured):
+            return True
+    return False
 
 
 class SnapshotError(Exception):
@@ -188,6 +213,7 @@ def _result() -> dict[str, Any]:
         "diff_stat": "",
         "error": "",
         "redacted_kinds": [],
+        "redacted_non_addition_lines": False,
     }
 
 
@@ -267,6 +293,8 @@ def _write_manifest(result: dict[str, Any], out_dir: str) -> None:
         manifest["cap_exceeded"] = True
     if result.get("redacted_kinds"):
         manifest["redacted_kinds"] = result["redacted_kinds"]
+    if result.get("redacted_non_addition_lines"):
+        manifest["redacted_non_addition_lines"] = True
     if result["error"]:
         manifest["error"] = result["error"]
     if result["warning"]:
@@ -286,7 +314,14 @@ def _append_summary(result: dict[str, Any]) -> None:
             lines.append("```")
             lines.append("")
         base = result["head_short_sha"] or "the manifest's HEAD"
-        lines.append(f"Recovery: `git apply wip.patch` in a fresh checkout at {base}")
+        if result.get("redacted_non_addition_lines"):
+            lines.append(
+                "Recovery: `git apply --reject wip.patch` in a fresh checkout at "
+                f"{base} (credential redaction rewrote context/removed lines, so a "
+                "clean apply will fail — resolve the `.rej` files by hand)"
+            )
+        else:
+            lines.append(f"Recovery: `git apply wip.patch` in a fresh checkout at {base}")
         append_step_summary("\n".join(lines) + "\n")
     elif result["status"] == "clean":
         append_step_summary("### Dirty workdir capture — no changes detected\n")
@@ -472,6 +507,12 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
                     with open(tmp_patch, "wb") as fh:
                         fh.write(redacted)
                     result["redacted_kinds"] = kinds
+                    # Manifest/notice sizes must match the on-disk artifact:
+                    # redaction can shrink it below the pre-redaction size.
+                    result["patch_bytes"] = len(redacted)
+                    result["redacted_non_addition_lines"] = (
+                        _redaction_touched_non_addition(patch_data, _configured_tokens())
+                    )
             except Exception as exc:  # noqa: BLE001 - fail-open, never block on redaction
                 raise SnapshotError(f"credential redaction failed; snapshot discarded: {exc}")
             result["status"] = "ok"
@@ -583,6 +624,11 @@ def main(argv: list[str] | None = None) -> int:
                 "::warning::wip.patch contained credential pattern(s) that were redacted "
                 f"before upload: {', '.join(result['redacted_kinds'])} (values withheld)"
             )
+            if result.get("redacted_non_addition_lines"):
+                print(
+                    "::warning::redaction also rewrote context/removed lines of wip.patch; "
+                    "a clean `git apply` may fail — recover with `git apply --reject` or by hand"
+                )
     elif result["status"] == "clean":
         print("::notice::no changes detected in the workdir; no patch written")
     elif result["status"] == "cap_exceeded":
