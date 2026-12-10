@@ -31,7 +31,22 @@ RUN git clone --depth 1 --filter=blob:none --sparse \
     mkdir -p /out/core && \
     cp -a "v${K8S_SCHEMA_VERSION}-standalone" "v${K8S_SCHEMA_VERSION}-standalone-strict" /out/core/
 
+# Runtime base: NOT statically linked. envoy is a C++ binary dynamically
+# linked against glibc (ld-linux-x86-64.so.2) plus libstdc++/libgcc_s, so a
+# static base (distroless/static, scratch) yields a boot failure
+# ("exec ... no such file or directory" from the missing dynamic linker).
+# debian:bookworm-slim + libstdc++6 mirrors addons/usage-sink/Dockerfile;
+# gcr.io/distroless/cc-debian12:nonroot is an acceptable alternative.
 FROM debian:bookworm-slim
+LABEL org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.title="agentrunner-config-validator-mcp" \
+      org.opencontainers.image.description="Air-gapped config-validator MCP server (envoy/kubeconform/helm/actionlint)"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -u 65532 -r -s /usr/sbin/nologin nonroot
+
 COPY --from=build /bin/config-validator-mcp /usr/local/bin/config-validator-mcp
 COPY --from=schemas /schemas /schemas
 # Core schemas live under /schemas/core/<vX.Y.Z>-standalone[-strict]/ and are
@@ -43,10 +58,15 @@ COPY --from=ghcr.io/yannh/kubeconform:v0.6.7 /kubeconform /usr/local/bin/kubecon
 COPY --from=alpine/helm:3.17.1 /usr/bin/helm /usr/local/bin/helm
 COPY --from=rhysd/actionlint:1.7.7 /actionlint /usr/local/bin/actionlint
 
+# Fail the build (not the pod boot) if the runtime base cannot execute the
+# dynamically linked envoy binary.
+RUN /usr/local/bin/envoy --version
+
 # Must match K8S_SCHEMA_VERSION in the core-schemas stage above.
 ARG K8S_SCHEMA_VERSION=1.31.0
 ENV CONFIG_VALIDATOR_K8S_VERSION=v${K8S_SCHEMA_VERSION}
 
+ENV HOME=/tmp
 EXPOSE 8080 9090
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/config-validator-mcp"]

@@ -66,6 +66,88 @@ defaults to the same pin). Passing a `kubernetes_version` outside the baked
 pin yields kubeconform's "could not find schema" error, since the image is
 air-gapped.
 
+Only the `AgenticRunner*` CRDs shipped in `config/crd/*.yaml` are baked in.
+ARC CRDs (`AutoscalingRunnerSet`, `EgressGrant`, ...) are not in this repo;
+if you need them validated, mount or bake their schemas as optional external
+build inputs (extra `*.yaml` passed to `crd2jsonschema` alongside the repo
+CRDs).
+
+## Flags and environment variables
+
+| Flag / env var | Default | Description |
+| --- | --- | --- |
+| `--listen-addr` | `:8080` | Streamable HTTP MCP listener (`POST /mcp`). |
+| `--health-addr` | `:9090` | Unauthenticated `/healthz` + Prometheus `/metrics` listener. |
+| `--max-concurrent` | `8` | Subprocess semaphore: max concurrent validator invocations. |
+| `--validate-timeout` | `5s` | Per-invocation validator timeout. |
+| `CONFIG_VALIDATOR_AUTH_TOKEN` | unset | Optional bearer token required on `/mcp`; unset disables auth. |
+| `--auth-token-file` | unset | Read the bearer token from this file; `CONFIG_VALIDATOR_AUTH_TOKEN` takes precedence when both are set. |
+
+## Air-gap security model
+
+The add-on is designed to run as a **shared in-cluster service with zero
+privileges**:
+
+- **Zero outbound network.** The hardened `NetworkPolicy`
+  (`deploy/networkpolicy.yaml`) declares `policyTypes: [Ingress, Egress]`
+  with `egress: []` — strictly zero egress. Ingress on `:8080` is admitted
+  only from runner pods labeled `app.kubernetes.io/managed-by: agentrunner`
+  (the label `pkg/render` stamps on runner pods).
+- **Zero Secrets by default.** No RBAC, no ServiceAccount token
+  (`automountServiceAccountToken: false`); the optional bearer token on
+  `/mcp` (`CONFIG_VALIDATOR_AUTH_TOKEN` / `--auth-token-file`, wired to
+  agents via `AgenticRunnerMCPServer.spec.authSecretRef`) is the only
+  Secret-aware path and is off by default.
+- **Read-only root filesystem.** The Deployment sets
+  `readOnlyRootFilesystem: true`, drops all capabilities, runs as
+  `65532:65532` with `RuntimeDefault` seccomp, and mounts a 64Mi `emptyDir`
+  at `/tmp` for subprocess temp dirs.
+- **Everything baked in.** Validator binaries and schemas are pinned into
+  the image at build time; nothing is fetched at runtime.
+
+## Deploy
+
+```sh
+just containerize-config-validator tag=vX.Y.Z   # build context = repo root
+docker push ghcr.io/wrossmorrow/agentrunner-config-validator-mcp:vX.Y.Z
+kubectl create namespace config-validator-mcp
+kubectl apply -f addons/config-validator-mcp/deploy/deployment.yaml \
+             -f addons/config-validator-mcp/deploy/service.yaml \
+             -f addons/config-validator-mcp/deploy/networkpolicy.yaml
+# Wire agents to it (adjust the namespace / runner namespace labels noted
+# inside the manifests):
+kubectl apply -f addons/config-validator-mcp/deploy/mcpserver.yaml
+```
+
+Reference manifests live in `deploy/` and are locked in by the contract
+tests in `internal/deploytest` (run by `just check-config-validator`):
+security-critical fields (`automountServiceAccountToken: false`,
+`runAsNonRoot: true`, `runAsUser: 65532`, `readOnlyRootFilesystem: true`,
+`drop: [ALL]`, `seccompProfile: RuntimeDefault`, `egress: []`, the
+`managed-by: agentrunner` ingress selector) and the Dockerfile runtime base
+are asserted there, so drift fails CI rather than production.
+
+### Runtime base constraint (glibc + libstdc++)
+
+The runtime stage **must not** be a static-only base (`distroless/static`,
+`scratch`, ...). The Go server alone would run there, but the baked `envoy`
+binary is C++ and dynamically linked against glibc (`ld-linux-x86-64.so.2`)
+plus `libstdc++`/`libgcc_s`; copying it into a static base fails at container
+boot with `exec /usr/local/bin/envoy: no such file or directory` (the file
+exists — the dynamic linker does not). The Dockerfile therefore uses
+`debian:bookworm-slim` + `libstdc++6` (mirroring `addons/usage-sink`);
+`gcr.io/distroless/cc-debian12:nonroot` is an acceptable alternative. A
+`RUN envoy --version` smoke check in the runtime stage makes a wrong base
+fail at build time, and the contract test re-asserts the base. Do not
+"slim down" the base without keeping glibc + libstdc++ available.
+
+## CI
+
+Image builds are on-demand via `just containerize-config-validator`; wiring
+it into `.github/workflows/**` (build/publish on release tags) is a
+deliberate follow-up, since workflow files are out of scope for this
+add-on.
+
 ## Checks
 
 ```sh
@@ -73,4 +155,6 @@ just check-config-validator
 ```
 
 This target is also wired into the root `just check` recipe. Tests that
-require `helm` or `actionlint` skip cleanly when the binaries are absent.
+require `helm` or `actionlint` skip cleanly when the binaries are absent;
+the `internal/deploytest` contract tests parse `deploy/*.yaml` and the
+Dockerfile without needing docker.
