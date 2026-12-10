@@ -64,6 +64,19 @@ const (
 	// addons/usage-sink/Dockerfile); pinned numerically so runAsNonRoot
 	// compliance is self-contained in the pod spec.
 	decisionPointUID = 65532
+	// agentSidecarUID is the numeric uid/gid shared by the agent and
+	// github-auth sidecars: the toolchain images' own user (`USER node`,
+	// images/toolchains/Dockerfile) and the github-auth image's `minter`
+	// user (images/github-auth/Dockerfile) are both UID 1000. Pinned
+	// numerically because kubelet rejects runAsNonRoot: true when the image
+	// declares a symbolic USER (EGR-09); GID 1001 membership comes from the
+	// pod-level fsGroup, keeping the shared work volume writable.
+	agentSidecarUID = 1000
+	// runnerContainerUID is the stock ARC runner image's own non-root user
+	// (`runner`, UID 1001, matching SharedFSGroup and the runner (UID 1001)
+	// note in actions/workflow-helper/save_dirty_workdir.py), pinned
+	// numerically so runAsNonRoot: true is accepted (EGR-09).
+	runnerContainerUID = 1001
 	// envoyBootstrapListenerPort is the loopback listener port hard-coded in
 	// the vendored static Envoy bootstrap (pkg/render/testdata/envoy-bootstrap.yaml,
 	// 127.0.0.1:10000). Envoy-backend renders cannot honor a custom
@@ -1113,6 +1126,27 @@ func buildEnvoySidecar(opts Options) K8sObject {
 	}
 }
 
+// agentrunnerContainerSecurityContext renders the EGR-09 container
+// securityContext shared by the agent, github-auth, and runner containers:
+// drop ALL capabilities (closing CAP_NET_RAW and CAP_NET_BIND_SERVICE, which
+// together enabled the loopback DNS-rebinding path in EGR-10a), refuse
+// privilege escalation, pin the image's own non-root user numerically (so
+// kubelet accepts runAsNonRoot: true despite the symbolic `USER node` /
+// `runner` / `minter` names in the Dockerfiles), and force the RuntimeDefault
+// seccomp profile. Deliberately NOT readOnlyRootFilesystem: agent writes
+// /tmp/agentrunner-pi-* and $HOME, runner writes /home/runner/_diag and /tmp
+// (docs/SECURITY.md Pitfall #3).
+func agentrunnerContainerSecurityContext(uid int) K8sObject {
+	return K8sObject{
+		"allowPrivilegeEscalation": false,
+		"runAsNonRoot":             true,
+		"runAsUser":                uid,
+		"runAsGroup":               uid,
+		"capabilities":             K8sObject{"drop": []string{"ALL"}},
+		"seccompProfile":           K8sObject{"type": "RuntimeDefault"},
+	}
+}
+
 func buildAutoscalingRunnerSet(
 	dep *v1alpha1.AgenticRunnerDeployment,
 	tc *v1alpha1.AgenticRunnerToolchain,
@@ -1326,6 +1360,10 @@ func buildAutoscalingRunnerSet(
 		"restartPolicy":   "Always",
 		"command":         []string{"/usr/local/bin/agentrunnerd"},
 		"env":             agentEnv,
+		// EGR-09: drop all capabilities and privilege escalation, pinned to the
+		// image's own numeric UID. No readOnlyRootFilesystem: agent writes
+		// /tmp/agentrunner-pi-* and $HOME (docs/SECURITY.md Pitfall #3).
+		"securityContext": agentrunnerContainerSecurityContext(agentSidecarUID),
 		"volumeMounts":    agentMounts,
 		"readinessProbe": K8sObject{
 			"exec": K8sObject{
@@ -1404,6 +1442,10 @@ func buildAutoscalingRunnerSet(
 		"imagePullPolicy": opts.ImagePullPolicy,
 		"restartPolicy":   "Always",
 		"resources":       smallContainerResources("25m", "32Mi", "64Mi", "100m", "128Mi", "64Mi"),
+		// EGR-09: same hardening as the agent sidecar; github-auth's `minter`
+		// user is UID 1000. Not readOnlyRootFilesystem: refresh.sh may write
+		// runtime state (Pitfall #3).
+		"securityContext": agentrunnerContainerSecurityContext(agentSidecarUID),
 		"volumeMounts":    ghAuthMounts,
 		"readinessProbe": K8sObject{
 			"exec": K8sObject{
@@ -1434,6 +1476,10 @@ func buildAutoscalingRunnerSet(
 				// the agent sidecar, whose headroom comes from the
 				// AgenticRunnerToolchain resources (see docs/ONBOARDING.md sizing).
 				"resources": smallContainerResources("100m", "512Mi", "1Gi", "1", "2Gi", "1Gi"),
+				// EGR-09: harden the stock ARC runner container (user `runner`,
+				// UID 1001). Not readOnlyRootFilesystem: ARC writes /home/runner/_diag
+				// and /tmp (Pitfall #3).
+				"securityContext": agentrunnerContainerSecurityContext(runnerContainerUID),
 				"volumeMounts": []K8sObject{
 					{"name": "work", "mountPath": SharedWorkPath},
 				},

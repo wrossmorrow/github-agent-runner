@@ -3432,3 +3432,71 @@ func TestExtractRepoName(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkloadContainerSecurityContext(t *testing.T) {
+	for _, mode := range []string{"static", "dynamic"} {
+		t.Run(mode, func(t *testing.T) {
+			dep, tc := sampleInputs()
+			if mode == "dynamic" {
+				dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
+			}
+			bundle, err := Render(dep, tc, Options{})
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+			containers := podSpec["containers"].([]K8sObject)
+			if len(containers) != 1 || containers[0]["name"] != "runner" {
+				t.Fatalf("expected single runner container, got %#v", containers)
+			}
+
+			cases := []struct {
+				container K8sObject
+				name      string
+				uid       int
+			}{
+				{sidecarByName(t, podSpec, "agent"), "agent", agentSidecarUID},
+				{sidecarByName(t, podSpec, "github-auth"), "github-auth", agentSidecarUID},
+				{containers[0], "runner", runnerContainerUID},
+			}
+			for _, c := range cases {
+				sec, ok := c.container["securityContext"].(K8sObject)
+				if !ok {
+					t.Fatalf("%s container renders no securityContext (EGR-09): %#v", c.name, c.container)
+				}
+				if sec["allowPrivilegeEscalation"] != false {
+					t.Fatalf("%s: allowPrivilegeEscalation must be false, got %#v", c.name, sec["allowPrivilegeEscalation"])
+				}
+				if sec["runAsNonRoot"] != true {
+					t.Fatalf("%s: runAsNonRoot must be true, got %#v", c.name, sec["runAsNonRoot"])
+				}
+				if uid, isNum := sec["runAsUser"].(int); !isNum || uid != c.uid {
+					t.Fatalf("%s: runAsUser must be numeric %d (symbolic USER is rejected by kubelet under runAsNonRoot), got %#v", c.name, c.uid, sec["runAsUser"])
+				}
+				if sec["runAsGroup"] != c.uid {
+					t.Fatalf("%s: runAsGroup must be %d, got %#v", c.name, c.uid, sec["runAsGroup"])
+				}
+				if dropped, _ := sec["capabilities"].(K8sObject)["drop"].([]string); len(dropped) != 1 || dropped[0] != "ALL" {
+					t.Fatalf("%s: capabilities.drop = %#v, want [ALL] (EGR-09)", c.name, sec["capabilities"])
+				}
+				if scType, _ := sec["seccompProfile"].(K8sObject)["type"]; scType != "RuntimeDefault" {
+					t.Fatalf("%s: seccompProfile.type = %#v, want RuntimeDefault", c.name, sec["seccompProfile"])
+				}
+				if _, has := sec["readOnlyRootFilesystem"]; has {
+					t.Fatalf("%s must NOT set readOnlyRootFilesystem (agent/runner write /tmp and $HOME or _diag; docs/SECURITY.md Pitfall #3)", c.name)
+				}
+			}
+
+			// UID consistency: agent + github-auth share the toolchain/minter
+			// user's numeric UID (1000); runner pins the stock ARC image user
+			// (`runner`, UID 1001 = SharedFSGroup), matching the runner
+			// (UID 1001) note in actions/workflow-helper/save_dirty_workdir.py.
+			if agentSidecarUID != 1000 {
+				t.Fatalf("agentSidecarUID = %d, want 1000 (toolchain `node` user)", agentSidecarUID)
+			}
+			if runnerContainerUID != SharedFSGroup {
+				t.Fatalf("runnerContainerUID = %d, want %d (ARC `runner` user == SharedFSGroup)", runnerContainerUID, SharedFSGroup)
+			}
+		})
+	}
+}
