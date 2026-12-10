@@ -436,6 +436,28 @@ class TestSafetyFlag(TestHelpers):
         with open(result["patch_path"], encoding="utf-8") as fh:
             self.assertIn("dirty", fh.read())
 
+    def test_non_utf8_config_value_does_not_break_flag_scan(self) -> None:
+        """EGR-13a review follow-up regression: a planted config value
+        containing non-UTF-8 bytes must not crash the driver scan (which reads
+        ``git config --list --null``) — the listing is read as bytes and keys
+        are decoded leniently, so filter drivers are still collected."""
+        repo = make_repo(self.tmp)
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=evil\n")
+        # Plant a filter driver whose value contains invalid UTF-8 bytes by
+        # appending to .git/config directly (git config CLI can't write them).
+        with open(os.path.join(repo, ".git", "config"), "ab") as fh:
+            fh.write(b'[filter "evil"]\n\tclean = /bin/touch /tmp/\xff\xfe\x80\n')
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        flags = save_dirty_workdir._driver_neutralizing_flags(repo)
+        self.assertIn("filter.evil.clean=", flags)
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
     def test_driver_neutralizing_flags_override_required_false(self) -> None:
         """_driver_neutralizing_flags also emits required=false for every
         driver, so a planted filter.<driver>.required=true cannot abort git."""

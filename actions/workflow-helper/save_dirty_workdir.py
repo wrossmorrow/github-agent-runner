@@ -234,15 +234,20 @@ def _driver_neutralizing_flags(workdir: str) -> list[str]:
     harmless no-op there.
     """
     try:
-        proc = _git(workdir, ["config", "--list", "--null"])
+        # Read as bytes: a planted config value may contain arbitrary
+        # non-UTF-8 bytes, and decoding stdout as text would raise
+        # UnicodeDecodeError (which is neither OSError nor SubprocessError
+        # and would escape this fail-open handler).
+        proc = _git(workdir, ["config", "--list", "--null"], text=False)
     except (OSError, subprocess.SubprocessError):
         return []
-    if proc.returncode != 0 or not isinstance(proc.stdout, str):
+    if proc.returncode != 0 or not isinstance(proc.stdout, bytes):
         return []
     drivers: set[str] = set()
-    # '--null' output is NUL-terminated 'key\nvalue' entries.
-    for entry in proc.stdout.split("\0"):
-        key = entry.split("\n", 1)[0].strip()
+    # '--null' output is NUL-terminated 'key\nvalue' entries; decode keys
+    # leniently since planted config values may be arbitrary bytes.
+    for entry in proc.stdout.split(b"\0"):
+        key = entry.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
         match = FILTER_DRIVER_KEY_RE.match(key)
         if match:
             drivers.add(match.group(1))
