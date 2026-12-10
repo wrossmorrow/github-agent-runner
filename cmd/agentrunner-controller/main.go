@@ -50,7 +50,7 @@ func main() {
 	flag.StringVar(&egressProctorAddress, "egress-proctor-address", render.DefaultEgressProctorAddress, "host:port of the central Envoy egress proctor the decision-point sidecar reports to (dynamic mode only).")
 	flag.StringVar(&kubernetesAPIEgressCIDRs, "kubernetes-api-egress-cidrs", "", "Comma-separated CIDRs allowed for Kubernetes API server egress in dynamic-mode deployments.")
 	flag.StringVar(&egressDNSAllowCIDRs, "egress-dns-allow-cidrs", "", "Comma-separated CIDRs allowed for DNS (port 53) egress on top of cluster DNS (kube-dns + GKE NodeLocal DNSCache 169.254.20.10/32).")
-	flag.BoolVar(&egressStrictPrivateBlock, "egress-strict-private-block", false, "Opt in to blocking RFC1918 and 169.254.169.254/32 (cloud metadata) egress.")
+	flag.BoolVar(&egressStrictPrivateBlock, "egress-strict-private-block", false, "Opt in to blocking private egress: RFC1918, link-local 169.254.0.0/16 (including 169.254.169.254/32 cloud metadata), and CGNAT 100.64.0.0/10. Caveat: static mode has no --kubernetes-api-egress-cidrs exception, so an internal (NO_PROXY, RFC1918) http endpoint loses NetworkPolicy egress (fail-closed) until automatic endpoint-exception derivation lands.")
 
 	zapOpts := zap.Options{Development: true}
 	zapOpts.BindFlags(flag.CommandLine)

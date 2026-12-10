@@ -43,6 +43,11 @@ controller:
   # (kube-dns pods + GKE NodeLocal DNSCache 169.254.20.10/32). Use for custom
   # upstream resolvers (e.g. outside-cluster resolvers on a VPC).
   egressDNSAllowCIDRs: []
+  # Blocks RFC1918, link-local 169.254.0.0/16 (incl. 169.254.169.254/32
+  # cloud metadata), and CGNAT 100.64.0.0/10 egress. Caveat: static renders
+  # have no kubernetesAPIEgressCIDRs exception, so with strict mode on an
+  # internal (NO_PROXY, RFC1918) http endpoint loses NetworkPolicy egress
+  # (fail-closed) until automatic endpoint-exception derivation lands.
   egressStrictPrivateBlock: false
 
 podAnnotations: {}

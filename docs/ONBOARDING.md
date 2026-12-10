@@ -298,10 +298,12 @@ denial conventions, and topology in
   a `tcpSocket` port probe (Envoy binds `127.0.0.1:10000` only, so a pod-IP port
   probe fails on GKE). No manual pod-shape edits are needed.
 - **Deferred hardening — `--egress-strict-private-block` (opt-in).** The opt-in
-  flag adds deny-by-absence blocking of RFC1918 ranges and the cloud metadata
-  IP `169.254.169.254/32` from the internet egress rule (DNS and the configured
-  Kubernetes-API/proctor rules stay open), with an empty CIDR list rendering the
-  fail-closed `192.0.2.1/32` placeholder. It is documented but left **off by
+  flag adds deny-by-absence blocking of RFC1918 ranges, the full link-local
+  range `169.254.0.0/16` (covering the cloud metadata IP `169.254.169.254/32`),
+  and CGNAT `100.64.0.0/10` (RFC 6598, common EKS/GKE/Cilium pod/service CIDRs)
+  from the internet egress rule (DNS and the configured Kubernetes-API/proctor
+  rules stay open), with an empty CIDR list rendering the fail-closed
+  `192.0.2.1/32` placeholder. It is documented but left **off by
   default**: blanket RFC1918 blocking breaks private model-gateway,
   session-sink, and MCP endpoints reached directly over NO_PROXY, and automatic
   endpoint-exception derivation is tracked follow-up work, not part of this
