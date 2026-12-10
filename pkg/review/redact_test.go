@@ -1,0 +1,170 @@
+package review
+
+import (
+	"strings"
+	"testing"
+)
+
+// syntheticGitHubClassicToken builds a classic-token-shaped fixture at
+// runtime (prefix + 36 alphanumeric chars) so no contiguous literal token
+// pattern is ever embedded in test source (GitHub push protection).
+func syntheticGitHubClassicToken(prefix string) string {
+	return prefix + strings.Repeat("aB3", 12)
+}
+
+// syntheticGitHubPATAmount builds a fine-grained PAT-shaped fixture at
+// runtime.
+func syntheticGitHubPAT() string {
+	return "github_pat_" + strings.Repeat("a1", 11) + "_" + strings.Repeat("B2", 11)
+}
+
+// syntheticAWSAccessKeyID builds an AWS access-key-ID-shaped fixture at
+// runtime.
+func syntheticAWSAccessKeyID() string {
+	return "AKIA" + "IOSFODNN7EXAMPLE"
+}
+
+func TestSecretRedactorPatternRedaction(t *testing.T) {
+	red := NewSecretRedactor(Config{})
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"ghp classic", syntheticGitHubClassicToken("ghp_")},
+		{"gho classic", syntheticGitHubClassicToken("gho_")},
+		{"ghu classic", syntheticGitHubClassicToken("ghu_")},
+		{"ghs classic", syntheticGitHubClassicToken("ghs_")},
+		{"ghr classic", syntheticGitHubClassicToken("ghr_")},
+		{"fine-grained pat", syntheticGitHubPAT()},
+		{"aws access key", syntheticAWSAccessKeyID()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := "prefix text " + tc.input + " suffix text"
+			out := red.Redact(in)
+			if strings.Contains(out, tc.input) {
+				t.Fatalf("secret pattern survived redaction: %q", out)
+			}
+			if !strings.Contains(out, redactedPlaceholder) {
+				t.Fatalf("expected %q placeholder in %q", redactedPlaceholder, out)
+			}
+			if !strings.HasPrefix(out, "prefix text ") || !strings.HasSuffix(out, " suffix text") {
+				t.Fatalf("pattern redaction ate adjacent text: %q", out)
+			}
+		})
+	}
+}
+
+func TestSecretRedactorRedactsTokenLikeRun(t *testing.T) {
+	tok := syntheticGitHubClassicToken("ghs_")
+	// The token embedded in a URL-style run must be redacted as the whole
+	// token-like run (greedy to the end of the run), not partially.
+	in := "see https://example.com/raw/" + tok + " done"
+	out := NewSecretRedactor(Config{}).Redact(in)
+	if strings.Contains(out, "aB3") {
+		t.Fatalf("partial token fragments survived redaction: %q", out)
+	}
+	if !strings.Contains(out, "https://example.com/raw/"+redactedPlaceholder) {
+		t.Fatalf("unexpected redacted output: %q", out)
+	}
+}
+
+func TestSecretRedactorLiteralRedaction(t *testing.T) {
+	gatewayTok := "gw-" + strings.Repeat("S", 40)
+	sinkTok := "sk-" + strings.Repeat("t", 32)
+	mcpTok := "mcp-" + strings.Repeat("u", 28)
+	t.Setenv("AGENT_GATEWAY_TOKEN", gatewayTok)
+	t.Setenv("SESSION_SINK_TOKEN", sinkTok)
+	t.Setenv("TEST_MCP_TOKEN_ENV", mcpTok)
+
+	cfg := Config{
+		MCPServers: []MCPServerConfig{
+			{Name: "internal-docs", AuthTokenEnv: "TEST_MCP_TOKEN_ENV"},
+		},
+	}
+	red := NewSecretRedactor(cfg)
+	if red == nil || len(red.literals) != 3 {
+		t.Fatalf("expected 3 configured literals, got %+v", red)
+	}
+
+	out := red.Redact("gateway=" + gatewayTok + " sink=" + sinkTok + " mcp=" + mcpTok)
+	for _, secret := range []string{gatewayTok, sinkTok, mcpTok} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("configured literal %q survived redaction: %q", secret, out)
+		}
+	}
+	if strings.Count(out, redactedPlaceholder) != 3 {
+		t.Fatalf("expected 3 placeholders, got %q", out)
+	}
+}
+
+func TestSecretRedactorLiteralOverlapLongestFirst(t *testing.T) {
+	// A configured literal that is a prefix of another configured literal
+	// must not partially survive: the longer value is replaced whole.
+	longTok := strings.Repeat("L", 30) + "-TAIL"
+	shortTok := strings.Repeat("L", 30)
+	t.Setenv("AGENT_GATEWAY_TOKEN", shortTok)
+	t.Setenv("SESSION_SINK_TOKEN", longTok)
+
+	red := NewSecretRedactor(Config{})
+	out := red.Redact("value: " + longTok)
+	if strings.Contains(out, "TAIL") {
+		t.Fatalf("longer literal tail partially survived redaction: %q", out)
+	}
+	if out != "value: "+redactedPlaceholder {
+		t.Fatalf("unexpected redacted output: %q", out)
+	}
+}
+
+func TestSecretRedactorNoFalsePositivesOnOrdinaryText(t *testing.T) {
+	red := NewSecretRedactor(Config{})
+	ordinary := []string{
+		"",
+		"plain prose about pull requests and unit tests",
+		"prefix " + "ghp_" + strings.Repeat("x", 8) + " suffix", // too short for a token
+		"github_pat_short_not_a_token",
+		"AKIA123", // too short / not 16 uppercase alphanumerics
+		"AKIAIOSFODNN7EXAMPLEX",
+		"the word AKIA alone",
+		"issue-271 add secret-redaction helper",
+		"func redact(s string) string { return s }",
+	}
+	for _, in := range ordinary {
+		if out := red.Redact(in); out != in {
+			t.Fatalf("ordinary text %q was modified to %q", in, out)
+		}
+	}
+}
+
+func TestSecretRedactorFailOpenOnEmptyEnv(t *testing.T) {
+	t.Setenv("AGENT_GATEWAY_TOKEN", "")
+	t.Setenv("SESSION_SINK_TOKEN", "   ")
+	cfg := Config{
+		MCPServers: []MCPServerConfig{
+			{Name: "unset-env", AuthTokenEnv: "TEST_MCP_MISSING_TOKEN"},
+			{Name: "no-env"},
+		},
+	}
+	red := NewSecretRedactor(cfg)
+	if red == nil || len(red.literals) != 0 {
+		t.Fatalf("expected zero literals for blank/missing env values, got %+v", red)
+	}
+
+	// Pattern redaction still applies (fail open, never fail the run)...
+	tok := syntheticGitHubClassicToken("ghp_")
+	if out := red.Redact("token: " + tok); strings.Contains(out, tok) || !strings.Contains(out, redactedPlaceholder) {
+		t.Fatalf("expected pattern-only redaction, got %q", out)
+	}
+	// ...and empty string / ordinary text pass through.
+	if got := red.Redact(""); got != "" {
+		t.Fatalf("Redact(\"\") = %q, want empty", got)
+	}
+	// A nil redactor must not panic and still pattern-redacts.
+	var nilRed *SecretRedactor
+	if out := nilRed.Redact("token: " + tok); strings.Contains(out, tok) || !strings.Contains(out, redactedPlaceholder) {
+		t.Fatalf("nil redactor failed open incorrectly, got %q", out)
+	}
+	if got := nilRed.Redact("plain text"); got != "plain text" {
+		t.Fatalf("nil redactor modified ordinary text: %q", got)
+	}
+}

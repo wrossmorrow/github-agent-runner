@@ -436,7 +436,7 @@ func TestToGitHubCommentsSuggestions(t *testing.T) {
 		t.Fatalf("expected off-diff multi-line suggestion preserved cleanly, got %+v", offDiff[0])
 	}
 
-	ghComments := toGitHubComments(inline)
+	ghComments := toGitHubComments(inline, nil)
 	if len(ghComments) != 2 {
 		t.Fatalf("expected 2 GitHub comments, got %d", len(ghComments))
 	}

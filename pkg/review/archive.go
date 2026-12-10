@@ -261,9 +261,9 @@ func runPatchGitWithEnv(ctx context.Context, workspace string, extraEnv []string
 
 // uploadSessionArchive sends a fail-open multipart/form-data POST containing `metadata`
 // (metadata.json) and, if present, `transcript` (transcript.jsonl.gz). When a
-// non-empty patch is provided it is gzipped and attached as `patch`
-// (wip.patch.gz).
-func uploadSessionArchive(ctx context.Context, client *http.Client, endpoint, token string, meta SessionArchiveMetadata, sessionFile string, patch []byte) error {
+// non-empty patch is provided it is secret-redacted, gzipped, and attached as
+// `patch` (wip.patch.gz). The redactor is nil-safe (pattern-only redaction).
+func uploadSessionArchive(ctx context.Context, client *http.Client, endpoint, token string, meta SessionArchiveMetadata, sessionFile string, patch []byte, red *SecretRedactor) error {
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
 		return fmt.Errorf("marshal session metadata: %w", err)
@@ -305,6 +305,9 @@ func uploadSessionArchive(ctx context.Context, client *http.Client, endpoint, to
 	}
 
 	if len(patch) > 0 {
+		// The workdir diff can carry secrets the agent wrote into the
+		// workspace; scrub them before the bytes leave the pod.
+		patch = []byte(red.Redact(string(patch)))
 		var gzBuf bytes.Buffer
 		gz := gzip.NewWriter(&gzBuf)
 		if _, err := gz.Write(patch); err == nil {

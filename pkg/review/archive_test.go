@@ -116,7 +116,7 @@ func TestUploadSessionArchive(t *testing.T) {
 		StartedAt:   time.Now().UTC().Add(-time.Second),
 		EndedAt:     time.Now().UTC(),
 	}
-	if err := uploadSessionArchive(context.Background(), client, "http://session-hub.local/v1/sessions", "sink-secret", meta, sessionFile, nil); err != nil {
+	if err := uploadSessionArchive(context.Background(), client, "http://session-hub.local/v1/sessions", "sink-secret", meta, sessionFile, nil, nil); err != nil {
 		t.Fatalf("uploadSessionArchive failed: %v", err)
 	}
 
@@ -316,7 +316,7 @@ func TestUploadSessionArchivePatchPart(t *testing.T) {
 		StartedAt:       time.Now().UTC().Add(-time.Second),
 		EndedAt:         time.Now().UTC(),
 	}
-	if err := uploadSessionArchive(context.Background(), client, "http://session-hub.local/v1/sessions", "sink-secret", meta, sessionFile, []byte(wantPatch)); err != nil {
+	if err := uploadSessionArchive(context.Background(), client, "http://session-hub.local/v1/sessions", "sink-secret", meta, sessionFile, []byte(wantPatch), nil); err != nil {
 		t.Fatalf("uploadSessionArchive failed: %v", err)
 	}
 
@@ -325,6 +325,84 @@ func TestUploadSessionArchivePatchPart(t *testing.T) {
 	}
 	if !gotMeta.HasWIPPatch || gotMeta.WIPPatchBaseSHA != "abc123" {
 		t.Fatalf("expected has_wip_patch + wip_patch_base_sha in metadata, got %+v", gotMeta)
+	}
+}
+
+func TestUploadSessionArchivePatchPartRedactsSecrets(t *testing.T) {
+	sessionFile := filepath.Join(t.TempDir(), "abc.jsonl")
+	if err := os.WriteFile(sessionFile, []byte("{\"type\":\"turn_start\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ghToken := syntheticGitHubClassicToken("ghp_")
+	sinkSecret := "sink-" + strings.Repeat("k", 30)
+	gatewaySecret := "gw-" + strings.Repeat("g", 26)
+	t.Setenv("SESSION_SINK_TOKEN", sinkSecret)
+	t.Setenv("AGENT_GATEWAY_TOKEN", gatewaySecret)
+
+	wantPatch := "diff --git a/.env b/.env\n" +
+		"+GH_TOKEN=" + ghToken + "\n" +
+		"+GATEWAY_KEY=" + gatewaySecret + "\n" +
+		"+SINK_KEY=" + sinkSecret + "\n"
+	var gotPatch string
+	client := &http.Client{
+		Transport: handlerRoundTripper{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mr, err := r.MultipartReader()
+			if err != nil {
+				t.Errorf("MultipartReader: %v", err)
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			for {
+				part, err := mr.NextPart()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Errorf("NextPart: %v", err)
+					break
+				}
+				if part.FormName() != "patch" {
+					continue
+				}
+				gz, err := gzip.NewReader(part)
+				if err != nil {
+					t.Errorf("gzip.NewReader: %v", err)
+					continue
+				}
+				raw, err := io.ReadAll(gz)
+				_ = gz.Close()
+				if err != nil {
+					t.Errorf("read gzipped patch: %v", err)
+				}
+				gotPatch = string(raw)
+			}
+			w.WriteHeader(http.StatusAccepted)
+		})},
+	}
+
+	meta := SessionArchiveMetadata{
+		SessionID:   "uuid-redact",
+		SessionKind: "write-branch",
+		Status:      "closed",
+		HasWIPPatch: true,
+		EndReason:   "error",
+		StartedAt:   time.Now().UTC().Add(-time.Second),
+		EndedAt:     time.Now().UTC(),
+	}
+	red := NewSecretRedactor(Config{})
+	if err := uploadSessionArchive(context.Background(), client, "http://session-hub.local/v1/sessions", "sink-secret", meta, sessionFile, []byte(wantPatch), red); err != nil {
+		t.Fatalf("uploadSessionArchive failed: %v", err)
+	}
+
+	if strings.Contains(gotPatch, ghToken) || strings.Contains(gotPatch, sinkSecret) || strings.Contains(gotPatch, gatewaySecret) {
+		t.Fatalf("secret survived redaction in uploaded wip.patch.gz: %q", gotPatch)
+	}
+	if !strings.Contains(gotPatch, redactedPlaceholder) {
+		t.Fatalf("expected %q placeholder in uploaded patch, got %q", redactedPlaceholder, gotPatch)
+	}
+	if !strings.Contains(gotPatch, "diff --git a/.env b/.env") {
+		t.Fatalf("non-secret patch context should be preserved, got %q", gotPatch)
 	}
 }
 

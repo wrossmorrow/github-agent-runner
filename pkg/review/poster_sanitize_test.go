@@ -831,6 +831,77 @@ func TestGhPosterIssueCommentSanitizesExternalImages(t *testing.T) {
 	}
 }
 
+func TestGhPosterIssueCommentRedactsSecrets(t *testing.T) {
+	ghScript, captureFile := newRecordingGH(t)
+
+	ghToken := syntheticGitHubClassicToken("ghs_")
+	patToken := syntheticGitHubPAT()
+	awsKey := syntheticAWSAccessKeyID()
+	literalToken := "mcp-" + strings.Repeat("m", 34)
+	t.Setenv("TEST_REDACT_MCP_TOKEN", literalToken)
+
+	red := NewSecretRedactor(Config{
+		MCPServers: []MCPServerConfig{
+			{Name: "docs", AuthTokenEnv: "TEST_REDACT_MCP_TOKEN"},
+		},
+	})
+	poster := &GhPoster{GHBin: ghScript, Redactor: red}
+	req := Request{Output: OutputIssueComment, Repo: "org/repo", IssueNumber: 5}
+	res := &Result{
+		Verdict: "COMMENT",
+		Summary: "Leaked creds:\n\n- classic: " + ghToken + "\n- pat: " + patToken + "\n- aws: " + awsKey + "\n- literal: " + literalToken + "\n\n![](https://attacker.com/leak)",
+		Comments: []Comment{
+			{Severity: "error", Body: "mcp token here: " + literalToken},
+		},
+	}
+	if err := poster.PostReview(context.Background(), req, res); err != nil {
+		t.Fatalf("PostReview: %v", err)
+	}
+	calls := ghCalls(t, captureFile)
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 gh call, got %d: %v", len(calls), calls)
+	}
+	call := calls[0]
+	for _, secret := range []string{ghToken, patToken, awsKey, literalToken} {
+		if strings.Contains(call, secret) {
+			t.Fatalf("secret %q leaked into posted body: %q", secret, call)
+		}
+	}
+	if !strings.Contains(call, redactedPlaceholder) {
+		t.Fatalf("posted body missing %q placeholder: %q", redactedPlaceholder, call)
+	}
+	// Redaction runs alongside sanitization: external images stay defanged.
+	if !strings.Contains(call, removedImagePlaceholder) {
+		t.Fatalf("posted body missing defanged image placeholder: %q", call)
+	}
+	if strings.Contains(call, "attacker.com/leak") {
+		t.Fatalf("external image URL leaked into posted body: %q", call)
+	}
+}
+
+func TestGhPosterIssueCommentRedactsTokensWithoutConfiguredRedactor(t *testing.T) {
+	ghScript, captureFile := newRecordingGH(t)
+	// A poster with no configured redactor still fails open to pattern-only
+	// redaction rather than shipping the token.
+	poster := &GhPoster{GHBin: ghScript}
+	ghToken := syntheticGitHubClassicToken("ghp_")
+	req := Request{Output: OutputIssueComment, Repo: "org/repo", IssueNumber: 7}
+	res := &Result{Verdict: "COMMENT", Summary: "token: " + ghToken}
+	if err := poster.PostReview(context.Background(), req, res); err != nil {
+		t.Fatalf("PostReview: %v", err)
+	}
+	call := ghCalls(t, captureFile)
+	if len(call) != 1 {
+		t.Fatalf("expected 1 gh call, got %d: %v", len(call), call)
+	}
+	if strings.Contains(call[0], ghToken) {
+		t.Fatalf("token leaked into posted body: %q", call[0])
+	}
+	if !strings.Contains(call[0], redactedPlaceholder) {
+		t.Fatalf("posted body missing %q placeholder: %q", redactedPlaceholder, call[0])
+	}
+}
+
 func TestGhPosterThreadReplySanitizesExternalImages(t *testing.T) {
 	ghScript, captureFile := newRecordingGH(t)
 	poster := &GhPoster{GHBin: ghScript}
