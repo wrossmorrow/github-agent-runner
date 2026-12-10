@@ -572,6 +572,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	}
 	var envoyBootstrapCM, decisionPointOptionsCM K8sObject
 	var endpointPorts []int
+	var clusterEndpoints []clusterEgressEndpoint
 	dynamic := dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic
 	if dynamic {
 		// Dynamic mode: the vendored static bootstrap + decision-point
@@ -581,17 +582,21 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 			return nil, err
 		}
 		decisionPointOptionsCM = buildDecisionPointServerOptionsConfigMap(dep, ns)
-		_, endpointPorts = egressDomainsAndPorts(dep, tc, mcps, opts)
+		_, endpointPorts, clusterEndpoints = egressDomainsAndPorts(dep, tc, mcps, opts)
 		// The decision-point sidecar reports to the central proctor from the
 		// agent pod, so its port must be allowed by the egress NetworkPolicy
 		// even when no gateway/session-sink/MCP endpoint happens to use it.
-		// In strict mode the proctor port is deliberately kept out of
-		// endpointPorts: the generic internet rule (443/endpoint ports scoped
-		// to 0.0.0.0/0 minus RFC1918) would otherwise leave the proctor port
-		// open to the entire public internet. The namespaceSelector-scoped
-		// proctor rule in buildNetworkPolicy is then its only egress path, so
-		// a non-cluster proctor address fails closed in strict mode.
-		if pp := egressProctorPort(opts.EgressProctorAddress); pp > 0 && !opts.EgressStrictPrivateBlock {
+		// The proctor port is deliberately kept out of endpointPorts whenever
+		// the proctor address is a cluster DNS name (egressProctorNamespace !=
+		// ""): the namespaceSelector-scoped proctor rule in buildNetworkPolicy
+		// is then its only egress path, in BOTH strict and non-strict modes —
+		// the generic internet rule (443/endpoint ports scoped to 0.0.0.0/0
+		// minus RFC1918) would otherwise leave the proctor port open to the
+		// entire public internet (EGR-06). Only a non-cluster proctor address
+		// (which cannot be namespace-scoped) rides the generic rule, and then
+		// only in non-strict mode: strict + non-cluster proctor fails closed
+		// with no egress path at all.
+		if pp := egressProctorPort(opts.EgressProctorAddress); pp > 0 && egressProctorNamespace(opts.EgressProctorAddress) == "" && !opts.EgressStrictPrivateBlock {
 			endpointPorts = append(endpointPorts, pp)
 		}
 	} else {
@@ -599,7 +604,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 		// merged allowlist in its route config — no proctor port plumbed
 		// through the NetworkPolicy.
 		envoyBootstrapCM = buildStaticEnvoyBootstrapConfigMap(dep, tc, mcps, ns, envoyBootstrapCMName, opts)
-		_, endpointPorts = egressDomainsAndPorts(dep, tc, mcps, opts)
+		_, endpointPorts, clusterEndpoints = egressDomainsAndPorts(dep, tc, mcps, opts)
 	}
 	var dpSA, dpRole, dpBinding K8sObject
 	if dynamic {
@@ -607,7 +612,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	}
 	arcRole, arcRoleBinding := buildARCRBAC(dep, ns, opts)
 	runnerSet := buildAutoscalingRunnerSet(dep, tc, mcps, ns, agentCMName, opts)
-	netPol := buildNetworkPolicy(dep, ns, endpointPorts, opts)
+	netPol := buildNetworkPolicy(dep, ns, endpointPorts, clusterEndpoints, opts)
 
 	mcpNames := make([]string, 0, len(mcps))
 	for _, m := range mcps {
@@ -779,10 +784,22 @@ func mergedEgressAllowlist(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 	return domains
 }
 
+// clusterEgressEndpoint is a gateway/session-sink/MCP endpoint whose hostname
+// is a cluster service DNS name (<svc>.<ns>.svc...). Its port gets a dedicated
+// namespaceSelector-scoped egress rule instead of joining the internet-wide
+// portsRule (EGR-06): a custom port like 8443 for an in-cluster gateway must
+// never open :8443 to 0.0.0.0/0 for unrelated hosts.
+type clusterEgressEndpoint struct {
+	namespace string
+	port      int
+}
+
 // egressDomainsAndPorts returns the deduped, sorted set of domains the egress
 // path must reach (static allowlist plus gateway/session-sink/MCP endpoint
-// hosts) and the endpoint ports for the NetworkPolicy.
-func egressDomainsAndPorts(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, opts Options) (domains []string, ports []int) {
+// hosts), the external endpoint ports for the internet-wide NetworkPolicy
+// rule, and the in-cluster (<svc>.<ns>.svc...) endpoints that buildNetworkPolicy
+// scopes with namespaceSelector rules instead (EGR-06).
+func egressDomainsAndPorts(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, opts Options) (domains []string, ports []int, clusterEndpoints []clusterEgressEndpoint) {
 	seen := map[string]struct{}{}
 	addHost := func(h string) {
 		h = strings.ToLower(strings.TrimSpace(h))
@@ -800,6 +817,7 @@ func egressDomainsAndPorts(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 	}
 
 	seenPorts := map[int]struct{}{}
+	seenCluster := map[clusterEgressEndpoint]struct{}{}
 	addEndpoint := func(rawURL string) {
 		u, err := url.Parse(strings.TrimSpace(rawURL))
 		if err != nil || u.Host == "" {
@@ -813,6 +831,17 @@ func egressDomainsAndPorts(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 			}
 		} else if u.Scheme == "http" {
 			port = 80
+		}
+		// In-cluster endpoints (EGR-06) get namespaceSelector-scoped egress
+		// rules instead of the internet-wide portsRule; their ports stay out of
+		// the returned global set.
+		if ns := clusterServiceNamespace(u.Hostname()); ns != "" {
+			ep := clusterEgressEndpoint{namespace: ns, port: port}
+			if _, ok := seenCluster[ep]; !ok {
+				seenCluster[ep] = struct{}{}
+				clusterEndpoints = append(clusterEndpoints, ep)
+			}
+			return
 		}
 		if _, ok := seenPorts[port]; !ok {
 			seenPorts[port] = struct{}{}
@@ -832,7 +861,13 @@ func egressDomainsAndPorts(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 
 	sort.Strings(domains)
 	sort.Ints(ports)
-	return domains, ports
+	sort.Slice(clusterEndpoints, func(i, j int) bool {
+		if clusterEndpoints[i].namespace != clusterEndpoints[j].namespace {
+			return clusterEndpoints[i].namespace < clusterEndpoints[j].namespace
+		}
+		return clusterEndpoints[i].port < clusterEndpoints[j].port
+	})
+	return domains, ports, clusterEndpoints
 }
 
 // buildEnvoyBootstrapConfigMap renders the vendored dynamic-mode Envoy
@@ -1749,8 +1784,36 @@ func egressProctorNamespace(address string) string {
 	if err != nil {
 		host = strings.TrimSpace(address)
 	}
-	parts := strings.Split(host, ".")
-	if len(parts) < 4 || parts[len(parts)-3] != "svc" {
+	return clusterServiceNamespace(host)
+}
+
+// clusterServiceNamespace returns the namespace component of a host that is a
+// cluster service DNS name, or "" when the host is not cluster-scoped.
+// Supported spellings (a trailing-dot FQDN form like
+// gw.ns.svc.cluster.local. is normalized first):
+//
+//   - <svc>.<ns>.svc[.<cluster-domain>...] — the canonical form, with any
+//     number of trailing cluster-domain labels (e.g.
+//     gw.agentrunner-egress.svc.cluster.local);
+//   - <svc>.<ns>.svc — the bare three-label form without a trailing cluster
+//     domain ("svc" is the last label).
+//
+// Matching is positional: for the canonical form parts[len-3] must be exactly
+// "svc" and the namespace label parts[len-4] must be non-empty; for the bare
+// form parts[2] must be "svc" and parts[1] must be non-empty. Spellings
+// where "svc" is not in the suffix position — e.g. a single-label cluster
+// domain like gw.ns.svc.local — are NOT recognized and return "" (the
+// endpoint is then treated as external). Used both for proctor addresses and
+// for gateway/session-sink/MCP endpoint hostnames (EGR-06).
+func clusterServiceNamespace(host string) string {
+	parts := strings.Split(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), "."), ".")
+	if len(parts) == 3 {
+		if parts[2] == "svc" && parts[1] != "" {
+			return parts[1]
+		}
+		return ""
+	}
+	if len(parts) < 4 || parts[len(parts)-3] != "svc" || parts[len(parts)-4] == "" {
 		return ""
 	}
 	return parts[len(parts)-4]
@@ -1808,7 +1871,10 @@ func egressProctorPort(address string) int {
 	return p
 }
 
-// buildNetworkPolicy renders the egress NetworkPolicy. The envoy-shaped
+// buildNetworkPolicy renders the runner egress NetworkPolicy with
+// policyTypes [Ingress, Egress] and no ingress rules: all pod-to-pod ingress
+// is default-denied (EGR-07a; K8s CNIs exempt node-local kubelet probes). The
+// envoy-shaped
 // policy (443 + endpoint ports, always scoped to exclude the cloud-metadata
 // CIDRs and, under strict mode, additionally RFC1918) applies to every
 // render. The UDP/TCP 53 rule is scoped to cluster DNS (kube-dns pods via
@@ -1823,10 +1889,13 @@ func egressProctorPort(address string) int {
 // additionally renders: (a) TCP 443 egress to each configured Kubernetes-API
 // CIDR (grant watch) — empty list renders nothing unless strict mode, which
 // gets the fail-closed unroutable placeholder 192.0.2.1/32; and (b) TCP
-// egress to the proctor namespace via namespaceSelector. In strict mode the
-// proctor port stays out of the generic internet rule so the
-// namespaceSelector proctor rule is its only egress path.
-func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpointPorts []int, opts Options) K8sObject {
+// egress to the proctor namespace via namespaceSelector (+ podSelector for the
+// proctor pods). In-cluster gateway/session-sink/MCP endpoints
+// (<svc>.<ns>.svc...) get dedicated namespaceSelector rules for their ports
+// (EGR-06), so the internet-wide rule carries only 443 + genuinely external
+// endpoint ports. In strict mode the proctor port stays out of the generic
+// internet rule so the namespaceSelector proctor rule is its only egress path.
+func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpointPorts []int, clusterEndpoints []clusterEgressEndpoint, opts Options) K8sObject {
 	dynamic := dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic
 
 	ports := []K8sObject{
@@ -1913,6 +1982,27 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 		},
 	}
 
+	// In-cluster endpoint egress (EGR-06): gateway/session-sink/MCP endpoints
+	// whose host is a cluster service DNS name (<svc>.<ns>.svc...) get a
+	// dedicated rule scoped to the endpoint's namespace via namespaceSelector,
+	// instead of joining the internet-wide portsRule above. Each rule carries
+	// exactly the endpoint's port, so a custom port like 8443 on an in-cluster
+	// gateway never opens :8443 to 0.0.0.0/0 for unrelated hosts.
+	for _, ce := range clusterEndpoints {
+		egress = append(egress, K8sObject{
+			"ports": []K8sObject{{"protocol": "TCP", "port": ce.port}},
+			"to": []K8sObject{
+				{
+					"namespaceSelector": K8sObject{
+						"matchLabels": map[string]string{
+							"kubernetes.io/metadata.name": ce.namespace,
+						},
+					},
+				},
+			},
+		})
+	}
+
 	if dynamic {
 		// Kubernetes-API server egress for the grant watch. Unconfigured +
 		// strict: fail-closed unroutable placeholder so an unconfigured
@@ -1941,7 +2031,15 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 
 		// Proctor egress scoped to the proctor's namespace (default
 		// agentrunner-egress); namespace is overridable via the proctor
-		// address. Skipped for non-cluster DNS addresses.
+		// address. Skipped for non-cluster DNS addresses. The podSelector
+		// further narrows egress to proctor pods rather than every pod in the
+		// namespace (EGR-06). The pod labels below were verified against the
+		// upstream chart (wrossmorrow/agentrunner-envoyegress
+		// deploy/proctor-deployment.yaml pod template labels); if you deploy a
+		// fork with different pod labels, adjust both here and the
+		// verification step in docs/ONBOARDING.md — otherwise the scoped proctor
+		// rule matches no pods and decision-point sidecars fail closed with no
+		// egress path to the proctor at all.
 		if pp := egressProctorPort(opts.EgressProctorAddress); pp > 0 {
 			if pns := egressProctorNamespace(opts.EgressProctorAddress); pns != "" {
 				egress = append(egress, K8sObject{
@@ -1951,6 +2049,12 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 							"namespaceSelector": K8sObject{
 								"matchLabels": map[string]string{
 									"kubernetes.io/metadata.name": pns,
+								},
+							},
+							"podSelector": K8sObject{
+								"matchLabels": map[string]string{
+									"app.kubernetes.io/name":      "agentrunner-envoyegress",
+									"app.kubernetes.io/component": "proctor",
 								},
 							},
 						},
@@ -1974,7 +2078,18 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 					"agentrunner.wrossmorrow.org/deployment": dep.Metadata.Name,
 				},
 			},
-			"policyTypes": []string{"Egress"},
+			// EGR-07a: default-deny all pod-to-pod ingress on the runner pod.
+			// In opt-in dynamic mode the decision-point sidecar binds
+			// 0.0.0.0:8443 (unauthenticated h2c ext_proc) and :9090 (metrics)
+			// on the shared pod network; without an Ingress policyType any
+			// other pod could reach them. No ingress rules are rendered, so
+			// all pod-to-pod ingress is denied (K8s CNIs exempt node-local
+			// kubelet probes, so startup/readiness/liveness probes are
+			// unaffected). The policy applies in both static and dynamic
+			// modes: there is no listener risk in static mode, and the
+			// uniform posture is simpler. The residual same-pod agent ->
+			// 127.0.0.1 exposure is EGR-07b, out of scope here.
+			"policyTypes": []string{"Ingress", "Egress"},
 			"egress":      egress,
 		},
 	}

@@ -213,6 +213,22 @@ denial conventions, and topology in
   agentrunner never installs or reads `EgressGrant` itself — the decision-point
   sidecar only watches the CR in its own namespace, and the decision-point's
   grant-watch informer fails closed without the CRD.
+- [ ] **Verify the proctor pod labels.** The rendered runner NetworkPolicy
+  scopes proctor egress to pods labeled
+  `app.kubernetes.io/name=agentrunner-envoyegress` +
+  `app.kubernetes.io/component=proctor` (the upstream
+  `deploy/proctor-deployment.yaml` pod template labels — verified, not an
+  assumption). Confirm your cluster's proctor pods match:
+
+  ```sh
+  kubectl get pods -n agentrunner-egress \
+    -l app.kubernetes.io/name=agentrunner-envoyegress,app.kubernetes.io/component=proctor
+  ```
+
+  This rule is the decision-point sidecars' only egress path to the proctor,
+  so a fork or custom chart with different pod labels breaks proctor
+  connectivity silently (fail closed): adjust the proctor `podSelector` in
+  `pkg/render/render.go` (`buildNetworkPolicy`) to match your deployment.
 - [ ] **Set the controller flags** (or the matching
   `controller.*` Helm chart values):
   - `--decision-point-image` (chart `controller.decisionPointImage`) — the
