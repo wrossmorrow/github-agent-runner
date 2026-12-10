@@ -63,7 +63,9 @@ type SecretRedactor struct {
 //   - AGENT_GATEWAY_TOKEN (the model-gateway token),
 //   - SESSION_SINK_TOKEN (the session-sink bearer token), and
 //   - for each cfg.MCPServers entry with a non-empty AuthTokenEnv, the value
-//     of that environment variable.
+//     of that environment variable, and
+//   - inline MCP Authorization header values (rendered verbatim into
+//     mcp.json), with an optional "Bearer " scheme prefix stripped.
 //
 // Blank/unset values and values shorter than minSecretLiteralLen are skipped.
 // The returned redactor never fails: assembling no literals simply leaves
@@ -87,6 +89,19 @@ func NewSecretRedactor(cfg Config) *SecretRedactor {
 	for _, srv := range cfg.MCPServers {
 		if envName := strings.TrimSpace(srv.AuthTokenEnv); envName != "" {
 			add(os.Getenv(envName))
+		}
+		// piconfig.go renders inline headers verbatim into mcp.json, so a
+		// static Authorization token must also be redacted. Non-secret header
+		// names are skipped (fail-open), as are short values.
+		for k, v := range srv.Headers {
+			if !strings.EqualFold(strings.TrimSpace(k), "authorization") {
+				continue
+			}
+			v = strings.TrimSpace(v)
+			if len(v) >= len("bearer ") && strings.EqualFold(v[:len("bearer ")], "bearer ") {
+				v = strings.TrimSpace(v[len("bearer "):])
+			}
+			add(v)
 		}
 	}
 	// Longest-first so a shorter literal that is a prefix/substring of a

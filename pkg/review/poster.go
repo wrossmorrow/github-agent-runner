@@ -397,6 +397,9 @@ func (p *GhPoster) postReleaseDraft(ctx context.Context, ghBin, token string, re
 	if title == "" {
 		title = tag
 	}
+	// The title is agent-derived (or the tag); redact it like the notes so a
+	// secret cannot ship verbatim to the GitHub release via --title.
+	title = p.redactBody(title)
 	notes := strings.TrimSpace(res.Body)
 	if notes == "" {
 		notes = strings.TrimSpace(res.Summary)

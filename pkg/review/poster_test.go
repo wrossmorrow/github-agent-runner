@@ -380,6 +380,30 @@ cat > "` + notesLog + `"
 			t.Fatalf("gh should not have been invoked for --help tag, stat err=%v", statErr)
 		}
 	})
+
+	t.Run("redacts secret in agent-derived title", func(t *testing.T) {
+		secret := "gw-" + strings.Repeat("S", 40)
+		t.Setenv("AGENT_GATEWAY_TOKEN", secret)
+		redPoster := &GhPoster{TokenFile: tokenFile, GHBin: ghScript, Redactor: NewSecretRedactor(Config{})}
+		secretRes := &Result{
+			Verdict: "COMMENT",
+			Title:   "v0.1.0 ships token " + secret,
+			Summary: "Initial release",
+			Body:    "Release notes",
+		}
+		_ = os.Remove(argsLog)
+		_ = os.WriteFile(stateFile, []byte("missing"), 0o600)
+		if err := redPoster.PostReview(context.Background(), Request{Repo: "org/repo", Tag: "v0.1.0", Output: OutputReleaseDraft}, secretRes); err != nil {
+			t.Fatalf("PostReview create draft failed: %v", err)
+		}
+		argsRaw, _ := os.ReadFile(argsLog)
+		if strings.Contains(string(argsRaw), secret) {
+			t.Fatalf("secret survived in release --title args: %q", string(argsRaw))
+		}
+		if !strings.Contains(string(argsRaw), "--title v0.1.0 ships token "+redactedPlaceholder+" --notes-file -") {
+			t.Fatalf("expected redacted release title, got %q", string(argsRaw))
+		}
+	})
 }
 
 func TestToGitHubCommentsSuggestions(t *testing.T) {

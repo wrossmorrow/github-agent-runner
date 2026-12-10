@@ -125,6 +125,42 @@ func TestSecretRedactorLiteralOverlapLongestFirst(t *testing.T) {
 	}
 }
 
+func TestSecretRedactorRegistersInlineAuthorizationHeaders(t *testing.T) {
+	bearerTok := "mcp-inline-" + strings.Repeat("b", 24)
+	rawTok := "mcp-raw-" + strings.Repeat("r", 24)
+	shortTok := "short"
+	cfg := Config{
+		MCPServers: []MCPServerConfig{
+			{
+				Name: "inline-bearer",
+				Headers: map[string]string{
+					"authorization": "Bearer " + bearerTok,
+					"X-Org":         "example",
+				},
+			},
+			{
+				Name:    "inline-raw",
+				Headers: map[string]string{"Authorization": " " + rawTok + " "},
+			},
+			{
+				Name:    "inline-short",
+				Headers: map[string]string{"Authorization": "Bearer " + shortTok},
+			},
+		},
+	}
+	red := NewSecretRedactor(cfg)
+	if red == nil || len(red.literals) != 2 {
+		t.Fatalf("expected 2 literals (bearer token + raw token, short value skipped), got %+v", red)
+	}
+	out := red.Redact("auth=" + bearerTok + " other=" + rawTok)
+	if strings.Contains(out, bearerTok) || strings.Contains(out, rawTok) {
+		t.Fatalf("inline Authorization header token survived redaction: %q", out)
+	}
+	if strings.Count(out, redactedPlaceholder) != 2 {
+		t.Fatalf("expected 2 placeholders, got %q", out)
+	}
+}
+
 func TestSecretRedactorPEMBlockRedaction(t *testing.T) {
 	red := NewSecretRedactor(Config{})
 	// Two PEM blocks separated by ordinary prose: both are replaced whole and
