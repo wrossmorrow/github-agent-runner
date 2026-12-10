@@ -26,10 +26,13 @@ type ActionlintFinding struct {
 
 // ActionlintResult is the structured result for validate_github_workflow.
 type ActionlintResult struct {
-	Valid    bool                `json:"valid"`
-	Findings []ActionlintFinding `json:"findings,omitempty"`
-	Errors   []string            `json:"errors,omitempty"`
-	Stdout   string              `json:"stdout,omitempty"`
+	Valid bool `json:"valid"`
+	// Unavailable is true when the actionlint binary is missing, so callers
+	// can distinguish "actionlint not installed" from a genuine lint finding.
+	Unavailable bool                `json:"unavailable,omitempty"`
+	Findings    []ActionlintFinding `json:"findings,omitempty"`
+	Errors      []string            `json:"errors,omitempty"`
+	Stdout      string              `json:"stdout,omitempty"`
 }
 
 // ActionlintValidator runs actionlint against a candidate workflow.
@@ -88,6 +91,7 @@ func (a *ActionlintValidator) Validate(ctx context.Context, in ActionlintInput) 
 		return out
 	}
 	if isUnavailable(err) {
+		out.Unavailable = true
 		out.Errors = []string{err.Error()}
 		return out
 	}

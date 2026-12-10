@@ -9,6 +9,28 @@ import (
 	"testing"
 )
 
+func TestHelmMissingBinaryReportsUnavailable(t *testing.T) {
+	v := NewHelmValidator(&fakeRunner{err: ErrBinaryNotFound}, "helm")
+	res := v.Validate(context.Background(), HelmInput{Files: map[string]string{"Chart.yaml": "apiVersion: v2\nname: x\n"}})
+	if res.Valid || !res.Unavailable {
+		t.Fatalf("expected unavailable result, got %+v", res)
+	}
+	if !strings.Contains(res.Lint.Error, "not found") {
+		t.Errorf("expected lint stage to carry the not-found error, got %+v", res.Lint)
+	}
+}
+
+func TestActionlintMissingBinaryReportsUnavailable(t *testing.T) {
+	v := NewActionlintValidator(&fakeRunner{err: ErrBinaryNotFound}, "actionlint")
+	res := v.Validate(context.Background(), ActionlintInput{YAML: "name: ci\non: push\n"})
+	if res.Valid || !res.Unavailable {
+		t.Fatalf("expected unavailable result, got %+v", res)
+	}
+	if len(res.Errors) == 0 || !strings.Contains(res.Errors[0], "not found") {
+		t.Errorf("expected not-found error, got %+v", res)
+	}
+}
+
 func TestTraversalGuards(t *testing.T) {
 	bad := []map[string]string{
 		{"": "x"},

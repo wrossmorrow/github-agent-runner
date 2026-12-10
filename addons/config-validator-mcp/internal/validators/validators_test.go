@@ -2,6 +2,7 @@ package validators
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -107,15 +108,32 @@ func TestEnvoyBinaryMissingIsUnavailableNotPanic(t *testing.T) {
 	}
 }
 
-func TestK8sRejectsBadYAML(t *testing.T) {
-	fr := &fakeRunner{}
+func TestK8sSurfacesKubeconformFailures(t *testing.T) {
+	// kubeconform parses the YAML stream itself, so the validator passes
+	// input through and surfaces its failure output.
+	fr := &fakeRunner{
+		res: RunResult{Stderr: "failed to parse yaml: yaml: line 1: did not find expected node content"},
+		err: errors.New("exit status 1"),
+	}
 	v := NewK8sValidator(fr, "kubeconform", "/schemas", "")
 	res := v.Validate(context.Background(), K8sInput{YAML: "a: [1, 2\nb: }{"})
-	if res.Valid || len(res.Errors) == 0 {
-		t.Fatalf("expected yaml syntax error, got %+v", res)
+	if res.Valid {
+		t.Fatalf("expected invalid result, got %+v", res)
 	}
-	if len(fr.calls) != 0 {
-		t.Fatalf("runner should not run on yaml syntax error")
+	if len(fr.calls) != 1 {
+		t.Fatalf("expected kubeconform to be invoked, got %d calls", len(fr.calls))
+	}
+	if !strings.Contains(res.Stderr, "failed to parse yaml") {
+		t.Errorf("expected kubeconform stderr surfaced, got %+v", res)
+	}
+
+	// Empty input is rejected before invoking the binary.
+	res = v.Validate(context.Background(), K8sInput{YAML: "  \n"})
+	if res.Valid || len(res.Errors) == 0 {
+		t.Fatalf("expected empty-yaml rejection, got %+v", res)
+	}
+	if len(fr.calls) != 1 {
+		t.Fatalf("runner should not run for empty yaml: %d calls", len(fr.calls))
 	}
 }
 
@@ -128,10 +146,19 @@ func TestK8sPassesStrictAndSchemaArgs(t *testing.T) {
 	}
 	call := fr.calls[0]
 	joined := strings.Join(call.Args, " ")
-	for _, want := range []string{"-strict", "-summary", "-output json", "-schema-location /schemas", "-kubernetes-version v1.31.0"} {
+	for _, want := range []string{
+		"-strict", "-summary", "-output json",
+		"-schema-location /schemas/{{ .ResourceKind }}_{{ .Group }}_{{ .ResourceAPIVersion }}.json",
+		"-schema-location /schemas/core/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json",
+		// v prefix is trimmed: kubeconform only accepts master or x.y.z.
+		"-kubernetes-version 1.31.0",
+	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("kubeconform args missing %q: %v", want, call.Args)
 		}
+	}
+	if strings.Contains(joined, "1.31.0-standalone") {
+		t.Errorf("unnormalized version leaked into args: %v", call.Args)
 	}
 
 	// strict=false drops -strict.
@@ -142,13 +169,22 @@ func TestK8sPassesStrictAndSchemaArgs(t *testing.T) {
 	if strings.Contains(strings.Join(fr2.calls[0].Args, " "), "-strict") {
 		t.Errorf("expected -strict omitted when strict=false: %v", fr2.calls[0].Args)
 	}
+	if strings.Contains(strings.Join(fr2.calls[0].Args, " "), "-schema-location") {
+		t.Errorf("expected no -schema-location when schema dir empty: %v", fr2.calls[0].Args)
+	}
 }
 
-func TestK8sMultiDocYAMLErrorPropagates(t *testing.T) {
-	fr := &fakeRunner{}
+func TestK8sAllowsSeparatorInsideBlockScalar(t *testing.T) {
+	// A `---` line inside a block scalar is legal YAML content; the
+	// validator must not falsely reject it (kubeconform parses the stream).
+	fr := &fakeRunner{res: RunResult{Stdout: `{"summary":{}}`}}
 	v := NewK8sValidator(fr, "kubeconform", "", "")
-	res := v.Validate(context.Background(), K8sInput{YAML: "kind: Pod\n---\n: broken: [\n"})
-	if res.Valid || len(res.Errors) == 0 || !strings.Contains(res.Errors[0], "document 2") {
-		t.Fatalf("expected failure attributed to document 2, got %+v", res)
+	src := "apiVersion: v1\nkind: ConfigMap\ndata:\n  embedded.yaml: |\n    a: 1\n    ---\n    b: 2\n"
+	res := v.Validate(context.Background(), K8sInput{YAML: src})
+	if !res.Valid {
+		t.Fatalf("expected valid manifest with --- inside block scalar, got %+v", res)
+	}
+	if len(fr.calls) != 1 {
+		t.Fatalf("expected kubeconform invocation, got %d calls", len(fr.calls))
 	}
 }

@@ -121,7 +121,12 @@ func resolveAuthToken(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(data)), nil
+	// Fail closed: the operator explicitly configured a token source, so an
+	// empty/whitespace-only file must not silently disable authentication.
+	if tok := strings.TrimSpace(string(data)); tok != "" {
+		return tok, nil
+	}
+	return "", errors.New("auth token file is empty: " + path)
 }
 
 func envOr(key, fallback string) string {

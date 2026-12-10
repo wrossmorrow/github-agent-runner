@@ -33,9 +33,12 @@ type HelmStage struct {
 
 // HelmResult is the structured result for validate_helm_chart.
 type HelmResult struct {
-	Valid  bool      `json:"valid"`
-	Lint   HelmStage `json:"lint"`
-	Render HelmStage `json:"render"`
+	Valid bool `json:"valid"`
+	// Unavailable is true when a validator binary is missing, so callers
+	// can distinguish "helm not installed" from a genuine lint failure.
+	Unavailable bool      `json:"unavailable,omitempty"`
+	Lint        HelmStage `json:"lint"`
+	Render      HelmStage `json:"render"`
 }
 
 // HelmValidator writes a candidate chart into an isolated temp dir and runs
@@ -97,6 +100,7 @@ func (h *HelmValidator) Validate(ctx context.Context, in HelmInput) HelmResult {
 	renderRes, renderErr := h.Runner.Run(ctx, CommandSpec{Bin: h.Bin, Args: renderArgs, Dir: tmpDir, Home: tmpDir})
 	result.Render = stageFromRun(renderRes, renderErr, "helm template")
 	result.Valid = lintErr == nil && renderErr == nil
+	result.Unavailable = isUnavailable(lintErr) || isUnavailable(renderErr)
 	return result
 }
 

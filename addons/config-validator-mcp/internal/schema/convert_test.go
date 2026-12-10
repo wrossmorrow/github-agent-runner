@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -45,14 +46,51 @@ func TestCRDConvertExtractsAllVersions(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("expected 2 schemas, got %d", len(got))
 	}
-	want := []string{"Widget_example.com_example.com/v1alpha1.json", "Widget_example.com_example.com/v1beta1.json"}
+	want := []string{"widget_example.com_v1alpha1.json", "widget_example.com_v1beta1.json"}
 	for i, w := range want {
 		if got[i].Name != w {
 			t.Errorf("schema %d name = %q, want %q", i, got[i].Name, w)
 		}
-		if !strings.Contains(string(got[i].JSON), "type: object") && !strings.Contains(string(got[i].JSON), `"type":"object"`) {
+		// kubeconform compiles schemas with encoding/json: output must be
+		// valid JSON, not YAML.
+		var doc map[string]any
+		if err := json.Unmarshal(got[i].JSON, &doc); err != nil {
+			t.Errorf("schema %d is not valid JSON: %v (%s)", i, err, got[i].JSON)
+			continue
+		}
+		if doc["type"] != "object" {
 			t.Errorf("schema %d missing object type: %s", i, got[i].JSON)
 		}
+	}
+}
+
+func TestCRDConvertSeparatorInsideBlockScalar(t *testing.T) {
+	// A `---` line inside a block scalar must not split the document.
+	src := `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: widgets.example.com
+spec:
+  group: example.com
+  names:
+    kind: Widget
+  versions:
+    - name: v1
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: |
+            embedded docs:
+            ---
+            more content
+            -----
+`
+	got, err := Convert([]byte(src))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 1 || got[0].Name != "widget_example.com_v1.json" {
+		t.Fatalf("expected single intact schema, got %+v", got)
 	}
 }
 
@@ -102,7 +140,7 @@ func TestCRDConvertRepoCRDs(t *testing.T) {
 			t.Errorf("%s: no schemas extracted", e.Name())
 		}
 		for _, s := range schemas {
-			if !strings.HasPrefix(s.Name, "AgenticRunner") {
+			if !strings.HasPrefix(s.Name, "agenticrunner") {
 				t.Errorf("%s: unexpected schema name %q", e.Name(), s.Name)
 			}
 		}
@@ -114,7 +152,12 @@ func TestCRDConvertRepoCRDs(t *testing.T) {
 }
 
 func TestFileName(t *testing.T) {
-	if got := FileName("Widget", "example.com", "example.com/v1"); got != "Widget_example.com_example.com/v1.json" {
+	// FileName takes (kind, group, version): kind is lowercased and the
+	// result is a flat file matching kubeconform's template data.
+	if got := FileName("Widget", "example.com", "v1"); got != "widget_example.com_v1.json" {
+		t.Errorf("FileName = %q", got)
+	}
+	if got := FileName("AgenticRunnerDeployment", "agentrunner.wrossmorrow.org", "v1alpha1"); got != "agenticrunnerdeployment_agentrunner.wrossmorrow.org_v1alpha1.json" {
 		t.Errorf("FileName = %q", got)
 	}
 }

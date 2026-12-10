@@ -14,14 +14,18 @@ are limited to the standard library plus `sigs.k8s.io/yaml`.
 
 | Tool | Arguments | Notes |
 | --- | --- | --- |
-| `validate_envoy_bootstrap` | `{ yaml }` | Parses YAML, jails `filename:` references to `/etc/ssl/certs`, runs `envoy --mode validate` in an isolated temp dir. |
+| `validate_envoy_bootstrap` | `{ yaml }` | Parses YAML, jails `filename:` references (filename-only; other path-typed bootstrap keys are not constrained) to `/etc/ssl/certs`, runs `envoy --mode validate` in an isolated temp dir. |
 | `validate_k8s_manifests` | `{ yaml, kubernetes_version?, strict? }` | Multi-document YAML checked with kubeconform against baked core + CRD schemas in `/schemas`. |
 | `validate_helm_chart` | `{ files, values_yaml?, kube_version? }` | Strict path validation, then `helm lint` + `helm template --dry-run=client` (never server-side, no dependency updates or post-renderers). |
 | `validate_github_workflow` | `{ yaml, filename? }` | Runs actionlint and returns structured line/column findings. |
 
 Validation failures are returned as structured JSON text inside `tools/call`
-results (`isError: false`), e.g. `{"valid": false, "errors": [...]}`. Missing
-validator binaries report `{"valid": false, "unavailable": true, "error": ...}`.
+results (`isError: false`), e.g. `{"valid": false, "errors": [...]}`. When a
+validator binary is missing, every tool reports `"unavailable": true`
+alongside its result (`validate_k8s_manifests`/`validate_envoy_bootstrap`
+via `error`, `validate_helm_chart` via per-stage `lint.error` /
+`render.error`, `validate_github_workflow` via `errors`), so a missing
+binary is always distinguishable from a genuine validation failure.
 
 ## MCP transport
 
@@ -46,9 +50,20 @@ validator binaries report `{"valid": false, "unavailable": true, "error": ...}`.
 ## CRD schemas
 
 `cmd/crd2jsonschema` extracts `spec.versions[].schema.openAPIV3Schema` from
-CRD YAML files and writes kubeconform-compatible JSONSchema files named
-`{{ .ResourceKind }}_{{ .Group }}_{{ .ResourceAPIVersion }}.json` under
-`/schemas` at Docker build time.
+CRD YAML files and writes kubeconform-compatible **JSON** JSONSchema files
+named `{{ .ResourceKind }}_{{ .Group }}_{{ .ResourceAPIVersion }}.json` under
+`/schemas` at Docker build time. Per kubeconform's template data the kind is
+lowercased and the version is the API version alone, e.g.
+`agenticrunnerdeployment_agentrunner.wrossmorrow.org_v1alpha1.json`. A
+matching `-schema-location` template is passed to kubeconform at validation
+time.
+
+Core Kubernetes resources validate against the kubernetes-json-schema
+standalone trees baked under `/schemas/core/<vX.Y.Z>-standalone[-strict]/`
+(pinned to `K8S_SCHEMA_VERSION` in the Dockerfile; `CONFIG_VALIDATOR_K8S_VERSION`
+defaults to the same pin). Passing a `kubernetes_version` outside the baked
+pin yields kubeconform's "could not find schema" error, since the image is
+air-gapped.
 
 ## Checks
 
@@ -56,5 +71,5 @@ CRD YAML files and writes kubeconform-compatible JSONSchema files named
 just check-config-validator
 ```
 
-Tests that require `helm` or `actionlint` skip cleanly when the binaries are
-absent.
+This target is also wired into the root `just check` recipe. Tests that
+require `helm` or `actionlint` skip cleanly when the binaries are absent.

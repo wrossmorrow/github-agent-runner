@@ -2,12 +2,9 @@ package validators
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-
-	"sigs.k8s.io/yaml"
 )
 
 // K8sInput is the JSON arguments for validate_k8s_manifests.
@@ -33,14 +30,13 @@ func NewK8sValidator(r Runner, bin, schemaDir, defaultK8sVersion string) *K8sVal
 	return &K8sValidator{Runner: r, Bin: bin, SchemaDir: schemaDir, DefaultK8sVersion: defaultK8sVersion}
 }
 
-// Validate checks YAML syntax per document, then runs kubeconform with the
-// baked core + CRD schemas and returns its structured summary.
+// Validate runs kubeconform with the baked CRD + core schemas and returns
+// its structured summary. kubeconform itself parses the YAML stream, so
+// multi-document input (including `---` lines inside block scalars) is
+// handled correctly; parse errors are surfaced from its output.
 func (k *K8sValidator) Validate(ctx context.Context, in K8sInput) ValidateResult {
 	if strings.TrimSpace(in.YAML) == "" {
 		return ValidateResult{Valid: false, Errors: []string{"yaml is empty"}}
-	}
-	if _, err := splitYAMLDocs(in.YAML); err != nil {
-		return ValidateResult{Valid: false, Errors: []string{err.Error()}}
 	}
 
 	tmpDir, err := os.MkdirTemp("", "k8s-manifests-")
@@ -57,16 +53,25 @@ func (k *K8sValidator) Validate(ctx context.Context, in K8sInput) ValidateResult
 	if in.Strict != nil {
 		strict = *in.Strict
 	}
-	version := strings.TrimSpace(in.KubernetesVersion)
+	// kubeconform's --kubernetes-version only accepts "master" or x.y.z,
+	// so trim any v prefix users pass (the tool docs advertise v1.31.0).
+	version := strings.TrimPrefix(strings.TrimSpace(in.KubernetesVersion), "v")
 	if version == "" {
-		version = k.DefaultK8sVersion
+		version = strings.TrimPrefix(strings.TrimSpace(k.DefaultK8sVersion), "v")
 	}
 	args := []string{"-summary", "-output", "json"}
 	if strict {
 		args = append(args, "-strict")
 	}
 	if k.SchemaDir != "" {
-		args = append(args, "-schema-location", k.SchemaDir)
+		// Two search paths: the CRD schemas baked by crd2jsonschema, named
+		// after kubeconform's template data (lowercased kind, group, and
+		// version alone), and the core kubernetes-json-schema standalone
+		// tree baked under <SchemaDir>/core.
+		args = append(args,
+			"-schema-location", k.SchemaDir+"/{{ .ResourceKind }}_{{ .Group }}_{{ .ResourceAPIVersion }}.json",
+			"-schema-location", k.SchemaDir+"/core/{{ .NormalizedKubernetesVersion }}-standalone{{ .StrictSuffix }}/{{ .ResourceKind }}{{ .KindSuffix }}.json",
+		)
 	}
 	if version != "" {
 		args = append(args, "-kubernetes-version", version)
@@ -75,54 +80,13 @@ func (k *K8sValidator) Validate(ctx context.Context, in K8sInput) ValidateResult
 
 	res, err := k.Runner.Run(ctx, CommandSpec{Bin: k.Bin, Args: args, Dir: tmpDir, Home: tmpDir})
 	if err != nil {
-		out := resultFromRun(res, err, "kubeconform validation failed")
-		return out
+		// kubeconform exits non-zero on validation or parse failure;
+		// surface its stderr/stdout as the reason.
+		return resultFromRun(res, err, "kubeconform validation failed")
 	}
-	// kubeconform exits non-zero on failure; treat success exit as valid.
-	out := ValidateResult{Valid: err == nil, Stderr: strings.TrimSpace(res.Stderr)}
-	if !out.Valid {
-		out.Errors = append(out.Errors, strings.TrimSpace(res.Stdout))
-	}
+	out := ValidateResult{Valid: true, Stderr: strings.TrimSpace(res.Stderr)}
 	if summary := strings.TrimSpace(res.Stdout); summary != "" {
 		out.Stderr = strings.TrimSpace(out.Stderr + " " + summary)
 	}
 	return out
-}
-
-// splitYAMLDocs validates that every `---`-separated document parses, and
-// returns the number of non-empty documents.
-func splitYAMLDocs(src string) (int, error) {
-	docs := 0
-	var current strings.Builder
-	flush := func() error {
-		text := strings.TrimSpace(current.String())
-		current.Reset()
-		if text == "" {
-			return nil
-		}
-		var v any
-		if err := yaml.Unmarshal([]byte(text), &v); err != nil {
-			return fmt.Errorf("yaml syntax error in document %d: %w", docs+1, err)
-		}
-		docs++
-		return nil
-	}
-	for _, line := range strings.Split(src, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "---" || trimmed == "..." {
-			if err := flush(); err != nil {
-				return 0, err
-			}
-			continue
-		}
-		current.WriteString(line)
-		current.WriteByte('\n')
-	}
-	if err := flush(); err != nil {
-		return 0, err
-	}
-	if docs == 0 {
-		return 0, fmt.Errorf("no YAML documents found")
-	}
-	return docs, nil
 }

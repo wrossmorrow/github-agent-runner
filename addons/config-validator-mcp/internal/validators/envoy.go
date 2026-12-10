@@ -91,7 +91,10 @@ func resultFromRun(res RunResult, err error, msg string) ValidateResult {
 
 // FilenameJailViolations walks a parsed YAML document and reports any
 // filename: reference that is absolute outside the SSL cert jail or
-// relative with a path-traversal escape.
+// relative with a path-traversal escape. Note: the jail is filename-only
+// (defense in depth for `envoy --mode validate`, which reports rather than
+// serves files); other path-typed bootstrap keys such as
+// path_config_source.path are not constrained.
 func FilenameJailViolations(node any) []string {
 	var violations []string
 	var walk func(v any, where string)

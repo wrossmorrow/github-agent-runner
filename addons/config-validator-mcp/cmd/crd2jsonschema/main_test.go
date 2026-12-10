@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,14 +31,27 @@ spec:
 	if err := run(outDir, []string{crdPath}); err != nil {
 		t.Fatal(err)
 	}
-	// kubeconform naming: {{Kind}}_{{Group}}_{{APIVersion}}.json (APIVersion
-	// includes the group/version slash, so the file may live in a subdir).
-	data, err := os.ReadFile(filepath.Join(outDir, "Gadget_test.io_test.io", "v1.json"))
+	// kubeconform naming: {{Kind}}_{{Group}}_{{APIVersion}}.json with the
+	// kind lowercased and the version alone (flat file, no subdirectory).
+	data, err := os.ReadFile(filepath.Join(outDir, "gadget_test.io_v1.json"))
 	if err != nil {
 		t.Fatalf("expected schema output file: %v", err)
 	}
 	if len(data) == 0 {
 		t.Fatal("empty schema output")
+	}
+	// kubeconform compiles schemas with encoding/json.
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("schema output is not valid JSON: %v", err)
+	}
+	// No stray nested directories.
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "gadget_test.io_v1.json" || entries[0].IsDir() {
+		t.Fatalf("unexpected output layout: %v", entries)
 	}
 }
 
