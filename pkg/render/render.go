@@ -1833,7 +1833,10 @@ func egressProctorPort(address string) int {
 	return p
 }
 
-// buildNetworkPolicy renders the egress NetworkPolicy. The envoy-shaped
+// buildNetworkPolicy renders the runner egress NetworkPolicy with
+// policyTypes [Ingress, Egress] and no ingress rules: all pod-to-pod ingress
+// is default-denied (EGR-07a; K8s CNIs exempt node-local kubelet probes). The
+// envoy-shaped
 // policy (443 + endpoint ports, always scoped to exclude the cloud-metadata
 // CIDRs and, under strict mode, additionally RFC1918) applies to every
 // render. The UDP/TCP 53 rule is scoped to cluster DNS (kube-dns pods via
@@ -2037,7 +2040,18 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 					"agentrunner.wrossmorrow.org/deployment": dep.Metadata.Name,
 				},
 			},
-			"policyTypes": []string{"Egress"},
+			// EGR-07a: default-deny all pod-to-pod ingress on the runner pod.
+			// In opt-in dynamic mode the decision-point sidecar binds
+			// 0.0.0.0:8443 (unauthenticated h2c ext_proc) and :9090 (metrics)
+			// on the shared pod network; without an Ingress policyType any
+			// other pod could reach them. No ingress rules are rendered, so
+			// all pod-to-pod ingress is denied (K8s CNIs exempt node-local
+			// kubelet probes, so startup/readiness/liveness probes are
+			// unaffected). The policy applies in both static and dynamic
+			// modes: there is no listener risk in static mode, and the
+			// uniform posture is simpler. The residual same-pod agent ->
+			// 127.0.0.1 exposure is EGR-07b, out of scope here.
+			"policyTypes": []string{"Ingress", "Egress"},
 			"egress":      egress,
 		},
 	}
