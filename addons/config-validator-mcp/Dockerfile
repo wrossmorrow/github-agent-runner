@@ -56,11 +56,14 @@ COPY --from=core-schemas /out/core /schemas/core
 COPY --from=envoyproxy/envoy:v1.32.2 /usr/local/bin/envoy /usr/local/bin/envoy
 COPY --from=ghcr.io/yannh/kubeconform:v0.6.7 /kubeconform /usr/local/bin/kubeconform
 COPY --from=alpine/helm:3.17.1 /usr/bin/helm /usr/local/bin/helm
-COPY --from=rhysd/actionlint:1.7.7 /actionlint /usr/local/bin/actionlint
+COPY --from=rhysd/actionlint:1.7.7 /usr/local/bin/actionlint /usr/local/bin/actionlint
 
-# Fail the build (not the pod boot) if the runtime base cannot execute the
-# dynamically linked envoy binary.
-RUN /usr/local/bin/envoy --version
+# Fail the build (not the pod boot) if the runtime base cannot execute any of
+# the copied validator binaries (e.g. dynamically linked envoy or mismatched libc).
+RUN /usr/local/bin/envoy --version \
+    && /usr/local/bin/kubeconform -v \
+    && /usr/local/bin/helm version --short \
+    && /usr/local/bin/actionlint -version
 
 # Must match K8S_SCHEMA_VERSION in the core-schemas stage above.
 ARG K8S_SCHEMA_VERSION=1.31.0
