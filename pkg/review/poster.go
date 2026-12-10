@@ -551,29 +551,34 @@ var htmlBlockTagNames = map[string]bool{
 // block start that may interrupt a paragraph: an HTML comment (`<!--`), a
 // declaration (`<!` followed by an uppercase letter), CDATA (`<![CDATA[`), a
 // processing instruction (`<?`), or an open/close tag whose name is in
-// htmlBlockTagNames (block types 1 and 6).
+// htmlBlockTagNames (block types 1 and 6). Closing tags (`</div>`, `</h1>`),
+// single-letter tags (`<p>`), and digit-bearing names (`<h1>`–`<h6>`) all
+// interrupt too.
 func interruptsAsHTMLBlock(s string) bool {
 	lower := strings.ToLower(s)
 	switch {
-	case strings.HasPrefix(lower, "<!--") ||
-		strings.HasPrefix(lower, "<?") ||
-		strings.HasPrefix(lower, "<![CDATA["):
+	case strings.HasPrefix(lower, "<!--") || strings.HasPrefix(lower, "<?"):
+		return true
+	// CDATA is case-sensitive: the literal uppercase `<![CDATA[`, per CommonMark.
+	case strings.HasPrefix(s, "<![CDATA["):
 		return true
 	case strings.HasPrefix(s, "<!") && len(s) > 2 && s[2] >= 'A' && s[2] <= 'Z':
 		return true // declaration: <! followed by an ASCII uppercase letter
 	}
-	if len(s) < 2 || (s[1] != '/' && !(s[1] >= 'a' && s[1] <= 'z' || s[1] >= 'A' && s[1] <= 'Z')) {
+	// A CommonMark HTML block start is `<` or `</` followed by a tag name:
+	// an ASCII letter, then letters and digits (`h1`–`h6` carry digits).
+	i := 1
+	if i < len(s) && s[i] == '/' {
+		i++
+	}
+	if i >= len(s) || !((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z')) {
 		return false
 	}
-	j := 2
-	for j < len(s) && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z')) {
+	j := i + 1
+	for j < len(s) && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9')) {
 		j++
 	}
-	if j == 2 {
-		return false
-	}
-	name := strings.ToLower(s[1:j])
-	return htmlBlockTagNames[name]
+	return htmlBlockTagNames[strings.ToLower(s[i:j])]
 }
 
 // isThematicBreak reports whether s is a CommonMark thematic break: only
@@ -669,21 +674,92 @@ altClosed:
 	if j >= len(s) || j+1 >= len(s) || s[j] != ']' || s[j+1] != '(' {
 		return 0, "", false
 	}
-	// Scan the parenthesized destination/title, honoring balanced parens.
-	k := j + 1
-	for ; k < len(s); k++ {
-		switch s[k] {
-		case '\\':
+	// Scan the parenthesized destination/title. The destination is either
+	// angle-bracketed (`<...>`: no line endings, and no unescaped '<' or '>'
+	// inside) or bare (ends at whitespace or an unmatched ')', with balanced
+	// parens and backslash escapes inside), optionally followed by a title in
+	// "…", '…', or (…). Parens and quotes inside an angle-bracket destination
+	// or a quoted title are literal content, so track those states rather
+	// than counting every paren — otherwise valid images such as
+	// `![a](u "ti(tle")` or `![a](<u(y>)` go unrecognized and their external
+	// URLs pass through for Camo to fetch.
+	k := skipLinkSpace(s, j+2) // past the '(' that opens the destination
+	if k < len(s) && s[k] == '<' {
+		k++ // past '<' of the angle-bracketed destination
+		for k < len(s) && s[k] != '>' {
+			if s[k] == '\n' || s[k] == '\r' || s[k] == '<' {
+				return 0, "", false // line ending or '<' cannot appear inside
+			}
+			if s[k] == '\\' {
+				k++
+			}
 			k++
-			continue
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				goto dest
+		}
+		if k >= len(s) {
+			return 0, "", false
+		}
+		k++ // past '>'
+	} else {
+		// Bare destination: scan to whitespace or an unmatched ')'.
+		depth = 0
+		for ; k < len(s); k++ {
+			switch s[k] {
+			case ' ', '\t', '\n', '\r':
+				goto destWS
+			case '\\':
+				k++
+			case '(':
+				depth++
+			case ')':
+				if depth == 0 {
+					goto dest
+				}
+				depth--
 			}
 		}
+		return 0, "", false
+	}
+destWS:
+	k = skipLinkSpace(s, k)
+	if k < len(s) {
+		switch s[k] {
+		case '"', '\'':
+			q := s[k]
+			k++
+			for k < len(s) && s[k] != q {
+				if s[k] == '\\' {
+					k++
+				}
+				k++
+			}
+			if k >= len(s) {
+				return 0, "", false
+			}
+			k++ // past the closing quote
+		case '(':
+			// Parenthesized title: balanced parens, backslash escapes.
+			depth = 1
+			for k++; k < len(s); k++ {
+				switch s[k] {
+				case '\\':
+					k++
+				case '(':
+					depth++
+				case ')':
+					depth--
+					if depth == 0 {
+						goto titleDone
+					}
+				}
+			}
+			return 0, "", false
+		titleDone:
+			k++ // past the closing ')'
+		}
+		k = skipLinkSpace(s, k)
+	}
+	if k < len(s) && s[k] == ')' {
+		goto dest
 	}
 	return 0, "", false
 dest:
@@ -693,6 +769,16 @@ dest:
 		return k + 1, removedImagePlaceholder, true
 	}
 	return 0, "", false
+}
+
+// skipLinkSpace advances i past the spaces, tabs, and line endings that
+// CommonMark permits between an inline link's '(' and its destination/title
+// (or between the destination and the title).
+func skipLinkSpace(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	return i
 }
 
 // imageDestination extracts the URL destination from the inside of a Markdown
