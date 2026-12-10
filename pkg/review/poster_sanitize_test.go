@@ -78,6 +78,13 @@ func TestSanitizeOutboundMarkdownImages(t *testing.T) {
 		{name: "data URI", in: "![a](data:image/png;base64,AAA)", wantChanged: false},
 		{name: "nested parens", in: "![a](https://attacker.com/x(1).png)", wantChanged: true},
 		{name: "escaped paren in alt", in: `![a\)](https://attacker.com/x.png)`, wantChanged: true},
+		{name: "nested brackets in alt", in: "![a [b] c](https://attacker.com/x.png)", wantChanged: true},
+		{name: "nested brackets in alt, relative dest", in: "![a [b] c](docs/img.png)", wantChanged: false},
+		{name: "escaped bracket in alt", in: `![a \[b](https://attacker.com/x.png)`, wantChanged: true},
+		{name: "newline before destination", in: "![a](\nhttps://attacker.com/x.png)", wantChanged: true},
+		{name: "newline before angle destination", in: "![a](\n<https://attacker.com/x.png>)", wantChanged: true},
+		{name: "spaces CRLF before destination", in: "![a]( \r\nhttps://attacker.com/x.png)", wantChanged: true},
+		{name: "newline before trusted destination", in: "![a](\nhttps://user-images.githubusercontent.com/1/2.png)", wantChanged: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

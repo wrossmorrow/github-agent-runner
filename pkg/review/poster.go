@@ -414,25 +414,36 @@ func closingBacktickRun(s string, i, n int) int {
 // the placeholder replacement; otherwise ok is false and the caller leaves the
 // original text untouched.
 func parseMarkdownImage(s string) (consumed int, replacement string, ok bool) {
-	// Find the unescaped ']' closing the alt text.
+	// Find the ']' closing the alt text, tracking balanced brackets: CommonMark
+	// allows nested brackets inside link/image alt text, so `![a [b] c](url)`
+	// is a valid image whose alt text ends at the outer ']'.
 	j := 2
+	depth := 0
 	for j < len(s) {
 		switch s[j] {
 		case '\\':
 			j += 2
 			continue
-		case ']':
-		default:
+		case '[':
+			depth++
 			j++
 			continue
+		case ']':
+			if depth == 0 {
+				goto altClosed
+			}
+			depth--
+			j++
+			continue
+		default:
+			j++
 		}
-		break
 	}
+altClosed:
 	if j >= len(s) || j+1 >= len(s) || s[j] != ']' || s[j+1] != '(' {
 		return 0, "", false
 	}
 	// Scan the parenthesized destination/title, honoring balanced parens.
-	depth := 0
 	k := j + 1
 	for ; k < len(s); k++ {
 		switch s[k] {
@@ -461,14 +472,17 @@ dest:
 // imageDestination extracts the URL destination from the inside of a Markdown
 // image's parens, dropping any trailing "title" and surrounding <> brackets.
 func imageDestination(inner string) string {
-	dest := strings.TrimLeft(inner, " \t")
+	// CommonMark allows whitespace, including up to one line ending, between
+	// '(' and the destination; strip those or `![a](\nhttps://…)` would yield
+	// an empty destination and slip past the external check.
+	dest := strings.TrimLeft(inner, " \t\r\n")
 	if strings.HasPrefix(dest, "<") {
 		if end := strings.IndexByte(dest, '>'); end >= 0 {
 			return dest[1:end]
 		}
 		return strings.TrimRight(dest, ">")
 	}
-	if end := strings.IndexAny(dest, " \t\n"); end >= 0 {
+	if end := strings.IndexAny(dest, " \t\r\n"); end >= 0 {
 		dest = dest[:end]
 	}
 	return strings.TrimSpace(dest)
