@@ -141,6 +141,35 @@ func TestMultiStringFlag(t *testing.T) {
 	}
 }
 
+func TestEgressDNSAllowCIDRsFlagFeedsNetworkPolicy(t *testing.T) {
+	// The --egress-dns-allow-cidrs flag must parse comma-separated CIDRs
+	// (matching the sibling --kubernetes-api-egress-cidrs flag) and feed
+	// render.Options.EgressDNSAllowCIDRs so offline renders can include
+	// custom upstream DNS resolvers.
+	var f multiStringFlag
+	if err := f.Set("10.99.0.0/16, 192.0.2.0/24"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if len(f) != 2 || f[0] != "10.99.0.0/16" || f[1] != "192.0.2.0/24" {
+		t.Fatalf("flag parsed %v, want [10.99.0.0/16 192.0.2.0/24]", f)
+	}
+
+	dep, tc := exampleObjects()
+	bundle, err := render.Render(dep, tc, render.Options{EgressDNSAllowCIDRs: f})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	raw, err := json.Marshal(bundle.NetworkPolicy)
+	if err != nil {
+		t.Fatalf("marshal NetworkPolicy: %v", err)
+	}
+	for _, cidr := range []string{"10.99.0.0/16", "192.0.2.0/24"} {
+		if !strings.Contains(string(raw), cidr) {
+			t.Errorf("NetworkPolicy missing custom DNS CIDR %q:\n%s", cidr, raw)
+		}
+	}
+}
+
 func TestLoadMCPServersValid(t *testing.T) {
 	path := writeTempFile(t, validMCPManifest("jira", "https://jira.internal/mcp"))
 	servers, err := loadMCPServers([]string{path})

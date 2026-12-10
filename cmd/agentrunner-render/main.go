@@ -55,6 +55,8 @@ func main() {
 	arcControllerSA := flag.String("arc-controller-sa", render.DefaultARCControllerSA, "ARC controller ServiceAccount name")
 	var kubernetesAPIEgressCIDRs multiStringFlag
 	flag.Var(&kubernetesAPIEgressCIDRs, "kubernetes-api-egress-cidrs", "Comma-separated CIDRs allowed for Kubernetes API server egress in dynamic-mode renders (empty + strict renders the fail-closed 192.0.2.1/32 placeholder).")
+	var egressDNSAllowCIDRs multiStringFlag
+	flag.Var(&egressDNSAllowCIDRs, "egress-dns-allow-cidrs", "Comma-separated CIDRs allowed for DNS (port 53) egress on top of cluster DNS (kube-dns + GKE NodeLocal DNSCache 169.254.20.10/32).")
 	egressStrictPrivateBlock := flag.Bool("egress-strict-private-block", false, "Opt in to blocking RFC1918 and 169.254.169.254/32 (cloud metadata) egress.")
 	flag.Parse()
 
@@ -128,6 +130,7 @@ func main() {
 		MCPServers:                  mcpServers,
 		BuildCache:                  buildCache,
 		KubernetesAPIEgressCIDRs:    kubernetesAPIEgressCIDRs,
+		EgressDNSAllowCIDRs:         egressDNSAllowCIDRs,
 		EgressStrictPrivateBlock:    *egressStrictPrivateBlock,
 	}
 

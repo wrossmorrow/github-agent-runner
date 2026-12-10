@@ -55,6 +55,9 @@ spec:
             {{- if .Values.controller.kubernetesAPIEgressCIDRs }}
             - --kubernetes-api-egress-cidrs={{ join "," .Values.controller.kubernetesAPIEgressCIDRs }}
             {{- end }}
+            {{- if .Values.controller.egressDNSAllowCIDRs }}
+            - --egress-dns-allow-cidrs={{ join "," .Values.controller.egressDNSAllowCIDRs }}
+            {{- end }}
             {{- if .Values.controller.egressStrictPrivateBlock }}
             - --egress-strict-private-block
             {{- end }}

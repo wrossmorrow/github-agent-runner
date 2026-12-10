@@ -2694,7 +2694,9 @@ func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
 		for _, rule := range envoyNetPolicyRules(t, bundle) {
 			to, _ := rule["to"].([]K8sObject)
 			for _, entry := range to {
-				if entry["namespaceSelector"] != nil {
+				// The DNS rule also uses a namespaceSelector, but combines
+				// it with a podSelector; the proctor rule is selector-only.
+				if entry["namespaceSelector"] != nil && entry["podSelector"] == nil {
 					return rule, true
 				}
 			}
@@ -2789,8 +2791,8 @@ func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
 // TestEnvoyNetworkPolicyStrictPrivateBlock covers the deny-by-absence
 // scoping of the internet 443/endpoint-port rule: every render (strict or
 // not) excludes the cloud-metadata CIDRs (EGR-04), and strict mode
-// additionally excludes RFC1918 (DNS stays unscoped for the cluster DNS
-// ClusterIP).
+// additionally excludes RFC1918 (DNS stays scoped to cluster DNS per
+// EGR-02).
 func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 	render := func(t *testing.T, opts Options) *Bundle {
 		t.Helper()
@@ -2806,8 +2808,8 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 	// Default off (EGR-04): the ports rule is still scoped to 0.0.0.0/0 but
 	// always carries the metadata exclusions.
 	rules := envoyNetPolicyRules(t, render(t, Options{}))
-	if rules[0]["to"] != nil {
-		t.Fatalf("non-strict DNS rule must stay unscoped, got %#v", rules[0]["to"])
+	if rules[0]["to"] == nil {
+		t.Fatalf("DNS rule must be scoped to cluster DNS (EGR-02), got nil to")
 	}
 	to, _ := rules[1]["to"].([]K8sObject)
 	if len(to) != 1 {
@@ -2838,13 +2840,13 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 	}
 
 	// Strict on: the ports rule excludes metadata + RFC1918; DNS stays
-	// unscoped.
+	// scoped to cluster DNS (EGR-02 scoping is independent of strict mode).
 	rules = envoyNetPolicyRules(t, render(t, Options{
 		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/16"},
 		EgressStrictPrivateBlock: true,
 	}))
-	if to := rules[0]["to"]; to != nil {
-		t.Fatalf("strict DNS rule must stay unscoped (cluster DNS ClusterIP is private), got %#v", to)
+	if rules[0]["to"] == nil {
+		t.Fatalf("strict DNS rule must still be scoped to cluster DNS (EGR-02), got nil to")
 	}
 	to, _ = rules[1]["to"].([]K8sObject)
 	if len(to) != 1 {
@@ -2880,8 +2882,8 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 	if len(staticRules) != 2 {
 		t.Fatalf("static strict NetworkPolicy must keep exactly the DNS + ports rules, got %d", len(staticRules))
 	}
-	if staticRules[0]["to"] != nil {
-		t.Fatalf("strict DNS rule must stay unscoped, got %#v", staticRules[0]["to"])
+	if staticRules[0]["to"] == nil {
+		t.Fatal("strict DNS rule must still be scoped to cluster DNS (EGR-02), got nil to")
 	}
 	if to := staticRules[1]["to"]; to == nil {
 		t.Fatal("strict static ports rule must be scoped like the envoy-shaped rule")
@@ -2895,6 +2897,114 @@ func containsString(vals []string, v string) bool {
 		}
 	}
 	return false
+}
+
+// TestNetworkPolicyScopedDNSEgress covers the EGR-02 scoping of the UDP/TCP
+// 53 egress rule: cluster DNS (kube-system kube-dns pods via
+// namespaceSelector + podSelector, plus the GKE NodeLocal DNSCache
+// 169.254.20.10/32 link-local address) only — never 0.0.0.0/0 — in both
+// egress modes and both strict-mode settings, with
+// EgressDNSAllowCIDRs (--egress-dns-allow-cidrs) as the operator escape
+// hatch for custom upstream resolvers.
+func TestNetworkPolicyScopedDNSEgress(t *testing.T) {
+	dnsRuleOf := func(t *testing.T, bundle *Bundle) K8sObject {
+		t.Helper()
+		rules, ok := bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
+		if !ok || len(rules) == 0 {
+			t.Fatal("NetworkPolicy missing egress rules")
+		}
+		for _, r := range rules {
+			ports, _ := r["ports"].([]K8sObject)
+			if len(ports) == 2 && ports[0]["port"] == 53 {
+				return r
+			}
+		}
+		t.Fatal("NetworkPolicy missing the DNS (port 53) rule")
+		return nil
+	}
+	dnsCIDRs := func(t *testing.T, rule K8sObject) []string {
+		t.Helper()
+		to, ok := rule["to"].([]K8sObject)
+		if !ok {
+			t.Fatalf("DNS rule must carry a to: list (EGR-02), got %#v", rule["to"])
+		}
+		var cidrs []string
+		for _, entry := range to {
+			if entry["ipBlock"] != nil {
+				cidrs = append(cidrs, asMap(t, entry["ipBlock"], "ipBlock")["cidr"].(string))
+			}
+		}
+		return cidrs
+	}
+
+	renderBundle := func(t *testing.T, opts Options) *Bundle {
+		t.Helper()
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
+		bundle, err := Render(dep, tc, opts)
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		return bundle
+	}
+
+	// Golden shape (dynamic + strict, the strictest combination): the DNS
+	// rule allows exactly the kube-dns pods and 169.254.20.10/32 — nothing
+	// on 0.0.0.0/0.
+	for _, opts := range []Options{{}, {EgressStrictPrivateBlock: true}} {
+		bundle := renderBundle(t, opts)
+		rule := dnsRuleOf(t, bundle)
+		ports := rule["ports"].([]K8sObject)
+		if len(ports) != 2 || ports[0]["protocol"] != "UDP" || ports[1]["protocol"] != "TCP" {
+			t.Fatalf("DNS rule ports = %#v, want UDP 53 + TCP 53", ports)
+		}
+		if ports[0]["port"] != 53 || ports[1]["port"] != 53 {
+			t.Fatalf("DNS rule ports = %#v, want both on 53", ports)
+		}
+		to := rule["to"].([]K8sObject)
+		if len(to) != 2 {
+			t.Fatalf("DNS rule to = %#v, want exactly the kube-dns selector + NodeLocal CIDR", to)
+		}
+		sel := asMap(t, to[0]["namespaceSelector"], "namespaceSelector")
+		if got := sel["matchLabels"].(map[string]string)["kubernetes.io/metadata.name"]; got != "kube-system" {
+			t.Fatalf("DNS namespaceSelector = %#v, want kube-system", sel)
+		}
+		sel = asMap(t, to[0]["podSelector"], "podSelector")
+		if got := sel["matchLabels"].(map[string]string)["k8s-app"]; got != "kube-dns" {
+			t.Fatalf("DNS podSelector = %#v, want k8s-app=kube-dns", sel)
+		}
+		if got := to[1]["ipBlock"].(K8sObject)["cidr"]; got != "169.254.20.10/32" {
+			t.Fatalf("DNS NodeLocal ipBlock = %v, want 169.254.20.10/32", got)
+		}
+		for _, cidr := range dnsCIDRs(t, rule) {
+			if cidr == "0.0.0.0/0" || cidr == "::/0" {
+				t.Fatalf("DNS rule must never allow %s: %#v", cidr, rule["to"])
+			}
+		}
+	}
+
+	// Custom upstream resolver CIDRs append to the scoped rule.
+	rule := dnsRuleOf(t, renderBundle(t, Options{EgressDNSAllowCIDRs: []string{"10.99.0.0/16"}}))
+	if got := dnsCIDRs(t, rule); len(got) != 2 || got[0] != "169.254.20.10/32" || got[1] != "10.99.0.0/16" {
+		t.Fatalf("DNS rule cidrs = %#v, want [169.254.20.10/32 10.99.0.0/16]", got)
+	}
+
+	// Static renders get the same scoped DNS rule (EGR-02 applies to every
+	// render), with the flag plumbed the same way.
+	staticDep, staticTC := sampleInputs()
+	staticBundle, err := Render(staticDep, staticTC, Options{EgressDNSAllowCIDRs: []string{" 10.99.0.0/16 "}})
+	if err != nil {
+		t.Fatalf("static Render failed: %v", err)
+	}
+	if got := dnsCIDRs(t, dnsRuleOf(t, staticBundle)); len(got) != 2 || got[1] != "10.99.0.0/16" {
+		t.Fatalf("static DNS rule cidrs = %#v, want trimmed custom CIDR appended", got)
+	}
+
+	// Malformed custom CIDRs fail at render time (same convention as the
+	// Kubernetes-API CIDRs).
+	if _, err := Render(staticDep, staticTC, Options{EgressDNSAllowCIDRs: []string{"not-a-cidr"}}); err == nil {
+		t.Fatal("invalid egress-dns-allow-cidr must fail at render time")
+	}
 }
 
 func portListContains(ports []K8sObject, port int) bool {
