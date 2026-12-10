@@ -320,6 +320,60 @@ func TestNetworkPolicyClusterEndpointScoping(t *testing.T) {
 	if ports := netPolicyTCPPorts(sharedBundle); !containsInt(ports, 8443) {
 		t.Fatalf("external endpoint on :8443 must stay in the global ports rule, got %v", ports)
 	}
+
+	// Review follow-up: trailing-dot FQDN spellings (valid, common) and the
+	// bare <svc>.<ns>.svc form must also scope to a namespaceSelector rule
+	// instead of silently falling back into the internet-wide portsRule.
+	for _, tc := range []struct{ name, endpoint string }{
+		{"trailing-dot-fqdn", "https://agent-gateway.actions-runners.svc.cluster.local.:8443/v1"},
+		{"bare-svc-form", "https://agent-gateway.actions-runners.svc:8443/v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			variant, variantTC := sampleInputs()
+			variant.Spec.Agent.Gateway.Endpoint = tc.endpoint
+			variantBundle, err := Render(variant, variantTC, Options{})
+			if err != nil {
+				t.Fatalf("Render failed: %v", err)
+			}
+			if !netPolicyHasScopedPort(t, variantBundle, "actions-runners", 8443) {
+				t.Fatalf("endpoint %q must get a namespaceSelector rule for actions-runners:8443", tc.endpoint)
+			}
+			if portListContains(variantBundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)[1]["ports"].([]K8sObject), 8443) {
+				t.Fatalf("global ports rule must not carry the in-cluster %q port", tc.endpoint)
+			}
+		})
+	}
+}
+
+// TestClusterServiceNamespace pins the recognized cluster service DNS
+// spellings: canonical <svc>.<ns>.svc[.<cluster-domain>...] with any number
+// of trailing labels, the bare <svc>.<ns>.svc form, trailing-dot FQDNs
+// (normalized), and the deliberate rejects (single-label cluster domains,
+// empty namespace labels, non-cluster hosts).
+func TestClusterServiceNamespace(t *testing.T) {
+	tests := []struct{ host, want string }{
+		{"gw.agentrunner-egress.svc.cluster.local", "agentrunner-egress"},
+		{"GW.Agentrunner-Egress.SVC.Cluster.Local", "agentrunner-egress"},
+		{"gw.agentrunner-egress.svc.cluster.local.", "agentrunner-egress"},
+		{" gw.agentrunner-egress.svc.cluster.local ", "agentrunner-egress"},
+		{"gw.ns.svc.custom.domain", "ns"},
+		{"gw.ns.svc", "ns"},
+		{"gw.ns.svc.", "ns"},
+		{"gw.ns.svc.local", ""},        // "svc" not in suffix position: unsupported
+		{"svc.ns.svc", "ns"},           // "svc" in suffix position; ambiguous but scoped
+		{"svc..svc.cluster.local", ""}, // empty namespace label
+		{"gw..svc", ""},                // empty namespace label (bare form)
+		{"ns.svc", ""},                 // too few labels
+		{"gw.ns.internal", ""},
+		{"example.com", ""},
+		{"svc", ""},
+		{"", ""},
+	}
+	for _, tc := range tests {
+		if got := clusterServiceNamespace(tc.host); got != tc.want {
+			t.Errorf("clusterServiceNamespace(%q) = %q, want %q", tc.host, got, tc.want)
+		}
+	}
 }
 
 func intPtr(v int) *int { return &v }
@@ -2324,7 +2378,7 @@ func netPolicyProctorRule(t *testing.T, bundle *Bundle) (K8sObject, bool) {
 				continue
 			}
 			podLabels, _ := pod["matchLabels"].(map[string]string)
-			if podLabels["app.kubernetes.io/managed-by"] == "agentrunner" {
+			if podLabels["app.kubernetes.io/name"] == "agentrunner-envoyegress" {
 				return rule, true
 			}
 		}
@@ -2370,8 +2424,8 @@ func TestEnvoyNetworkPolicyAllowsProctorPort(t *testing.T) {
 		t.Fatalf("proctor namespaceSelector = %#v, want agentrunner-egress", sel)
 	}
 	pod := asMap(t, rule["to"].([]K8sObject)[0]["podSelector"], "podSelector")
-	if labels, _ := pod["matchLabels"].(map[string]string); labels["app.kubernetes.io/managed-by"] != "agentrunner" {
-		t.Fatalf("proctor podSelector = %#v, want app.kubernetes.io/managed-by=agentrunner (EGR-06)", pod)
+	if labels, _ := pod["matchLabels"].(map[string]string); labels["app.kubernetes.io/name"] != "agentrunner-envoyegress" || labels["app.kubernetes.io/component"] != "proctor" {
+		t.Fatalf("proctor podSelector = %#v, want upstream agentrunner-envoyegress proctor labels (EGR-06)", pod)
 	}
 
 	// Static renders are unchanged: no proctor port added.
@@ -2876,11 +2930,12 @@ func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
 	if len(ports) != 1 || ports[0]["port"] != 8443 || ports[0]["protocol"] != "TCP" {
 		t.Fatalf("proctor rule ports = %#v, want TCP 8443", ports)
 	}
-	// EGR-06: the proctor rule also carries a podSelector so egress lands
-	// only on proctor pods, not every pod in the namespace.
+	// EGR-06: the proctor rule also carries a podSelector (labels verified
+	// against the upstream agentrunner-envoyegress proctor-deployment.yaml)
+	// so egress lands only on proctor pods, not every pod in the namespace.
 	pod := asMap(t, rule["to"].([]K8sObject)[0]["podSelector"], "podSelector")
-	if labels, _ := pod["matchLabels"].(map[string]string); labels["app.kubernetes.io/managed-by"] != "agentrunner" {
-		t.Fatalf("proctor podSelector = %#v, want app.kubernetes.io/managed-by=agentrunner", pod)
+	if labels, _ := pod["matchLabels"].(map[string]string); labels["app.kubernetes.io/name"] != "agentrunner-envoyegress" || labels["app.kubernetes.io/component"] != "proctor" {
+		t.Fatalf("proctor podSelector = %#v, want upstream agentrunner-envoyegress proctor labels", pod)
 	}
 
 	// Namespace/port overridable via the proctor-address option.

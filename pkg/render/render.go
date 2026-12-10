@@ -1750,12 +1750,32 @@ func egressProctorNamespace(address string) string {
 }
 
 // clusterServiceNamespace returns the namespace component of a host that is a
-// cluster service DNS name (<svc>.<ns>.svc[.<cluster-domain>]), or "" when the
-// host is not cluster-scoped. Used both for proctor addresses and for
-// gateway/session-sink/MCP endpoint hostnames (EGR-06).
+// cluster service DNS name, or "" when the host is not cluster-scoped.
+// Supported spellings (a trailing-dot FQDN form like
+// gw.ns.svc.cluster.local. is normalized first):
+//
+//   - <svc>.<ns>.svc[.<cluster-domain>...] — the canonical form, with any
+//     number of trailing cluster-domain labels (e.g.
+//     gw.agentrunner-egress.svc.cluster.local);
+//   - <svc>.<ns>.svc — the bare three-label form without a trailing cluster
+//     domain ("svc" is the last label).
+//
+// Matching is positional: for the canonical form parts[len-3] must be exactly
+// "svc" and the namespace label parts[len-4] must be non-empty; for the bare
+// form parts[2] must be "svc" and parts[1] must be non-empty. Spellings
+// where "svc" is not in the suffix position — e.g. a single-label cluster
+// domain like gw.ns.svc.local — are NOT recognized and return "" (the
+// endpoint is then treated as external). Used both for proctor addresses and
+// for gateway/session-sink/MCP endpoint hostnames (EGR-06).
 func clusterServiceNamespace(host string) string {
-	parts := strings.Split(strings.ToLower(strings.TrimSpace(host)), ".")
-	if len(parts) < 4 || parts[len(parts)-3] != "svc" {
+	parts := strings.Split(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), "."), ".")
+	if len(parts) == 3 {
+		if parts[2] == "svc" && parts[1] != "" {
+			return parts[1]
+		}
+		return ""
+	}
+	if len(parts) < 4 || parts[len(parts)-3] != "svc" || parts[len(parts)-4] == "" {
 		return ""
 	}
 	return parts[len(parts)-4]
@@ -1972,10 +1992,13 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 		// agentrunner-egress); namespace is overridable via the proctor
 		// address. Skipped for non-cluster DNS addresses. The podSelector
 		// further narrows egress to proctor pods rather than every pod in the
-		// namespace (EGR-06). Assumption: the upstream agentrunner-envoyegress
-		// proctor deployment labels its pods with the agentrunner managed-by
-		// label (app.kubernetes.io/managed-by: agentrunner); adjust here if
-		// the upstream chart ships a different pod label.
+		// namespace (EGR-06). The pod labels below were verified against the
+		// upstream chart (wrossmorrow/agentrunner-envoyegress
+		// deploy/proctor-deployment.yaml pod template labels); if you deploy a
+		// fork with different pod labels, adjust both here and the
+		// verification step in docs/ONBOARDING.md — otherwise the scoped proctor
+		// rule matches no pods and decision-point sidecars fail closed with no
+		// egress path to the proctor at all.
 		if pp := egressProctorPort(opts.EgressProctorAddress); pp > 0 {
 			if pns := egressProctorNamespace(opts.EgressProctorAddress); pns != "" {
 				egress = append(egress, K8sObject{
@@ -1989,7 +2012,8 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 							},
 							"podSelector": K8sObject{
 								"matchLabels": map[string]string{
-									"app.kubernetes.io/managed-by": "agentrunner",
+									"app.kubernetes.io/name":      "agentrunner-envoyegress",
+									"app.kubernetes.io/component": "proctor",
 								},
 							},
 						},
