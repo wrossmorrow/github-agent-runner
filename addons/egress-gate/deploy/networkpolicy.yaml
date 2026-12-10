@@ -1,11 +1,16 @@
 # NetworkPolicy for egress-gate (EGR-02 / EGR-04 / EGR-05a / EGR-07a):
 #
 # - Ingress: TCP 8443 ONLY from agentrunner-managed pods
-#   (`app.kubernetes.io/managed-by: agentrunner`). Everything else,
-#   including :9090 metrics/health, is default-denied (node-local kubelet
-#   probes are exempted by standard CNIs).
-# - Egress: TCP 443 to the public internet except RFC1918 / CGNAT /
-#   link-local (except-CIDR pattern per EGR-04 / EGR-05a); UDP+TCP 53
+#   (`app.kubernetes.io/managed-by: agentrunner`) running in namespaces
+#   labeled `agentrunner.io/egress-gate-peers: "true"` (a bare podSelector
+#   would only match pods in this namespace, so the runner namespaces must
+#   be opted in with that label). Everything else, including :9090
+#   metrics/health, is default-denied (node-local kubelet probes are
+#   exempted by standard CNIs).
+# - Egress: TCP 443 to the public internet except the ranges the in-pod
+#   dialer (internal/dialer) blocks — RFC1918 / CGNAT / link-local /
+#   loopback / this-network / multicast / reserved (except-CIDR pattern per
+#   EGR-04 / EGR-05a); UDP+TCP 53
 #   scoped to kube-system (EGR-02); and the Kubernetes API endpoint the
 #   TokenReview client dials (fill in for your cluster).
 apiVersion: networking.k8s.io/v1
@@ -26,16 +31,26 @@ spec:
   ingress:
     # Only agentrunner-managed runner pods may open CONNECT tunnels.
     # :9090 is intentionally not admitted anywhere (EGR-07a).
+    # podSelector alone matches pods only in this (egress-gate) namespace,
+    # so pair it with a namespaceSelector: label each namespace that runs
+    # AgenticRunnerDeployment runners:
+    #   kubectl label namespace <runner-namespace> agentrunner.io/egress-gate-peers=true
     - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/managed-by: agentrunner
+          namespaceSelector:
+            matchLabels:
+              agentrunner.io/egress-gate-peers: "true" # TODO(operator): label runner namespaces
       ports:
         - port: 8443
           protocol: TCP
   egress:
-    # Public HTTPS only: 443 to 0.0.0.0/0 minus RFC1918, CGNAT (RFC 6598),
-    # and link-local (covers cloud IMDS 169.254.169.254).
+    # Public HTTPS only: 443 to 0.0.0.0/0 minus everything the in-pod
+    # dialer (internal/dialer) blocks: RFC1918, CGNAT (RFC 6598),
+    # link-local (cloud IMDS 169.254.169.254), loopback, this-network,
+    # multicast, and reserved ranges — defense in depth behind the
+    # application-layer blocklist.
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -45,6 +60,10 @@ spec:
               - 192.168.0.0/16
               - 100.64.0.0/10
               - 169.254.0.0/16
+              - 127.0.0.0/8
+              - 0.0.0.0/8
+              - 224.0.0.0/4
+              - 240.0.0.0/4
       ports:
         - port: 443
           protocol: TCP

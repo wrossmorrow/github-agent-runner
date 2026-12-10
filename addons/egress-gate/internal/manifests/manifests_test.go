@@ -301,8 +301,12 @@ func TestDeploymentHardening(t *testing.T) {
 	var sawCerts, sawTmp bool
 	for _, v := range vars {
 		vm := asMap(t, v, "volume")
-		if _, ok := vm["secret"]; ok {
+		if sec, ok := vm["secret"].(map[string]any); ok {
 			sawCerts = true
+			// tls.key must not be world-readable: pin defaultMode 0400.
+			if got := asStr(t, sec["defaultMode"], "secret.defaultMode"); got != "0400" {
+				t.Errorf("tls secret volume defaultMode = %q, want 0400 (owner-read only)", got)
+			}
 		}
 		if _, ok := vm["emptyDir"]; ok {
 			sawTmp = true
@@ -343,15 +347,31 @@ func TestNetworkPolicy(t *testing.T) {
 	if got := asStr(t, p["protocol"], "ingress protocol"); got != "TCP" {
 		t.Errorf("ingress protocol = %q, want TCP", got)
 	}
+	// The managed-by podSelector must be paired with a namespaceSelector:
+	// a bare podSelector would only match pods in the egress-gate namespace
+	// and silently deny every runner pod (which run in their own namespaces).
 	froms := asSlice(t, rule["from"], "ingress[0].from")
 	var sawManagedBy bool
 	for _, f := range froms {
 		fm := asMap(t, f, "from")
-		ps := asMap(t, fm["podSelector"], "from.podSelector")
-		labels := asMap(t, ps["matchLabels"], "podSelector.matchLabels")
-		if asStr(t, labels["app.kubernetes.io/managed-by"], "managed-by") == "agentrunner" {
-			sawManagedBy = true
+		ps, ok := fm["podSelector"].(map[string]any)
+		if !ok {
+			continue
 		}
+		labels := asMap(t, ps["matchLabels"], "podSelector.matchLabels")
+		if asStr(t, labels["app.kubernetes.io/managed-by"], "managed-by") != "agentrunner" {
+			continue
+		}
+		nsSel, ok := fm["namespaceSelector"].(map[string]any)
+		if !ok {
+			t.Error("ingress podSelector must be paired with a namespaceSelector (runner pods run in other namespaces)")
+			continue
+		}
+		nsLabels := asMap(t, nsSel["matchLabels"], "namespaceSelector.matchLabels")
+		if len(nsLabels) == 0 {
+			t.Error("ingress namespaceSelector must select the runner namespaces, got empty matchLabels")
+		}
+		sawManagedBy = true
 	}
 	if !sawManagedBy {
 		t.Error("ingress must allow 8443 only from pods labeled app.kubernetes.io/managed-by: agentrunner")
@@ -369,7 +389,8 @@ func TestNetworkPolicy(t *testing.T) {
 			portNums = append(portNums, asStr(t, pm["port"], "port"))
 		}
 
-		// 443 to 0.0.0.0/0 with the RFC1918/CGNAT/link-local except list.
+		// 443 to 0.0.0.0/0 with the except list mirroring the internal/dialer
+		// blocklist (RFC1918/CGNAT/link-local/loopback/this-network/multicast/reserved).
 		if has(portNums, "443") {
 			for _, to := range asSlice(t, r["to"], "egress to") {
 				tm := asMap(t, to, "egress to")
@@ -388,6 +409,10 @@ func TestNetworkPolicy(t *testing.T) {
 					"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", // RFC1918
 					"100.64.0.0/10",  // CGNAT (RFC 6598)
 					"169.254.0.0/16", // link-local incl. cloud IMDS
+					"127.0.0.0/8",    // loopback
+					"0.0.0.0/8",      // this-network
+					"224.0.0.0/4",    // multicast
+					"240.0.0.0/4",    // reserved
 				} {
 					if !except[cidr] {
 						t.Errorf("egress 443 except list (rule %d) missing %s (EGR-04/EGR-05a)", i, cidr)

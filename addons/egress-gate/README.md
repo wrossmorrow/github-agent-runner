@@ -74,6 +74,12 @@ kubectl apply -f deploy/networkpolicy.yaml
 Build the image with `just containerize-egress-gate tag=<tag>` (CI/operator side; mirrors `containerize-usage-sink`).
 
 > ⚠️ `deploy/networkpolicy.yaml` contains a **placeholder control-plane CIDR** (`192.0.2.1/32`) for the Kubernetes API egress rule. Fill it in with your cluster's kube-apiserver endpoint(s) (`kubectl get endpoints kubernetes -o wide`) — the `TokenReview` client dials the API over the Service CIDR, which the private-CIDR `except` list otherwise blocks.
+>
+> ⚠️ The NetworkPolicy ingress rule matches pods labeled `app.kubernetes.io/managed-by: agentrunner` **only in namespaces labeled** `agentrunner.io/egress-gate-peers: "true"` (a `podSelector` + `namespaceSelector` pair, since a bare `podSelector` would only match pods in the `egress-gate` namespace itself). Label every namespace that runs AgenticRunnerDeployment runners:
+>
+> ```sh
+> kubectl label namespace <runner-namespace> agentrunner.io/egress-gate-peers=true
+> ```
 
 ---
 
@@ -91,7 +97,7 @@ go run ./cmd/egress-gate gen-cert \
 # Image form:
 #   docker run --rm -v "$PWD/certs:/certs" \
 #     ghcr.io/wrossmorrow/agentrunner-egress-gate:latest \
-#     /egress-gate gen-cert --out-dir /certs
+#     gen-cert --out-dir /certs
 
 # 2. Load into the Secret the Deployment mounts at /etc/egress-gate/certs:
 kubectl create namespace egress-gate

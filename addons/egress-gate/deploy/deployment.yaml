@@ -92,8 +92,11 @@ spec:
       volumes:
         # Cert material (ca.crt, tls.crt, tls.key) minted via
         # `egress-gate gen-cert` or cert-manager (see README.md).
+        # defaultMode 0400: tls.key stays owner-read-only; the single
+        # nonroot container runs as the owner (UID 65532).
         - name: tls-certs
           secret:
             secretName: egress-gate-tls
+            defaultMode: 0400
         - name: tmp
           emptyDir: {}
