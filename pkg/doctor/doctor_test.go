@@ -1058,3 +1058,50 @@ func TestRunStaticEgressModeNoEnvoyChecks(t *testing.T) {
 		}
 	}
 }
+
+func TestRunOrgLevelGitHubAppTokenScopeWarning(t *testing.T) {
+	m := healthyMockRunner()
+	const depsKey = "kubectl get agenticrunnerdeployments -A -o json"
+	deps := m.responses[depsKey]
+	deps.stdout = strings.ReplaceAll(deps.stdout,
+		`"githubConfigUrl": "https://github.com/acme/demo"`,
+		`"githubConfigUrl": "https://github.com/acme"`)
+	m.responses[depsKey] = deps
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	for _, name := range []string{"review-runner", "author-runner"} {
+		got := findCheck(t, report, "k8s.github_token_scope."+name)
+		if got.Status != StatusWarn {
+			t.Fatalf("expected k8s.github_token_scope.%s WARN, got %s (msg=%q)", name, got.Status, got.Message)
+		}
+		if !strings.Contains(got.Message, "installation-wide token") {
+			t.Fatalf("expected installation-wide token warning for %s, got %q", name, got.Message)
+		}
+		if !strings.Contains(got.Hint, "repo-level githubConfigUrl") {
+			t.Fatalf("expected repo-level githubConfigUrl hint for %s, got %q", name, got.Hint)
+		}
+	}
+}
+
+func TestRunRepoLevelGitHubAppTokenScopeNoWarning(t *testing.T) {
+	m := healthyMockRunner()
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+
+	// Healthy mock deployments use repo-level githubConfigUrl with GitHub App
+	// credentials: expect the aggregate PASS and no per-deployment warnings.
+	if got := findCheck(t, report, "k8s.github_token_scope"); got.Status != StatusPass {
+		t.Fatalf("expected k8s.github_token_scope PASS, got %s (msg=%q)", got.Status, got.Message)
+	}
+	for _, c := range report.Checks {
+		if strings.HasPrefix(c.ID, "k8s.github_token_scope.") && c.Status == StatusWarn {
+			t.Fatalf("unexpected token-scope warning %s: %s", c.ID, c.Message)
+		}
+	}
+}

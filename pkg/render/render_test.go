@@ -3014,3 +3014,30 @@ func TestStaticEnvoyBootstrapParsesAsYAML(t *testing.T) {
 		t.Fatalf("generated static envoy bootstrap must parse as YAML: %v\n%s", err, bootstrap)
 	}
 }
+
+func TestExtractRepoName(t *testing.T) {
+	tests := []struct {
+		name      string
+		configURL string
+		want      string
+	}{
+		{"canonical repo URL", "https://github.com/my-org/my-repo", "my-org/my-repo"},
+		{"repo URL with .git suffix", "https://github.com/my-org/my-repo.git", "my-org/my-repo"},
+		{"repo URL with .git suffix and trailing slash", "https://github.com/my-org/my-repo.git/", "my-org/my-repo"},
+		{"repo URL with trailing slash", "https://github.com/my-org/my-repo/", "my-org/my-repo"},
+		{"only one .git suffix is stripped", "https://github.com/my-org/my-repo.git.git", "my-org/my-repo.git"},
+		{"similar suffix is not stripped", "https://github.com/my-org/my-repo.git.local", "my-org/my-repo.git.local"},
+		{"bare repo name with .git suffix is not a repo path", "https://github.com/my-repo.git", ""},
+		{"org-level URL yields empty", "https://github.com/my-org", ""},
+		{"org-level URL with trailing slash yields empty", "https://github.com/my-org/", ""},
+		{"three-segment path yields empty", "https://github.com/my-org/my-repo/extra", ""},
+		{"empty URL yields empty", "", ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractRepoName(tc.configURL); got != tc.want {
+				t.Fatalf("extractRepoName(%q) = %q, want %q", tc.configURL, got, tc.want)
+			}
+		})
+	}
+}
