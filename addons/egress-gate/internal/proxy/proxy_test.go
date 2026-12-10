@@ -242,6 +242,81 @@ func startBlackhole(t *testing.T) string {
 	return ln.Addr().String()
 }
 
+// startBannerUpstream writes a banner to every accepted connection, then
+// closes it: stands in for a target that replies with unsolicited data.
+func startBannerUpstream(t *testing.T, banner string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = c.Write([]byte(banner))
+			}(c)
+		}
+	}()
+	t.Cleanup(func() { ln.Close() })
+	return ln.Addr().String()
+}
+
+// startStreamUpstream accepts connections and writes 8 KB chunks forever
+// until a write fails; the returned channel is closed once when the first
+// connection dies. It stands in for a chatty target whose data keeps
+// flowing after the downstream client disappears.
+func startStreamUpstream(t *testing.T) (string, chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan struct{})
+	var once sync.Once
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				chunk := make([]byte, 8192)
+				for {
+					if _, werr := c.Write(chunk); werr != nil {
+						once.Do(func() { close(closed) })
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}(c)
+		}
+	}()
+	t.Cleanup(func() { ln.Close() })
+	return ln.Addr().String(), closed
+}
+
+// auditEntry returns the parsed "egress-gate request" JSON audit line.
+func auditEntry(t *testing.T, e *env) map[string]any {
+	t.Helper()
+	for _, line := range strings.Split(e.logs.String(), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err == nil && m["msg"] == "egress-gate request" {
+			return m
+		}
+	}
+	t.Fatalf("no audit log line found in: %s", e.logs.String())
+	return nil
+}
+
 func (e *env) tlsConfig(protos ...string) *tls.Config {
 	if len(protos) == 0 {
 		protos = []string{"http/1.1"}

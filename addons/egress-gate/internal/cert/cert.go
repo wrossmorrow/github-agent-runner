@@ -88,9 +88,15 @@ func Generate(opts Options) (Result, error) {
 	for _, ip := range opts.IPAddresses {
 		ips = append(ips, net.IP(ip.AsSlice()))
 	}
+	commonName := ""
+	if len(opts.DNSNames) > 0 {
+		commonName = opts.DNSNames[0]
+	} else {
+		commonName = opts.IPAddresses[0].String()
+	}
 	leafTmpl := &x509.Certificate{
 		SerialNumber: serial(),
-		Subject:      pkix.Name{CommonName: opts.DNSNames[0]},
+		Subject:      pkix.Name{CommonName: commonName},
 		NotBefore:    now.Add(-time.Hour),
 		NotAfter:     now.Add(opts.Validity),
 		KeyUsage:     x509.KeyUsageDigitalSignature,

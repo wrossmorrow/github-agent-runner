@@ -52,6 +52,39 @@ func TestCONNECTHTTP1RoundTrip(t *testing.T) {
 	}
 }
 
+func TestCONNECTHTTP1ByteCountersDirection(t *testing.T) {
+	// The banner is sent target->client only, so bytes_tx must count it and
+	// bytes_rx must stay zero (tx = target->client, rx = client->target).
+	banner := strings.Repeat("T", 64)
+	up := startBannerUpstream(t, banner)
+	e := newEnv(t, envOptions{allowedPorts: []int{443, portOf(t, up)}})
+	conn := e.dialH1(t)
+
+	resp := h1Connect(t, conn, up, testToken)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	buf := make([]byte, len(banner))
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := readFull(conn, buf); err != nil {
+		t.Fatalf("read banner: %v", err)
+	}
+	// Close the client side so the tunnel drains and the audit line lands.
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitForLogs(t, e, 3*time.Second)
+	entry := auditEntry(t, e)
+	if got, _ := entry["bytes_tx"].(float64); got != float64(len(banner)) {
+		t.Errorf("bytes_tx = %v, want %d (target->client)", entry["bytes_tx"], len(banner))
+	}
+	if got, _ := entry["bytes_rx"].(float64); got != 0 {
+		t.Errorf("bytes_rx = %v, want 0 (client sent no tunnel bytes)", entry["bytes_rx"])
+	}
+}
+
 func TestCONNECTMissingCredentials407(t *testing.T) {
 	e := newEnv(t, envOptions{})
 	conn := e.dialH1(t)

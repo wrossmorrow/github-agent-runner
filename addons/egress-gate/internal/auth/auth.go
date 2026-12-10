@@ -266,7 +266,10 @@ func (c *Client) tokenReview(ctx context.Context, token, key string) (Identity, 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return Identity{}, ErrInvalidToken
+		// The gate's own service-account credentials were rejected (or lack
+		// RBAC permission); this is a backend problem, not an invalid caller
+		// token.
+		return Identity{}, fmt.Errorf("%w: TokenReview returned %d", ErrBackend, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		return Identity{}, fmt.Errorf("%w: TokenReview returned %d", ErrBackend, resp.StatusCode)

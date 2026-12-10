@@ -48,6 +48,32 @@ func TestCONNECTHTTP2RoundTrip(t *testing.T) {
 	}
 }
 
+func TestCONNECTHTTP2ClientDisconnectTearsDownUpstream(t *testing.T) {
+	// The upstream streams data forever; when the downstream client vanishes
+	// the gateway must stop reading upstream and close the connection
+	// instead of draining it indefinitely (leak + starved idle watchdog).
+	upAddr, closed := startStreamUpstream(t)
+	e := newEnv(t, envOptions{
+		nextProtos:   []string{"h2", "http/1.1"},
+		allowedPorts: []int{443, portOf(t, upAddr)},
+	})
+	c := e.dialH2(t)
+
+	c.connect(t, upAddr, testToken)
+	if !c.awaitResponse(t) {
+		t.Fatal("expected 200 response on HTTP/2 CONNECT")
+	}
+	// The upstream is now streaming at the client; make the client disappear
+	// while the target keeps sending.
+	c.conn.Close()
+
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream connection leaked after client disconnect")
+	}
+}
+
 func TestCONNECTHTTP2IdleTeardown(t *testing.T) {
 	up := startEcho(t)
 	e := newEnv(t, envOptions{

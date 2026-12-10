@@ -80,8 +80,9 @@ func (p *Proxy) serveHijacked(hj http.Hijacker, upstream net.Conn, rec *auditRec
 	copyWg.Add(2)
 	go func() {
 		defer copyWg.Done()
-		// client -> upstream: ends when the client half-closes.
-		tx = copyCounting(upstream, clientConn, wg)
+		// client -> upstream: ends when the client half-closes. Counted as
+		// rx to match the metrics contract (rx = client -> target).
+		rx = copyCounting(upstream, clientConn, wg)
 		// Half-close the upstream write side when the client is done, so the
 		// target can finish replying.
 		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
@@ -90,8 +91,9 @@ func (p *Proxy) serveHijacked(hj http.Hijacker, upstream net.Conn, rec *auditRec
 	}()
 	go func() {
 		defer copyWg.Done()
-		// upstream -> client
-		rx = copyCounting(clientConn, upstream, wg)
+		// upstream -> client. Counted as tx to match the metrics contract
+		// (tx = target -> client).
+		tx = copyCounting(clientConn, upstream, wg)
 	}()
 	copyWg.Wait()
 	rec.BytesTx, rec.BytesRx = tx, rx
@@ -129,8 +131,14 @@ func (p *Proxy) serveStreamed(w http.ResponseWriter, r *http.Request, upstream n
 			n, err := upstream.Read(buf)
 			if n > 0 {
 				mu.Lock()
-				_, _ = w.Write(buf[:n])
+				_, werr := w.Write(buf[:n])
 				mu.Unlock()
+				if werr != nil {
+					// The downstream client is gone; stop reading upstream
+					// so the tunnel unwinds instead of leaking the
+					// upstream connection and starving the idle watchdog.
+					return
+				}
 				flusher.Flush()
 				mu.Lock()
 				tx += int64(n)

@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,7 @@ type mockTokenReview struct {
 	hits          atomic.Int32
 	authenticated bool
 	namespace     string
+	statusCode    int
 	expiry        *time.Time
 	lastBody      tokenReviewRequest
 	lastAuthz     string
@@ -56,6 +58,9 @@ func newMockTokenReview(t *testing.T) *mockTokenReview {
 			resp.Status.ExpirationTimestamp = m.expiry
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if m.statusCode != 0 {
+			w.WriteHeader(m.statusCode)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"apiVersion": "authentication.k8s.io/v1",
 			"kind":       "TokenReview",
@@ -132,6 +137,24 @@ func TestAuthorizeRejectsUnauthenticated(t *testing.T) {
 	_, err := c.Authorize(context.Background(), newRequestWithProxyAuth("Bearer bad"))
 	if err != ErrInvalidToken {
 		t.Fatalf("err = %v, want ErrInvalidToken", err)
+	}
+}
+
+func TestAuthorizeBackendAuthFailureIsBackendError(t *testing.T) {
+	// 401/403 from TokenReview means the gate's own credentials were
+	// rejected or lack RBAC permission: surface as a backend error, not an
+	// invalid caller token.
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		mock := newMockTokenReview(t)
+		mock.statusCode = code
+		c := newTestClient(t, mock.server.URL, nil)
+		_, err := c.Authorize(context.Background(), newRequestWithProxyAuth("Bearer "+testToken))
+		if !errors.Is(err, ErrBackend) {
+			t.Fatalf("status %d: err = %v, want ErrBackend", code, err)
+		}
+		if errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("status %d: backend rejection must not surface as ErrInvalidToken", code)
+		}
 	}
 }
 
