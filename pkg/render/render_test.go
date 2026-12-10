@@ -345,6 +345,48 @@ func TestNetworkPolicyClusterEndpointScoping(t *testing.T) {
 	}
 }
 
+// TestNetworkPolicyDefaultDenyIngress covers EGR-07a: the runner egress
+// NetworkPolicy must carry policyTypes [Ingress, Egress] with no ingress
+// rules, so all pod-to-pod ingress on the runner pod is default-denied.
+// This shields the opt-in decision-point sidecar's 0.0.0.0:8443 (unauthenticated
+// h2c ext_proc) and :9090 (metrics) listeners from other cluster pods. The
+// posture is mode-independent: both static and dynamic renders get it
+// (K8s CNIs exempt node-local kubelet probes, so liveness/readiness/startup
+// probes are unaffected).
+func TestNetworkPolicyDefaultDenyIngress(t *testing.T) {
+	staticDep, staticTC := sampleInputs()
+	staticBundle, err := Render(staticDep, staticTC, Options{})
+	if err != nil {
+		t.Fatalf("static Render failed: %v", err)
+	}
+
+	dynDep, dynTC := sampleInputs()
+	dynDep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
+	dynBundle, err := Render(dynDep, dynTC, Options{})
+	if err != nil {
+		t.Fatalf("dynamic Render failed: %v", err)
+	}
+
+	for name, bundle := range map[string]*Bundle{"static": staticBundle, "dynamic": dynBundle} {
+		spec := bundle.NetworkPolicy["spec"].(K8sObject)
+		if _, ok := spec["ingress"]; ok {
+			t.Errorf("%s: NetworkPolicy spec must not carry an ingress key (default-deny), got %#v", name, spec["ingress"])
+		}
+		types, ok := spec["policyTypes"].([]string)
+		if !ok {
+			t.Fatalf("%s: policyTypes missing or wrong type: %#v", name, spec["policyTypes"])
+		}
+		if len(types) != 2 || types[0] != "Ingress" || types[1] != "Egress" {
+			t.Errorf("%s: policyTypes = %#v, want [Ingress Egress]", name, types)
+		}
+		// The egress rules must still be rendered (default-deny ingress must
+		// not drop the egress half of the policy).
+		if len(spec["egress"].([]K8sObject)) == 0 {
+			t.Errorf("%s: NetworkPolicy spec must still carry egress rules", name)
+		}
+	}
+}
+
 // TestClusterServiceNamespace pins the recognized cluster service DNS
 // spellings: canonical <svc>.<ns>.svc[.<cluster-domain>...] with any number
 // of trailing labels, the bare <svc>.<ns>.svc form, trailing-dot FQDNs
