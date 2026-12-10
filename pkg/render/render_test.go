@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -71,10 +72,12 @@ func staticEgressBootstrap(t *testing.T, bundle *Bundle) string {
 }
 
 // wantStaticEgressHost asserts that host appears as an allowlisted virtual
-// host in the generated static-mode bootstrap.
+// host in the generated static-mode bootstrap. Each virtual host lists the
+// bare host plus one host:<port> domain per allowed CONNECT port (443 plus
+// any explicitly pinned endpoint port), so match on the leading bare host.
 func wantStaticEgressHost(t *testing.T, bootstrap, host string) {
 	t.Helper()
-	if !strings.Contains(bootstrap, "domains: ['"+host+"']") {
+	if !strings.Contains(bootstrap, "domains: ['"+host+"',") {
 		t.Fatalf("static envoy bootstrap missing allowlisted host %q:\n%s", host, bootstrap)
 	}
 }
@@ -124,7 +127,7 @@ func TestRenderARCv2AndSidecars(t *testing.T) {
 	bootstrapYAML := staticEgressBootstrap(t, bundle)
 	for _, want := range []string{
 		"api.github.com", "proxy.golang.org", "agent-gateway.internal",
-		"strip_any_host_port: true", "upgrade_type: \"CONNECT\"",
+		"upgrade_type: \"CONNECT\"",
 		"EGRESS_HOST_NOT_ALLOWED", "x-agentrunner-egress-reason",
 	} {
 		if !strings.Contains(bootstrapYAML, want) {
@@ -439,10 +442,10 @@ func TestRenderModeEgressAndServiceAccount(t *testing.T) {
 	}
 
 	bootstrapYAML := staticEgressBootstrap(t, bundle)
-	if !strings.Contains(bootstrapYAML, "domains: ['staging.internal.example']") {
+	if !strings.Contains(bootstrapYAML, "domains: ['staging.internal.example', 'staging.internal.example:443']") {
 		t.Fatalf("static envoy bootstrap missing deployment egress host:\n%s", bootstrapYAML)
 	}
-	if got := strings.Count(bootstrapYAML, "domains: ['proxy.golang.org']"); got != 1 {
+	if got := strings.Count(bootstrapYAML, "domains: ['proxy.golang.org',"); got != 1 {
 		t.Fatalf("expected deduplicated proxy.golang.org virtual host, got %d occurrences:\n%s", got, bootstrapYAML)
 	}
 
@@ -581,7 +584,7 @@ func TestRenderSessionSink(t *testing.T) {
 		t.Fatalf("missing session attribution headers in config.json: %+v", rtCfg.Attribution)
 	}
 
-	if !strings.Contains(staticEgressBootstrap(t, bundle), "domains: ['session-hub.session-system.svc.cluster.local']") {
+	if !strings.Contains(staticEgressBootstrap(t, bundle), "domains: ['session-hub.session-system.svc.cluster.local', 'session-hub.session-system.svc.cluster.local:443']") {
 		t.Fatalf("static envoy bootstrap missing sessionSink domain:\n%s", staticEgressBootstrap(t, bundle))
 	}
 
@@ -1201,12 +1204,15 @@ func TestRenderStaticEnvoyShape(t *testing.T) {
 	}
 
 	// Generated bootstrap: no ext_proc / decision-point plumbing (config-level
-	// keys, not prose), the CONNECT + strip invariants, per-host
-	// virtual_hosts with :443-scoped CONNECT routes, and the catch-all 403.
+	// keys, not prose), the CONNECT invariants (including the absence of any
+	// host-port stripping, which would make the port-scoped CONNECT route
+	// unreachable), per-host virtual_hosts with :443-scoped CONNECT routes, and
+	// the catch-all 403.
 	y := staticEgressBootstrap(t, bundle)
 	for _, unwanted := range []string{
 		"name: envoy.filters.http.ext_proc",
 		"strip_matching_host_port: true",
+		"strip_any_host_port: true",
 		"name: decision-point",
 	} {
 		if strings.Contains(y, unwanted) {
@@ -1216,13 +1222,19 @@ func TestRenderStaticEnvoyShape(t *testing.T) {
 	for _, want := range []string{
 		"port_value: 10000",
 		"upgrade_type: \"CONNECT\"",
-		"strip_any_host_port: true",
 		"dns_cache_config:\n            name: egress-dns-cache",
-		"domains: ['api.github.com']",
-		"domains: ['proxy.golang.org']",
-		"domains: ['agent-gateway.internal']",
+		"domains: ['api.github.com', 'api.github.com:443']",
+		"domains: ['proxy.golang.org', 'proxy.golang.org:443']",
+		// The gateway endpoint pins a non-443 HTTPS port, so its virtual host
+		// enumerates both allowed CONNECT ports (and its route regex allows
+		// both, and nothing else).
+		"domains: ['agent-gateway.internal', 'agent-gateway.internal:443', 'agent-gateway.internal:8443']",
+		"regex: '(?i)^agent-gateway\\.internal(:443|:8443)$'",
 		"connect_matcher: {}",
-		"regex: '^api\\.github\\.com(:443)?$'",
+		// EGR-10a: the CONNECT authority regex must require an explicit
+		// allowed port — a port-less alternative would let `CONNECT host`
+		// (and every non-:443 target) through the allow route.
+		"regex: '(?i)^api\\.github\\.com:443$'",
 		"domains: [\"*\"]",
 		"direct_response:",
 		"status: 403",
@@ -1254,6 +1266,85 @@ func TestOptionsEgressDefaults(t *testing.T) {
 	}
 	if len(o.KubernetesAPIEgressCIDRs) != 0 {
 		t.Fatalf("expected KubernetesAPIEgressCIDRs to default to empty, got %v", o.KubernetesAPIEgressCIDRs)
+	}
+}
+
+// TestConnectAuthorityRegexIsPortScoped covers EGR-10a: because the static
+// bootstrap deliberately does NOT strip the host/authority port, the
+// per-host CONNECT route regex must accept only an explicit allowed port
+// (:443 plus any pinned external HTTPS endpoint port). A port-less
+// alternative would silently allow CONNECT to allowlisted hosts on ANY port
+// (the regression the reviewer flagged: strip_any_host_port made the old
+// "(:443)?$" suffix unreachable).
+func TestConnectAuthorityRegexIsPortScoped(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		host  string
+		extra []int
+		allow []string
+		deny  []string
+	}{
+		{
+			name: "allowlist host allows :443 only",
+			host: "api.github.com",
+			allow: []string{
+				"api.github.com:443",
+				"API.GITHUB.COM:443", // Envoy domain matching is case-insensitive
+			},
+			deny: []string{
+				"api.github.com",        // port-less CONNECT
+				"api.github.com:22",     // DNS-rebinding / arbitrary port
+				"api.github.com:8080",   // in-pod decision-point port
+				"api.github.com:4433",   // prefix of an allowed port
+				"notapi.github.com:443", // suffix lookalike
+			},
+		},
+		{
+			name:  "endpoint host with pinned port",
+			host:  "agent-gateway.internal",
+			extra: []int{8443},
+			allow: []string{"agent-gateway.internal:443", "agent-gateway.internal:8443"},
+			deny:  []string{"agent-gateway.internal:8080", "agent-gateway.internal:9090", "agent-gateway.internal"},
+		},
+		{
+			name:  "wildcard allowlist entry",
+			host:  "*.example.com",
+			allow: []string{"runner.example.com:443", "a.b.example.com:443"},
+			deny:  []string{"runner.example.com:22", "example.com.evil.test:443"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re, err := regexp.Compile(connectAuthorityRegex(tc.host, tc.extra))
+			if err != nil {
+				t.Fatalf("connectAuthorityRegex(%q, %v) is not a valid RE2 regex: %v", tc.host, tc.extra, err)
+			}
+			for _, authority := range tc.allow {
+				if !re.MatchString(authority) {
+					t.Errorf("regex %q must allow CONNECT authority %q", re.String(), authority)
+				}
+			}
+			for _, authority := range tc.deny {
+				if re.MatchString(authority) {
+					t.Errorf("regex %q must reject CONNECT authority %q", re.String(), authority)
+				}
+			}
+		})
+	}
+}
+
+// TestConnectDomainsEnumerateAllowedPorts asserts each allowlisted virtual
+// host gets the bare host domain (absolute-form plain-HTTP requests) plus one
+// port-suffixed domain per allowed CONNECT port, sorted and deduped.
+func TestConnectDomainsEnumerateAllowedPorts(t *testing.T) {
+	got := connectDomains("api.github.com", []int{8443, 443})
+	want := []string{"api.github.com", "api.github.com:443", "api.github.com:8443"}
+	if len(got) != len(want) {
+		t.Fatalf("connectDomains() = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("connectDomains() = %#v, want %#v", got, want)
+		}
 	}
 }
 

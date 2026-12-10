@@ -584,7 +584,8 @@ func buildAgentConfigMap(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.Age
 
 // mergedEgressAllowlist returns the deduped, sorted static allowlist merged
 // from cluster defaults, toolchain, deployment, and MCP egressAllowlists.
-// It feeds both the squid ACL lines and the decision-point --allow args.
+// It feeds both the generated Envoy allowlist entries and the
+// decision-point --allow args.
 func mergedEgressAllowlist(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, opts Options) []string {
 	seen := map[string]struct{}{}
 	var domains []string

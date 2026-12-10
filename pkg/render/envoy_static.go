@@ -21,17 +21,23 @@ import (
 //
 //   - has no ext_proc HTTP filter and no decision-point cluster,
 //   - runs one HttpConnectionManager with upgrade_configs: CONNECT and
-//     strip_any_host_port: true. The strip is load-bearing: a CONNECT
-//     target carries an explicit port (CONNECT api.github.com:443) while
-//     the listener port is 10000, so the default strip_matching_host_port
-//     would leave :authority as "api.github.com:443" and it would never
-//     match domains: ["api.github.com"]. Envoy restores the original
-//     CONNECT target port upstream once the tunnel is established.
-//   - pairs one virtual_host per allowlisted/endpoint host with a
-//     :443-scoped CONNECT route (EGR-10a: allowlisted CONNECT routes match
-//     :443 plus any explicit external HTTPS endpoint port; every other
-//     CONNECT — allowed hosts on other ports included — falls through to a
-//     403 direct_response), and
+//     deliberately NO port-stripping option (neither
+//     strip_matching_host_port nor strip_any_host_port). A CONNECT target
+//     carries an explicit port (CONNECT api.github.com:443), so :authority
+//     reaches routing as "api.github.com:443"; keeping the port visible is
+//     what makes EGR-10a (port-scoped CONNECT) enforceable, because
+//     strip_any_host_port removes the host/authority port "before any
+//     processing of request by HTTP filters or routing", which would make
+//     any :authority port check unreachable. Envoy still dials the original
+//     CONNECT target (host and port) upstream for the tunnel.
+//   - pairs one virtual_host per allowlisted/endpoint host with domains for
+//     the bare host plus host:<allowed port> (the port-suffixed domains are
+//     what a CONNECT authority matches once routing keeps the port), and a
+//     CONNECT route whose :authority regex anchors on an explicit allowed
+//     port: :443 plus any explicit external HTTPS endpoint port
+//     (EGR-10a). Every other CONNECT — allowed hosts on other ports, and
+//     port-less CONNECT targets — falls through to the per-host 403
+//     direct_response, and
 //   - keeps a final catch-all domains: ["*"] virtual host whose routes
 //     return the ratified 403 direct_response (x-agentrunner-egress-reason
 //     header + EGRESS_HOST_NOT_ALLOWED body) for everything else.
@@ -111,25 +117,73 @@ func endpointPortsByHost(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedM
 
 // connectAuthorityRegex builds the :authority constraint for an allowlisted
 // host's CONNECT route: the host itself (with "*.example.com" allowlist
-// entries expanding to any number of subdomain labels) plus :443 and any
-// explicitly pinned HTTPS endpoint ports.
+// entries expanding to any number of subdomain labels) followed by a
+// MANDATORY allowed port — :443 plus any explicitly pinned HTTPS endpoint
+// port. The port is required, not optional: because the bootstrap does not
+// strip the host/authority port (see the file header), a CONNECT to an
+// allowlisted host on a disallowed port (CONNECT api.github.com:22) or with
+// no port at all fails this regex and falls through to the per-host 403
+// deny route (EGR-10a). (?i) matches Envoy's case-insensitive virtual-host
+// domain matching so mixed-case CONNECT authorities behave like lowercase
+// ones.
 func connectAuthorityRegex(host string, extraPorts []int) string {
 	hostPart := regexp.QuoteMeta(host)
 	if rest, ok := strings.CutPrefix(host, "*."); ok {
 		hostPart = `(?:[A-Za-z0-9-]+\.)*` + regexp.QuoteMeta(rest)
 	}
-	ports := append([]int{443}, extraPorts...)
-	sort.Ints(ports)
+	ports := connectPorts(extraPorts)
 	parts := make([]string, 0, len(ports))
-	seen := map[int]struct{}{}
 	for _, p := range ports {
+		parts = append(parts, ":"+strconv.Itoa(p))
+	}
+	portPart := strings.Join(parts, "|")
+	if len(parts) > 1 {
+		// More than one allowed port: group the alternation so the host
+		// regex is anchored ("^host(:443|:8443)$", never "^host:443|:8443$").
+		portPart = "(" + portPart + ")"
+	}
+	return "(?i)^" + hostPart + portPart + "$"
+}
+
+// connectPorts returns the CONNECT ports allowed for a host: :443 plus any
+// explicitly pinned HTTPS endpoint ports, deduped and sorted.
+func connectPorts(extraPorts []int) []int {
+	seen := map[int]struct{}{}
+	out := make([]int, 0, len(extraPorts)+1)
+	for _, p := range append([]int{443}, extraPorts...) {
+		if p <= 0 {
+			continue
+		}
 		if _, dup := seen[p]; dup {
 			continue
 		}
 		seen[p] = struct{}{}
-		parts = append(parts, ":"+strconv.Itoa(p))
+		out = append(out, p)
 	}
-	return "^" + hostPart + "(" + strings.Join(parts, "|") + ")?$"
+	sort.Ints(out)
+	return out
+}
+
+// connectDomains renders the virtual_host domains list for an allowlisted
+// host: the bare host (absolute-form plain-HTTP requests) plus one port-
+// suffixed domain per allowed CONNECT port. Suffix wildcard hosts work the
+// same way ("*.example.com:443" matches any subdomain's :443 authority).
+func connectDomains(host string, extraPorts []int) []string {
+	out := []string{host}
+	for _, p := range connectPorts(extraPorts) {
+		out = append(out, host+":"+strconv.Itoa(p))
+	}
+	return out
+}
+
+// yamlDomainList renders domains as a YAML flow sequence of single-quoted
+// scalars.
+func yamlDomainList(domains []string) string {
+	quoted := make([]string, 0, len(domains))
+	for _, d := range domains {
+		quoted = append(quoted, yamlSingleQuoted(d))
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
 }
 
 // yamlSingleQuoted renders s as a YAML single-quoted scalar (safe for the
@@ -188,14 +242,18 @@ static_resources:
                 # explicit proxy (CONNECT <host>:443).
                 upgrade_configs:
                   - upgrade_type: "CONNECT"
-                # strip_any_host_port: a CONNECT target carries an explicit
-                # port (CONNECT api.github.com:443) while the listener port
-                # is 10000, so the default strip_matching_host_port would
-                # leave :authority as "api.github.com:443" and it would
-                # never match domains: ["api.github.com"]. Stripping any
-                # port makes the virtual_host domain match; Envoy restores
-                # the original CONNECT target port upstream for tunnels.
-                strip_any_host_port: true
+                # DELIBERATELY ABSENT: strip_matching_host_port / strip_any_host_port.
+                # A CONNECT target carries an explicit port (CONNECT
+                # api.github.com:443), and Envoy removes the host/authority
+                # port "before any processing of request by HTTP filters or
+                # routing" when either strip option is set — which would make
+                # the per-host :authority port regex below unreachable and
+                # silently allow CONNECT to allowlisted hosts on ANY port
+                # (EGR-10a). Leaving the port in :authority is what lets the
+                # routes scope tunnels to :443 plus the explicitly pinned
+                # external HTTPS endpoint ports; every virtual_host therefore
+                # lists host and host:<allowed port> domains. Envoy still
+                # dials the original CONNECT target host and port upstream.
                 http_filters:
                   - name: envoy.filters.http.dynamic_forward_proxy
                     typed_config:
@@ -216,16 +274,22 @@ static_resources:
 `)
 
 	for _, host := range domains {
-		regex := connectAuthorityRegex(host, sortedInts(extraPorts[host]))
+		extra := sortedInts(extraPorts[host])
+		regex := connectAuthorityRegex(host, extra)
 		fmt.Fprintf(&b, "                    # %s: allowlisted host.\n", host)
 		fmt.Fprintf(&b, "                    - name: allow-%s\n", host)
-		fmt.Fprintf(&b, "                      domains: [%s]\n", yamlSingleQuoted(host))
+		// The bare host domain serves absolute-form plain-HTTP requests;
+		// the host:<port> domains are what CONNECT authorities match, since
+		// the bootstrap keeps the CONNECT target port in :authority.
+		fmt.Fprintf(&b, "                      domains: %s\n", yamlDomainList(connectDomains(host, extra)))
 		fmt.Fprintf(&b, "                      routes:\n")
 		// EGR-10a: CONNECT tunnels are scoped to :443 plus any explicit
-		// external HTTPS endpoint port for this host; the header constraint
-		// also pins the route to the exact virtual_host host. Any CONNECT
-		// that falls through to the deny route below is rejected with the
-		// ratified 403 convention instead of reaching the proxy.
+		// external HTTPS endpoint port for this host. The regex requires an
+		// explicit allowed port (no port-less alternative), so a CONNECT to
+		// an allowlisted host on any other port — and any port-less CONNECT —
+		// misses this route and falls through to the deny route below, which
+		// rejects it with the ratified 403 convention instead of reaching the
+		// proxy.
 		fmt.Fprintf(&b, "                        - name: allow-%s-connect\n", host)
 		fmt.Fprintf(&b, "                          match:\n")
 		fmt.Fprintf(&b, "                            connect_matcher: {}\n")

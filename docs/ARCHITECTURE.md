@@ -83,7 +83,9 @@ no ext_proc filter, no decision-point sidecar, no `EgressGrant` CRD, and no
 external dependency — the pod runs with
 `automountServiceAccountToken: false` and no Kubernetes API access at all.
 CONNECT targets are port-scoped (`:443` plus any explicit external HTTPS
-endpoint port); everything else on the CONNECT path is denied.
+endpoint port): the bootstrap keeps the `CONNECT` target port in `:authority`
+(no `strip_any_host_port`), so every other port — and any port-less `CONNECT`
+— falls through to the `403` deny route.
 
 ### Dynamic mode (`spec.agent.egress.mode: dynamic`)
 
