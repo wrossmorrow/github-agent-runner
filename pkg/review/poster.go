@@ -54,7 +54,9 @@ var trustedImageHostSuffixes = []string{"github.com", "githubusercontent.com", "
 // Destination URLs are classified fail-closed against WHATWG URL semantics
 // (browsers and the Node-based Camo proxy), so scheme-only and backslash URL
 // forms that Go's url.Parse cannot split into scheme+host are also defanged.
-// Content
+// Input line endings are normalized CRLF/CR -> LF first (GitHub renders both
+// identically) so the literal-"\n" paragraph, fence, and code-span scans
+// cannot be bypassed with CRLF line endings. Content
 // inside fenced code blocks (``` and ~~~ fences) and inline code spans is left
 // byte-identical so code samples render unchanged. Image constructs spanning
 // line breaks (e.g. alt text broken across lines) are handled. Known residual
@@ -64,6 +66,17 @@ var trustedImageHostSuffixes = []string{"github.com", "githubusercontent.com", "
 func SanitizeOutboundMarkdown(md string) string {
 	if !strings.Contains(md, "!") && !strings.Contains(strings.ToLower(md), "<img") {
 		return md
+	}
+	// Normalize line endings to LF before any scanning: CommonMark parsers
+	// (including the cmark build behind Camo) treat CRLF/CR as equivalent to
+	// LF, but the fence, paragraph, and code-span scans below match literal
+	// "\n" sequences, so raw CRLF input would otherwise defeat blank-line
+	// bounds (e.g. code spans crossing paragraphs or reference-definition
+	// lines being skipped). GitHub renders CRLF and LF identically, so the
+	// rewrite is invisible in the posted comment.
+	if strings.Contains(md, "\r") {
+		md = strings.ReplaceAll(md, "\r\n", "\n")
+		md = strings.ReplaceAll(md, "\r", "\n")
 	}
 	lines := strings.Split(md, "\n")
 	// Mark fence delimiter lines and all lines inside an open fence: fenced
@@ -137,6 +150,16 @@ func fenceMarker(line string) (byte, int, bool) {
 	if n < 3 {
 		return 0, 0, false
 	}
+	// CommonMark forbids a backtick in a backtick fence's info string ("If
+	// the info string comes after a backtick fence, it may not contain any
+	// backtick characters"), so ```a`b is not a fence: accepting it as an
+	// opener would fence off content that GitHub renders as ordinary
+	// markdown — images included — and pass it through byte-identical. The
+	// restriction applies only to '`'; tilde fences may legally carry
+	// backticks in their info string.
+	if ch == '`' && strings.ContainsRune(line[i+n:], '`') {
+		return 0, 0, false
+	}
 	return ch, n, true
 }
 
@@ -151,7 +174,15 @@ func sanitizeMarkdownText(text string) string {
 		switch {
 		case text[i] == '`':
 			n := backtickRunLen(text, i)
-			end := closingBacktickRun(text, i+n, n)
+			// Bound the closing-run search to the current paragraph: CommonMark
+			// code spans cannot cross a blank line, so pairing the run with a
+			// later-paragraph backtick would copy everything in between —
+			// including an external image GitHub would still render — through
+			// verbatim. An unmatched run then falls into the literal-text
+			// branch below, which is exactly how GitHub parses it. (The text
+			// is LF-normalized by SanitizeOutboundMarkdown, so "\n\n" is the
+			// only blank-line form.)
+			end := closingBacktickRun(paragraphCapped(text, i+n), i+n, n)
 			if end < 0 {
 				// Unterminated code span: CommonMark treats the backtick run as
 				// literal text and keeps parsing the rest as normal inline
@@ -354,12 +385,9 @@ func codeSpanRegions(text string) [][2]int {
 		}
 		n := backtickRunLen(text, pos)
 		// Limit the closing-run search to the current paragraph: a code span
-		// cannot contain a blank line.
-		search := text
-		if idx := strings.Index(text[pos+n:], "\n\n"); idx >= 0 {
-			search = text[:pos+n+idx]
-		}
-		end := closingBacktickRun(search, pos+n, n)
+		// cannot contain a blank line. The text is LF-normalized by
+		// SanitizeOutboundMarkdown, so "\n\n" is the only blank-line form.
+		end := closingBacktickRun(paragraphCapped(text, pos+n), pos+n, n)
 		if end < 0 {
 			// Unterminated run: literal text (CommonMark), keeps scanning.
 			pos += n
@@ -383,6 +411,18 @@ func coveredByCodeSpan(regions [][2]int, pos int) bool {
 		}
 	}
 	return false
+}
+
+// paragraphCapped bounds a closing-code-span search that starts at offset i
+// in text to the current paragraph: it returns text truncated at the next
+// blank line, or the full text when no blank line follows. A code span cannot
+// contain a blank line (CommonMark), so a closing run past that point would
+// pair across a paragraph boundary.
+func paragraphCapped(text string, i int) string {
+	if idx := strings.Index(text[i:], "\n\n"); idx >= 0 {
+		return text[:i+idx]
+	}
+	return text
 }
 
 func backtickRunLen(s string, i int) int {

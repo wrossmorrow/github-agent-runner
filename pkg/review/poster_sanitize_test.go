@@ -128,7 +128,9 @@ func TestSanitizeOutboundMarkdownHTMLImgTags(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := SanitizeOutboundMarkdown(tc.in)
 			if tc.wantChanged {
-				if got != removedImagePlaceholder+" trailing" && got != removedImagePlaceholder {
+				// CR-only line endings are normalized to LF up front, so a CR
+				// that terminated a tag may leave a trailing newline.
+				if got != removedImagePlaceholder+" trailing" && got != removedImagePlaceholder && got != removedImagePlaceholder+"\n" {
 					t.Fatalf("expected defanged <img>, got %q", got)
 				}
 				if strings.Contains(got, "attacker.com") {
@@ -344,6 +346,76 @@ func TestSanitizeOutboundMarkdownMultiLineCodeSpanPassthrough(t *testing.T) {
 	in = "a `b\n![alt](https://attacker.com/x.png)\nc` end\n"
 	if got := SanitizeOutboundMarkdown(in); got != in {
 		t.Fatalf("multi-line code span content was rewritten:\ngot:\n%q\nwant:\n%q", got, in)
+	}
+}
+
+func TestSanitizeOutboundMarkdownBacktickSpanParagraphBound(t *testing.T) {
+	// CommonMark code spans cannot cross a blank line: an opening backtick
+	// whose only match lies in a later paragraph is literal text, and an
+	// image between the two runs must still be defanged (GitHub renders it).
+	in := "`unterminated-in-own-paragraph\n\n![leak](https://attacker.com/x.png)\n\n`\n"
+	want := "`unterminated-in-own-paragraph\n\n" + removedImagePlaceholder + "\n\n`\n"
+	if got := SanitizeOutboundMarkdown(in); got != want {
+		t.Fatalf("backtick span crossed a paragraph boundary:\ngot:\n%q\nwant:\n%q", got, want)
+	}
+
+	// A span that closes within the same paragraph still passes through
+	// verbatim even across a single (non-blank) line break.
+	in = "``open\n![alt](https://attacker.com/x.png)\nclose`` rest\n"
+	if got := SanitizeOutboundMarkdown(in); got != in {
+		t.Fatalf("same-paragraph code span was rewritten:\ngot:\n%q\nwant:\n%q", got, in)
+	}
+}
+
+func TestSanitizeOutboundMarkdownCRLFLineEndings(t *testing.T) {
+	// CRLF input is normalized to LF, so the paragraph-bounded code-span and
+	// reference-definition scans behave as they do for LF documents (the
+	// reference definition must be defanged, not skipped by a CRLF-blind
+	// "\n\n" blank-line search).
+	in := "`code\r\n\r\n[ref]: https://attacker.com/x.png\r\n\r\n![a][ref]\r\n\r\n`\r\n"
+	got := SanitizeOutboundMarkdown(in)
+	if strings.Contains(got, "attacker.com") || !strings.Contains(got, "[ref]: #") {
+		t.Fatalf("CRLF document bypassed reference-definition defanging:\n%q", got)
+	}
+
+	// A stray opening backtick in one paragraph must not pair with a later
+	// backtick across CRLF paragraph boundaries.
+	in = "`open\r\n\r\n![leak](https://attacker.com/x.png)\r\n\r\n`\r\n"
+	got = SanitizeOutboundMarkdown(in)
+	if strings.Contains(got, "attacker.com") || !strings.Contains(got, removedImagePlaceholder) {
+		t.Fatalf("CRLF document bypassed inline-span paragraph bound:\n%q", got)
+	}
+
+	// Bare CR (old-Mac line endings) is normalized too.
+	in = "`open\r\r![leak](https://attacker.com/x.png)\r"
+	if got := SanitizeOutboundMarkdown(in); strings.Contains(got, "attacker.com") {
+		t.Fatalf("CR-only line endings bypassed sanitization:\n%q", got)
+	}
+}
+
+func TestSanitizeOutboundMarkdownBacktickFenceInfoString(t *testing.T) {
+	// CommonMark forbids a backtick in a backtick fence's info string, so
+	// ```a`b is not a fence opener: the sanitizer must not invent a fenced
+	// region around an image GitHub renders as a real image.
+	in := "```a`b\n![leak](https://attacker.com/x.png)\n```\n"
+	want := "```a`b\n" + removedImagePlaceholder + "\n```\n"
+	if got := SanitizeOutboundMarkdown(in); got != want {
+		t.Fatalf("backtick-in-info fence line hijacked fence state:\ngot:\n%q\nwant:\n%q", got, want)
+	}
+
+	// Inside an open fence such a line is content (a closing fence may carry
+	// no info string), so it and the following lines pass through
+	// byte-identical — matching CommonMark, where they really are code.
+	in = "```\n```a`b\n![](https://attacker.com/x.png)\n```\n"
+	if got := SanitizeOutboundMarkdown(in); got != in {
+		t.Fatalf("backtick-in-info line inside fence mishandled:\ngot:\n%q\nwant:\n%q", got, in)
+	}
+
+	// Tilde fences may legally contain backticks in their info string and
+	// remain fences.
+	in = "~~~a`b\n![x](https://attacker.com/y.png)\n~~~\n"
+	if got := SanitizeOutboundMarkdown(in); got != in {
+		t.Fatalf("tilde fence with backtick info string was not treated as a fence:\ngot:\n%q\nwant:\n%q", got, in)
 	}
 }
 
