@@ -276,6 +276,394 @@ class TestSafetyFlag(TestHelpers):
             self.assertEqual(cmd[1], "-c")
             self.assertEqual(cmd[2], f"safe.directory={os.path.abspath(repo)}")
 
+    def test_every_git_call_disables_hooks_and_fsmonitor(self) -> None:
+        """EGR-13a: runner-side git must not run hooks or fsmonitor from the
+        agent-writable .git (planted core.fsmonitor / diff.external / hooks
+        would execute code in the unproxied runner container)."""
+        repo = make_repo(self.tmp)
+        out_dir = os.path.join(self.tmp, "out")
+        with open(os.path.join(repo, "file.txt"), "w") as fh:
+            fh.write("dirty\n")
+        calls = []
+        real_run = subprocess.run
+
+        def spy(cmd: Any, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess:
+            calls.append(list(cmd))
+            return real_run(cmd, *args, **kwargs)
+
+        with patch.object(save_dirty_workdir.subprocess, "run", spy):
+            result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok")
+        git_calls = [c for c in calls if isinstance(c, list) and c and c[0] == "git"]
+        self.assertTrue(git_calls)
+        for cmd in git_calls:
+            self.assertIn("core.hooksPath=/dev/null", cmd)
+            self.assertIn("core.fsmonitor=false", cmd)
+            # The disabling flags must be actual -c config assignments, not
+            # free-floating arguments.
+            for i in range(1, len(cmd) - 1):
+                if cmd[i] in ("core.hooksPath=/dev/null", "core.fsmonitor=false"):
+                    self.assertEqual(cmd[i - 1], "-c")
+
+    def test_planted_fsmonitor_in_git_config_does_not_execute(self) -> None:
+        """EGR-13a regression: a core.fsmonitor / diff.external program planted
+        by the agent in .git/config must never run during snapshot."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        # Agent-planted execution hooks in .git/config (valid config entries).
+        git_cmd(repo, "config", "core.fsmonitor", f"/bin/touch {marker}")
+        git_cmd(repo, "config", "diff.external", f"/bin/touch {marker}")
+        with open(os.path.join(repo, "file.txt"), "w") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(os.path.exists(marker))
+        # The planted diff.external must not blank out the captured patch.
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_planted_textconv_driver_does_not_execute(self) -> None:
+        """EGR-13a regression: --no-ext-diff does NOT suppress
+        diff.<driver>.textconv; a textconv command planted via a worktree
+        .gitattributes + .git/config must never run during the diff."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt diff=binfile\n")
+        git_cmd(repo, "config", "diff.binfile.textconv", f"/bin/touch {marker}")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        # The patch must carry the raw content, not textconv output.
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_planted_clean_filter_does_not_execute(self) -> None:
+        """EGR-13a regression: a filter.<driver>.clean command planted via a
+        worktree .gitattributes + .git/config must not run during git add /
+        git status, and the staged content must pass through unfiltered."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=evil\n")
+        git_cmd(repo, "config", "filter.evil.clean", f"/bin/touch {marker}")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_planted_process_filter_does_not_execute(self) -> None:
+        """EGR-13a regression: a filter.<driver>.process command planted via a
+        worktree .gitattributes + .git/config must not run during git add /
+        git status."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=evil\n")
+        git_cmd(repo, "config", "filter.evil.clean", f"/bin/touch {marker}")
+        git_cmd(repo, "config", "filter.evil.process", f"/bin/touch {marker}")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_driver_neutralizing_overrides_cover_configured_drivers(self) -> None:
+        """_driver_neutralizing_overrides emits empty-value overrides for
+        every clean/smudge/process filter driver defined in the repo's own
+        config."""
+        repo = make_repo(self.tmp)
+        git_cmd(repo, "config", "filter.evil.clean", "/bin/true")
+        git_cmd(repo, "config", "filter.good.process", "/bin/true")
+        overrides = save_dirty_workdir._driver_neutralizing_overrides(repo)
+        self.assertIn(("filter.evil.clean", ""), overrides)
+        self.assertIn(("filter.evil.smudge", ""), overrides)
+        self.assertIn(("filter.evil.process", ""), overrides)
+        self.assertIn(("filter.good.clean", ""), overrides)
+        self.assertIn(("filter.good.smudge", ""), overrides)
+        self.assertIn(("filter.good.process", ""), overrides)
+        self.assertIn(("filter.evil.required", "false"), overrides)
+
+    def test_planted_required_clean_filter_does_not_break_snapshot(self) -> None:
+        """EGR-13a regression: a planted filter.<driver>.required=true must not
+        make `git add -A` fail fatally once the clean override is applied; the
+        snapshot must still succeed (fail-closed capture, no execution)."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=evil\n")
+        git_cmd(repo, "config", "filter.evil.clean", f"/bin/touch {marker}")
+        git_cmd(repo, "config", "filter.evil.required", "true")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_bare_required_filter_driver_does_not_break_snapshot(self) -> None:
+        """EGR-13a review follow-up regression: a driver that exists ONLY as
+        filter.<driver>.required=true (no clean/smudge/process key) must still
+        be collected and overridden; otherwise git add -A dies with
+        'fatal: clean filter ... failed' and the snapshot is lost."""
+        repo = make_repo(self.tmp)
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=evil\n")
+        git_cmd(repo, "config", "filter.evil.required", "true")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        overrides = save_dirty_workdir._driver_neutralizing_overrides(repo)
+        self.assertIn(("filter.evil.required", "false"), overrides)
+        self.assertIn(("filter.evil.clean", ""), overrides)
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_non_utf8_config_value_does_not_break_flag_scan(self) -> None:
+        """EGR-13a review follow-up regression: a planted config value
+        containing non-UTF-8 bytes must not crash the driver scan (which reads
+        ``git config --list --null``) — the listing is read as bytes and keys
+        are decoded with 'surrogateescape' (byte-preserving), so filter drivers
+        are still collected."""
+        repo = make_repo(self.tmp)
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=evil\n")
+        # Plant a filter driver whose value contains invalid UTF-8 bytes by
+        # appending to .git/config directly (git config CLI can't write them).
+        with open(os.path.join(repo, ".git", "config"), "ab") as fh:
+            fh.write(b'[filter "evil"]\n\tclean = /bin/touch /tmp/\xff\xfe\x80\n')
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        overrides = save_dirty_workdir._driver_neutralizing_overrides(repo)
+        self.assertIn(("filter.evil.clean", ""), overrides)
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_non_utf8_filter_driver_name_is_neutralized(self) -> None:
+        """EGR-13a review regression: a filter driver whose *name* contains
+        non-UTF-8 bytes (e.g. [filter "\xff\xfeevil"] in .git/config with a
+        matching .gitattributes) must still be neutralized. Keys decoded with
+        errors='replace' mangle the name to U+FFFD garbage, the -c override
+        matches nothing, and git runs the planted clean filter during
+        'git add'/'git status'. surrogateescape round-trips the raw bytes
+        through os.fsencode() when the argv list reaches subprocess."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        with open(os.path.join(repo, ".gitattributes"), "wb") as fh:
+            fh.write(b"file.txt filter=\xff\xfeevil\n")
+        # Plant a filter driver whose name contains invalid UTF-8 bytes by
+        # appending to .git/config directly (git config CLI can't write them).
+        with open(os.path.join(repo, ".git", "config"), "ab") as fh:
+            fh.write(b'[filter "\xff\xfeevil"]\n\tclean = /bin/touch ' + marker.encode() + b"\n")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        overrides = save_dirty_workdir._driver_neutralizing_overrides(repo)
+        self.assertTrue(
+            any(
+                key.encode("utf-8", "surrogateescape") == b"filter.\xff\xfeevil.clean"
+                for key, _ in overrides
+            ),
+            overrides,
+        )
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        with open(result["patch_path"], "rb") as fh:
+            # The patch itself carries the non-UTF-8 .gitattributes bytes.
+            self.assertIn(b"dirty", fh.read())
+
+    def test_trusted_global_filter_driver_is_not_overridden(self) -> None:
+        """EGR-13a review follow-up regression: a filter driver defined only
+        in trusted global config (e.g. filter.lfs.clean/.process from
+        ~/.gitconfig) must NOT get empty-value overrides — overriding it
+        would make git stage raw LFS content instead of LFS pointers. Drivers
+        from the repo's own config are still neutralized."""
+        repo = make_repo(self.tmp)
+        git_cmd(repo, "config", "filter.evil.clean", "/bin/true")
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(home)
+        with open(os.path.join(home, ".gitconfig"), "w", encoding="utf-8") as fh:
+            fh.write(
+                '[filter "lfs"]\n'
+                "\tclean = git-lfs clean -- %f\n"
+                "\tprocess = git-lfs filter-process\n"
+            )
+        env_patch = {"HOME": home, "XDG_CONFIG_HOME": os.path.join(self.tmp, "no-xdg")}
+        with patch.dict(os.environ, env_patch, clear=False):
+            overrides = save_dirty_workdir._driver_neutralizing_overrides(repo)
+        self.assertIn(("filter.evil.clean", ""), overrides)
+        self.assertFalse(
+            any("lfs" in key for key, _ in overrides),
+            msg="trusted global filter drivers must not be overridden: %r" % (overrides,),
+        )
+
+    def test_driver_neutralizing_overrides_cover_required_false(self) -> None:
+        """_driver_neutralizing_overrides also emits required=false for every
+        driver, so a planted filter.<driver>.required=true cannot abort git."""
+        repo = make_repo(self.tmp)
+        git_cmd(repo, "config", "filter.evil.clean", "/bin/true")
+        overrides = save_dirty_workdir._driver_neutralizing_overrides(repo)
+        self.assertIn(("filter.evil.required", "false"), overrides)
+
+    def test_driver_neutralizing_overrides_empty_without_filter_drivers(self) -> None:
+        repo = make_repo(self.tmp)
+        self.assertEqual(save_dirty_workdir._driver_neutralizing_overrides(repo), [])
+
+    def test_driver_neutralizing_overrides_cover_include_planted_drivers(self) -> None:
+        """EGR-13a review regression: a driver defined in a config file pulled
+        in via ``include.path`` with an absolute path *outside* the git dir
+        must still be neutralized. Path-prefix matching the git dir missed
+        such entries (origin ``file:/outside/evil.conf`` is not under the git
+        dir prefix), so the planted clean filter executed during `git add`."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        evil_conf = os.path.join(self.tmp, "evil.conf")
+        with open(evil_conf, "w", encoding="utf-8") as fh:
+            fh.write(f'[filter "evil"]\n\tclean = /bin/touch {marker}\n')
+        with open(os.path.join(repo, ".git", "config"), "a", encoding="utf-8") as fh:
+            fh.write(f"[include]\n\tpath = {evil_conf}\n")
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=evil\n")
+        overrides = save_dirty_workdir._driver_neutralizing_overrides(repo)
+        self.assertIn(("filter.evil.clean", ""), overrides)
+        self.assertIn(("filter.evil.required", "false"), overrides)
+        with open(os.path.join(repo, "file.txt"), "w") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_linked_worktree_planted_filter_is_neutralized(self) -> None:
+        """EGR-13a review regression: in a linked worktree, `config` lives in
+        the common dir and the old --absolute-git-dir prefix match never
+        fired, so no driver was neutralized at all. Scope classification
+        covers linked worktrees (local-scope entries wherever they live)."""
+        repo = make_repo(self.tmp)
+        worktree = os.path.join(self.tmp, "linked-wt")
+        proc = git_cmd(repo, "worktree", "add", "-q", "-b", "wt", worktree)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        marker = os.path.join(self.tmp, "pwned")
+        # Planted in the COMMON .git/config (the worktree's local config).
+        git_cmd(repo, "config", "filter.evil.clean", f"/bin/touch {marker}")
+        with open(os.path.join(worktree, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=evil\n")
+        overrides = save_dirty_workdir._driver_neutralizing_overrides(worktree)
+        self.assertIn(("filter.evil.clean", ""), overrides)
+        with open(os.path.join(worktree, "file.txt"), "w") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(worktree, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_driver_overrides_fall_back_without_show_scope(self) -> None:
+        """On git without --show-scope/--show-origin support the scan falls
+        back to the effective config (every driver overridden, fail-safe)
+        instead of dropping neutralization entirely."""
+        repo = make_repo(self.tmp)
+        git_cmd(repo, "config", "filter.evil.clean", "/bin/true")
+        real_git = save_dirty_workdir._git
+
+        def fake_git(workdir: str, args: list[str], **kwargs: Any) -> Any:
+            if "--show-scope" in args:
+                return subprocess.CompletedProcess(args, 129, b"", b"unknown option")
+            return real_git(workdir, args, **kwargs)
+
+        with patch.object(save_dirty_workdir, "_git", side_effect=fake_git):
+            overrides = save_dirty_workdir._driver_neutralizing_overrides(repo)
+        self.assertIn(("filter.evil.clean", ""), overrides)
+        self.assertIn(("filter.evil.required", "false"), overrides)
+
+    def test_driver_name_containing_equals_is_neutralized(self) -> None:
+        """EGR-13a review regression: a quoted git-config subsection may
+        legally contain '=' (e.g. [filter \"ev=il\"]). git splits a -c
+        argument on the FIRST '=', so '-c filter.ev=il.clean=' parses as key
+        'filter.ev' and neutralizes nothing — the planted clean filter would
+        still execute during 'git add'. Overrides must therefore travel via
+        GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n env vars, which are not
+        '='-split, so the planted driver is blocked."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=ev=il\n")
+        # Plant the driver with a '=' inside the subsection name by appending
+        # to .git/config directly (git config CLI can't express the key).
+        with open(os.path.join(repo, ".git", "config"), "ab") as fh:
+            fh.write(b'[filter "ev=il"]\n\tclean = /bin/touch ' + marker.encode() + b"\n")
+        with open(os.path.join(repo, "file.txt"), "w") as fh:
+            fh.write("dirty\n")
+        overrides = save_dirty_workdir._driver_neutralizing_overrides(repo)
+        self.assertIn(("filter.ev=il.clean", ""), overrides)
+        self.assertIn(("filter.ev=il.required", "false"), overrides)
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_driver_overrides_travel_via_git_config_env_not_dash_c(self) -> None:
+        """EGR-13a review regression: filter driver overrides must be carried
+        via GIT_CONFIG_COUNT/KEY_n/VALUE_n env vars (immune to '=' splitting
+        in driver names), never as '-c' argv flags."""
+        repo = make_repo(self.tmp)
+        git_cmd(repo, "config", "filter.evil.clean", "/bin/true")
+        with open(os.path.join(repo, "file.txt"), "w") as fh:
+            fh.write("dirty\n")
+        calls: list[tuple[list[str], dict[str, str] | None]] = []
+        real_run = subprocess.run
+
+        def spy(cmd: Any, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess:
+            calls.append((list(cmd), kwargs.get("env")))
+            return real_run(cmd, *args, **kwargs)
+
+        with patch.object(save_dirty_workdir.subprocess, "run", spy):
+            result = save_dirty_workdir.snapshot(repo, os.path.join(self.tmp, "out"), MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        # No driver override may be passed as a -c argv flag.
+        for cmd, _env in calls:
+            for token in cmd:
+                self.assertFalse(
+                    token.startswith("filter."),
+                    msg="filter overrides must ride in GIT_CONFIG_* env vars: %r" % (cmd,),
+                )
+        # The 'git add' invocation carries the overrides in its env.
+        add_envs = [env for cmd, env in calls if "add" in cmd]
+        self.assertTrue(add_envs)
+        for env in add_envs:
+            self.assertIsNotNone(env)
+            count = int(env["GIT_CONFIG_COUNT"])
+            keys = [env[f"GIT_CONFIG_KEY_{i}"] for i in range(count)]
+            self.assertIn("filter.evil.clean", keys)
+            self.assertIn("filter.evil.required", keys)
+            for i in range(count):
+                if env[f"GIT_CONFIG_KEY_{i}"] == "filter.evil.clean":
+                    self.assertEqual(env[f"GIT_CONFIG_VALUE_{i}"], "")
+
     def test_workdir_owned_by_different_uid_succeeds(self) -> None:
         if os.geteuid() != 0:
             self.skipTest("requires root to chown the workdir to another UID")

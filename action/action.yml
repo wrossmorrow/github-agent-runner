@@ -159,9 +159,9 @@ runs:
         fi
 
         if [ "$force_with_lease_bool" = "true" ] && [ -d "$GITHUB_WORKSPACE/.git" ]; then
-          git -C "$GITHUB_WORKSPACE" config user.name "agentrunner-bot"
-          git -C "$GITHUB_WORKSPACE" config user.email "agentrunner-bot@users.noreply.github.com"
-          git -C "$GITHUB_WORKSPACE" config core.editor "true"
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$GITHUB_WORKSPACE" config user.name "agentrunner-bot"
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$GITHUB_WORKSPACE" config user.email "agentrunner-bot@users.noreply.github.com"
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$GITHUB_WORKSPACE" config core.editor "true"
         fi
 
         # Grant group-write on the checkout so the agent sidecar (UID 1000) can edit
@@ -171,6 +171,101 @@ runs:
           write_output=true
           chmod -R g+w "$GITHUB_WORKSPACE"
         fi
+
+        # EGR-13a: snapshot .git/config before agentrunnerd runs, into a
+        # 'mktemp -d' directory under a *sticky* parent. The security
+        # rationale is the mktemp permissions plus the parent's sticky bit:
+        # mktemp -d creates the directory mode 0700 owned by the runner, so
+        # the agent sidecar (UID 1000, fsGroup 1001) cannot enter or swap the
+        # snapshotted config; but rename(2) of the directory entry only needs
+        # write+execute on the *parent*, so if the parent (RUNNER_TEMP,
+        # e.g. /home/runner/_work/_temp on the shared volume) is
+        # group-writable WITHOUT the sticky bit, the agent could rename the
+        # snapshot dir away and the trap's restore would fail. Prefer /tmp
+        # (mode 1777, sticky: only the owner may rename entries) whenever the
+        # RUNNER_TEMP directory is not known to be sticky/private.
+        # The agent sidecar gets group-write on the checkout (chmod -R g+w
+        # above, fsGroup 1001) and can plant runner-side code there
+        # (core.fsmonitor / diff.external / hooks) that post-run runner steps
+        # would execute. The EXIT trap restores the snapshot and purges
+        # .git/hooks. Fail-open: a failed snapshot only warns and never fails
+        # the job.
+        git_config_snapshot=""
+        git_config_restore=false
+        if [ -f "$GITHUB_WORKSPACE/.git/config" ]; then
+          git_config_parent="${RUNNER_TEMP:-/tmp}"
+          if [ ! -d "$git_config_parent" ] || ! [ -k "$git_config_parent" ]; then
+            # RUNNER_TEMP is missing or not sticky: fall back to /tmp when
+            # that is sticky, otherwise warn (residual risk: a group-writable
+            # parent still allows the agent to rename the snapshot dir away,
+            # though its 0700 contents stay unreadable).
+            if [ -d /tmp ] && [ -k /tmp ]; then
+              git_config_parent=/tmp
+            else
+              echo "::warning::EGR-13a: neither '$git_config_parent' nor /tmp has the sticky bit; the 0700 snapshot dir could still be renamed away by a writable parent"
+            fi
+          fi
+          git_config_snapshot="$(mktemp -d "$git_config_parent/agentrunnerd-git-config.XXXXXX" 2>/dev/null || true)"
+          if [ -n "$git_config_snapshot" ] && cp "$GITHUB_WORKSPACE/.git/config" "$git_config_snapshot/config" 2>/dev/null; then
+            git_config_restore=true
+          else
+            echo "::warning::EGR-13a: could not snapshot $GITHUB_WORKSPACE/.git/config; skipping post-run restore"
+            # Don't leak the (possibly empty) mktemp dir into RUNNER_TEMP.
+            if [ -n "$git_config_snapshot" ]; then
+              rm -rf "$git_config_snapshot"
+            fi
+            git_config_snapshot=""
+          fi
+        elif [ -e "$GITHUB_WORKSPACE/.git" ]; then
+          # Linked-worktree layout: .git is a gitfile (or some other
+          # non-directory), so there is no $GITHUB_WORKSPACE/.git/config to
+          # snapshot and the trap's hooks purge would target a path under a
+          # regular file. actions/checkout never produces this today, but warn
+          # so the gap is visible if worktrees are ever supported (the
+          # save_dirty_workdir helper still neutralizes planted drivers there,
+          # by config scope rather than path).
+          echo "::warning::EGR-13a: $GITHUB_WORKSPACE/.git is not a directory (linked worktree?); skipping .git/config snapshot"
+        fi
+
+        trap '
+          rm -f "$tmp_out"
+          git_dir_ok=true
+          if [ -L "$GITHUB_WORKSPACE/.git" ]; then
+            # The agent may have replaced .git itself with a symlink to an
+            # attacker-chosen directory; refuse to restore/purge through it
+            # so neither cp nor rm -rf can touch files outside the workspace.
+            echo "::warning::EGR-13a: $GITHUB_WORKSPACE/.git is a symlink; skipping post-run restore and hooks purge"
+            git_dir_ok=false
+            git_config_restore=false
+          fi
+          if [ "$git_config_restore" = "true" ] && [ -f "$git_config_snapshot/config" ]; then
+            if [ -d "$GITHUB_WORKSPACE/.git/config" ]; then
+              # The agent may have replaced .git/config with a real directory;
+              # cp would nest the snapshot inside it and exit 0, silently
+              # skipping the restore. Warn instead of silently skipping.
+              echo "::warning::EGR-13a: $GITHUB_WORKSPACE/.git/config is a directory; could not restore .git/config after the run"
+            else
+              # --remove-destination: the agent may have replaced .git/config
+              # with a symlink; unlink the path first so the snapshot lands on
+              # the path itself instead of following the symlink.
+              cp --remove-destination "$git_config_snapshot/config" "$GITHUB_WORKSPACE/.git/config" \
+                || echo "::warning::EGR-13a: could not restore .git/config after the run"
+            fi
+          fi
+          if [ -n "$git_config_snapshot" ]; then
+            rm -rf "$git_config_snapshot"
+          fi
+          if [ "$git_dir_ok" = "true" ]; then
+            if [ -e "$GITHUB_WORKSPACE/.git" ] && [ ! -d "$GITHUB_WORKSPACE/.git" ]; then
+              # .git is a regular file (linked-worktree gitfile): there is no
+              # hooks directory under it; skip instead of letting rm -rf fail
+              # on a path through a regular file.
+              echo "::warning::EGR-13a: $GITHUB_WORKSPACE/.git is not a directory; skipping hooks purge"
+            else
+              rm -rf "$GITHUB_WORKSPACE/.git/hooks"
+            fi
+          fi
+        ' EXIT
 
         jq -n \
           --arg workspace "$GITHUB_WORKSPACE" \
