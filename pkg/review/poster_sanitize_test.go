@@ -367,6 +367,98 @@ func TestSanitizeOutboundMarkdownBacktickSpanParagraphBound(t *testing.T) {
 	}
 }
 
+func TestSanitizeOutboundMarkdownWhitespaceOnlyBlankLineSpanBound(t *testing.T) {
+	// A blank line may contain only spaces/tabs, so a whitespace-only line
+	// ends the paragraph and a code span cannot pair across it; the image in
+	// the later paragraph must still be defanged (GitHub renders it, Camo
+	// fetches it).
+	for _, blank := range []string{"   ", "\t", " \t \t"} {
+		in := "`x\n![leak](https://attacker.com/x.png)\n" + blank + "\n`"
+		want := "`x\n" + removedImagePlaceholder + "\n" + blank + "\n`"
+		if got := SanitizeOutboundMarkdown(in); got != want {
+			t.Fatalf("whitespace-only blank line (%q) bypassed span bound:\ngot:\n%q\nwant:\n%q", blank, got, want)
+		}
+	}
+}
+
+func TestSanitizeOutboundMarkdownBlockInterruptSpanBound(t *testing.T) {
+	// A code span cannot cross a block boundary: lines that interrupt an open
+	// paragraph (ATX heading, thematic break, blockquote, list markers, HTML
+	// block starts) end the span, so an image in the following block must
+	// still be defanged rather than copied through as fake code-span content.
+	interrupters := []string{
+		"# heading",
+		"### deeper heading",
+		"---",
+		"***",
+		"> quoted",
+		"- item",
+		"1. one",
+		"1) one",
+		"<div>",
+		"<!-- comment -->",
+	}
+	for _, head := range interrupters {
+		in := "`x\n" + head + "\n![leak](https://attacker.com/x.png)\n`"
+		want := "`x\n" + head + "\n" + removedImagePlaceholder + "\n`"
+		if got := SanitizeOutboundMarkdown(in); got != want {
+			t.Fatalf("interrupting line %q bypassed span bound:\ngot:\n%q\nwant:\n%q", head, got, want)
+		}
+	}
+
+	// CommonMark-correct pass-throughs: constructs that do NOT interrupt a
+	// paragraph keep the span paired, so their content stays verbatim.
+	pass := []string{
+		// 4+ indent is continuation content, not a boundary.
+		"a `b\n    continued\n![alt](https://attacker.com/x.png)\nc` end\n",
+		// An ordered list starting above 1 cannot interrupt a paragraph.
+		"a `b\n2. item\n![alt](https://attacker.com/x.png)\nc` end\n",
+		// HTML block type 7 (<span>) cannot interrupt a paragraph.
+		"a `b\n<span>\n![alt](https://attacker.com/x.png)\nc` end\n",
+		// A lone dash or hash run without the heading/bullet shape continues.
+		"a `b\n-hashtag\n![alt](https://attacker.com/x.png)\nc` end\n",
+	}
+	for _, in := range pass {
+		if got := SanitizeOutboundMarkdown(in); got != in {
+			t.Fatalf("non-interrupting line broke a code span:\ngot:\n%q\nwant:\n%q", got, in)
+		}
+	}
+}
+
+func TestSanitizeOutboundMarkdownHTMLEntityDestinations(t *testing.T) {
+	// GitHub decodes HTML character references in image destinations before
+	// Camo ever fetches the URL, so classification must run on the decoded
+	// bytes; entity-encoded external destinations are defanged.
+	in := "![a](&#104;ttps://attacker.com/x.png)\n"
+	if got := SanitizeOutboundMarkdown(in); got != removedImagePlaceholder+"\n" {
+		t.Fatalf("entity-encoded external image was not defanged:\ngot:\n%q", got)
+	}
+	in = "![a](&#104;&#116;&#116;&#112;&#115;://attacker.com/x.png)\n"
+	if got := SanitizeOutboundMarkdown(in); got != removedImagePlaceholder+"\n" {
+		t.Fatalf("fully entity-encoded external image was not defanged:\ngot:\n%q", got)
+	}
+	in = "<img src=\"&#104;ttps://attacker.com/x.png\">\n"
+	if got := SanitizeOutboundMarkdown(in); got != removedImagePlaceholder+"\n" {
+		t.Fatalf("entity-encoded <img src> was not defanged:\ngot:\n%q", got)
+	}
+	// Entity-encoded reference-definition destinations are defanged too.
+	in = "![a][ref]\n\n[ref]: &#104;ttps://attacker.com/leak.png\n"
+	if got := SanitizeOutboundMarkdown(in); strings.Contains(got, "attacker.com") || !strings.Contains(got, "[ref]: #") {
+		t.Fatalf("entity-encoded reference definition leaked:\n%q", got)
+	}
+
+	// Decoding must not defang internal/trusted destinations that carry
+	// benign entities.
+	in = "![alt](docs/x.png?a=1&amp;b=2)\n"
+	if got := SanitizeOutboundMarkdown(in); got != in {
+		t.Fatalf("internal destination with entity was modified:\ngot:\n%q\nwant:\n%q", got, in)
+	}
+	in = "![a](&#104;ttps://raw.githubusercontent.com/o/r/x.png)\n"
+	if got := SanitizeOutboundMarkdown(in); got != in {
+		t.Fatalf("trusted destination with entity was modified:\ngot:\n%q\nwant:\n%q", got, in)
+	}
+}
+
 func TestSanitizeOutboundMarkdownCRLFLineEndings(t *testing.T) {
 	// CRLF input is normalized to LF, so the paragraph-bounded code-span and
 	// reference-definition scans behave as they do for LF documents (the

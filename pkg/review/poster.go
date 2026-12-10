@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/url"
 	"os"
@@ -53,15 +54,23 @@ var trustedImageHostSuffixes = []string{"github.com", "githubusercontent.com", "
 // any usage of the reference resolves to a local fragment Camo never fetches).
 // Destination URLs are classified fail-closed against WHATWG URL semantics
 // (browsers and the Node-based Camo proxy), so scheme-only and backslash URL
-// forms that Go's url.Parse cannot split into scheme+host are also defanged.
-// Input line endings are normalized CRLF/CR -> LF first (GitHub renders both
+// forms that Go's url.Parse cannot split into scheme+host are also defanged,
+// and HTML character references (`&#104;ttps://…`) are decoded before
+// classification since GitHub renders the decoded URL. Input line endings are
+// normalized CRLF/CR -> LF first (GitHub renders both
 // identically) so the literal-"\n" paragraph, fence, and code-span scans
 // cannot be bypassed with CRLF line endings. Content
 // inside fenced code blocks (``` and ~~~ fences) and inline code spans is left
-// byte-identical so code samples render unchanged. Image constructs spanning
-// line breaks (e.g. alt text broken across lines) are handled. Known residual
-// gap: images assembled from parts too far apart to parse as a single
-// CommonMark construct are not detected; the direct-`gh`-CLI bypass remains
+// byte-identical so code samples render unchanged. Code spans are paired only
+// within one paragraph: the closing-run search stops at any paragraph-boundary
+// line (whitespace-only line or a paragraph-interrupting block start such as
+// an ATX heading, thematic break, blockquote marker, or list marker), so an
+// external image cannot ride inside a fake span across paragraphs. Image
+// constructs spanning line breaks (e.g. alt text broken across lines) are
+// handled. Known residual gap: images assembled from parts too far apart to
+// parse as a single CommonMark construct are not detected, and the
+// paragraph-bound model recognizes the common paragraph-interrupting block
+// starts above but not every exotic one; the direct-`gh`-CLI bypass remains
 // tracked as EGR-15b.
 func SanitizeOutboundMarkdown(md string) string {
 	if !strings.Contains(md, "!") && !strings.Contains(strings.ToLower(md), "<img") {
@@ -179,9 +188,10 @@ func sanitizeMarkdownText(text string) string {
 			// later-paragraph backtick would copy everything in between —
 			// including an external image GitHub would still render — through
 			// verbatim. An unmatched run then falls into the literal-text
-			// branch below, which is exactly how GitHub parses it. (The text
-			// is LF-normalized by SanitizeOutboundMarkdown, so "\n\n" is the
-			// only blank-line form.)
+			// branch below, which is exactly how GitHub parses it. (The bound
+			// covers whitespace-only "blank" lines and paragraph-interrupting
+			// block starts such as ATX headings, not just exact "\n\n"; see
+			// paragraphCapped.)
 			end := closingBacktickRun(paragraphCapped(text, i+n), i+n, n)
 			if end < 0 {
 				// Unterminated code span: CommonMark treats the backtick run as
@@ -385,8 +395,8 @@ func codeSpanRegions(text string) [][2]int {
 		}
 		n := backtickRunLen(text, pos)
 		// Limit the closing-run search to the current paragraph: a code span
-		// cannot contain a blank line. The text is LF-normalized by
-		// SanitizeOutboundMarkdown, so "\n\n" is the only blank-line form.
+		// cannot cross a paragraph boundary (blank line or paragraph-interrupting
+		// block start; see paragraphCapped).
 		end := closingBacktickRun(paragraphCapped(text, pos+n), pos+n, n)
 		if end < 0 {
 			// Unterminated run: literal text (CommonMark), keeps scanning.
@@ -418,11 +428,159 @@ func coveredByCodeSpan(regions [][2]int, pos int) bool {
 // blank line, or the full text when no blank line follows. A code span cannot
 // contain a blank line (CommonMark), so a closing run past that point would
 // pair across a paragraph boundary.
+// line that cannot continue an open paragraph, or the full text when no such
+// line follows. A line is a boundary when it is blank (only spaces/tabs) or
+// starts a block that interrupts paragraphs (ATX heading, thematic break,
+// blockquote, unordered list marker, or an ordered list starting at 1); a
+// code span may never cross such a block boundary, so a closing run past
+// that point would pair across blocks. The partial first line (the opener's
+// own line) is always paragraph content and is never a boundary. The model
+// is deliberately fail-closed: over-eager boundary detection leaves the span
+// unpaired, so its content falls back to literal-text scanning rather than
+// being copied verbatim.
 func paragraphCapped(text string, i int) string {
-	if idx := strings.Index(text[i:], "\n\n"); idx >= 0 {
-		return text[:i+idx]
+	start := i
+	first := true
+	for {
+		nl := strings.IndexByte(text[start:], '\n')
+		var line string
+		if nl < 0 {
+			line = text[start:]
+		} else {
+			line = text[start : start+nl]
+		}
+		if !first && paragraphBreakLine(line) {
+			return text[:start]
+		}
+		first = false
+		if nl < 0 {
+			return text
+		}
+		start += nl + 1
 	}
-	return text
+}
+
+// paragraphBreakLine reports whether line cannot continue an open paragraph
+// under CommonMark: a blank line (only spaces/tabs), or a line beginning a
+// block that interrupts a paragraph — an ATX heading, a thematic break, a
+// blockquote marker, an unordered list marker, an ordered list marker
+// starting at 1, or an HTML block start that may interrupt a paragraph
+// (comment/processing-instruction/CDATA declarations, `<!` + uppercase, or a
+// block-level tag name). Lines indented four or more spaces/tabs are paragraph
+// continuation content (indented code cannot interrupt a paragraph) and never
+// break. Fenced code delimiters cannot appear here: SanitizeOutboundMarkdown
+// splits chunks at fence lines before calling the paragraph scans.
+func paragraphBreakLine(line string) bool {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) {
+		return true // whitespace-only line is blank at any indent
+	}
+	if i > 3 {
+		return false // 4+ indent: paragraph continuation content
+	}
+	switch line[i] {
+	case '>':
+		return true
+	case '#':
+		// ATX heading: 1-6 '#' followed by a space, tab, or end of line.
+		n := i
+		for n < len(line) && line[n] == '#' {
+			n++
+		}
+		return n-i >= 1 && n-i <= 6 && (n >= len(line) || line[n] == ' ' || line[n] == '\t')
+	case '<':
+		return interruptsAsHTMLBlock(line[i:])
+	case '-', '+', '*', '_':
+		// Thematic break (3+ of -, _, * with only spaces/tabs) or unordered
+		// list marker (bullet followed by a space, tab, or end of line).
+		return isThematicBreak(line[i:]) || len(line) == i+1 || line[i+1] == ' ' || line[i+1] == '\t'
+	default:
+		if line[i] >= '0' && line[i] <= '9' {
+			return interruptsAsOrderedListOne(line[i:])
+		}
+		return false
+	}
+}
+
+// htmlBlockTagNames are the block-level tag names of CommonMark HTML block
+// type 6, all of which may interrupt a paragraph, plus the type-1 names
+// (script, pre, style, textarea). Lowercase; compare lowercased tag names.
+var htmlBlockTagNames = map[string]bool{
+	"address": true, "article": true, "aside": true, "blockquote": true,
+	"center": true, "details": true, "dialog": true, "dir": true, "div": true,
+	"dl": true, "dd": true, "fieldset": true, "figcaption": true, "figure": true,
+	"footer": true, "form": true, "h1": true, "h2": true, "h3": true, "h4": true,
+	"h5": true, "h6": true, "header": true, "hgroup": true, "hr": true,
+	"li": true, "main": true, "nav": true, "menu": true, "ol": true, "p": true,
+	"section": true, "summary": true, "table": true, "ul": true,
+	"pre": true, "script": true, "style": true, "textarea": true,
+}
+
+// interruptsAsHTMLBlock reports whether s (starting at '<') begins an HTML
+// block start that may interrupt a paragraph: an HTML comment (`<!--`), a
+// declaration (`<!` followed by an uppercase letter), CDATA (`<![CDATA[`), a
+// processing instruction (`<?`), or an open/close tag whose name is in
+// htmlBlockTagNames (block types 1 and 6).
+func interruptsAsHTMLBlock(s string) bool {
+	lower := strings.ToLower(s)
+	switch {
+	case strings.HasPrefix(lower, "<!--") ||
+		strings.HasPrefix(lower, "<?") ||
+		strings.HasPrefix(lower, "<![CDATA["):
+		return true
+	case strings.HasPrefix(s, "<!") && len(s) > 2 && s[2] >= 'A' && s[2] <= 'Z':
+		return true // declaration: <! followed by an ASCII uppercase letter
+	}
+	if len(s) < 2 || (s[1] != '/' && !(s[1] >= 'a' && s[1] <= 'z' || s[1] >= 'A' && s[1] <= 'Z')) {
+		return false
+	}
+	j := 2
+	for j < len(s) && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z')) {
+		j++
+	}
+	if j == 2 {
+		return false
+	}
+	name := strings.ToLower(s[1:j])
+	return htmlBlockTagNames[name]
+}
+
+// isThematicBreak reports whether s is a CommonMark thematic break: only
+// '-', '_', '*' characters (at least three) and spaces/tabs.
+func isThematicBreak(s string) bool {
+	n := 0
+	for j := 0; j < len(s); j++ {
+		switch s[j] {
+		case '-', '_', '*':
+			n++
+		case ' ', '\t':
+		default:
+			return false
+		}
+	}
+	return n >= 3
+}
+
+// interruptsAsOrderedListOne reports whether s begins an ordered list marker
+// whose number is 1 (CommonMark: only ordered lists starting at 1 may interrupt
+// a paragraph), followed by a space, tab, or end of line.
+func interruptsAsOrderedListOne(s string) bool {
+	j := 0
+	for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+		j++
+	}
+	if j >= len(s) || (s[j] != '.' && s[j] != ')') {
+		return false
+	}
+	num := strings.TrimLeft(s[:j], "0")
+	if num != "1" {
+		return false // zero, 2, 10, ... cannot interrupt
+	}
+	rest := s[j+1:]
+	return len(rest) == 0 || rest[0] == ' ' || rest[0] == '\t'
 }
 
 func backtickRunLen(s string, i int) int {
@@ -648,7 +806,14 @@ func isHTMLSpaceOrEq(c byte) bool { return isHTMLSpace(c) || c == '=' }
 // destinations (relative paths, fragments, protocol-relative `//host`) go
 // through the ordinary host check.
 func isExternalImageURL(dest string) bool {
-	dest = strings.TrimSpace(dest)
+	// Decode HTML character references before classifying: CommonMark output
+	// and GitHub's HTML sanitizer both decode entities in destinations
+	// (`&#104;ttps://attacker.com/x.png`) before the URL ever reaches Camo,
+	// so the decoded bytes are what matter. Decoding affects classification
+	// only, never the emitted text, and keeps the fail-closed paths closed:
+	// control characters decoded out of entities make uriScheme fail and/or
+	// make url.Parse error, both of which classify as external.
+	dest = strings.TrimSpace(html.UnescapeString(dest))
 	if dest == "" {
 		return false
 	}
