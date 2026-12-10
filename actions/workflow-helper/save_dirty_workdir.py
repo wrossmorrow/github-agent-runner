@@ -222,8 +222,13 @@ def _driver_neutralizing_flags(workdir: str) -> list[str]:
     ``.git/config`` — and there is no flag to disable filters wholesale.
     Overriding each driver found in the effective config with an empty value
     (``-c filter.<driver>.clean=``) makes git treat the filter as identity
-    without executing anything. Drivers defined only in trusted system/global
-    config also get the override, which is a harmless no-op there.
+    without executing anything. Overriding ``filter.<driver>.required=false``
+    as well keeps git from failing fatally when a planted
+    ``filter.<driver>.required=true`` would otherwise abort ``git add``
+    (the empty clean override leaves the filter command missing, and a
+    required filter with a missing command is a fatal error). Drivers defined
+    only in trusted system/global config also get the overrides, which are a
+    harmless no-op there.
     """
     try:
         proc = _git(workdir, ["config", "--list", "--null"])
@@ -242,6 +247,7 @@ def _driver_neutralizing_flags(workdir: str) -> list[str]:
     for driver in sorted(drivers):
         for var in FILTER_DRIVER_VARS:
             flags += ["-c", f"filter.{driver}.{var}="]
+        flags += ["-c", f"filter.{driver}.required=false"]
     return flags
 
 

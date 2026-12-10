@@ -193,6 +193,15 @@ runs:
 
         trap '
           rm -f "$tmp_out"
+          git_dir_ok=true
+          if [ -L "$GITHUB_WORKSPACE/.git" ]; then
+            # The agent may have replaced .git itself with a symlink to an
+            # attacker-chosen directory; refuse to restore/purge through it
+            # so neither cp nor rm -rf can touch files outside the workspace.
+            echo "::warning::EGR-13a: $GITHUB_WORKSPACE/.git is a symlink; skipping post-run restore and hooks purge"
+            git_dir_ok=false
+            git_config_restore=false
+          fi
           if [ "$git_config_restore" = "true" ] && [ -f "$git_config_snapshot/config" ]; then
             # --remove-destination: the agent may have replaced .git/config
             # with a symlink; unlink the path first so the snapshot lands on
@@ -203,7 +212,9 @@ runs:
           if [ -n "$git_config_snapshot" ]; then
             rm -rf "$git_config_snapshot"
           fi
-          rm -rf "$GITHUB_WORKSPACE/.git/hooks"
+          if [ "$git_dir_ok" = "true" ]; then
+            rm -rf "$GITHUB_WORKSPACE/.git/hooks"
+          fi
         ' EXIT
 
         jq -n \
