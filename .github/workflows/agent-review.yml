@@ -42,7 +42,7 @@ jobs:
 
         Focus on:
         1. Security & isolation boundaries: ensure secrets/tokens never leak into the stock
-           `runner` container, and RBAC, NetworkPolicy, Squid allowlists, and CRD validation
+           `runner` container, and RBAC, NetworkPolicy, Envoy egress allowlists, and CRD validation
            remain least-privilege.
         2. Cross-layer consistency: if CRD types, controller behavior, or action inputs change,
            check that validation, pkg/render, config/crd schemas, Helm chart templates/schema,

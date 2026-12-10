@@ -22,6 +22,8 @@ jobs:
       lint: ${{ steps.filter.outputs.lint }}
       action_smoke: ${{ steps.filter.outputs.action_smoke }}
       usage_sink: ${{ steps.filter.outputs.usage_sink }}
+      egress_gate: ${{ steps.filter.outputs.egress_gate }}
+      config_validator: ${{ steps.filter.outputs.config_validator }}
       workflow_helper: ${{ steps.filter.outputs.workflow_helper }}
     steps:
       - uses: actions/checkout@v7
@@ -39,6 +41,8 @@ jobs:
           lint=false
           action_smoke=false
           usage_sink=false
+          egress_gate=false
+          config_validator=false
           workflow_helper=false
 
           if [ "$EVENT_NAME" != "pull_request" ]; then
@@ -46,13 +50,15 @@ jobs:
             lint=true
             action_smoke=true
             usage_sink=true
+            egress_gate=true
+            config_validator=true
             workflow_helper=true
           else
             changed="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
             if printf '%s\n' "$changed" | grep -Eq '^(api|cmd|pkg)/|^go\.(mod|sum)$|^justfile$|^\.github/workflows/ci\.yml$'; then
               go=true
             fi
-            if printf '%s\n' "$changed" | grep -Eq '^(\.github|action|actions|config|charts|examples)/'; then
+            if printf '%s\n' "$changed" | grep -Eq '^(\.github|action|actions|addons|config|charts|examples)/'; then
               lint=true
             fi
             if printf '%s\n' "$changed" | grep -Eq '^action/|^cmd/agentrunnerd/|^pkg/(review|pirpc)/|^api/|^go\.(mod|sum)$|^\.github/workflows/ci\.yml$'; then
@@ -60,6 +66,12 @@ jobs:
             fi
             if printf '%s\n' "$changed" | grep -Eq '^addons/usage-sink/|^justfile$|^\.github/workflows/ci\.yml$'; then
               usage_sink=true
+            fi
+            if printf '%s\n' "$changed" | grep -Eq '^addons/egress-gate/|^justfile$|^\.github/workflows/ci\.yml$'; then
+              egress_gate=true
+            fi
+            if printf '%s\n' "$changed" | grep -Eq '^addons/config-validator-mcp/|^config/crd/|^justfile$|^\.github/workflows/ci\.yml$'; then
+              config_validator=true
             fi
             if printf '%s\n' "$changed" | grep -Eq '^actions/workflow-helper/|^\.github/workflows/ci\.yml$'; then
               workflow_helper=true
@@ -71,6 +83,8 @@ jobs:
             echo "lint=${lint}"
             echo "action_smoke=${action_smoke}"
             echo "usage_sink=${usage_sink}"
+            echo "egress_gate=${egress_gate}"
+            echo "config_validator=${config_validator}"
             echo "workflow_helper=${workflow_helper}"
           } >> "$GITHUB_OUTPUT"
 
@@ -127,6 +141,7 @@ jobs:
               + glob.glob("config/crd/*.yaml")
               + glob.glob("config/controller/*.yaml")
               + glob.glob("charts/agentrunner-controller/crds/*.yaml")
+              + glob.glob("addons/*/deploy/*.yaml")
               + glob.glob("examples/*.yaml")
               + glob.glob("examples/*.yml")
           )
@@ -238,6 +253,42 @@ jobs:
       - name: Run usage-sink validation suite
         run: just check-usage-sink
 
+  egress-gate:
+    name: Egress Gate checks
+    needs: changes
+    if: needs.changes.outputs.egress_gate == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: addons/egress-gate/go.mod
+          cache: false
+
+      - uses: extractions/setup-just@v4
+
+      - name: Run egress-gate validation suite
+        run: just check-egress-gate
+
+  config-validator-mcp:
+    name: Config Validator MCP checks
+    needs: changes
+    if: needs.changes.outputs.config_validator == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: addons/config-validator-mcp/go.mod
+          cache-dependency-path: addons/config-validator-mcp/go.sum
+
+      - uses: extractions/setup-just@v4
+
+      - name: Run config-validator-mcp validation suite
+        run: just check-config-validator
+
   workflow-helper:
     name: Workflow helper tests
     needs: changes
@@ -254,7 +305,7 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [changes, go, lint, action-smoke, usage-sink, workflow-helper]
+    needs: [changes, go, lint, action-smoke, usage-sink, egress-gate, config-validator-mcp, workflow-helper]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -265,6 +316,8 @@ jobs:
           LINT_RESULT: ${{ needs.lint.result }}
           ACTION_SMOKE_RESULT: ${{ needs.action-smoke.result }}
           USAGE_SINK_RESULT: ${{ needs.usage-sink.result }}
+          EGRESS_GATE_RESULT: ${{ needs.egress-gate.result }}
+          CONFIG_VALIDATOR_RESULT: ${{ needs.config-validator-mcp.result }}
           WORKFLOW_HELPER_RESULT: ${{ needs.workflow-helper.result }}
         run: |
           set -euo pipefail
@@ -275,6 +328,8 @@ jobs:
             "lint:${LINT_RESULT}" \
             "action-smoke:${ACTION_SMOKE_RESULT}" \
             "usage-sink:${USAGE_SINK_RESULT}" \
+            "egress-gate:${EGRESS_GATE_RESULT}" \
+            "config-validator-mcp:${CONFIG_VALIDATOR_RESULT}" \
             "workflow-helper:${WORKFLOW_HELPER_RESULT}"; do
             job="${pair%%:*}"
             res="${pair#*:}"
