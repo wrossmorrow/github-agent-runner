@@ -584,7 +584,12 @@ func TestRenderSessionSink(t *testing.T) {
 		t.Fatalf("missing session attribution headers in config.json: %+v", rtCfg.Attribution)
 	}
 
-	if !strings.Contains(staticEgressBootstrap(t, bundle), "domains: ['session-hub.session-system.svc.cluster.local', 'session-hub.session-system.svc.cluster.local:443']") {
+	// The session sink is an http:// endpoint on an explicit port, so its
+	// virtual host lists the bare host (implicit-port plain-HTTP requests),
+	// :443 (CONNECT), and the explicit :8090 http endpoint port — the
+	// authority http://host:8090/ requests carry must match the vhost
+	// instead of falling through to the deny-all 403.
+	if !strings.Contains(staticEgressBootstrap(t, bundle), "domains: ['session-hub.session-system.svc.cluster.local', 'session-hub.session-system.svc.cluster.local:443', 'session-hub.session-system.svc.cluster.local:8090']") {
 		t.Fatalf("static envoy bootstrap missing sessionSink domain:\n%s", staticEgressBootstrap(t, bundle))
 	}
 
@@ -1349,6 +1354,102 @@ func TestConnectDomainsEnumerateAllowedPorts(t *testing.T) {
 }
 
 // --- Envoy egress (issue #208, EGR-00) ---
+
+// TestStaticEnvoyPlainHTTPPosture pins the plain-HTTP posture of the
+// generated static-mode bootstrap (EGR-10a):
+//   - a host that is the target of an http:// endpoint keeps the
+//     absolute-form allow route and gets a host:<port> vhost domain per
+//     explicit http endpoint port, so the http://host:8080/ authority
+//     matches the vhost (and the NetworkPolicy port egressDomainsAndPorts
+//     opens for it is not dead weight),
+//   - an allowlisted host without an http:// endpoint never gets the
+//     plain-HTTP allow route; it gets a per-host 403 deny route instead.
+func TestStaticEnvoyPlainHTTPPosture(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+		Endpoint: "http://sink.internal:8080/ingest",
+	}
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	y := staticEgressBootstrap(t, bundle)
+
+	// http endpoint host: explicit port gets its own vhost domain, keeps the
+	// absolute-form allow route, and CONNECT stays scoped to :443 only (an
+	// http endpoint port must not open a CONNECT tunnel on that port).
+	for _, want := range []string{
+		"domains: ['sink.internal', 'sink.internal:443', 'sink.internal:8080']",
+		"allow-sink.internal-plain-http\n",
+		"regex: '(?i)^sink\\.internal:443$'",
+	} {
+		if !strings.Contains(y, want) {
+			t.Fatalf("static bootstrap missing %q:\n%s", want, y)
+		}
+	}
+
+	// Hosts with no http endpoint: no plain-HTTP allow route (the trailing
+	// newline keeps the check from matching the -deny route name below), and
+	// the per-host 403 deny route stands in its place.
+	for _, gone := range []string{
+		"name: allow-agent-gateway.internal-plain-http\n",
+		"name: allow-proxy.golang.org-plain-http\n",
+		"name: allow-sum.golang.org-plain-http\n",
+	} {
+		if strings.Contains(y, gone) {
+			t.Fatalf("static bootstrap must not contain %q (EGR-10a: omit the plain-HTTP route unless an external http:// endpoint is configured):\n%s", gone, y)
+		}
+	}
+	for _, want := range []string{
+		"allow-agent-gateway.internal-plain-http-deny\n",
+		"allow-proxy.golang.org-plain-http-deny\n",
+		"allow-sum.golang.org-plain-http-deny\n",
+	} {
+		if !strings.Contains(y, want) {
+			t.Fatalf("static bootstrap missing %q:\n%s", want, y)
+		}
+	}
+
+	// The NetworkPolicy opens the pinned http endpoint port, matching the
+	// vhost domain that now routes it.
+	found := false
+	for _, r := range bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject) {
+		for _, p := range r["ports"].([]K8sObject) {
+			if p["port"] == 8080 {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("NetworkPolicy must open http endpoint port 8080: %#v", bundle.NetworkPolicy["spec"].(K8sObject)["egress"])
+	}
+}
+
+// TestStaticEnvoyPlainHTTPImplicitPort pins that an implicit-port http://
+// endpoint (port 80) keeps the plain-HTTP allow route on the bare-host
+// vhost domain (authority "host") without emitting an :80-suffixed domain.
+func TestStaticEnvoyPlainHTTPImplicitPort(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+		Endpoint: "http://sink.internal/ingest",
+	}
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	y := staticEgressBootstrap(t, bundle)
+	for _, want := range []string{
+		"domains: ['sink.internal', 'sink.internal:443']",
+		"allow-sink.internal-plain-http\n",
+	} {
+		if !strings.Contains(y, want) {
+			t.Fatalf("static bootstrap missing %q:\n%s", want, y)
+		}
+	}
+	if strings.Contains(y, "'sink.internal:80'") {
+		t.Fatalf("implicit-port http endpoint must not emit a host:80 vhost domain:\n%s", y)
+	}
+}
 
 func envoyRenderBundle(t *testing.T) (*Bundle, *v1alpha1.AgenticRunnerDeployment, *v1alpha1.AgenticRunnerToolchain) {
 	t.Helper()

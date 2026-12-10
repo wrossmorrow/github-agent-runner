@@ -146,7 +146,7 @@ spec:
                           enum: [static, dynamic]
                           default: static
                         backend:
-                          description: Deprecated (EGR-00). Legacy squid/envoy selector; backend: envoy is a deprecated alias for mode: dynamic and backend: squid is rejected (Squid was removed). Prefer mode.
+                          description: "Deprecated (EGR-00). Legacy squid/envoy selector; backend: envoy is a deprecated alias for mode: dynamic and backend: squid is rejected (Squid was removed). Prefer mode."
                           type: string
                           enum: [squid, envoy]
                     protectedBranches:

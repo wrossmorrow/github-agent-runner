@@ -32,12 +32,16 @@ import (
 //     CONNECT target (host and port) upstream for the tunnel.
 //   - pairs one virtual_host per allowlisted/endpoint host with domains for
 //     the bare host plus host:<allowed port> (the port-suffixed domains are
-//     what a CONNECT authority matches once routing keeps the port), and a
-//     CONNECT route whose :authority regex anchors on an explicit allowed
-//     port: :443 plus any explicit external HTTPS endpoint port
-//     (EGR-10a). Every other CONNECT — allowed hosts on other ports, and
-//     port-less CONNECT targets — falls through to the per-host 403
-//     direct_response, and
+//     what a CONNECT authority matches once routing keeps the port, and what
+//     an http://host:8080/ absolute-form authority matches for explicit
+//     http:// endpoint ports), and a CONNECT route whose :authority regex
+//     anchors on an explicit allowed port: :443 plus any explicit external
+//     HTTPS endpoint port (EGR-10a). Every other CONNECT — allowed hosts on
+//     other ports, and port-less CONNECT targets — falls through to the
+//     per-host 403 direct_response; the absolute-form plain-HTTP allow route
+//     is rendered only for hosts that have an http:// endpoint (every other
+//     allowlisted host gets a per-host 403 deny route in its place, EGR-10a),
+//     and
 //   - keeps a final catch-all domains: ["*"] virtual host whose routes
 //     return the ratified 403 direct_response (x-agentrunner-egress-reason
 //     header + EGRESS_HOST_NOT_ALLOWED body) for everything else.
@@ -79,29 +83,67 @@ func indentBlock(block string, n int) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
+// endpointPinInfo captures per-host endpoint port pinning derived from the
+// gateway/session-sink/MCP endpoint URLs for the static-mode bootstrap.
+type endpointPinInfo struct {
+	// connect maps host -> the explicit non-443 HTTPS endpoint ports for
+	// that host: static-mode CONNECT routes allow those ports alongside :443
+	// (EGR-10a).
+	connect map[string]map[int]struct{}
+	// plainHosts is the set of hosts that appear as http:// endpoint URLs.
+	// The absolute-form plain-HTTP allow route is rendered only for these
+	// hosts; every other allowlisted host gets a per-host 403 deny route
+	// instead (docs/SECURITY.md EGR-10a).
+	plainHosts map[string]struct{}
+	// plain maps host -> the explicit ports pinned by that host's http://
+	// endpoint URLs. Each is emitted as a host:<port> vhost domain so the
+	// authority of http://host:8080/ requests matches the vhost (and the
+	// NetworkPolicy port egressDomainsAndPorts opens for it is not dead
+	// weight).
+	plain map[string]map[int]struct{}
+}
+
 // endpointPortsByHost maps each endpoint host (gateway, session sink, MCP
-// server URLs) to the non-443 HTTPS ports it explicitly pins, so static-mode
-// CONNECT routes can allow those ports alongside :443 (EGR-10a).
-func endpointPortsByHost(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedMCPServer) map[string]map[int]struct{} {
-	ports := map[string]map[int]struct{}{}
+// server URLs) to the ports its endpoint URLs explicitly pin, split by
+// scheme: connect holds the non-443 HTTPS ports that CONNECT routes must
+// allow alongside :443, while plainHosts/plain record the http:// endpoints
+// (hosts and their explicit ports) that plain-HTTP routing covers.
+func endpointPortsByHost(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedMCPServer) endpointPinInfo {
+	info := endpointPinInfo{
+		connect:    map[string]map[int]struct{}{},
+		plainHosts: map[string]struct{}{},
+		plain:      map[string]map[int]struct{}{},
+	}
 	add := func(rawURL string) {
 		u, err := url.Parse(strings.TrimSpace(rawURL))
-		if err != nil || u.Host == "" || u.Scheme != "https" {
+		if err != nil || u.Host == "" {
 			return
 		}
 		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		isHTTP := u.Scheme == "http"
+		if isHTTP {
+			info.plainHosts[host] = struct{}{}
+		}
 		p := u.Port()
 		if p == "" {
 			return
 		}
 		port, err := strconv.Atoi(p)
-		if err != nil || port <= 0 || port == 443 {
+		if err != nil || port <= 0 {
 			return
 		}
-		if _, ok := ports[host]; !ok {
-			ports[host] = map[int]struct{}{}
+		dst := info.connect
+		if isHTTP {
+			// An explicit :80 counts too: the "host:80" authority is distinct
+			// from the bare-host "host" domain.
+			dst = info.plain
+		} else if u.Scheme != "https" || port == 443 {
+			return
 		}
-		ports[host][port] = struct{}{}
+		if _, ok := dst[host]; !ok {
+			dst[host] = map[int]struct{}{}
+		}
+		dst[host][port] = struct{}{}
 	}
 	add(dep.Spec.Agent.Gateway.Endpoint)
 	if dep.Spec.Agent.SessionSink != nil {
@@ -112,7 +154,7 @@ func endpointPortsByHost(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedM
 			add(m.runtime.URL)
 		}
 	}
-	return ports
+	return info
 }
 
 // connectAuthorityRegex builds the :authority constraint for an allowlisted
@@ -176,6 +218,28 @@ func connectDomains(host string, extraPorts []int) []string {
 	return out
 }
 
+// vhostDomains renders the domains list for an allowlisted host's
+// virtual_host: the bare host plus one port-suffixed domain per allowed
+// CONNECT port (connectDomains), plus one port-suffixed domain per explicit
+// http:// endpoint port (absolute-form authorities carry the explicit port,
+// e.g. "host:8080"), deduped in that order.
+func vhostDomains(host string, connectExtra []int, httpExtra map[int]struct{}) []string {
+	out := connectDomains(host, connectExtra)
+	seen := make(map[string]struct{}, len(out)+len(httpExtra))
+	for _, d := range out {
+		seen[d] = struct{}{}
+	}
+	for _, p := range sortedInts(httpExtra) {
+		d := host + ":" + strconv.Itoa(p)
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		out = append(out, d)
+	}
+	return out
+}
+
 // yamlDomainList renders domains as a YAML flow sequence of single-quoted
 // scalars.
 func yamlDomainList(domains []string) string {
@@ -198,7 +262,7 @@ func yamlSingleQuoted(s string) string {
 // egressAllowlists) plus the gateway/session-sink/MCP endpoint hosts.
 func buildStaticEnvoyBootstrapYAML(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, opts Options) string {
 	domains, _ := egressDomainsAndPorts(dep, tc, mcps, opts)
-	extraPorts := endpointPortsByHost(dep, mcps)
+	pins := endpointPortsByHost(dep, mcps)
 
 	var b strings.Builder
 	b.WriteString(`# Static Envoy egress bootstrap, generated per deployment by agentrunner
@@ -274,14 +338,18 @@ static_resources:
 `)
 
 	for _, host := range domains {
-		extra := sortedInts(extraPorts[host])
+		extra := sortedInts(pins.connect[host])
 		regex := connectAuthorityRegex(host, extra)
 		fmt.Fprintf(&b, "                    # %s: allowlisted host.\n", host)
 		fmt.Fprintf(&b, "                    - name: allow-%s\n", host)
-		// The bare host domain serves absolute-form plain-HTTP requests;
-		// the host:<port> domains are what CONNECT authorities match, since
-		// the bootstrap keeps the CONNECT target port in :authority.
-		fmt.Fprintf(&b, "                      domains: %s\n", yamlDomainList(connectDomains(host, extra)))
+		// The bare host domain serves absolute-form plain-HTTP requests; the
+		// host:<port> domains are what CONNECT authorities match, since the
+		// bootstrap keeps the CONNECT target port in :authority. Explicit
+		// http:// endpoint ports get their own host:<port> domains too, so an
+		// http://host:8080/ authority matches this vhost instead of falling
+		// through to the deny-all 403 — the NetworkPolicy already opens those
+		// ports (see egressDomainsAndPorts).
+		fmt.Fprintf(&b, "                      domains: %s\n", yamlDomainList(vhostDomains(host, extra, pins.plain[host])))
 		fmt.Fprintf(&b, "                      routes:\n")
 		// EGR-10a: CONNECT tunnels are scoped to :443 plus any explicit
 		// external HTTPS endpoint port for this host. The regex requires an
@@ -308,12 +376,22 @@ static_resources:
 		// and any CONNECT the scoped route above does not match).
 		b.WriteString(indentBlock(denyRouteYAML(
 			"allow-"+host+"-connect-deny", "{ connect_matcher: {} }"), 24))
-		// Plain HTTP: absolute-form request targets are resolved via the
-		// same dynamic forward proxy.
-		fmt.Fprintf(&b, "                        - name: allow-%s-plain-http\n", host)
-		fmt.Fprintf(&b, "                          match: { prefix: \"/\" }\n")
-		fmt.Fprintf(&b, "                          route:\n")
-		fmt.Fprintf(&b, "                            cluster: dynamic_forward_proxy_cluster\n")
+		// Plain HTTP: absolute-form request targets are resolved via the same
+		// dynamic forward proxy — but only for hosts that are the target of an
+		// http:// endpoint (gateway, session sink, or MCP server). For every
+		// other allowlisted host the plain-HTTP allow route is omitted (EGR-10a:
+		// docs/SECURITY.md — omit the plain-HTTP route unless an external
+		// http:// endpoint is configured) and absolute-form requests get the
+		// ratified 403 deny route instead of being left unrouted.
+		if _, hasHTTP := pins.plainHosts[host]; hasHTTP {
+			fmt.Fprintf(&b, "                        - name: allow-%s-plain-http\n", host)
+			fmt.Fprintf(&b, "                          match: { prefix: \"/\" }\n")
+			fmt.Fprintf(&b, "                          route:\n")
+			fmt.Fprintf(&b, "                            cluster: dynamic_forward_proxy_cluster\n")
+		} else {
+			b.WriteString(indentBlock(denyRouteYAML(
+				"allow-"+host+"-plain-http-deny", "{ prefix: \"/\" }"), 24))
+		}
 	}
 
 	// Final catch-all: every host that matched no allowlisted virtual_host
