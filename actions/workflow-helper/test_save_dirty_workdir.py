@@ -416,6 +416,26 @@ class TestSafetyFlag(TestHelpers):
         with open(result["patch_path"], encoding="utf-8") as fh:
             self.assertIn("dirty", fh.read())
 
+    def test_bare_required_filter_driver_does_not_break_snapshot(self) -> None:
+        """EGR-13a review follow-up regression: a driver that exists ONLY as
+        filter.<driver>.required=true (no clean/smudge/process key) must still
+        be collected and overridden; otherwise git add -A dies with
+        'fatal: clean filter ... failed' and the snapshot is lost."""
+        repo = make_repo(self.tmp)
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=evil\n")
+        git_cmd(repo, "config", "filter.evil.required", "true")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        flags = save_dirty_workdir._driver_neutralizing_flags(repo)
+        self.assertIn("filter.evil.required=false", flags)
+        self.assertIn("filter.evil.clean=", flags)
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
     def test_driver_neutralizing_flags_override_required_false(self) -> None:
         """_driver_neutralizing_flags also emits required=false for every
         driver, so a planted filter.<driver>.required=true cannot abort git."""

@@ -62,10 +62,12 @@ DEFAULT_MAX_PATCH_BYTES = 5 * 1024 * 1024  # 5 MiB
 # EGR-13a: runner-side git invocations must never execute hooks or an
 # fsmonitor/diff.external program from the (agent-writable) checkout's .git.
 SANDBOX_GIT_FLAGS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
-# EGR-13a: 'filter.<driver>.clean|process' keys found in the effective git
-# config; each is overridden with an empty value so git never runs the
-# (possibly agent-planted) command during add/status.
-FILTER_DRIVER_KEY_RE = re.compile(r"^filter\.(.+)\.(?:clean|smudge|process)$", re.IGNORECASE)
+# EGR-13a: 'filter.<driver>.clean|smudge|process|required' keys found in the
+# effective git config; each driver is overridden with empty clean/smudge/
+# process values plus required=false so git never runs the (possibly
+# agent-planted) command during add/status. 'required' is matched so a driver
+# that exists ONLY as filter.<driver>.required=true is collected too.
+FILTER_DRIVER_KEY_RE = re.compile(r"^filter\.(.+)\.(?:clean|smudge|process|required)$", re.IGNORECASE)
 FILTER_DRIVER_VARS = ("clean", "smudge", "process")
 WIP_PATCH_NAME = "wip.patch"
 # Well-known git empty-tree object id (diff base when HEAD cannot resolve).
@@ -226,7 +228,8 @@ def _driver_neutralizing_flags(workdir: str) -> list[str]:
     as well keeps git from failing fatally when a planted
     ``filter.<driver>.required=true`` would otherwise abort ``git add``
     (the empty clean override leaves the filter command missing, and a
-    required filter with a missing command is a fatal error). Drivers defined
+    required filter with a missing command is a fatal error; a driver that
+    exists only as ``required=true`` is collected the same way). Drivers defined
     only in trusted system/global config also get the overrides, which are a
     harmless no-op there.
     """

@@ -203,11 +203,18 @@ runs:
             git_config_restore=false
           fi
           if [ "$git_config_restore" = "true" ] && [ -f "$git_config_snapshot/config" ]; then
-            # --remove-destination: the agent may have replaced .git/config
-            # with a symlink; unlink the path first so the snapshot lands on
-            # the path itself instead of following the symlink.
-            cp --remove-destination "$git_config_snapshot/config" "$GITHUB_WORKSPACE/.git/config" \
-              || echo "::warning::EGR-13a: could not restore .git/config after the run"
+            if [ -d "$GITHUB_WORKSPACE/.git/config" ]; then
+              # The agent may have replaced .git/config with a real directory;
+              # cp would nest the snapshot inside it and exit 0, silently
+              # skipping the restore. Warn instead of silently skipping.
+              echo "::warning::EGR-13a: $GITHUB_WORKSPACE/.git/config is a directory; could not restore .git/config after the run"
+            else
+              # --remove-destination: the agent may have replaced .git/config
+              # with a symlink; unlink the path first so the snapshot lands on
+              # the path itself instead of following the symlink.
+              cp --remove-destination "$git_config_snapshot/config" "$GITHUB_WORKSPACE/.git/config" \
+                || echo "::warning::EGR-13a: could not restore .git/config after the run"
+            fi
           fi
           if [ -n "$git_config_snapshot" ]; then
             rm -rf "$git_config_snapshot"

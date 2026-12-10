@@ -87,6 +87,25 @@ class ExitTrapTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.tmp_out))
         self.assertFalse(os.path.exists(self.snapshot_dir))
 
+    def test_config_replaced_by_directory_warns_instead_of_nesting(self) -> None:
+        # The agent may replace .git/config with a real directory; cp would
+        # nest the snapshot inside it and exit 0, so the trap must warn
+        # instead of silently no-op'ing.
+        git_dir = os.path.join(self.workspace, ".git")
+        config_path = os.path.join(git_dir, "config")
+        os.makedirs(config_path)
+        with open(os.path.join(config_path, "planted"), "w", encoding="utf-8") as fh:
+            fh.write("planted\n")
+        proc = self._run_trap()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("::warning::", proc.stdout)
+        self.assertIn("EGR-13a", proc.stdout)
+        # The snapshot must not have been nested inside the directory.
+        self.assertFalse(os.path.exists(os.path.join(config_path, "config")))
+        # The trap still cleans up its own temp files.
+        self.assertFalse(os.path.exists(self.tmp_out))
+        self.assertFalse(os.path.exists(self.snapshot_dir))
+
     def test_symlinked_git_dir_skips_restore_and_purge(self) -> None:
         # Attacker-chosen target directory outside the workspace.
         victim = os.path.join(self.tmp, "victim")
