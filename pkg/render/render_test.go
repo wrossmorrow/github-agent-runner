@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -1664,6 +1665,159 @@ func TestEnvoyBootstrapParity(t *testing.T) {
 	}
 }
 
+// envoyBootstrapHCMTypeConfig parses an Envoy bootstrap payload and returns
+// the HttpConnectionManager typed_config map (the filter_chains[0] HCM).
+func envoyBootstrapHCMTypeConfig(t *testing.T, bootstrap map[string]any) map[string]any {
+	t.Helper()
+	statics := asMap(t, bootstrap["static_resources"], "static_resources")
+	listeners, _ := statics["listeners"].([]any)
+	if len(listeners) != 1 {
+		t.Fatalf("expected exactly 1 listener, got %d", len(listeners))
+	}
+	chains, _ := asMap(t, listeners[0], "listener")["filter_chains"].([]any)
+	if len(chains) != 1 {
+		t.Fatalf("expected exactly 1 filter_chain, got %d", len(chains))
+	}
+	filters, _ := asMap(t, chains[0], "filter_chain")["filters"].([]any)
+	if len(filters) != 1 {
+		t.Fatalf("expected exactly 1 network filter, got %d", len(filters))
+	}
+	return asMap(t, asMap(t, filters[0], "network filter")["typed_config"], "hcm typed_config")
+}
+
+// envoyAccessLogFields extracts and validates the stdout JSON access_log
+// entry from an HCM typed_config map, returning its json_format field map.
+func envoyAccessLogFields(t *testing.T, typedConfig map[string]any) map[string]any {
+	t.Helper()
+	entries, ok := typedConfig["access_log"].([]any)
+	if !ok || len(entries) != 1 {
+		t.Fatalf("expected exactly 1 access_log entry, got %#v", typedConfig["access_log"])
+	}
+	entry := asMap(t, entries[0], "access_log entry")
+	if entry["name"] != "envoy.access_loggers.stdout" {
+		t.Fatalf("access_log name = %v, want envoy.access_loggers.stdout", entry["name"])
+	}
+	typed := asMap(t, entry["typed_config"], "access_log typed_config")
+	if got := typed["@type"]; got != "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog" {
+		t.Fatalf("access_log @type = %v, want ...stream.v3.StdoutAccessLog", got)
+	}
+	logFormat := asMap(t, typed["log_format"], "log_format")
+	return asMap(t, logFormat["json_format"], "json_format")
+}
+
+// wantEnvoyAccessLogFields is the expected json_format field set: the
+// per-request audit fields in both modes, plus the decision-point
+// caller-identity metadata field in dynamic mode only.
+func wantEnvoyAccessLogFields(withEgress bool) map[string]string {
+	want := map[string]string{
+		"method":         "%REQ(:METHOD)%",
+		"authority":      "%REQ(:AUTHORITY)%",
+		"response_code":  "%RESPONSE_CODE%",
+		"response_flags": "%RESPONSE_FLAGS%",
+		"bytes_received": "%BYTES_RECEIVED%",
+		"bytes_sent":     "%BYTES_SENT%",
+		"duration":       "%DURATION%",
+		"upstream_host":  "%UPSTREAM_HOST%",
+	}
+	if withEgress {
+		want["egress"] = "%DYNAMIC_METADATA(egress)%"
+	}
+	return want
+}
+
+// TestDynamicEnvoyAccessLogInjection pins the render-time access_log
+// injection on the vendored dynamic-mode bootstrap (EGR-00 item 3):
+//
+//   - the rendered envoy.yaml equals the vendored payload plus EXACTLY the
+//     stdout JSON access_log addition on the HttpConnectionManager (removing
+//     the injected key makes the rendered config structurally identical to
+//     the vendored one — no new clusters, listener ports, or other changes),
+//   - the access_log entry is the stdout logger with the json_format audit
+//     fields, including the dynamic-only %DYNAMIC_METADATA(egress)% field,
+//   - the vendored testdata file on disk stays verbatim (parity-protected;
+//     docs/SECURITY.md Pitfall #6).
+func TestDynamicEnvoyAccessLogInjection(t *testing.T) {
+	bundle, _, _ := envoyRenderBundle(t)
+	rendered := bundle.EnvoyBootstrapConfigMap["data"].(map[string]string)["envoy.yaml"]
+
+	var renderedFull map[string]any
+	if err := yaml.Unmarshal([]byte(rendered), &renderedFull); err != nil {
+		t.Fatalf("rendered dynamic envoy bootstrap does not parse as YAML: %v", err)
+	}
+	hcm := envoyBootstrapHCMTypeConfig(t, renderedFull)
+	fields := envoyAccessLogFields(t, hcm)
+	for key, want := range wantEnvoyAccessLogFields(true) {
+		if got, ok := fields[key]; !ok || got != want {
+			t.Errorf("dynamic access_log json_format[%q] = %v, want %q", key, got, want)
+		}
+	}
+	if len(fields) != len(wantEnvoyAccessLogFields(true)) {
+		t.Errorf("dynamic access_log json_format has %d fields, want exactly %d (%#v)", len(fields), len(wantEnvoyAccessLogFields(true)), fields)
+	}
+
+	// Rendered config = vendored payload + exactly the access_log addition:
+	// strip the injected key (a shared reference into renderedFull) and the
+	// structures must match the vendored payload exactly.
+	delete(hcm, "access_log")
+	var vendored map[string]any
+	if err := yaml.Unmarshal([]byte(envoyBootstrapYAML), &vendored); err != nil {
+		t.Fatalf("vendored envoy bootstrap does not parse as YAML: %v", err)
+	}
+	if !reflect.DeepEqual(renderedFull, vendored) {
+		t.Fatal("rendered dynamic envoy bootstrap differs from the vendored payload plus the access_log addition")
+	}
+
+	// The vendored file on disk must remain verbatim (the access_log lives in
+	// the render-time injection, not in the parity-protected testdata copy).
+	onDisk, err := os.ReadFile("testdata/envoy-bootstrap.yaml")
+	if err != nil {
+		t.Fatalf("read vendored envoy-bootstrap.yaml: %v", err)
+	}
+	if string(onDisk) != envoyBootstrapYAML {
+		t.Fatal("vendored testdata/envoy-bootstrap.yaml on disk must stay verbatim (parity with upstream agentrunner-envoyegress)")
+	}
+}
+
+// TestStaticEnvoyAccessLog pins the stdout JSON access_log entry on the
+// generated static-mode bootstrap (EGR-00 item 3): the same audit fields as
+// dynamic mode minus the %DYNAMIC_METADATA(egress)% field (the
+// decision-point never runs in static mode), stdout only (no new clusters —
+// the bootstrap still carries dynamic_forward_proxy_cluster alone), and no
+// filesystem sink.
+func TestStaticEnvoyAccessLog(t *testing.T) {
+	dep, tc := sampleInputs()
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	bootstrap := staticEgressBootstrap(t, bundle)
+	if strings.Contains(bootstrap, "%DYNAMIC_METADATA(egress)%") {
+		t.Fatal("static-mode bootstrap must not carry the %DYNAMIC_METADATA(egress)% field: the decision-point never runs in static mode")
+	}
+
+	var full map[string]any
+	if err := yaml.Unmarshal([]byte(bootstrap), &full); err != nil {
+		t.Fatalf("static envoy bootstrap does not parse as YAML: %v", err)
+	}
+	hcm := envoyBootstrapHCMTypeConfig(t, full)
+	fields := envoyAccessLogFields(t, hcm)
+	for key, want := range wantEnvoyAccessLogFields(false) {
+		if got, ok := fields[key]; !ok || got != want {
+			t.Errorf("static access_log json_format[%q] = %v, want %q", key, got, want)
+		}
+	}
+	if len(fields) != len(wantEnvoyAccessLogFields(false)) {
+		t.Errorf("static access_log json_format has %d fields, want exactly %d (%#v)", len(fields), len(wantEnvoyAccessLogFields(false)), fields)
+	}
+
+	// Stdout-only posture: no new clusters in static_resources — the static
+	// bootstrap still carries dynamic_forward_proxy_cluster alone.
+	clusters, _ := asMap(t, full["static_resources"], "static_resources")["clusters"].([]any)
+	if len(clusters) != 1 || asMap(t, clusters[0], "cluster")["name"] != "dynamic_forward_proxy_cluster" {
+		t.Fatalf("static bootstrap clusters = %#v, want dynamic_forward_proxy_cluster alone", clusters)
+	}
+}
+
 func TestEnvoyServerOptionsParity(t *testing.T) {
 	var options map[string]any
 	if err := yaml.Unmarshal([]byte(decisionPointServerOptionsYAML), &options); err != nil {
@@ -1762,10 +1916,12 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 		}
 	}
 
-	// Vendored payloads land in the ConfigMaps verbatim.
+	// The rendered dynamic bootstrap is the vendored payload plus exactly the
+	// injected stdout access_log addition (TestDynamicEnvoyAccessLogInjection
+	// pins that equality and that the vendored file stays verbatim on disk).
 	bootstrapData := bundle.EnvoyBootstrapConfigMap["data"].(map[string]string)
-	if bootstrapData["envoy.yaml"] != envoyBootstrapYAML {
-		t.Fatal("envoy-bootstrap ConfigMap does not carry the vendored bootstrap verbatim")
+	if bootstrapData["envoy.yaml"] == "" {
+		t.Fatal("envoy-bootstrap ConfigMap carries no envoy.yaml payload")
 	}
 	optionsData := bundle.DecisionPointServerOptionsConfigMap["data"].(map[string]string)
 	if optionsData["options.yaml"] != decisionPointServerOptionsYAML {

@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
+	"sigs.k8s.io/yaml"
 )
 
 const (
@@ -99,6 +100,102 @@ var envoyBootstrapYAML string
 
 //go:embed testdata/decision-point-server-options.yaml
 var decisionPointServerOptionsYAML string
+
+// envoyStdoutAccessLogEntry returns the stdout JSON access_log entry the
+// Envoy HttpConnectionManager emits in both egress modes (EGR-00 item 3:
+// structured access logs on container stdout — no extra clusters, no
+// container ports, no NetworkPolicy rules, no writable filesystem; GKE
+// Autopilot ships container stdout to Cloud Logging automatically).
+//
+// json_format always emits a parseable JSON line: numeric substitutions
+// (%RESPONSE_CODE%, %BYTES_*, %DURATION%) render as JSON numbers, string
+// substitutions as quoted strings, and any missing/empty substitution (e.g.
+// %DYNAMIC_METADATA(egress)% when the decision-point attached no caller
+// identity) renders as an empty value rather than breaking the line.
+//
+// includeEgressMetadata adds the "egress" field carrying the decision-point's
+// caller-identity dynamic metadata (%DYNAMIC_METADATA(egress)%) in dynamic
+// mode. It is dynamic-only: the decision-point never runs in static mode, so
+// the static bootstrap omits the field entirely.
+func envoyStdoutAccessLogEntry(includeEgressMetadata bool) map[string]any {
+	jsonFormat := map[string]any{
+		"method":         "%REQ(:METHOD)%",
+		"authority":      "%REQ(:AUTHORITY)%",
+		"response_code":  "%RESPONSE_CODE%",
+		"response_flags": "%RESPONSE_FLAGS%",
+		"bytes_received": "%BYTES_RECEIVED%",
+		"bytes_sent":     "%BYTES_SENT%",
+		"duration":       "%DURATION%",
+		"upstream_host":  "%UPSTREAM_HOST%",
+	}
+	if includeEgressMetadata {
+		// The vendored bootstrap's ext_proc filter already accepts the `egress`
+		// dynamic-metadata namespace (metadata_options.receiving_namespaces),
+		// so the decision-point's caller-identity metadata survives to the log.
+		jsonFormat["egress"] = "%DYNAMIC_METADATA(egress)%"
+	}
+	return map[string]any{
+		"name": "envoy.access_loggers.stdout",
+		"typed_config": map[string]any{
+			"@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
+			"log_format": map[string]any{
+				"json_format": jsonFormat,
+			},
+		},
+	}
+}
+
+// injectEnvoyAccessLog adds the stdout JSON access_log entry to the
+// HttpConnectionManager of the vendored dynamic-mode Envoy bootstrap and
+// re-marshals the result. The vendored testdata file stays verbatim (parity
+// with upstream, guarded by TestEnvoyBootstrapParity / docs/SECURITY.md
+// Pitfall #6 — changes there must land upstream first); the access_log block
+// is injected at render time instead (docs/ARCHITECTURE.md, "Vendored
+// configuration").
+func injectEnvoyAccessLog(payload string) (string, error) {
+	var bootstrap map[string]any
+	if err := yaml.Unmarshal([]byte(payload), &bootstrap); err != nil {
+		return "", fmt.Errorf("unmarshal vendored envoy bootstrap for access_log injection: %w", err)
+	}
+	statics, ok := bootstrap["static_resources"].(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("vendored envoy bootstrap: static_resources missing or not a mapping")
+	}
+	listeners, ok := statics["listeners"].([]any)
+	if !ok || len(listeners) != 1 {
+		return "", fmt.Errorf("vendored envoy bootstrap: expected exactly 1 listener, got %d", len(listeners))
+	}
+	listener, ok := listeners[0].(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("vendored envoy bootstrap: listener[0] is not a mapping")
+	}
+	chains, ok := listener["filter_chains"].([]any)
+	if !ok || len(chains) != 1 {
+		return "", fmt.Errorf("vendored envoy bootstrap: expected exactly 1 filter_chain, got %d", len(chains))
+	}
+	chain, ok := chains[0].(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("vendored envoy bootstrap: filter_chain[0] is not a mapping")
+	}
+	filters, ok := chain["filters"].([]any)
+	if !ok || len(filters) == 0 {
+		return "", fmt.Errorf("vendored envoy bootstrap: filter_chain[0] has no filters")
+	}
+	hcm, ok := filters[0].(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("vendored envoy bootstrap: first network filter is not a mapping")
+	}
+	typedConfig, ok := hcm["typed_config"].(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("vendored envoy bootstrap: HttpConnectionManager typed_config is not a mapping")
+	}
+	typedConfig["access_log"] = []any{envoyStdoutAccessLogEntry(true)}
+	out, err := yaml.Marshal(bootstrap)
+	if err != nil {
+		return "", fmt.Errorf("re-marshal vendored envoy bootstrap after access_log injection: %w", err)
+	}
+	return string(out), nil
+}
 
 // Options customizes defaults during manifest rendering.
 type Options struct {
@@ -187,7 +284,8 @@ type Bundle struct {
 	AgentConfigMap K8sObject
 	// EnvoyBootstrapConfigMap is the per-deployment Envoy bootstrap payload:
 	// the generated allowlist-enforcing bootstrap in static mode (default),
-	// the vendored policy-free bootstrap in dynamic mode.
+	// the vendored policy-free bootstrap in dynamic mode plus the injected
+	// stdout JSON access_log entry (injectEnvoyAccessLog).
 	EnvoyBootstrapConfigMap K8sObject
 	// DecisionPointServerOptionsConfigMap, DecisionPointServiceAccount,
 	// DecisionPointRole, and DecisionPointRoleBinding are set only when
@@ -418,7 +516,10 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	if dynamic {
 		// Dynamic mode: the vendored static bootstrap + decision-point
 		// server-options ConfigMaps (enforcement lives in the decision-point).
-		envoyBootstrapCM = buildEnvoyBootstrapConfigMap(dep, ns, envoyBootstrapCMName)
+		envoyBootstrapCM, err = buildEnvoyBootstrapConfigMap(dep, ns, envoyBootstrapCMName)
+		if err != nil {
+			return nil, err
+		}
 		decisionPointOptionsCM = buildDecisionPointServerOptionsConfigMap(dep, ns)
 		_, endpointPorts = egressDomainsAndPorts(dep, tc, mcps, opts)
 		// The decision-point sidecar reports to the central proctor from the
@@ -677,8 +778,15 @@ func egressDomainsAndPorts(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 // buildEnvoyBootstrapConfigMap renders the vendored dynamic-mode Envoy
 // bootstrap (upstream deploy/envoy/proctor-bootstrap.yaml payload) as a
 // per-deployment ConfigMap. The bootstrap carries no host policy: enforcement
-// lives in the decision-point sidecar.
-func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, name string) K8sObject {
+// lives in the decision-point sidecar. The vendored file itself stays
+// verbatim; the render-time payload additionally carries the injected stdout
+// JSON access_log entry on the HttpConnectionManager (injectEnvoyAccessLog,
+// EGR-00 item 3).
+func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, name string) (K8sObject, error) {
+	renderedBootstrap, err := injectEnvoyAccessLog(envoyBootstrapYAML)
+	if err != nil {
+		return nil, err
+	}
 	return K8sObject{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
@@ -688,9 +796,9 @@ func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, nam
 			"labels":    commonLabels(dep),
 		},
 		"data": map[string]string{
-			"envoy.yaml": envoyBootstrapYAML,
+			"envoy.yaml": renderedBootstrap,
 		},
-	}
+	}, nil
 }
 
 // The four envoy-backend decision-point resources are prefixed with the

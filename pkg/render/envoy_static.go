@@ -376,6 +376,33 @@ static_resources:
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: egress
+                # Structured JSON access logs on Envoy stdout (EGR-00 item 3):
+                # one JSON line per proxied request (method, :authority, status,
+                # flags, byte counts, duration, upstream host). Stdout is the
+                # deliberate sink: zero extra clusters, zero container ports,
+                # zero NetworkPolicy rules, and no writable filesystem (the
+                # envoy sidecar keeps readOnlyRootFilesystem: true); GKE
+                # Autopilot ships container stdout to Cloud Logging. The same
+                # entry is injected into the vendored dynamic-mode bootstrap at
+                # render time (see injectEnvoyAccessLog in render.go); the
+                # dynamic-mode copy additionally carries an "egress" field with
+                # the decision-point's caller-identity dynamic metadata — the
+                # decision-point never runs in static mode, so this bootstrap
+                # omits it.
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        json_format:
+                          method: '%REQ(:METHOD)%'
+                          authority: '%REQ(:AUTHORITY)%'
+                          response_code: '%RESPONSE_CODE%'
+                          response_flags: '%RESPONSE_FLAGS%'
+                          bytes_received: '%BYTES_RECEIVED%'
+                          bytes_sent: '%BYTES_SENT%'
+                          duration: '%DURATION%'
+                          upstream_host: '%UPSTREAM_HOST%'
                 # Enable CONNECT so HTTPS clients can tunnel through the
                 # explicit proxy (CONNECT <host>:443).
                 upgrade_configs:

@@ -302,6 +302,24 @@ denial conventions, and topology in
   RFC1918) http endpoints lose NetworkPolicy egress in static mode
   (fail-closed).
 
+### Finding the egress access logs
+
+Envoy writes one **structured JSON access-log line per proxied request to its
+stdout** in both egress modes (log shape: see
+[ARCHITECTURE.md § Egress access logs](ARCHITECTURE.md#egress-access-logs)) —
+the audit trail of which host each runner pod actually contacted:
+
+- **Live runner pods:** `kubectl logs <runner-pod> -c envoy` (the Envoy native
+  sidecar is named `envoy`). A denied host shows a `"response_code": 403`
+  line; an allowed host shows `200` with `upstream_host` set.
+- **GKE Autopilot:** container stdout ships to Cloud Logging automatically,
+  including after the ephemeral runner pod terminates — query logs for the
+  runner namespace and filter by container `envoy` (e.g. in the Cloud Logging
+  query builder: `resource.type="k8s_container"` +
+  `resource.labels.container_name="envoy"`).
+- **Dynamic mode** adds an `egress` metadata field to each line carrying the
+  decision-point's caller identity; static mode omits it (no decision-point).
+
 ## 7. Verify with agentrunner-doctor
 
 Run after the Apps are wired and the CRDs are applied:
