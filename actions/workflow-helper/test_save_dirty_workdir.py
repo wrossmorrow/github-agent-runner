@@ -323,6 +323,83 @@ class TestSafetyFlag(TestHelpers):
         with open(result["patch_path"], encoding="utf-8") as fh:
             self.assertIn("dirty", fh.read())
 
+    def test_planted_textconv_driver_does_not_execute(self) -> None:
+        """EGR-13a regression: --no-ext-diff does NOT suppress
+        diff.<driver>.textconv; a textconv command planted via a worktree
+        .gitattributes + .git/config must never run during the diff."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt diff=binfile\n")
+        git_cmd(repo, "config", "diff.binfile.textconv", f"/bin/touch {marker}")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        # The patch must carry the raw content, not textconv output.
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_planted_clean_filter_does_not_execute(self) -> None:
+        """EGR-13a regression: a filter.<driver>.clean command planted via a
+        worktree .gitattributes + .git/config must not run during git add /
+        git status, and the staged content must pass through unfiltered."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=evil\n")
+        git_cmd(repo, "config", "filter.evil.clean", f"/bin/touch {marker}")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_planted_process_filter_does_not_execute(self) -> None:
+        """EGR-13a regression: a filter.<driver>.process command planted via a
+        worktree .gitattributes + .git/config must not run during git add /
+        git status."""
+        repo = make_repo(self.tmp)
+        marker = os.path.join(self.tmp, "pwned")
+        with open(os.path.join(repo, ".gitattributes"), "w", encoding="utf-8") as fh:
+            fh.write("file.txt filter=evil\n")
+        git_cmd(repo, "config", "filter.evil.clean", f"/bin/touch {marker}")
+        git_cmd(repo, "config", "filter.evil.process", f"/bin/touch {marker}")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        out_dir = os.path.join(self.tmp, "out")
+        result = save_dirty_workdir.snapshot(repo, out_dir, MAX_BYTES)
+        self.assertEqual(result["status"], "ok", result.get("error"))
+        self.assertFalse(os.path.exists(marker))
+        with open(result["patch_path"], encoding="utf-8") as fh:
+            self.assertIn("dirty", fh.read())
+
+    def test_driver_neutralizing_flags_override_configured_drivers(self) -> None:
+        """_driver_neutralizing_flags emits empty-value -c overrides for every
+        clean/smudge/process filter driver in the effective config."""
+        repo = make_repo(self.tmp)
+        git_cmd(repo, "config", "filter.evil.clean", "/bin/true")
+        git_cmd(repo, "config", "filter.good.process", "/bin/true")
+        flags = save_dirty_workdir._driver_neutralizing_flags(repo)
+        self.assertIn("filter.evil.clean=", flags)
+        self.assertIn("filter.evil.smudge=", flags)
+        self.assertIn("filter.evil.process=", flags)
+        self.assertIn("filter.good.clean=", flags)
+        self.assertIn("filter.good.smudge=", flags)
+        self.assertIn("filter.good.process=", flags)
+        for i, flag in enumerate(flags):
+            if flag.startswith("filter."):
+                self.assertEqual(flags[i - 1], "-c")
+
+    def test_driver_neutralizing_flags_empty_without_filter_drivers(self) -> None:
+        repo = make_repo(self.tmp)
+        self.assertEqual(save_dirty_workdir._driver_neutralizing_flags(repo), [])
+
     def test_workdir_owned_by_different_uid_succeeds(self) -> None:
         if os.geteuid() != 0:
             self.skipTest("requires root to chown the workdir to another UID")

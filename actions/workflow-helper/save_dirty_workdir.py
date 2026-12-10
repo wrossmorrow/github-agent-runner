@@ -15,8 +15,13 @@ ownership gap in the ARC pod topology still resolves, plus
 ``-c core.hooksPath=/dev/null -c core.fsmonitor=false`` (EGR-13a) so a
 prompt-injected agent cannot pivot into the unproxied runner container via
 planted git hooks or a ``core.fsmonitor`` command in the agent-writable
-``.git/config``, and ``--no-ext-diff`` on every diff invocation so a planted
-``diff.external`` program cannot execute (or blank out the patch) mid-run.
+``.git/config``; ``--no-ext-diff --no-textconv`` on every diff invocation so a
+planted ``diff.external`` or ``diff.<driver>.textconv`` program cannot execute
+(or blank out the patch) mid-run; and empty-value ``-c filter.<driver>.clean=``
+/ ``.smudge=`` / ``.process=`` overrides (computed from the effective git
+config) so a ``filter.<driver>.clean``/``.process`` command planted via
+``.git/config`` + a worktree ``.gitattributes`` cannot execute during
+``git add`` / ``git status`` either.
 
 Fail-open: git errors, missing/non-git workdir, read-only failures, or a patch
 exceeding the size cap all print ``::warning::`` and exit 0 with
@@ -57,6 +62,11 @@ DEFAULT_MAX_PATCH_BYTES = 5 * 1024 * 1024  # 5 MiB
 # EGR-13a: runner-side git invocations must never execute hooks or an
 # fsmonitor/diff.external program from the (agent-writable) checkout's .git.
 SANDBOX_GIT_FLAGS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+# EGR-13a: 'filter.<driver>.clean|process' keys found in the effective git
+# config; each is overridden with an empty value so git never runs the
+# (possibly agent-planted) command during add/status.
+FILTER_DRIVER_KEY_RE = re.compile(r"^filter\.(.+)\.(?:clean|smudge|process)$", re.IGNORECASE)
+FILTER_DRIVER_VARS = ("clean", "smudge", "process")
 WIP_PATCH_NAME = "wip.patch"
 # Well-known git empty-tree object id (diff base when HEAD cannot resolve).
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -162,8 +172,8 @@ class SnapshotError(Exception):
     """Raised internally when a run cannot be completed; fail-open."""
 
 
-def _git_cmd(workdir: str, *args: str) -> list[str]:
-    return ["git", "-c", f"safe.directory={workdir}", *SANDBOX_GIT_FLAGS, *args]
+def _git_cmd(workdir: str, *args: str, config: tuple[str, ...] = ()) -> list[str]:
+    return ["git", "-c", f"safe.directory={workdir}", *SANDBOX_GIT_FLAGS, *config, *args]
 
 
 def _git_env(workdir: str, index_file: str | None = None, object_dir: str | None = None, alt_object_dir: str | None = None) -> dict[str, str]:
@@ -181,9 +191,9 @@ def _git_env(workdir: str, index_file: str | None = None, object_dir: str | None
     return env
 
 
-def _git(workdir: str, args: list[str], env: dict[str, str] | None = None, text: bool = True) -> subprocess.CompletedProcess[Any]:
+def _git(workdir: str, args: list[str], env: dict[str, str] | None = None, text: bool = True, config: tuple[str, ...] = ()) -> subprocess.CompletedProcess[Any]:
     proc = subprocess.run(
-        _git_cmd(workdir, *args),
+        _git_cmd(workdir, *args, config=config),
         cwd=workdir,
         capture_output=True,
         text=text,
@@ -200,6 +210,39 @@ def _git_stdout(workdir: str, args: list[str], env: dict[str, str] | None = None
             detail[0] if detail else f"git {' '.join(args)} failed (exit {proc.returncode})"
         )
     return proc.stdout.strip()
+
+
+def _driver_neutralizing_flags(workdir: str) -> list[str]:
+    """Build ``-c`` overrides that neutralize clean/smudge/process filter
+    drivers defined in the effective git config.
+
+    EGR-13a: ``git add`` and ``git status`` run ``filter.<driver>.clean`` /
+    ``filter.<driver>.process`` for files matched by an agent-writable
+    ``.gitattributes`` whose driver is defined in the (agent-writable)
+    ``.git/config`` — and there is no flag to disable filters wholesale.
+    Overriding each driver found in the effective config with an empty value
+    (``-c filter.<driver>.clean=``) makes git treat the filter as identity
+    without executing anything. Drivers defined only in trusted system/global
+    config also get the override, which is a harmless no-op there.
+    """
+    try:
+        proc = _git(workdir, ["config", "--list", "--null"])
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0 or not isinstance(proc.stdout, str):
+        return []
+    drivers: set[str] = set()
+    # '--null' output is NUL-terminated 'key\nvalue' entries.
+    for entry in proc.stdout.split("\0"):
+        key = entry.split("\n", 1)[0].strip()
+        match = FILTER_DRIVER_KEY_RE.match(key)
+        if match:
+            drivers.add(match.group(1))
+    flags: list[str] = []
+    for driver in sorted(drivers):
+        for var in FILTER_DRIVER_VARS:
+            flags += ["-c", f"filter.{driver}.{var}="]
+    return flags
 
 
 def _resolve_path(workdir: str, path: str) -> str:
@@ -388,6 +431,11 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
         if not os.path.isdir(git_dir):
             raise SnapshotError(f"not a git worktree (git-dir: {git_dir!r})")
 
+        # EGR-13a: neutralize any filter.<driver>.clean/.smudge/.process
+        # commands defined in the effective config before any command that
+        # can invoke them (git add / git status).
+        driver_flags = tuple(_driver_neutralizing_flags(abs_workdir))
+
         try:
             full_sha = _git_stdout(abs_workdir, ["rev-parse", "HEAD"], env=_git_env(abs_workdir))
         except SnapshotError:
@@ -446,7 +494,7 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
         )
 
         proc = subprocess.run(
-            _git_cmd(abs_workdir, "add", "-A"),
+            _git_cmd(abs_workdir, "add", "-A", config=driver_flags),
             cwd=abs_workdir,
             capture_output=True,
             text=True,
@@ -464,7 +512,7 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
         os.close(fd)
         with open(tmp_patch, "wb") as patch_fp:
             proc = subprocess.run(
-                _git_cmd(abs_workdir, "diff", "--cached", "--binary", "--no-ext-diff", base_ref),
+                _git_cmd(abs_workdir, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", base_ref),
                 cwd=abs_workdir,
                 stdout=patch_fp,
                 stderr=subprocess.PIPE,
@@ -478,7 +526,7 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
             )
 
         porcelain_proc = subprocess.run(
-            _git_cmd(abs_workdir, "-c", "core.quotePath=false", "status", "--porcelain"),
+            _git_cmd(abs_workdir, "-c", "core.quotePath=false", "status", "--porcelain", config=driver_flags),
             cwd=abs_workdir,
             capture_output=True,
             text=False,
@@ -489,7 +537,7 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
             result["porcelain"] = [ln for ln in status_text.splitlines() if ln.strip()]
             result["files"] = _porcelain_paths(result["porcelain"])
 
-        stat_proc = _git(abs_workdir, ["diff", "--cached", "--stat", "--no-ext-diff", base_ref], env=env_idx, text=True)
+        stat_proc = _git(abs_workdir, ["diff", "--cached", "--stat", "--no-ext-diff", "--no-textconv", base_ref], env=env_idx, text=True)
         if stat_proc.returncode == 0:
             result["diff_stat"] = stat_proc.stdout.strip()
 

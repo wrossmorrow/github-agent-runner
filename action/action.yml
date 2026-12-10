@@ -194,7 +194,10 @@ runs:
         trap '
           rm -f "$tmp_out"
           if [ "$git_config_restore" = "true" ] && [ -f "$git_config_snapshot/config" ]; then
-            cp "$git_config_snapshot/config" "$GITHUB_WORKSPACE/.git/config" \
+            # --remove-destination: the agent may have replaced .git/config
+            # with a symlink; unlink the path first so the snapshot lands on
+            # the path itself instead of following the symlink.
+            cp --remove-destination "$git_config_snapshot/config" "$GITHUB_WORKSPACE/.git/config" \
               || echo "::warning::EGR-13a: could not restore .git/config after the run"
           fi
           if [ -n "$git_config_snapshot" ]; then
