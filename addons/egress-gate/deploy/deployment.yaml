@@ -39,6 +39,9 @@ spec:
           type: RuntimeDefault
       containers:
         - name: egress-gate
+          # Operator note: replace :latest with a versioned tag or digest before
+          # production use; with IfNotPresent, nodes that already pulled any
+          # agentrunner-egress-gate:latest would never pick up a newer build.
           image: ghcr.io/wrossmorrow/agentrunner-egress-gate:latest
           imagePullPolicy: IfNotPresent
           args:

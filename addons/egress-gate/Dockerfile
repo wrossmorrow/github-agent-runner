@@ -1,9 +1,12 @@
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS build
+ARG TARGETOS
+ARG TARGETARCH
 WORKDIR /src
 COPY go.mod ./
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /egress-gate ./cmd/egress-gate
+# Cross-compile for the target platform (module is CGO_ENABLED=0/stdlib-only, so cross builds are free).
+RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-$(go env GOARCH)}" go build -trimpath -ldflags="-s -w" -o /egress-gate ./cmd/egress-gate
 
 FROM gcr.io/distroless/static-debian12:nonroot
 LABEL org.opencontainers.image.licenses="Apache-2.0" \
