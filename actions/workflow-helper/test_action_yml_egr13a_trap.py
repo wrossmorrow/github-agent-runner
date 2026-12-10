@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -38,6 +39,18 @@ def _extract_egr13a_trap() -> str:
     match = re.search(r"trap '\n(.*?)\n\s*' EXIT", text, re.DOTALL)
     if match is None:
         raise AssertionError("EGR-13a EXIT trap not found in action/action.yml")
+    return match.group(1)
+
+
+def _extract_egr13a_snapshot_block() -> str:
+    """Extract the EGR-13a .git/config snapshot block from action/action.yml
+    (the code between the ``git_config_snapshot=\"\"`` init and the closing
+    ``fi`` of the .git-is-a-directory / gitfile branch)."""
+    with open(ACTION_YML, encoding="utf-8") as fh:
+        text = fh.read()
+    match = re.search(r'(        git_config_snapshot="".*?\n        fi\n)', text, re.DOTALL)
+    if match is None:
+        raise AssertionError("EGR-13a snapshot block not found in action/action.yml")
     return match.group(1)
 
 
@@ -147,6 +160,112 @@ class ExitTrapTests(unittest.TestCase):
         # The trap still cleans up its own temp files.
         self.assertFalse(os.path.exists(self.tmp_out))
         self.assertFalse(os.path.exists(self.snapshot_dir))
+
+
+class SnapshotBlockTests(unittest.TestCase):
+    """Tests for the pre-run .git/config snapshot block in action/action.yml.
+
+    EGR-13a review follow-up: the snapshot dir is a mktemp -d directory, so
+    its *contents* are safe (0700) wherever it lands, but rename(2) of the
+    directory entry only needs write+execute on the PARENT. The block must
+    therefore prefer a sticky parent (/tmp, mode 1777) over a non-sticky
+    RUNNER_TEMP, and must not leak the mktemp dir on cp failure.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="egr13a-snapshot-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.workspace = os.path.join(self.tmp, "workspace")
+        os.makedirs(os.path.join(self.workspace, ".git"))
+        with open(os.path.join(self.workspace, ".git", "config"), "w", encoding="utf-8") as fh:
+            fh.write("[core]\n\trepositoryformatversion = 0\n")
+        self.snapshot_block = _extract_egr13a_snapshot_block()
+
+    def _run_block(self, runner_temp: str | None, extra_path: str | None = None) -> subprocess.CompletedProcess[str]:
+        script = f"set -euo pipefail\n{self.snapshot_block}\necho SNAPSHOT=$git_config_snapshot\necho RESTORE=$git_config_restore\n"
+        env = dict(os.environ)
+        env.update({"GITHUB_WORKSPACE": self.workspace})
+        if runner_temp is None:
+            env.pop("RUNNER_TEMP", None)
+        else:
+            env["RUNNER_TEMP"] = runner_temp
+        if extra_path:
+            env["PATH"] = extra_path + os.pathsep + env.get("PATH", "")
+        return subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
+
+    def _snapshot_dir(self, proc: subprocess.CompletedProcess[str]) -> str:
+        for line in proc.stdout.splitlines():
+            if line.startswith("SNAPSHOT="):
+                return line[len("SNAPSHOT="):]
+        return ""
+
+    def test_snapshot_under_runner_temp_when_sticky(self) -> None:
+        runner_temp = os.path.join(self.tmp, "temp")
+        os.makedirs(runner_temp)
+        os.chmod(runner_temp, 0o1777)  # sticky, like /tmp
+        proc = self._run_block(runner_temp)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        snap = self._snapshot_dir(proc)
+        self.assertTrue(snap.startswith(runner_temp), snap)
+        self.assertIn("RESTORE=true", proc.stdout)
+        with open(os.path.join(snap, "config"), encoding="utf-8") as fh:
+            self.assertIn("repositoryformatversion", fh.read())
+        shutil.rmtree(snap, ignore_errors=True)
+
+    def test_non_sticky_runner_temp_falls_back_to_sticky_tmp(self) -> None:
+        if not (os.path.isdir("/tmp") and os.stat("/tmp").st_mode & stat.S_ISVTX):
+            self.skipTest("/tmp is not a sticky directory in this environment")
+        runner_temp = os.path.join(self.tmp, "temp")
+        os.makedirs(runner_temp)
+        # Group-writable WITHOUT the sticky bit: rename(2) of the snapshot
+        # dir entry would be possible for the agent sidecar here.
+        os.chmod(runner_temp, 0o0775)
+        proc = self._run_block(runner_temp)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        snap = self._snapshot_dir(proc)
+        self.assertTrue(snap.startswith("/tmp/"), snap)
+        self.assertFalse(snap.startswith(runner_temp), snap)
+        self.assertIn("RESTORE=true", proc.stdout)
+        shutil.rmtree(snap, ignore_errors=True)
+
+    def test_cp_failure_does_not_leak_mktemp_dir(self) -> None:
+        # A failing cp (shimmed via PATH) must clean up the empty mktemp dir
+        # instead of leaking it into RUNNER_TEMP.
+        shim = os.path.join(self.tmp, "shim")
+        os.makedirs(shim)
+        with open(os.path.join(shim, "cp"), "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(shim, "cp"), 0o755)
+        runner_temp = os.path.join(self.tmp, "temp")
+        os.makedirs(runner_temp)
+        os.chmod(runner_temp, 0o1777)
+        proc = self._run_block(runner_temp, extra_path=shim)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("::warning::", proc.stdout)
+        self.assertIn("EGR-13a", proc.stdout)
+        self.assertEqual(self._snapshot_dir(proc), "")
+        leftovers = [
+            name for name in os.listdir(runner_temp)
+            if name.startswith("agentrunnerd-git-config.")
+        ]
+        self.assertEqual(leftovers, [])
+
+    def test_gitfile_workspace_skips_snapshot(self) -> None:
+        workspace = os.path.join(self.tmp, "worktree-ws")
+        os.makedirs(workspace)
+        with open(os.path.join(workspace, ".git"), "w", encoding="utf-8") as fh:
+            fh.write("gitdir: /somewhere/else/.git/worktrees/wt\n")
+        runner_temp = os.path.join(self.tmp, "temp")
+        os.makedirs(runner_temp)
+        os.chmod(runner_temp, 0o1777)
+        script = f"set -euo pipefail\n{self.snapshot_block}\necho SNAPSHOT=$git_config_snapshot\n"
+        env = dict(os.environ)
+        env.update({"GITHUB_WORKSPACE": workspace, "RUNNER_TEMP": runner_temp})
+        proc = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("::warning::", proc.stdout)
+        self.assertIn("EGR-13a", proc.stdout)
+        self.assertEqual(os.listdir(runner_temp), [])
 
 
 if __name__ == "__main__":

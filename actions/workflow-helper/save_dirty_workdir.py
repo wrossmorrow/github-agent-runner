@@ -17,13 +17,18 @@ prompt-injected agent cannot pivot into the unproxied runner container via
 planted git hooks or a ``core.fsmonitor`` command in the agent-writable
 ``.git/config``; ``--no-ext-diff --no-textconv`` on every diff invocation so a
 planted ``diff.external`` or ``diff.<driver>.textconv`` program cannot execute
-(or blank out the patch) mid-run; and empty-value ``-c filter.<driver>.clean=``
-/ ``.smudge=`` / ``.process=`` overrides (classified by git config *scope*: a
+(or blank out the patch) mid-run; and empty-value ``filter.<driver>.clean`` /
+``.smudge`` / ``.process`` overrides (classified by git config *scope*: a
 driver defined in a non-system/non-global scope — including via files pulled
 in with ``include.path`` — is overridden, so trusted system/global drivers
 like ``filter.lfs.*`` are left intact) so a ``filter.<driver>.clean``/``.process``
 command planted via ``.git/config`` + a worktree ``.gitattributes`` cannot
-execute during ``git add`` / ``git status`` either.
+execute during ``git add`` / ``git status`` either. The overrides ride in
+``GIT_CONFIG_KEY_n``/``GIT_CONFIG_VALUE_n`` env vars rather than ``-c`` flags:
+git splits a ``-c`` argument on the FIRST ``=``, so a driver name that legally
+contains ``=`` (quoted subsections like ``[filter "ev=il"]``) could not be
+expressed with ``-c`` — the override would parse as a different key and the
+planted filter would still run; env-carried keys are not ``=``-split.
 
 Fail-open: git errors, missing/non-git workdir, read-only failures, or a patch
 exceeding the size cap all print ``::warning::`` and exit 0 with
@@ -180,7 +185,13 @@ def _git_cmd(workdir: str, *args: str, config: tuple[str, ...] = ()) -> list[str
     return ["git", "-c", f"safe.directory={workdir}", *SANDBOX_GIT_FLAGS, *config, *args]
 
 
-def _git_env(workdir: str, index_file: str | None = None, object_dir: str | None = None, alt_object_dir: str | None = None) -> dict[str, str]:
+def _git_env(
+    workdir: str,
+    index_file: str | None = None,
+    object_dir: str | None = None,
+    alt_object_dir: str | None = None,
+    config_overrides: tuple[tuple[str, str], ...] = (),
+) -> dict[str, str]:
     env = dict(os.environ)
     env["LC_ALL"] = "C"
     if index_file:
@@ -192,6 +203,23 @@ def _git_env(workdir: str, index_file: str | None = None, object_dir: str | None
         env["GIT_OBJECT_DIRECTORY"] = object_dir
         if alt_object_dir:
             env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = alt_object_dir
+    if config_overrides:
+        # Carry config overrides via GIT_CONFIG_COUNT/KEY_n/VALUE_n env vars
+        # instead of '-c' argv flags: git splits a '-c' argument on the FIRST
+        # '=', so a key whose name legitimately contains '=' (e.g. a quoted
+        # git-config subsection like [filter "ev=il"]) cannot be expressed as
+        # '-c filter.ev=il.clean=' — git would parse it as key 'filter.ev'
+        # and the planted driver would survive. Env-carried keys/values are
+        # not '='-split, so such drivers can be overridden too.
+        existing = env.get("GIT_CONFIG_COUNT", "")
+        try:
+            base = int(existing) if existing else 0
+        except ValueError:
+            base = 0
+        for i, (key, value) in enumerate(config_overrides, start=base):
+            env[f"GIT_CONFIG_KEY_{i}"] = key
+            env[f"GIT_CONFIG_VALUE_{i}"] = value
+        env["GIT_CONFIG_COUNT"] = str(base + len(config_overrides))
     return env
 
 
@@ -224,22 +252,31 @@ def _git_stdout(workdir: str, args: list[str], env: dict[str, str] | None = None
 _TRUSTED_CONFIG_SCOPES = frozenset({b"system", b"global"})
 
 
-def _driver_neutralizing_flags(workdir: str) -> list[str]:
-    """Build ``-c`` overrides that neutralize clean/smudge/process filter
+def _driver_neutralizing_overrides(workdir: str) -> list[tuple[str, str]]:
+    """Build config overrides that neutralize clean/smudge/process filter
     drivers defined in the repo's own git config.
+
+    Returns ``(key, value)`` pairs — empty clean/smudge/process values plus
+    ``required=false`` — meant to be carried via the ``GIT_CONFIG_KEY_n`` /
+    ``GIT_CONFIG_VALUE_n`` env vars (see :func:`_git_env`), *not* ``-c`` argv
+    flags: git splits a ``-c`` argument on the FIRST ``=``, so a driver name
+    containing ``=`` (legal in a quoted subsection, e.g.
+    ``[filter "ev=il"]``) cannot be expressed with ``-c`` — the override
+    would parse as a different key and the planted filter would still run.
+    Env-carried keys are not ``=``-split, so such drivers are neutralizable.
 
     EGR-13a: ``git add`` and ``git status`` run ``filter.<driver>.clean`` /
     ``filter.<driver>.process`` for files matched by an agent-writable
     ``.gitattributes`` whose driver is defined in the (agent-writable)
     ``.git/config`` — and there is no flag to disable filters wholesale.
     Overriding each driver found in the repo's config with an empty value
-    (``-c filter.<driver>.clean=``) makes git treat the filter as identity
-    without executing anything. Overriding ``filter.<driver>.required=false``
-    as well keeps git from failing fatally when a planted
-    ``filter.<driver>.required=true`` would otherwise abort ``git add``
-    (the empty clean override leaves the filter command missing, and a
-    required filter with a missing command is a fatal error; a driver that
-    exists only as ``required=true`` is collected the same way).
+    makes git treat the filter as identity without executing anything.
+    Overriding ``filter.<driver>.required=false`` as well keeps git from
+    failing fatally when a planted ``filter.<driver>.required=true`` would
+    otherwise abort ``git add`` (the empty clean override leaves the filter
+    command missing, and a required filter with a missing command is a fatal
+    error; a driver that exists only as ``required=true`` is collected the
+    same way).
 
     The scan is scoped by git config *scope* (``--show-scope``), not by
     origin path prefixing: an agent that controls ``.git/config`` also controls
@@ -314,12 +351,12 @@ def _driver_neutralizing_flags(workdir: str) -> list[str]:
             match = FILTER_DRIVER_KEY_RE.match(key)
             if match:
                 drivers.add(match.group(1))
-    flags: list[str] = []
+    overrides: list[tuple[str, str]] = []
     for driver in sorted(drivers):
         for var in FILTER_DRIVER_VARS:
-            flags += ["-c", f"filter.{driver}.{var}="]
-        flags += ["-c", f"filter.{driver}.required=false"]
-    return flags
+            overrides.append((f"filter.{driver}.{var}", ""))
+        overrides.append((f"filter.{driver}.required", "false"))
+    return overrides
 
 
 def _resolve_path(workdir: str, path: str) -> str:
@@ -511,7 +548,7 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
         # EGR-13a: neutralize any filter.<driver>.clean/.smudge/.process
         # commands defined in the effective config before any command that
         # can invoke them (git add / git status).
-        driver_flags = tuple(_driver_neutralizing_flags(abs_workdir))
+        driver_overrides = tuple(_driver_neutralizing_overrides(abs_workdir))
 
         try:
             full_sha = _git_stdout(abs_workdir, ["rev-parse", "HEAD"], env=_git_env(abs_workdir))
@@ -568,10 +605,11 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
             index_file=tmp_index,
             object_dir=objdir,
             alt_object_dir=real_objects if os.path.isdir(real_objects) else None,
+            config_overrides=driver_overrides,
         )
 
         proc = subprocess.run(
-            _git_cmd(abs_workdir, "add", "-A", config=driver_flags),
+            _git_cmd(abs_workdir, "add", "-A"),
             cwd=abs_workdir,
             capture_output=True,
             text=True,
@@ -603,7 +641,7 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
             )
 
         porcelain_proc = subprocess.run(
-            _git_cmd(abs_workdir, "-c", "core.quotePath=false", "status", "--porcelain", config=driver_flags),
+            _git_cmd(abs_workdir, "-c", "core.quotePath=false", "status", "--porcelain"),
             cwd=abs_workdir,
             capture_output=True,
             text=False,

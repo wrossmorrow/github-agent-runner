@@ -173,13 +173,17 @@ runs:
         fi
 
         # EGR-13a: snapshot .git/config before agentrunnerd runs, into a
-        # 'mktemp -d' directory. The security rationale is the mktemp
-        # permissions, not the location: mktemp -d creates the directory mode
-        # 0700 owned by the runner, so the agent sidecar (UID 1000, fsGroup
-        # 1001) cannot enter or swap the snapshotted config before the trap
-        # restores it. Note RUNNER_TEMP usually resolves *under* the runner
-        # work folder (e.g. /home/runner/_work/_temp in this ARC topology), so
-        # the snapshot normally lands on the shared volume, not outside it.
+        # 'mktemp -d' directory under a *sticky* parent. The security
+        # rationale is the mktemp permissions plus the parent's sticky bit:
+        # mktemp -d creates the directory mode 0700 owned by the runner, so
+        # the agent sidecar (UID 1000, fsGroup 1001) cannot enter or swap the
+        # snapshotted config; but rename(2) of the directory entry only needs
+        # write+execute on the *parent*, so if the parent (RUNNER_TEMP,
+        # e.g. /home/runner/_work/_temp on the shared volume) is
+        # group-writable WITHOUT the sticky bit, the agent could rename the
+        # snapshot dir away and the trap's restore would fail. Prefer /tmp
+        # (mode 1777, sticky: only the owner may rename entries) whenever the
+        # RUNNER_TEMP directory is not known to be sticky/private.
         # The agent sidecar gets group-write on the checkout (chmod -R g+w
         # above, fsGroup 1001) and can plant runner-side code there
         # (core.fsmonitor / diff.external / hooks) that post-run runner steps
@@ -189,11 +193,27 @@ runs:
         git_config_snapshot=""
         git_config_restore=false
         if [ -f "$GITHUB_WORKSPACE/.git/config" ]; then
-          git_config_snapshot="$(mktemp -d "${RUNNER_TEMP:-/tmp}/agentrunnerd-git-config.XXXXXX" 2>/dev/null || true)"
+          git_config_parent="${RUNNER_TEMP:-/tmp}"
+          if [ ! -d "$git_config_parent" ] || ! [ -k "$git_config_parent" ]; then
+            # RUNNER_TEMP is missing or not sticky: fall back to /tmp when
+            # that is sticky, otherwise warn (residual risk: a group-writable
+            # parent still allows the agent to rename the snapshot dir away,
+            # though its 0700 contents stay unreadable).
+            if [ -d /tmp ] && [ -k /tmp ]; then
+              git_config_parent=/tmp
+            else
+              echo "::warning::EGR-13a: neither '$git_config_parent' nor /tmp has the sticky bit; the 0700 snapshot dir could still be renamed away by a writable parent"
+            fi
+          fi
+          git_config_snapshot="$(mktemp -d "$git_config_parent/agentrunnerd-git-config.XXXXXX" 2>/dev/null || true)"
           if [ -n "$git_config_snapshot" ] && cp "$GITHUB_WORKSPACE/.git/config" "$git_config_snapshot/config" 2>/dev/null; then
             git_config_restore=true
           else
             echo "::warning::EGR-13a: could not snapshot $GITHUB_WORKSPACE/.git/config; skipping post-run restore"
+            # Don't leak the (possibly empty) mktemp dir into RUNNER_TEMP.
+            if [ -n "$git_config_snapshot" ]; then
+              rm -rf "$git_config_snapshot"
+            fi
             git_config_snapshot=""
           fi
         elif [ -e "$GITHUB_WORKSPACE/.git" ]; then
