@@ -715,7 +715,11 @@ func toGitHubComments(comments []Comment, red *SecretRedactor) []map[string]any 
 		}
 		body := red.Redact(SanitizeOutboundMarkdown(fmt.Sprintf("[%s] %s", strings.ToUpper(c.Severity), c.Body)))
 		if c.Suggestion != "" {
-			body += "\n\n" + fenceSuggestion(c.Suggestion)
+			// The suggested replacement is agent-authored text that may quote
+			// content read from the workspace (e.g. a hardcoded credential), so
+			// it must be redacted like the comment body before fencing. nil
+			// *SecretRedactor.Redact is safe (pattern-only redaction).
+			body += "\n\n" + fenceSuggestion(red.Redact(c.Suggestion))
 		}
 		entry := map[string]any{
 			"path": c.Path,

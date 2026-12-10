@@ -297,6 +297,10 @@ func (p *GhPoster) maybeCreatePR(ctx context.Context, ghBin, token string, req R
 		base = "main"
 	}
 	prBody := p.redactBody(SanitizeOutboundMarkdown(formatWriteRunMarkdown(res)))
+	// The title is agent-derived (Result.Title/Summary) like the body, so it
+	// gets the same secret redaction: a token short enough to fit the 120-rune
+	// title cap would otherwise slip past the body scrub.
+	title = p.redactBody(title)
 	args := []string{
 		"pr", "create",
 		"--repo", req.Repo,
@@ -473,6 +477,9 @@ func (p *GhPoster) commitAndPush(ctx context.Context, ghBin, token string, req R
 	if summary := strings.TrimSpace(res.Summary); summary != "" && summary != title {
 		commitMsg = title + "\n\n" + summary
 	}
+	// The commit message is agent-authored (title+summary) and is pushed to
+	// the bot branch, so redact secrets before committing (nil-safe).
+	commitMsg = p.redactBody(commitMsg)
 
 	if _, err := runGit(ctx, req.Workspace, "",
 		"-c", "user.name=agentrunner-bot",

@@ -474,6 +474,42 @@ func TestToGitHubCommentsSuggestions(t *testing.T) {
 	}
 }
 
+func TestToGitHubCommentsRedactsSuggestion(t *testing.T) {
+	// A secret embedded in the agent-authored suggestion (e.g. a token the
+	// agent copied from a file it read) must be redacted before fencing, and
+	// a configured literal in the suggestion must be redacted too.
+	tok := syntheticGitHubClassicToken("ghp_")
+	lit := "gw-" + strings.Repeat("S", 40)
+	t.Setenv("AGENT_GATEWAY_TOKEN", lit)
+	red := NewSecretRedactor(Config{})
+
+	comments := []Comment{
+		{
+			Path:     "pkg/a.go",
+			Line:     5,
+			Severity: "error",
+			Body:     "Hardcoded credential",
+			Suggestion: "apiKey := \"" + tok + "\"\n" +
+				"gateway := \"" + lit + "\"",
+		},
+	}
+	ghComments := toGitHubComments(comments, red)
+	if len(ghComments) != 1 {
+		t.Fatalf("expected 1 GitHub comment, got %d", len(ghComments))
+	}
+	body := ghComments[0]["body"].(string)
+	for _, secret := range []string{tok, lit, "aB3", "SSSS"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("secret fragment %q survived suggestion redaction:\n%s", secret, body)
+		}
+	}
+	wantFence := "```suggestion\napiKey := \"" + redactedPlaceholder + "\"\n" +
+		"gateway := \"" + redactedPlaceholder + "\"\n```"
+	if !strings.Contains(body, wantFence) {
+		t.Fatalf("expected redacted suggestion fence %q in body:\n%s", wantFence, body)
+	}
+}
+
 func TestGhPosterPostOnFailSkipsApprove(t *testing.T) {
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "token")

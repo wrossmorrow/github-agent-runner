@@ -33,6 +33,12 @@ var secretPatternRegexps = []*regexp.Regexp{
 	// AWS access key IDs: AKIA followed by exactly 16 uppercase alphanumeric
 	// chars, bounded by non-key characters.
 	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
+	// PEM private key blocks: a -----BEGIN <type> PRIVATE KEY----- header
+	// through the matching -----END ... ----- footer, including everything
+	// between (the base64 key body). (?s) makes the dot match newlines so the
+	// multi-line block is replaced whole; the lazy match stops at the first
+	// matching END header so an unrelated trailing key is not swallowed.
+	regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
 }
 
 // SecretRedactor scrubs secrets from outbound payloads: outbound

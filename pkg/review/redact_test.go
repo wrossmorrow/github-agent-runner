@@ -24,6 +24,14 @@ func syntheticAWSAccessKeyID() string {
 	return "AKIA" + "IOSFODNN7EXAMPLE"
 }
 
+// syntheticPEMPrivateKey builds a PEM private-key-block-shaped fixture at
+// runtime so no contiguous key material is embedded in test source.
+func syntheticPEMPrivateKey() string {
+	return "-----BEGIN RSA PRIVATE KEY-----\n" +
+		strings.Repeat("QUJDREVG", 8) + "\n" +
+		"-----END RSA PRIVATE KEY-----"
+}
+
 func TestSecretRedactorPatternRedaction(t *testing.T) {
 	red := NewSecretRedactor(Config{})
 	cases := []struct {
@@ -37,6 +45,7 @@ func TestSecretRedactorPatternRedaction(t *testing.T) {
 		{"ghr classic", syntheticGitHubClassicToken("ghr_")},
 		{"fine-grained pat", syntheticGitHubPAT()},
 		{"aws access key", syntheticAWSAccessKeyID()},
+		{"pem private key block", syntheticPEMPrivateKey()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -113,6 +122,24 @@ func TestSecretRedactorLiteralOverlapLongestFirst(t *testing.T) {
 	}
 	if out != "value: "+redactedPlaceholder {
 		t.Fatalf("unexpected redacted output: %q", out)
+	}
+}
+
+func TestSecretRedactorPEMBlockRedaction(t *testing.T) {
+	red := NewSecretRedactor(Config{})
+	// Two PEM blocks separated by ordinary prose: both are replaced whole and
+	// the text between them survives untouched.
+	between := " between keys "
+	in := syntheticPEMPrivateKey() + between + syntheticPEMPrivateKey()
+	out := red.Redact(in)
+	if out != redactedPlaceholder+between+redactedPlaceholder {
+		t.Fatalf("unexpected PEM redaction output: %q", out)
+	}
+	// A truncated block without an END footer fails open (left as-is) rather
+	// than swallowing the rest of the payload.
+	truncated := "-----BEGIN RSA PRIVATE KEY-----\n" + strings.Repeat("QUJDREVG", 4)
+	if got := red.Redact(truncated); got != truncated {
+		t.Fatalf("truncated PEM block should fail open, got %q", got)
 	}
 }
 
