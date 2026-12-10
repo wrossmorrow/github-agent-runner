@@ -85,19 +85,18 @@ const (
 	envoyBootstrapListenerPort = 10000
 )
 
-// strictPrivateBlockCIDRs are the ranges --egress-strict-private-block denies
-// by absence (deny-by-absence: the egress rules simply exclude them, and
-// Egress-only NetworkPolicy semantics deny anything not allowed). RFC1918,
-// the full link-local range 169.254.0.0/16 (cloud metadata plus vCenter/ESXi
-// hosts, router UIs, other metadata variants), and CGNAT 100.64.0.0/10
-// (RFC 6598, common EKS/GKE/Cilium pod and service CIDRs); the outer
-// DNS-rebinding guardrail. Known friction: blanket blocking breaks
-// private-IP gateway/session-sink/MCP endpoints reached directly (they're on
-// NO_PROXY). Static renders have no --kubernetes-api-egress-cidrs exception,
-// so such internal endpoints lose NetworkPolicy egress (fail-closed) there
-// until automatic endpoint-exception derivation lands; in dynamic mode
-// exceptions must be covered by the configured Kubernetes-API CIDRs and the
-// proctor namespace rule.
+// strictPrivateBlockCIDRs are the ranges --egress-strict-private-block
+// (default-on, EGR-05b) denies by absence (deny-by-absence: the egress rules
+// simply exclude them, and Egress-only NetworkPolicy semantics deny anything
+// not allowed). RFC1918, the full link-local range 169.254.0.0/16 (cloud
+// metadata plus vCenter/ESXi hosts, router UIs, other metadata variants),
+// and CGNAT 100.64.0.0/10 (RFC 6598, common EKS/GKE/Cilium pod and service
+// CIDRs); the outer DNS-rebinding guardrail. Known friction: blanket blocking
+// breaks private-IP gateway/session-sink/MCP endpoints reached directly (they
+// are on NO_PROXY); --egress-private-allow-cidrs carves those ranges back out
+// of the deny list (EGR-05b escape hatch). Dynamic-mode exceptions must also
+// be covered by the configured Kubernetes-API CIDRs and the proctor
+// namespace rule.
 var strictPrivateBlockCIDRs = []string{
 	"10.0.0.0/8",
 	"172.16.0.0/12",
@@ -274,12 +273,29 @@ type Options struct {
 	// in envoy-backend deployments. Empty means the render (and doctor)
 	// treat Kubernetes API egress as fail-closed/unroutable.
 	KubernetesAPIEgressCIDRs []string
-	// EgressStrictPrivateBlock opts in to blocking RFC1918, link-local
+	// EgressStrictPrivateBlock controls blocking of RFC1918, link-local
 	// 169.254.0.0/16 (cloud metadata included), and CGNAT 100.64.0.0/10
-	// egress in all renders. Static renders have no Kubernetes-API CIDR
-	// exception, so internal NO_PROXY endpoints break (fail-closed) there
-	// until automatic endpoint-exception derivation lands.
-	EgressStrictPrivateBlock bool
+	// egress in all renders. Nil defaults to true: the block is default-on
+	// (EGR-05b); set an explicit false only as an operator opt-out for
+	// deployments whose gateway/session-sink/MCP endpoints resolve to
+	// private IPs (carve those out with EgressPrivateAllowCIDRs instead of
+	// disabling the whole block). Behavior changes when the block is on:
+	// dynamic renders with empty KubernetesAPIEgressCIDRs emit the
+	// fail-closed 192.0.2.1/32 placeholder (dynamic deployments must set the
+	// API CIDRs), and a strict render with a non-cluster DNS proctor address
+	// has no proctor egress path at all.
+	EgressStrictPrivateBlock *bool
+	// EgressPrivateAllowCIDRs lists CIDRs allowed for the internet-wide
+	// :443/endpoint-port rule despite strict mode (EGR-05b escape hatch for
+	// non-K8s private endpoints: private-VPC gateways, .internal hostnames
+	// on NO_PROXY). Each allowed CIDR is carved out of the strict deny list
+	// via CIDR splitting (allowing 10.1.0.0/16 keeps 10.0.0.0/8 excepted
+	// minus 10.1.0.0/16); an allow covering a whole strict CIDR drops it
+	// entirely. The metadataBlockCIDRs are never carved out (IMDS stays
+	// blocked even under an over-broad allow). No-op when
+	// EgressStrictPrivateBlock is explicitly false (the private ranges are
+	// not blocked then anyway).
+	EgressPrivateAllowCIDRs []string
 	// EgressDNSAllowCIDRs lists additional CIDRs allowed for DNS egress on
 	// top of the cluster DNS (kube-dns pods + the GKE NodeLocal DNSCache
 	// 169.254.20.10/32 link-local address). Operators with custom upstream
@@ -321,6 +337,12 @@ func (o Options) withDefaults() Options {
 	}
 	if strings.TrimSpace(o.EgressProctorAddress) == "" {
 		o.EgressProctorAddress = DefaultEgressProctorAddress
+	}
+	if o.EgressStrictPrivateBlock == nil {
+		// EGR-05b: strict private block is default-on; the tri-state pointer
+		// keeps "unset" (default on) distinct from an explicit opt-out false.
+		on := true
+		o.EgressStrictPrivateBlock = &on
 	}
 	if len(o.ClusterEgressAllowlist) == 0 {
 		o.ClusterEgressAllowlist = []string{
@@ -596,7 +618,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 		// (which cannot be namespace-scoped) rides the generic rule, and then
 		// only in non-strict mode: strict + non-cluster proctor fails closed
 		// with no egress path at all.
-		if pp := egressProctorPort(opts.EgressProctorAddress); pp > 0 && egressProctorNamespace(opts.EgressProctorAddress) == "" && !opts.EgressStrictPrivateBlock {
+		if pp := egressProctorPort(opts.EgressProctorAddress); pp > 0 && egressProctorNamespace(opts.EgressProctorAddress) == "" && !strictPrivateBlockEnabled(opts) {
 			endpointPorts = append(endpointPorts, pp)
 		}
 	} else {
@@ -1871,6 +1893,116 @@ func egressProctorPort(address string) int {
 	return p
 }
 
+// strictPrivateBlockEnabled reports whether the strict private block (EGR-05b)
+// applies to opts: default-on unless EgressStrictPrivateBlock is explicitly
+// set to false. Must be called on defaulted options (Render applies
+// withDefaults before any render path).
+func strictPrivateBlockEnabled(opts Options) bool {
+	return opts.EgressStrictPrivateBlock == nil || *opts.EgressStrictPrivateBlock
+}
+
+// carveAllowedCIDRs removes the IP ranges covered by allow from each CIDR in
+// block, splitting block entries via CIDR math when an allow only overlaps
+// them partially (allowing 10.1.0.0/16 replaces 10.0.0.0/8 with the /8-minus-
+// /16 sibling CIDRs; an allow covering a whole block CIDR drops it entirely).
+// Invalid allow entries — and entries whose mask is not pure IPv4 (IPv4-mapped
+// IPv6 forms like ::ffff:10.0.0.0/104 carry a 16-byte mask that breaks the
+// bisection math) — are ignored; when no allow parses, block is returned
+// unchanged (caller-visible CIDR strings are preserved verbatim).
+func carveAllowedCIDRs(block, allow []string) []string {
+	allows := make([]*net.IPNet, 0, len(allow))
+	for _, a := range allow {
+		// Skip non-IPv4 masks: IPv4-mapped forms such as ::ffff:10.0.0.0/104
+		// parse fine and pass the To4() family check but carry a 16-byte mask
+		// with Ones()>32, which breaks the bisection in subtractOne.
+		_, ipNet, err := net.ParseCIDR(strings.TrimSpace(a))
+		if err != nil || len(ipNet.Mask) != net.IPv4len {
+			continue
+		}
+		allows = append(allows, ipNet)
+	}
+	if len(allows) == 0 {
+		return block
+	}
+	var out []string
+	for _, b := range block {
+		_, ipNet, err := net.ParseCIDR(strings.TrimSpace(b))
+		if err != nil {
+			out = append(out, b)
+			continue
+		}
+		out = append(out, subtractCIDRs(ipNet, allows)...)
+	}
+	return out
+}
+
+// subtractCIDRs returns the CIDR strings of base minus every range in allows.
+func subtractCIDRs(base *net.IPNet, allows []*net.IPNet) []string {
+	pieces := []*net.IPNet{base}
+	for _, a := range allows {
+		var next []*net.IPNet
+		for _, p := range pieces {
+			next = append(next, subtractOne(p, a)...)
+		}
+		pieces = next
+	}
+	out := make([]string, 0, len(pieces))
+	for _, p := range pieces {
+		out = append(out, p.String())
+	}
+	return out
+}
+
+// subtractOne returns p minus a: p unchanged when they are disjoint, nothing
+// when a covers p, otherwise p bisected recursively (prefixes are either
+// nested or disjoint, so an intersecting pair where a does not cover p means
+// p strictly contains a).
+func subtractOne(p, a *net.IPNet) []*net.IPNet {
+	if !ipNetsIntersect(p, a) {
+		return []*net.IPNet{p}
+	}
+	if ipNetContains(a, p) {
+		return nil
+	}
+	low, high := splitCIDRInHalf(p)
+	return append(subtractOne(low, a), subtractOne(high, a)...)
+}
+
+// splitCIDRInHalf bisects a CIDR into its two sibling /+1 subnets.
+func splitCIDRInHalf(p *net.IPNet) (*net.IPNet, *net.IPNet) {
+	low := p.IP.Mask(p.Mask)
+	ones, bits := p.Mask.Size()
+	high := make(net.IP, len(low))
+	copy(high, low)
+	high[ones/8] |= 1 << (7 - uint(ones%8))
+	mask := net.CIDRMask(ones+1, bits)
+	return &net.IPNet{IP: low, Mask: mask}, &net.IPNet{IP: high, Mask: mask}
+}
+
+// ipNetContains reports whether outer fully covers inner (same family only).
+// The base-address check alone is insufficient: an allow CIDR with a longer
+// prefix (e.g. 10.0.0.0/16) contains the base address of a larger block
+// (10.0.0.0/8) without covering it, so outer's prefix must be at least as
+// long as inner's for full containment.
+func ipNetContains(outer, inner *net.IPNet) bool {
+	if (outer.IP.To4() == nil) != (inner.IP.To4() == nil) {
+		return false
+	}
+	outerOnes, _ := outer.Mask.Size()
+	innerOnes, _ := inner.Mask.Size()
+	if outerOnes > innerOnes {
+		return false
+	}
+	return outer.Contains(inner.IP)
+}
+
+// ipNetsIntersect reports whether two CIDRs overlap (same family only).
+// Prefixes are either nested or disjoint, so a mutual base-address check
+// suffices.
+func ipNetsIntersect(a, b *net.IPNet) bool {
+	return ipNetContains(a, b) || ipNetContains(b, a)
+}
+
 // buildNetworkPolicy renders the runner egress NetworkPolicy with
 // policyTypes [Ingress, Egress] and no ingress rules: all pod-to-pod ingress
 // is default-denied (EGR-07a; K8s CNIs exempt node-local kubelet probes). The
@@ -1954,13 +2086,18 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 	// the cloud-metadata CIDRs in every render (EGR-04), so a compromised
 	// agent cannot reach IMDS or the IPv6 IMDS directly, bypassing Envoy.
 	// The rule stays IPv4-scoped (0.0.0.0/0, no ::/0) to match Envoy's
-	// V4_ONLY resolver. Strict mode additionally excludes RFC1918; private
-	// endpoints reached directly (NO_PROXY) then break unless covered by the
-	// configured Kubernetes-API CIDRs (dynamic mode) or nothing else;
-	// automatic endpoint-exception derivation is deferred.
+	// V4_ONLY resolver. Strict mode (default-on, EGR-05b) additionally
+	// excludes RFC1918/link-local/CGNAT; private endpoints reached directly
+	// (NO_PROXY) are re-allowed by carving EgressPrivateAllowCIDRs out of the
+	// strict deny list below — the metadata /32s are never carved out, so
+	// IMDS stays blocked even under an over-broad allow.
 	except := append([]string{}, metadataBlockCIDRs...)
-	if opts.EgressStrictPrivateBlock {
-		for _, c := range strictPrivateBlockCIDRs {
+	if strictPrivateBlockEnabled(opts) {
+		strict := strictPrivateBlockCIDRs
+		if len(opts.EgressPrivateAllowCIDRs) > 0 {
+			strict = carveAllowedCIDRs(strictPrivateBlockCIDRs, opts.EgressPrivateAllowCIDRs)
+		}
+		for _, c := range strict {
 			dup := false
 			for _, e := range except {
 				if e == c {
@@ -2015,7 +2152,7 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 				cidrs = append(cidrs, trimmed)
 			}
 		}
-		if len(cidrs) == 0 && opts.EgressStrictPrivateBlock {
+		if len(cidrs) == 0 && strictPrivateBlockEnabled(opts) {
 			cidrs = []string{failClosedKubernetesAPIPlaceholderCIDR}
 		}
 		if len(cidrs) > 0 {

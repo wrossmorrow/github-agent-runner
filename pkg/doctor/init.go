@@ -41,8 +41,9 @@ type InitOptions struct {
 	WriteWorkflowsDir string // --write-workflows-dir (optional)
 	Force             bool   // --force
 	// EgressStrictPrivateBlock mirrors the --egress-strict-private-block
-	// render/controller flag; forwarded to the final verification report so
-	// the EGR-05b warning reflects the operator's configuration.
+	// render/controller flag (default on, EGR-05b); forwarded to the final
+	// verification report so the EGR-05b opt-out warning reflects the
+	// operator's configuration (WARN only on an explicit false).
 	EgressStrictPrivateBlock bool
 }
 

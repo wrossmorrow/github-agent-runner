@@ -57,7 +57,9 @@ func main() {
 	flag.Var(&kubernetesAPIEgressCIDRs, "kubernetes-api-egress-cidrs", "Comma-separated CIDRs allowed for Kubernetes API server egress in dynamic-mode renders (empty + strict renders the fail-closed 192.0.2.1/32 placeholder).")
 	var egressDNSAllowCIDRs multiStringFlag
 	flag.Var(&egressDNSAllowCIDRs, "egress-dns-allow-cidrs", "Comma-separated CIDRs allowed for DNS (port 53) egress on top of cluster DNS (kube-dns + GKE NodeLocal DNSCache 169.254.20.10/32).")
-	egressStrictPrivateBlock := flag.Bool("egress-strict-private-block", false, "Opt in to blocking private egress: RFC1918, link-local 169.254.0.0/16 (including 169.254.169.254/32 cloud metadata), and CGNAT 100.64.0.0/10.")
+	var egressPrivateAllowCIDRs multiStringFlag
+	flag.Var(&egressPrivateAllowCIDRs, "egress-private-allow-cidrs", "Comma-separated CIDRs allowed for internet :443/endpoint-port egress despite strict mode (escape hatch for non-K8s private endpoints: private-VPC gateways, .internal hostnames on NO_PROXY). No-op with --egress-strict-private-block=false; cloud-metadata CIDRs are never carved out. Invalid entries are ignored (fail-closed: the corresponding ranges stay blocked).")
+	egressStrictPrivateBlock := flag.Bool("egress-strict-private-block", true, "Block private egress (default on, EGR-05b): RFC1918, link-local 169.254.0.0/16 (including 169.254.169.254/32 cloud metadata), and CGNAT 100.64.0.0/10 are excluded from the internet egress rule. Pass --egress-strict-private-block=false only as an explicit opt-out; prefer --egress-private-allow-cidrs to re-allow specific private ranges.")
 	flag.Parse()
 
 	var tc *v1alpha1.AgenticRunnerToolchain
@@ -131,7 +133,8 @@ func main() {
 		BuildCache:                  buildCache,
 		KubernetesAPIEgressCIDRs:    kubernetesAPIEgressCIDRs,
 		EgressDNSAllowCIDRs:         egressDNSAllowCIDRs,
-		EgressStrictPrivateBlock:    *egressStrictPrivateBlock,
+		EgressPrivateAllowCIDRs:     egressPrivateAllowCIDRs,
+		EgressStrictPrivateBlock:    egressStrictPrivateBlock,
 	}
 
 	bundle, err := render.Render(dep, tc, opts)

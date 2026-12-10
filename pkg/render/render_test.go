@@ -3,6 +3,7 @@ package render
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"os"
 	"reflect"
 	"regexp"
@@ -419,6 +420,8 @@ func TestClusterServiceNamespace(t *testing.T) {
 }
 
 func intPtr(v int) *int { return &v }
+
+func boolPtr(v bool) *bool { return &v }
 
 // TestRenderContainerResources pins the explicit small resources blocks on
 // every helper container in the runner pod (GKE Autopilot defaults
@@ -1430,8 +1433,8 @@ func TestOptionsEgressDefaults(t *testing.T) {
 	if o.EgressProctorAddress != DefaultEgressProctorAddress {
 		t.Fatalf("expected EgressProctorAddress=%q, got %q", DefaultEgressProctorAddress, o.EgressProctorAddress)
 	}
-	if o.EgressStrictPrivateBlock {
-		t.Fatal("expected EgressStrictPrivateBlock to default to false")
+	if o.EgressStrictPrivateBlock == nil || !*o.EgressStrictPrivateBlock {
+		t.Fatal("expected EgressStrictPrivateBlock to default to true (default-on strict private block, EGR-05b)")
 	}
 	if len(o.KubernetesAPIEgressCIDRs) != 0 {
 		t.Fatalf("expected KubernetesAPIEgressCIDRs to default to empty, got %v", o.KubernetesAPIEgressCIDRs)
@@ -2674,7 +2677,7 @@ func TestEnvoyDecisionPointRBAC(t *testing.T) {
 	staticDep, staticTC := sampleInputs()
 	staticBundle, err := Render(staticDep, staticTC, Options{
 		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/8"},
-		EgressStrictPrivateBlock: true,
+		EgressStrictPrivateBlock: boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("static Render failed: %v", err)
@@ -2889,9 +2892,10 @@ func TestEnvoyNetworkPolicyKubernetesAPIEgress(t *testing.T) {
 		return cidrs
 	}
 
-	// Default (unconfigured, non-strict): no API-CIDR rule at all.
-	if _, found := apiCIDRRule(t, render(t, Options{})); found {
-		t.Fatal("unconfigured non-strict render must not emit a Kubernetes-API CIDR rule")
+	// Explicit opt-out (unset would be strict, EGR-05b default-on): no
+	// API-CIDR rule at all.
+	if _, found := apiCIDRRule(t, render(t, Options{EgressStrictPrivateBlock: boolPtr(false)})); found {
+		t.Fatal("explicitly non-strict render must not emit a Kubernetes-API CIDR rule")
 	}
 
 	// Configured CIDRs: one scoped TCP 443 rule with each CIDR.
@@ -2905,7 +2909,7 @@ func TestEnvoyNetworkPolicyKubernetesAPIEgress(t *testing.T) {
 
 	// Negative check: unconfigured + strict renders the fail-closed
 	// placeholder 192.0.2.1/32 so grants cannot resolve.
-	rule, found = apiCIDRRule(t, render(t, Options{EgressStrictPrivateBlock: true}))
+	rule, found = apiCIDRRule(t, render(t, Options{EgressStrictPrivateBlock: boolPtr(true)}))
 	if !found {
 		t.Fatal("strict render with unconfigured CIDRs must emit the fail-closed placeholder rule")
 	}
@@ -2916,7 +2920,7 @@ func TestEnvoyNetworkPolicyKubernetesAPIEgress(t *testing.T) {
 	// Configured + strict: real CIDRs, no placeholder.
 	rule, found = apiCIDRRule(t, render(t, Options{
 		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/16"},
-		EgressStrictPrivateBlock: true,
+		EgressStrictPrivateBlock: boolPtr(true),
 	}))
 	if !found {
 		t.Fatal("strict render with configured CIDRs must emit the API egress rule")
@@ -2929,7 +2933,7 @@ func TestEnvoyNetworkPolicyKubernetesAPIEgress(t *testing.T) {
 	staticDep, staticTC := sampleInputs()
 	staticBundle, err := Render(staticDep, staticTC, Options{
 		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/8"},
-		EgressStrictPrivateBlock: true,
+		EgressStrictPrivateBlock: boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("static Render failed: %v", err)
@@ -3011,7 +3015,7 @@ func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
 	// Strict: the proctor port must NOT ride the generic internet ports
 	// rule (scoped to 0.0.0.0/0 minus RFC1918); the namespaceSelector
 	// proctor rule is its only egress path.
-	strict := bundle(t, Options{EgressStrictPrivateBlock: true, EgressProctorAddress: custom.EgressProctorAddress})
+	strict := bundle(t, Options{EgressStrictPrivateBlock: boolPtr(true), EgressProctorAddress: custom.EgressProctorAddress})
 	if portListContains(envoyNetPolicyRules(t, strict)[1]["ports"].([]K8sObject), 9443) {
 		t.Fatal("strict generic ports rule must not carry the proctor port")
 	}
@@ -3022,7 +3026,7 @@ func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
 	// Strict + non-cluster proctor address fails closed: no generic 9443
 	// either (it cannot be scoped to a namespace).
 	strictNonCluster := bundle(t, Options{
-		EgressStrictPrivateBlock: true,
+		EgressStrictPrivateBlock: boolPtr(true),
 		EgressProctorAddress:     "proctor.example.com:9443",
 	})
 	if portListContains(envoyNetPolicyRules(t, strictNonCluster)[1]["ports"].([]K8sObject), 9443) {
@@ -3043,8 +3047,8 @@ func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
 // TestEnvoyNetworkPolicyStrictPrivateBlock covers the deny-by-absence
 // scoping of the internet 443/endpoint-port rule: every render (strict or
 // not) excludes the cloud-metadata CIDRs (EGR-04), and strict mode
-// additionally excludes RFC1918 (DNS stays scoped to cluster DNS per
-// EGR-02).
+// (default-on, EGR-05b) additionally excludes RFC1918/link-local/CGNAT
+// (DNS stays scoped to cluster DNS per EGR-02).
 func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 	render := func(t *testing.T, opts Options) *Bundle {
 		t.Helper()
@@ -3057,9 +3061,9 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 		return bundle
 	}
 
-	// Default off (EGR-04): the ports rule is still scoped to 0.0.0.0/0 but
-	// always carries the metadata exclusions.
-	rules := envoyNetPolicyRules(t, render(t, Options{}))
+	// Explicit opt-out (EgressStrictPrivateBlock=false): the ports rule is
+	// scoped to 0.0.0.0/0 but carries only the metadata exclusions (EGR-04).
+	rules := envoyNetPolicyRules(t, render(t, Options{EgressStrictPrivateBlock: boolPtr(false)}))
 	if rules[0]["to"] == nil {
 		t.Fatalf("DNS rule must be scoped to cluster DNS (EGR-02), got nil to")
 	}
@@ -3091,12 +3095,10 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 		}
 	}
 
-	// Strict on: the ports rule excludes metadata + RFC1918; DNS stays
-	// scoped to cluster DNS (EGR-02 scoping is independent of strict mode).
-	rules = envoyNetPolicyRules(t, render(t, Options{
-		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/16"},
-		EgressStrictPrivateBlock: true,
-	}))
+	// Strict on (the default, EGR-05b): the ports rule excludes metadata +
+	// RFC1918 even with Options{}-only renders; DNS stays scoped to cluster
+	// DNS (EGR-02 scoping is independent of strict mode).
+	rules = envoyNetPolicyRules(t, render(t, Options{}))
 	if rules[0]["to"] == nil {
 		t.Fatalf("strict DNS rule must still be scoped to cluster DNS (EGR-02), got nil to")
 	}
@@ -3131,7 +3133,7 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 	// envoy-shaped policy applies to all renders), minus the dynamic-only
 	// grant-watch rules.
 	staticDep, staticTC := sampleInputs()
-	staticBundle, err := Render(staticDep, staticTC, Options{EgressStrictPrivateBlock: true})
+	staticBundle, err := Render(staticDep, staticTC, Options{EgressStrictPrivateBlock: boolPtr(true)})
 	if err != nil {
 		t.Fatalf("static Render failed: %v", err)
 	}
@@ -3153,6 +3155,189 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 			t.Fatalf("strict static except must include %s (EGR-05a): %#v", cgnatLinkLocal, staticExcept)
 		}
 	}
+}
+
+// TestNetworkPolicyEgressPrivateAllowCIDRs covers the EGR-05b escape hatch:
+// EgressPrivateAllowCIDRs carves allowed CIDRs out of the strict deny list
+// via CIDR splitting. Full coverage drops the strict entry entirely, partial
+// overlap replaces it with the sibling CIDRs, the metadata /32s survive even
+// an over-broad allow, and the whole option is a no-op in non-strict mode.
+func TestNetworkPolicyEgressPrivateAllowCIDRs(t *testing.T) {
+	portsExcept := func(t *testing.T, opts Options) []string {
+		t.Helper()
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
+		bundle, err := Render(dep, tc, opts)
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		rules := envoyNetPolicyRules(t, bundle)
+		to, _ := rules[1]["to"].([]K8sObject)
+		if len(to) != 1 {
+			t.Fatalf("ports rule to = %#v, want one ipBlock", to)
+		}
+		block := asMap(t, to[0]["ipBlock"], "ipBlock")
+		if block["cidr"] != "0.0.0.0/0" {
+			t.Fatalf("ipBlock cidr = %v, want 0.0.0.0/0", block["cidr"])
+		}
+		except, _ := block["except"].([]string)
+		return except
+	}
+
+	t.Run("full carve-out drops the whole strict CIDR", func(t *testing.T) {
+		except := portsExcept(t, Options{EgressPrivateAllowCIDRs: []string{"10.0.0.0/8", "172.16.0.0/12"}})
+		for _, dropped := range []string{"10.0.0.0/8", "172.16.0.0/12"} {
+			if containsString(except, dropped) {
+				t.Fatalf("fully allowed %s must be dropped from except: %#v", dropped, except)
+			}
+		}
+		// Unrelated strict entries survive.
+		for _, kept := range []string{"192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"} {
+			if !containsString(except, kept) {
+				t.Fatalf("except must keep %s: %#v", kept, except)
+			}
+		}
+		for _, imds := range metadataBlockCIDRs {
+			if !containsString(except, imds) {
+				t.Fatalf("except must keep metadata CIDR %s: %#v", imds, except)
+			}
+		}
+	})
+
+	t.Run("partial carve-out splits the strict CIDR", func(t *testing.T) {
+		except := portsExcept(t, Options{EgressPrivateAllowCIDRs: []string{"10.1.0.0/16"}})
+		if containsString(except, "10.0.0.0/8") {
+			t.Fatalf("10.0.0.0/8 must be replaced by its carved siblings: %#v", except)
+		}
+		// Collect the sibling CIDRs that replaced 10.0.0.0/8 and verify they
+		// cover 10.0.0.0/8 minus 10.1.0.0/16 exactly.
+		var siblings []*net.IPNet
+		for _, e := range except {
+			if !strings.HasPrefix(e, "10.") || e == "169.254.169.254/32" {
+				continue
+			}
+			_, n, err := net.ParseCIDR(e)
+			if err != nil {
+				t.Fatalf("carve-out produced an invalid CIDR %q: %v", e, err)
+			}
+			siblings = append(siblings, n)
+		}
+		if len(siblings) < 2 {
+			t.Fatalf("partial allow must split 10.0.0.0/8 into sibling CIDRs, got %#v", except)
+		}
+		covered := func(ip string) bool {
+			addr := net.ParseIP(ip)
+			for _, n := range siblings {
+				if n.Contains(addr) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, outside := range []string{"10.0.0.1", "10.2.3.4", "10.128.0.1", "10.255.255.255"} {
+			if !covered(outside) {
+				t.Fatalf("carve-out siblings must still except %s (10.0.0.0/8 minus 10.1.0.0/16): %#v", outside, except)
+			}
+		}
+		for _, inside := range []string{"10.1.0.0", "10.1.255.255", "10.1.5.5"} {
+			if covered(inside) {
+				t.Fatalf("allowed %s must not stay excepted: %#v", inside, except)
+			}
+		}
+	})
+
+	t.Run("allow covering the block base only carves the allowed range", func(t *testing.T) {
+		// Regression guard: an allow whose prefix is longer than the strict
+		// block but which contains its base address (10.0.0.0/16 inside
+		// 10.0.0.0/8) must carve out only the /16, never drop the whole /8.
+		except := portsExcept(t, Options{EgressPrivateAllowCIDRs: []string{"10.0.0.0/16"}})
+		if containsString(except, "10.0.0.0/8") {
+			t.Fatalf("partial allow must not drop the whole strict CIDR 10.0.0.0/8: %#v", except)
+		}
+		var siblings []*net.IPNet
+		for _, e := range except {
+			if !strings.HasPrefix(e, "10.") || e == "169.254.169.254/32" {
+				continue
+			}
+			_, n, err := net.ParseCIDR(e)
+			if err != nil {
+				t.Fatalf("carve-out produced an invalid CIDR %q: %v", e, err)
+			}
+			siblings = append(siblings, n)
+		}
+		if len(siblings) < 2 {
+			t.Fatalf("allow 10.0.0.0/16 must split 10.0.0.0/8 into sibling CIDRs, got %#v", except)
+		}
+		covered := func(ip string) bool {
+			addr := net.ParseIP(ip)
+			for _, n := range siblings {
+				if n.Contains(addr) {
+					return true
+				}
+			}
+			return false
+		}
+		// The remainder of the /8 must stay excepted.
+		for _, outside := range []string{"10.1.0.1", "10.2.3.4", "10.128.0.1", "10.255.255.255"} {
+			if !covered(outside) {
+				t.Fatalf("carve-out siblings must still except %s (10.0.0.0/8 minus 10.0.0.0/16): %#v", outside, except)
+			}
+		}
+		// Only the allowed /16 is re-opened.
+		for _, inside := range []string{"10.0.0.0", "10.0.0.10", "10.0.128.1", "10.0.255.255"} {
+			if covered(inside) {
+				t.Fatalf("allowed %s must not stay excepted: %#v", inside, except)
+			}
+		}
+	})
+
+	t.Run("metadata /32s survive an over-broad allow", func(t *testing.T) {
+		except := portsExcept(t, Options{EgressPrivateAllowCIDRs: []string{"169.254.0.0/16"}})
+		for _, imds := range []string{"169.254.169.254/32", "169.254.170.2/32", "169.254.170.23/32"} {
+			if !containsString(except, imds) {
+				t.Fatalf("IMDS endpoint %s must stay blocked even under an over-broad allow: %#v", imds, except)
+			}
+		}
+	})
+
+	t.Run("no-op in non-strict mode", func(t *testing.T) {
+		except := portsExcept(t, Options{
+			EgressStrictPrivateBlock: boolPtr(false),
+			EgressPrivateAllowCIDRs:  []string{"10.0.0.0/8"},
+		})
+		if len(except) != len(metadataBlockCIDRs) {
+			t.Fatalf("non-strict except = %#v, want exactly the metadata CIDRs %#v", except, metadataBlockCIDRs)
+		}
+		for i, w := range metadataBlockCIDRs {
+			if except[i] != w {
+				t.Fatalf("non-strict except[%d] = %q, want %q", i, except[i], w)
+			}
+		}
+	})
+
+	t.Run("invalid allow CIDRs are ignored", func(t *testing.T) {
+		except := portsExcept(t, Options{EgressPrivateAllowCIDRs: []string{"not-a-cidr", ""}})
+		for _, c := range strictPrivateBlockCIDRs {
+			if !containsString(except, c) {
+				t.Fatalf("invalid allows must not drop %s from except: %#v", c, except)
+			}
+		}
+	})
+
+	t.Run("IPv4-mapped IPv6 allow CIDRs are ignored, not carved", func(t *testing.T) {
+		// ::ffff:10.0.0.0/104 parses and passes the To4() family check, but
+		// its 16-byte mask with Ones()>32 breaks the bisection in
+		// subtractOne (index out of range). Non-pure-IPv4 allows must be
+		// ignored per the documented fail-closed contract.
+		except := portsExcept(t, Options{
+			EgressPrivateAllowCIDRs: []string{"::ffff:10.0.0.0/104", "2001:db8::/32"},
+		})
+		for _, c := range strictPrivateBlockCIDRs {
+			if !containsString(except, c) {
+				t.Fatalf("IPv4-mapped/IPv6 allows must not drop %s from except: %#v", c, except)
+			}
+		}
+	})
 }
 
 func containsString(vals []string, v string) bool {
@@ -3216,7 +3401,7 @@ func TestNetworkPolicyScopedDNSEgress(t *testing.T) {
 	// Golden shape (dynamic + strict, the strictest combination): the DNS
 	// rule allows exactly the kube-dns pods and 169.254.20.10/32 — nothing
 	// on 0.0.0.0/0.
-	for _, opts := range []Options{{}, {EgressStrictPrivateBlock: true}} {
+	for _, opts := range []Options{{}, {EgressStrictPrivateBlock: boolPtr(true)}} {
 		bundle := renderBundle(t, opts)
 		rule := dnsRuleOf(t, bundle)
 		ports := rule["ports"].([]K8sObject)

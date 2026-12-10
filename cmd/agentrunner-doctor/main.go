@@ -37,7 +37,7 @@ func main() {
 	force := flag.Bool("force", false, "allow overwriting existing generated workflow/policy files")
 	egressProctorAddress := flag.String("egress-proctor-address", render.DefaultEgressProctorAddress, "host:port of the central Envoy egress proctor (validated for dynamic-mode deployments with spec.agent.egress.mode=dynamic)")
 	kubernetesAPIEgressCIDRs := flag.String("kubernetes-api-egress-cidrs", "", "comma-separated CIDRs for Kubernetes API server egress (warns when empty and dynamic-mode deployments are present)")
-	egressStrictPrivateBlock := flag.Bool("egress-strict-private-block", false, "mirror of the render/controller flag: warns when disabled because RFC1918 :443 egress stays open (EGR-05b)")
+	egressStrictPrivateBlock := flag.Bool("egress-strict-private-block", true, "mirror of the render/controller flag (default on, EGR-05b): the k8s.egress_strict_private_block WARN now signals an explicit opt-out (--egress-strict-private-block=false) that leaves RFC1918 :443 egress open; prefer --egress-private-allow-cidrs to re-allow specific private ranges")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

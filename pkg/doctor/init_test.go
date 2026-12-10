@@ -224,8 +224,9 @@ func TestInitApply(t *testing.T) {
 
 // TestInitApplyEgressStrictPrivateBlockPlumbing verifies that
 // InitOptions.EgressStrictPrivateBlock reaches the final verification
-// report: with the flag enabled the EGR-05b warning must not fire, and with
-// it disabled the warning appears (and never flips the report to FAIL).
+// report: with the flag enabled (the default-on posture) the EGR-05b warning
+// must not fire, and with an explicit disable (opt-out) the warning appears
+// (and never flips the report to FAIL).
 func TestInitApplyEgressStrictPrivateBlockPlumbing(t *testing.T) {
 	dir := t.TempDir()
 
@@ -262,13 +263,13 @@ func TestInitApplyEgressStrictPrivateBlockPlumbing(t *testing.T) {
 
 	strict := runInit(t, true)
 	if hasCheck(strict.Report, "k8s.egress_strict_private_block") {
-		t.Fatal("expected no k8s.egress_strict_private_block warning when the init flag is enabled")
+		t.Fatal("expected no k8s.egress_strict_private_block warning when the init flag is enabled (the default)")
 	}
 
 	loose := runInit(t, false)
 	got := findCheck(t, loose.Report, "k8s.egress_strict_private_block")
 	if got.Status != StatusWarn {
-		t.Fatalf("expected k8s.egress_strict_private_block WARN when the init flag is disabled, got %s (msg=%q)", got.Status, got.Message)
+		t.Fatalf("expected k8s.egress_strict_private_block WARN on the explicit init opt-out, got %s (msg=%q)", got.Status, got.Message)
 	}
 	if !strings.Contains(got.Message, "EGR-05b") {
 		t.Fatalf("expected EGR-05b reference in warning, got %q", got.Message)

@@ -1205,16 +1205,21 @@ func TestRunEgressNetworkPolicyMissingFails(t *testing.T) {
 
 func TestRunEgressStrictPrivateBlockWarning(t *testing.T) {
 	m := healthyMockRunner()
-	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	// The block is default-on (EGR-05b): the WARN fires only on an explicit
+	// opt-out (EgressStrictPrivateBlock=false mirrors --egress-strict-private-block=false).
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo", EgressStrictPrivateBlock: false})
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
 	got := findCheck(t, report, "k8s.egress_strict_private_block")
 	if got.Status != StatusWarn {
-		t.Fatalf("expected k8s.egress_strict_private_block WARN when flag disabled, got %s (msg=%q)", got.Status, got.Message)
+		t.Fatalf("expected k8s.egress_strict_private_block WARN on explicit opt-out, got %s (msg=%q)", got.Status, got.Message)
 	}
-	if !strings.Contains(got.Message, "EGR-05b") || !strings.Contains(got.Message, "RFC1918") {
-		t.Fatalf("expected EGR-05b RFC1918 warning details, got %q", got.Message)
+	if !strings.Contains(got.Message, "EGR-05b") || !strings.Contains(got.Message, "RFC1918") || !strings.Contains(got.Message, "opt-out") {
+		t.Fatalf("expected EGR-05b RFC1918 opt-out warning details, got %q", got.Message)
+	}
+	if !strings.Contains(got.Hint, "egress-private-allow-cidrs") {
+		t.Fatalf("expected the hint to point at --egress-private-allow-cidrs, got %q", got.Hint)
 	}
 	if report.HasFailures(false) {
 		t.Fatal("expected no FAIL when only the strict-private-block warning is present")
@@ -1228,7 +1233,7 @@ func TestRunEgressStrictPrivateBlockWarning(t *testing.T) {
 		t.Fatalf("Run 2 failed: %v", err)
 	}
 	if hasCheck(report2, "k8s.egress_strict_private_block") {
-		t.Fatal("expected no k8s.egress_strict_private_block warning when the flag is enabled")
+		t.Fatal("expected no k8s.egress_strict_private_block warning when the flag is enabled (the default)")
 	}
 }
 

@@ -277,16 +277,17 @@ denial conventions, and topology in
   ```sh
   agentrunner-doctor --repo <org>/<repo> \
     --egress-proctor-address <host:port> \
-    --kubernetes-api-egress-cidrs <cidr>[,<cidr>...] \
-    --egress-strict-private-block
+    --kubernetes-api-egress-cidrs <cidr>[,<cidr>...]
   ```
 
-  `--egress-strict-private-block` mirrors the render/controller flag: without
-  it, doctor emits the `k8s.egress_strict_private_block` WARN (RFC1918 :443
-  egress stays open per EGR-05b in `docs/SECURITY.md`), and it also warns
-  (`k8s.netpol.enforcement`) when `kindnet` is detected in `kube-system`
-  because kindnet does not enforce `NetworkPolicy` by default. A missing
-  render-managed `<deployment>-egress` `NetworkPolicy` is a FAIL
+  The strict private block is **default-on** (`--egress-strict-private-block=true`,
+  EGR-05b), so no flag is needed for it; doctor emits the
+  `k8s.egress_strict_private_block` WARN only when the block is **explicitly
+  disabled** (`--egress-strict-private-block=false`, RFC1918 :443 egress stays
+  open — see the opt-out guidance in the GKE Autopilot runbook below), and it
+  also warns (`k8s.netpol.enforcement`) when `kindnet` is detected in
+  `kube-system` because kindnet does not enforce `NetworkPolicy` by default.
+  A missing render-managed `<deployment>-egress` `NetworkPolicy` is a FAIL
   (`k8s.netpol.<deployment>`).
 
 ### GKE Autopilot runbook
@@ -322,22 +323,39 @@ denial conventions, and topology in
   against the loopback listener (`exec 3<>/dev/tcp/127.0.0.1/10000`) rather than
   a `tcpSocket` port probe (Envoy binds `127.0.0.1:10000` only, so a pod-IP port
   probe fails on GKE). No manual pod-shape edits are needed.
-- **Deferred hardening — `--egress-strict-private-block` (opt-in).** The opt-in
-  flag adds deny-by-absence blocking of RFC1918 ranges, the full link-local
+- **Strict private block — default-on (`--egress-strict-private-block`, EGR-05b).** The render now
+  blocks by default (deny-by-absence) RFC1918 ranges, the full link-local
   range `169.254.0.0/16` (covering the cloud metadata IP `169.254.169.254/32`),
   and CGNAT `100.64.0.0/10` (RFC 6598, common EKS/GKE/Cilium pod/service CIDRs)
   from the internet egress rule (DNS and the configured Kubernetes-API/proctor
-  rules stay open), with an empty CIDR list rendering the fail-closed
-  `192.0.2.1/32` placeholder. It is documented but left **off by
-  default**: blanket RFC1918 blocking breaks private model-gateway,
-  session-sink, and MCP endpoints reached directly over NO_PROXY, and automatic
-  endpoint-exception derivation is tracked follow-up work, not part of this
-  rollout. Enable only once your endpoint set is known to be non-private or the
-  exception work lands. Since EGR-00 the flag applies to **all** renders,
-  including the default static mode; note that static renders have no
-  Kubernetes-API-CIDR exception, so with the flag on, internal (`NO_PROXY`,
-  RFC1918) http endpoints lose NetworkPolicy egress in static mode
-  (fail-closed).
+  rules stay open). Consequences for existing deployments:
+  - **Dynamic mode:** with empty `--kubernetes-api-egress-cidrs`, the render now
+    emits the fail-closed `192.0.2.1/32` placeholder for the grant-watch rule —
+    dynamic deployments **must** set the control-plane CIDRs
+    (see the runbook step above) or grants can never resolve.
+  - **Proctor:** a strict render with a **non-cluster DNS** proctor address has
+    no proctor egress path at all (the port cannot be namespace-scoped); keep
+    the default cluster DNS proctor address or the decision-point sidecars fail
+    closed.
+  - **Opt-out / escape hatch:** set `--egress-strict-private-block=false`
+    (chart: `controller.egressStrictPrivateBlock: false`) only as an explicit
+    opt-out; doctor's `k8s.egress_strict_private_block` WARN then signals that
+    choice. Prefer carving specific ranges back out with
+    `--egress-private-allow-cidrs` (`egressPrivateAllowCIDRs`, CSV / repeatable)
+    for non-K8s private endpoints reached directly over `NO_PROXY` (private-VPC
+    gateways, `.internal` hostnames): each allowed CIDR is subtracted from the
+    deny list via CIDR splitting (allowing `10.1.0.0/16` keeps `10.0.0.0/8`
+    excepted minus `10.1.0.0/16`), while the cloud-metadata `/32`s are never
+    carved out (IMDS stays blocked). Malformed entries (e.g. `10.0.0.0/33`)
+    are ignored — fail-closed, the corresponding ranges stay blocked — so a
+    typo silently keeps the endpoint unreachable; check the rendered
+    `except` list if an allowed range still appears blocked. In-cluster
+    `<svc>.<ns>.svc...` endpoints
+    need neither: `EGR-06` gives them dedicated `namespaceSelector` rules.
+    Since EGR-00 the block applies to **all** renders, including the default
+    static mode; static renders have no Kubernetes-API-CIDR exception, so a
+    private endpoint reached directly (`NO_PROXY`) still needs its CIDR in
+    `--egress-private-allow-cidrs` to keep NetworkPolicy egress there.
 
 ### Finding the egress access logs
 
