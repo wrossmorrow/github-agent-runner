@@ -36,7 +36,7 @@ test-workflows:
 alias validate := check
 
 # run all formatting, static, build, and test validations
-check: fmt-check vet build test
+check: fmt-check vet build test check-config-validator
 
 # render the built-in Go reviewer example manifests as JSON
 render-example:
@@ -77,15 +77,25 @@ containerize-controller tag="latest":
 check-usage-sink:
     cd addons/usage-sink && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
 
-# run formatting, static, build, and test checks for the optional egress-gate add-on
-check-egress-gate:
-    cd addons/egress-gate && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
-
 # build the optional Envoy ALS usage-sink add-on image
 containerize-usage-sink tag="latest":
     docker build -f addons/usage-sink/Dockerfile \
         -t {{ image_repository }}/{{ image_name_prefix }}-usage-sink:{{ tag }} \
         addons/usage-sink
+
+# run formatting, static, build, and test checks for the config-validator-mcp add-on
+check-config-validator:
+    cd addons/config-validator-mcp && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
+
+# build the config-validator MCP add-on image (build context is the repo root so CRDs can be baked into /schemas)
+containerize-config-validator tag="latest":
+    docker build -f addons/config-validator-mcp/Dockerfile \
+        -t {{ image_repository }}/{{ image_name_prefix }}-config-validator-mcp:{{ tag }} \
+        .
+
+# run formatting, static, build, and test checks for the optional egress-gate add-on
+check-egress-gate:
+    cd addons/egress-gate && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
 
 # build the optional egress-gate add-on image
 containerize-egress-gate tag="latest":
