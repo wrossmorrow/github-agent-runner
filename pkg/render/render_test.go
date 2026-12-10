@@ -1109,7 +1109,7 @@ func TestRenderStaticEnvoyModeUnchanged(t *testing.T) {
 	// The deprecated backend: envoy alias must render the dynamic shape, not
 	// the static one.
 	dep, tc := sampleInputs()
-	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
 	alias, err := Render(dep, tc, Options{})
 	if err != nil {
 		t.Fatalf("Render failed: %v", err)
@@ -1315,7 +1315,7 @@ func TestConnectAuthorityRegexIsPortScoped(t *testing.T) {
 			name:  "wildcard allowlist entry",
 			host:  "*.example.com",
 			allow: []string{"runner.example.com:443", "a.b.example.com:443"},
-			deny:  []string{"runner.example.com:22", "example.com.evil.test:443"},
+			deny:  []string{"example.com:443", "runner.example.com:22", "example.com.evil.test:443"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1377,18 +1377,22 @@ func TestStaticEnvoyPlainHTTPPosture(t *testing.T) {
 	y := staticEgressBootstrap(t, bundle)
 
 	// http endpoint host: explicit port gets its own vhost domain, keeps the
-	// :authority-scoped absolute-form allow route, and CONNECT stays scoped to
-	// :443 only (an http endpoint port must not open a CONNECT tunnel on that
-	// port).
+	// :authority-scoped absolute-form allow route (with mandatory prefix: "/"
+	// path_specifier and scoped strictly to :8080 without opening :80), and
+	// CONNECT stays scoped to :443 only (an http endpoint port must not open a
+	// CONNECT tunnel on that port).
 	for _, want := range []string{
 		"domains: ['sink.example.com', 'sink.example.com:443', 'sink.example.com:8080']",
-		"allow-sink.example.com-plain-http\n",
-		`regex: '(?i)^sink\.example\.com(?::80|:8080)?$'`,
+		"allow-sink.example.com-plain-http\n                          match:\n                            prefix: \"/\"\n",
+		`regex: '(?i)^sink\.example\.com:8080$'`,
 		"regex: '(?i)^sink\\.example\\.com:443$'",
 	} {
 		if !strings.Contains(y, want) {
 			t.Fatalf("static bootstrap missing %q:\n%s", want, y)
 		}
+	}
+	if strings.Contains(y, "google_re2") {
+		t.Fatalf("static bootstrap must not emit deprecated google_re2 field:\n%s", y)
 	}
 
 	// Hosts with no external http endpoint: no plain-HTTP allow route (the
@@ -1480,22 +1484,26 @@ func TestStaticEnvoyPlainHTTPInternalHostDeny(t *testing.T) {
 }
 
 // TestPlainAuthorityRegex pins the :authority constraint for plain-HTTP
-// allow routes: the implicit :80 is always allowed alongside each explicitly
-// pinned http port (deduped, sorted), and wildcard hosts expand like the
-// CONNECT regex does.
+// allow routes: port 80 (bare host + explicit :80) is allowed only when an
+// implicit-port or explicit-:80 http:// endpoint is declared, and wildcard
+// hosts require at least one subdomain label (+, never matching bare apex).
 func TestPlainAuthorityRegex(t *testing.T) {
 	for _, tc := range []struct {
-		host      string
-		ports     []int
-		wantRegex string
+		host       string
+		implicit80 bool
+		ports      []int
+		wantRegex  string
 	}{
-		{"api.github.com", nil, `(?i)^api\.github\.com(?::80)?$`},
-		{"api.github.com", []int{8080, 80}, `(?i)^api\.github\.com(?::80|:8080)?$`},
-		{"api.github.com", []int{9000, 443, 8443}, `(?i)^api\.github\.com(?::80|:443|:8443|:9000)?$`},
-		{"*.example.com", []int{8080}, `(?i)^(?:[A-Za-z0-9-]+\.)*example\.com(?::80|:8080)?$`},
+		{"api.github.com", true, nil, `(?i)^api\.github\.com(?::80)?$`},
+		{"api.github.com", false, []int{8080}, `(?i)^api\.github\.com:8080$`},
+		{"api.github.com", false, []int{8080, 9090}, `(?i)^api\.github\.com(?::8080|:9090)$`},
+		{"api.github.com", true, []int{8080, 80}, `(?i)^api\.github\.com(?::80|:8080)?$`},
+		{"api.github.com", false, []int{8080, 80}, `(?i)^api\.github\.com(?::80|:8080)?$`},
+		{"*.example.com", false, []int{8080}, `(?i)^(?:[A-Za-z0-9-]+\.)+example\.com:8080$`},
+		{"*.example.com", true, []int{8080}, `(?i)^(?:[A-Za-z0-9-]+\.)+example\.com(?::80|:8080)?$`},
 	} {
-		if got := plainAuthorityRegex(tc.host, tc.ports); got != tc.wantRegex {
-			t.Errorf("plainAuthorityRegex(%q, %v) = %q, want %q", tc.host, tc.ports, got, tc.wantRegex)
+		if got := plainAuthorityRegex(tc.host, tc.implicit80, tc.ports); got != tc.wantRegex {
+			t.Errorf("plainAuthorityRegex(%q, %v, %v) = %q, want %q", tc.host, tc.implicit80, tc.ports, got, tc.wantRegex)
 		}
 	}
 }

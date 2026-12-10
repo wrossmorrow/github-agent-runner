@@ -281,12 +281,32 @@ func (t *AgenticRunnerToolchain) Validate() error {
 func validateEgressAllowlist(field string, hosts []string) []error {
 	var errs []error
 	for _, host := range hosts {
-		if strings.TrimSpace(host) == "" || strings.ContainsAny(host, " \t\n\r/") {
+		trimmed := strings.TrimSpace(host)
+		if trimmed == "" || strings.ContainsAny(host, " \t\n\r/") {
 			errs = append(errs, fmt.Errorf("invalid %s entry %q", field, host))
 			continue
 		}
-		if strings.HasPrefix(host, ".") {
-			errs = append(errs, fmt.Errorf("invalid %s entry %q: leading-dot entries are not supported; use the wildcard form %q", field, host, "*"+host))
+		if strings.HasPrefix(trimmed, ".") {
+			errs = append(errs, fmt.Errorf("invalid %s entry %q: leading-dot entries are not supported; use the wildcard form %q", field, host, "*"+trimmed))
+			continue
+		}
+		if trimmed == "*" {
+			errs = append(errs, fmt.Errorf("invalid %s entry %q: bare wildcard \"*\" is not allowed", field, host))
+			continue
+		}
+		if strings.Contains(trimmed, ":") {
+			errs = append(errs, fmt.Errorf("invalid %s entry %q: ports and schemes are not allowed (specify hostname only)", field, host))
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if rest, ok := strings.CutPrefix(lower, "*."); ok {
+			if !strings.Contains(rest, ".") || !isDNS1123Subdomain(rest) {
+				errs = append(errs, fmt.Errorf("invalid %s wildcard entry %q: must be \"*.<domain>\" with a multi-label DNS domain", field, host))
+			}
+			continue
+		}
+		if !isDNS1123Subdomain(lower) {
+			errs = append(errs, fmt.Errorf("invalid %s entry %q: must be a valid DNS hostname or \"*.<domain>\" wildcard", field, host))
 		}
 	}
 	return errs

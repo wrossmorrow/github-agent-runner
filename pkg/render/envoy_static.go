@@ -100,6 +100,12 @@ type endpointPinInfo struct {
 	// EGR-10a omits their proxy route); every other allowlisted host gets a
 	// per-host 403 deny route instead.
 	plainHosts map[string]struct{}
+	// plainImplicit80 records hosts referenced by an http:// endpoint URL with
+	// no explicit port (implicit port 80), where both bare "host" and
+	// "host:80" authorities are valid. Hosts that ONLY pin an explicit non-80
+	// http:// port (e.g. http://sink.example.com:8080/ingest) do NOT enter
+	// plainImplicit80, so port 80 is not silently opened for them.
+	plainImplicit80 map[string]struct{}
 	// plain maps host -> the explicit ports pinned by that host's http://
 	// endpoint URLs. Each is emitted as a host:<port> vhost domain so the
 	// authority of http://host:8080/ requests matches the vhost (and the
@@ -111,13 +117,15 @@ type endpointPinInfo struct {
 // endpointPortsByHost maps each endpoint host (gateway, session sink, MCP
 // server URLs) to the ports its endpoint URLs explicitly pin, split by
 // scheme: connect holds the non-443 HTTPS ports that CONNECT routes must
-// allow alongside :443, while plainHosts/plain record the http:// endpoints
-// (hosts and their explicit ports) that plain-HTTP routing covers.
+// allow alongside :443, while plainHosts/plainImplicit80/plain record the
+// http:// endpoints (hosts, implicit :80, and explicit ports) that plain-HTTP
+// routing covers.
 func endpointPortsByHost(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedMCPServer) endpointPinInfo {
 	info := endpointPinInfo{
-		connect:    map[string]map[int]struct{}{},
-		plainHosts: map[string]struct{}{},
-		plain:      map[string]map[int]struct{}{},
+		connect:         map[string]map[int]struct{}{},
+		plainHosts:      map[string]struct{}{},
+		plainImplicit80: map[string]struct{}{},
+		plain:           map[string]map[int]struct{}{},
 	}
 	add := func(rawURL string) {
 		u, err := url.Parse(strings.TrimSpace(rawURL))
@@ -131,6 +139,9 @@ func endpointPortsByHost(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedM
 		}
 		p := u.Port()
 		if p == "" {
+			if isHTTP {
+				info.plainImplicit80[host] = struct{}{}
+			}
 			return
 		}
 		port, err := strconv.Atoi(p)
@@ -163,13 +174,13 @@ func endpointPortsByHost(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedM
 }
 
 // authorityHostPart renders the host part of a :authority safe_regex: the
-// host itself, with "*.example.com" allowlist entries expanding to any number
-// of subdomain labels. (?i) in the caller matches Envoy's case-insensitive
-// virtual-host domain matching so mixed-case authorities behave like
-// lowercase ones.
+// host itself, with "*.example.com" allowlist entries expanding to one or more
+// subdomain labels (never matching the bare apex "example.com"). (?i) in the
+// caller matches Envoy's case-insensitive virtual-host domain matching so
+// mixed-case authorities behave like lowercase ones.
 func authorityHostPart(host string) string {
 	if rest, ok := strings.CutPrefix(host, "*."); ok {
-		return `(?:[A-Za-z0-9-]+\.)*` + regexp.QuoteMeta(rest)
+		return `(?:[A-Za-z0-9-]+\.)+` + regexp.QuoteMeta(rest)
 	}
 	return regexp.QuoteMeta(host)
 }
@@ -199,20 +210,29 @@ func connectAuthorityRegex(host string, extraPorts []int) string {
 }
 
 // plainAuthorityRegex builds the :authority constraint for a host's
-// plain-HTTP allow route: the host itself followed by an OPTIONAL allowed
-// port — the implicit :80 (the bare-host authority "host" and the explicit
-// "host:80" authority are distinct) plus any explicitly pinned http://
-// endpoint port. An absolute-form request to any other port — e.g. the
-// host's CONNECT-only :443 (http://host:443/) — fails this regex and falls
-// through to the per-host 403 plain-HTTP deny route, so cleartext absolute-
-// form egress is scoped to exactly the ports the deployment declared as
-// http:// endpoints (EGR-10a).
-func plainAuthorityRegex(host string, httpPorts []int) string {
+// plain-HTTP allow route:
+//   - when port 80 is declared (either via an implicit-port http://host/... URL
+//     or an explicit http://host:80/... URL), both bare "host" and "host:80"
+//     authorities are allowed alongside any other explicitly pinned http://
+//     endpoint ports;
+//   - when ONLY explicit non-80 http:// endpoint ports are declared (e.g.
+//     http://host:8080/ingest), an explicit declared port is REQUIRED so port
+//     80 is not opened silently.
+//
+// An absolute-form request to any undeclared port — e.g. the host's
+// CONNECT-only :443 (http://host:443/) — fails this regex and falls through to
+// the per-host 403 plain-HTTP deny route (EGR-10a).
+func plainAuthorityRegex(host string, allowImplicit80 bool, httpPorts []int) string {
 	hostPart := authorityHostPart(host)
-	all := append(append([]int{}, 80), httpPorts...)
+	var all []int
+	if allowImplicit80 {
+		all = append(all, 80)
+	}
+	all = append(all, httpPorts...)
 	sort.Ints(all)
 	seen := map[int]struct{}{}
 	parts := make([]string, 0, len(all))
+	has80 := false
 	for _, p := range all {
 		if p <= 0 {
 			continue
@@ -221,11 +241,24 @@ func plainAuthorityRegex(host string, httpPorts []int) string {
 			continue
 		}
 		seen[p] = struct{}{}
+		if p == 80 {
+			has80 = true
+		}
 		parts = append(parts, ":"+strconv.Itoa(p))
 	}
-	// Optional port group: the bare-host and explicit-:80 authorities are
-	// both allowed, as is one authority per explicitly pinned http port.
-	return "(?i)^" + hostPart + "(?:" + strings.Join(parts, "|") + ")?$"
+	if len(parts) == 0 {
+		// Defensive fallback if called with no ports: behave like implicit :80.
+		return "(?i)^" + hostPart + "(?::80)?$"
+	}
+	if has80 {
+		// Both bare-host ("host") and explicit ":80" (plus any extra pinned
+		// http ports) are valid authorities when port 80 is allowed.
+		return "(?i)^" + hostPart + "(?:" + strings.Join(parts, "|") + ")?$"
+	}
+	if len(parts) == 1 {
+		return "(?i)^" + hostPart + parts[0] + "$"
+	}
+	return "(?i)^" + hostPart + "(?:" + strings.Join(parts, "|") + ")$"
 }
 
 // connectPorts returns the CONNECT ports allowed for a host: :443 plus any
@@ -406,7 +439,6 @@ static_resources:
 		fmt.Fprintf(&b, "                              - name: \":authority\"\n")
 		fmt.Fprintf(&b, "                                string_match:\n")
 		fmt.Fprintf(&b, "                                  safe_regex:\n")
-		fmt.Fprintf(&b, "                                    google_re2: {}\n")
 		fmt.Fprintf(&b, "                                    regex: %s\n", yamlSingleQuoted(regex))
 		fmt.Fprintf(&b, "                          route:\n")
 		fmt.Fprintf(&b, "                            cluster: dynamic_forward_proxy_cluster\n")
@@ -421,24 +453,23 @@ static_resources:
 		// dynamic forward proxy — but only for external (non-NO_PROXY) hosts
 		// that are the target of an http:// endpoint (gateway, session sink, or
 		// MCP server; internal hosts go direct via NO_PROXY, so docs/SECURITY.md
-		// EGR-10a omits their proxy route). The allow route is :authority-scoped
-		// like the CONNECT route above: it matches the bare host and
-		// "host:<declared http port>" authorities only, so an absolute-form
-		// request to one of the host's CONNECT-only ports (e.g.
-		// http://host:443/) fails the regex instead of being proxied in
-		// cleartext. A per-host 403 plain-HTTP deny route always follows: it is
-		// the only plain-HTTP route for hosts without the allow route, and the
-		// catch-all for non-matching authorities (CONNECT-only ports) for hosts
-		// with one.
+		// EGR-10a omits their proxy route). The allow route includes the
+		// mandatory RouteMatch path_specifier (prefix: "/") and is
+		// :authority-scoped to the host's declared http:// port(s) only, so an
+		// absolute-form request to an undeclared port (including :80 when only
+		// :8080 was configured, or CONNECT-only :443) fails the regex instead
+		// of being proxied in cleartext. A per-host 403 plain-HTTP deny route
+		// always follows.
 		if _, hasHTTP := pins.plainHosts[host]; hasHTTP && !isInternalHost(host) {
+			_, implicit80 := pins.plainImplicit80[host]
 			fmt.Fprintf(&b, "                        - name: allow-%s-plain-http\n", host)
 			fmt.Fprintf(&b, "                          match:\n")
+			fmt.Fprintf(&b, "                            prefix: \"/\"\n")
 			fmt.Fprintf(&b, "                            headers:\n")
 			fmt.Fprintf(&b, "                              - name: \":authority\"\n")
 			fmt.Fprintf(&b, "                                string_match:\n")
 			fmt.Fprintf(&b, "                                  safe_regex:\n")
-			fmt.Fprintf(&b, "                                    google_re2: {}\n")
-			fmt.Fprintf(&b, "                                    regex: %s\n", yamlSingleQuoted(plainAuthorityRegex(host, sortedInts(pins.plain[host]))))
+			fmt.Fprintf(&b, "                                    regex: %s\n", yamlSingleQuoted(plainAuthorityRegex(host, implicit80, sortedInts(pins.plain[host]))))
 			fmt.Fprintf(&b, "                          route:\n")
 			fmt.Fprintf(&b, "                            cluster: dynamic_forward_proxy_cluster\n")
 		}

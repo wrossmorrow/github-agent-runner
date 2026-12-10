@@ -73,6 +73,26 @@ func TestToolchainValidate(t *testing.T) {
 			mutate:  func(tc *AgenticRunnerToolchain) { tc.Spec.EgressAllowlist = []string{".example.com"} },
 			wantErr: "leading-dot",
 		},
+		{
+			name:    "bare wildcard egress entry",
+			mutate:  func(tc *AgenticRunnerToolchain) { tc.Spec.EgressAllowlist = []string{"*"} },
+			wantErr: "bare wildcard",
+		},
+		{
+			name:    "port-qualified egress entry",
+			mutate:  func(tc *AgenticRunnerToolchain) { tc.Spec.EgressAllowlist = []string{"example.com:8443"} },
+			wantErr: "ports and schemes are not allowed",
+		},
+		{
+			name:    "tld-only wildcard egress entry",
+			mutate:  func(tc *AgenticRunnerToolchain) { tc.Spec.EgressAllowlist = []string{"*.com"} },
+			wantErr: "multi-label DNS domain",
+		},
+		{
+			name:    "mid-label wildcard egress entry",
+			mutate:  func(tc *AgenticRunnerToolchain) { tc.Spec.EgressAllowlist = []string{"foo.*.example.com"} },
+			wantErr: "valid DNS hostname",
+		},
 	}
 
 	for _, tc := range cases {
