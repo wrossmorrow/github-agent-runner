@@ -599,9 +599,11 @@ func checkDeploymentRefs(kc *k8sChecker, dep v1alpha1.AgenticRunnerDeployment, r
 
 // checkEgressNetworkPolicy verifies the per-deployment egress NetworkPolicy
 // rendered by pkg/render (<deployment>-egress, built by buildNetworkPolicy)
-// exists in the deployment's namespace. A missing policy leaves the runner
-// pods with zero egress restrictions, so this is a hard failure rather than a
-// warning.
+// exists in the deployment's namespace. A missing policy would leave the
+// runner pods unrestricted by it, so this is a hard failure rather than a
+// warning. The lookup is fail-closed (namespacedExists): any kubectl error
+// (RBAC denial, API timeout) also fails the check, so the message reports
+// the policy as not found or not queryable rather than asserting absence.
 func checkEgressNetworkPolicy(kc *k8sChecker, dep v1alpha1.AgenticRunnerDeployment, report *Report) {
 	ns := dep.Metadata.Namespace
 	name := dep.Metadata.Name + "-egress"
@@ -618,7 +620,7 @@ func checkEgressNetworkPolicy(kc *k8sChecker, dep v1alpha1.AgenticRunnerDeployme
 		Category: CategoryKubernetes,
 		ID:       "k8s.netpol." + dep.Metadata.Name,
 		Status:   StatusFail,
-		Message:  fmt.Sprintf("egress NetworkPolicy %s was not found in namespace %s; the deployment's runner pods run with no egress restrictions", name, ns),
+		Message:  fmt.Sprintf("egress NetworkPolicy %s could not be found in namespace %s (or could not be queried); the deployment's runner pods may run with no egress restrictions from this policy", name, ns),
 		Hint:     fmt.Sprintf("Apply the %s NetworkPolicy rendered by pkg/render (agentrunner-render output) for %s/%s, or let the agentrunner-controller reconcile it.", name, dep.Metadata.Namespace, dep.Metadata.Name),
 	})
 }

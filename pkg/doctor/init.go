@@ -40,6 +40,10 @@ type InitOptions struct {
 	ResolveThreads    bool   // --resolve-threads
 	WriteWorkflowsDir string // --write-workflows-dir (optional)
 	Force             bool   // --force
+	// EgressStrictPrivateBlock mirrors the --egress-strict-private-block
+	// render/controller flag; forwarded to the final verification report so
+	// the EGR-05b warning reflects the operator's configuration.
+	EgressStrictPrivateBlock bool
 }
 
 // InitAction is a single planned (or completed) mutation step.
@@ -348,11 +352,12 @@ func RunInit(ctx context.Context, runner CmdRunner, opts InitOptions) (*InitResu
 
 	// Final read-only verification report.
 	report, err := Run(ctx, runner, Options{
-		Repo:        opts.Repo,
-		Branch:      opts.Branch,
-		Namespace:   opts.Namespace,
-		KubeContext: opts.KubeContext,
-		SkipK8s:     opts.SkipK8s,
+		Repo:                     opts.Repo,
+		Branch:                   opts.Branch,
+		Namespace:                opts.Namespace,
+		KubeContext:              opts.KubeContext,
+		SkipK8s:                  opts.SkipK8s,
+		EgressStrictPrivateBlock: opts.EgressStrictPrivateBlock,
 	})
 	if err != nil {
 		return result, fmt.Errorf("verification report after --init --apply: %w", err)

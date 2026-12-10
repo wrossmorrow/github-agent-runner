@@ -70,6 +70,8 @@ func main() {
 			ResolveThreads:    *resolveThreads,
 			WriteWorkflowsDir: *writeWorkflowsDir,
 			Force:             *force,
+
+			EgressStrictPrivateBlock: *egressStrictPrivateBlock,
 		})
 		if err != nil {
 			// Print the plan even on hard failure so partial apply state and
