@@ -4,7 +4,7 @@ This guide walks through standing up a local **Kubernetes in Docker (`kind`)** c
 
 > **Why `kind` works cleanly with ARC v2**: ARC v2 uses outbound long-polling to GitHub, so no public IP, LoadBalancer, or incoming webhook tunnel is needed.
 >
-> **Note on `NetworkPolicy`**: `kind`'s default CNI (`kindnet`) does not enforce `NetworkPolicy` resources. The `egress-proxy` Squid sidecar still enforces domain allowlists inside the pod via `HTTP_PROXY`/`HTTPS_PROXY`, while `NetworkPolicy` enforcement applies when deploying to EKS, GKE, or a Cilium/Calico cluster.
+> **Note on `NetworkPolicy`**: `kind`'s default CNI (`kindnet`) does not enforce `NetworkPolicy` resources. The `envoy` sidecar still enforces the domain allowlist inside the pod via `HTTP_PROXY`/`HTTPS_PROXY` (static mode enforces it in the generated Envoy route config), while `NetworkPolicy` enforcement applies when deploying to EKS, GKE, or a Cilium/Calico cluster.
 
 ---
 
@@ -47,7 +47,7 @@ If `rec` is serving `flint` (or there is another local model gateway / `llama-se
 
 1. Make sure the host service listens on `0.0.0.0:11500` (or is reachable via `host.docker.internal:11500` from Docker containers — Docker Desktop / OrbStack routes `host.docker.internal` to the host automatically).
 2. Pass `-gateway http://host.docker.internal:11500/v1` to `agentrunner-render`.
-   - `agentrunner-render` automatically adds `host.docker.internal` to Squid's `allowed_domains` ACL and port `11500` to the `NetworkPolicy`.
+   - `agentrunner-render` automatically adds `host.docker.internal` to the Envoy allowlist and port `11500` to the `NetworkPolicy`.
 
 Quick host sanity check before deploying:
 ```bash

@@ -59,6 +59,26 @@ func sampleInputs() (*v1alpha1.AgenticRunnerDeployment, *v1alpha1.AgenticRunnerT
 	return dep, tc
 }
 
+// staticEgressBootstrap returns the generated static-mode Envoy bootstrap
+// YAML from a rendered bundle.
+func staticEgressBootstrap(t *testing.T, bundle *Bundle) string {
+	t.Helper()
+	if bundle.EnvoyBootstrapConfigMap == nil {
+		t.Fatal("bundle missing envoy bootstrap ConfigMap")
+	}
+	data, _ := bundle.EnvoyBootstrapConfigMap["data"].(map[string]string)
+	return data["envoy.yaml"]
+}
+
+// wantStaticEgressHost asserts that host appears as an allowlisted virtual
+// host in the generated static-mode bootstrap.
+func wantStaticEgressHost(t *testing.T, bootstrap, host string) {
+	t.Helper()
+	if !strings.Contains(bootstrap, "domains: ['"+host+"']") {
+		t.Fatalf("static envoy bootstrap missing allowlisted host %q:\n%s", host, bootstrap)
+	}
+}
+
 func TestRenderARCv2AndSidecars(t *testing.T) {
 	dep, tc := sampleInputs()
 	bundle, err := Render(dep, tc, Options{})
@@ -99,13 +119,20 @@ func TestRenderARCv2AndSidecars(t *testing.T) {
 		t.Fatalf("missing deployment agentsMd fragment: %q", agentData["20-deployment.md"])
 	}
 
-	// Verify Squid allowlist includes cluster defaults, toolchain allowlist, and gateway host
-	egressData := bundle.EgressConfigMap["data"].(map[string]string)
-	squidConf := egressData["squid.conf"]
-	for _, want := range []string{"api.github.com", "proxy.golang.org", "agent-gateway.internal", "max_filedescriptors 1024", "/var/log/squid/cache.log", "http_access deny all"} {
-		if !strings.Contains(squidConf, want) {
-			t.Fatalf("squid.conf missing %q:\n%s", want, squidConf)
+	// Verify the generated static-mode Envoy bootstrap allowlist includes
+	// cluster defaults, the toolchain allowlist, and the gateway host
+	bootstrapYAML := staticEgressBootstrap(t, bundle)
+	for _, want := range []string{
+		"api.github.com", "proxy.golang.org", "agent-gateway.internal",
+		"strip_any_host_port: true", "upgrade_type: \"CONNECT\"",
+		"EGRESS_HOST_NOT_ALLOWED", "x-agentrunner-egress-reason",
+	} {
+		if !strings.Contains(bootstrapYAML, want) {
+			t.Fatalf("static envoy bootstrap missing %q:\n%s", want, bootstrapYAML)
 		}
+	}
+	if bundle.DecisionPointServerOptionsConfigMap != nil {
+		t.Fatal("static mode must not render the decision-point server-options ConfigMap")
 	}
 
 	// Verify AutoscalingRunnerSet PodSpec & ARC version label
@@ -262,14 +289,16 @@ func TestRenderContainerResources(t *testing.T) {
 	wantGhAuth := K8sObject{"cpu": "25m", "memory": "32Mi", "ephemeral-storage": "64Mi"}
 	wantGhAuthLim := K8sObject{"cpu": "100m", "memory": "128Mi", "ephemeral-storage": "64Mi"}
 
-	t.Run("squid-backend", func(t *testing.T) {
+	t.Run("static-mode", func(t *testing.T) {
 		dep, tc := sampleInputs()
 		bundle, err := Render(dep, tc, Options{})
 		if err != nil {
 			t.Fatalf("Render failed: %v", err)
 		}
 		podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
-		check(t, "egress-proxy", sidecarByName(t, podSpec, "egress-proxy"), wantDP, wantDPLim)
+		wantEnvoy := K8sObject{"cpu": "100m", "memory": "128Mi", "ephemeral-storage": "128Mi"}
+		wantEnvoyLim := K8sObject{"cpu": "500m", "memory": "512Mi", "ephemeral-storage": "256Mi"}
+		check(t, "envoy", sidecarByName(t, podSpec, "envoy"), wantEnvoy, wantEnvoyLim)
 		check(t, "github-auth", sidecarByName(t, podSpec, "github-auth"), wantGhAuth, wantGhAuthLim)
 		check(t, "runner", podSpec["containers"].([]K8sObject)[0], wantRunner, wantRunnerLim)
 
@@ -289,7 +318,7 @@ func TestRenderContainerResources(t *testing.T) {
 		}
 	})
 
-	t.Run("envoy-backend", func(t *testing.T) {
+	t.Run("dynamic-mode", func(t *testing.T) {
 		bundle, _, _ := envoyRenderBundle(t)
 		podSpec := envoyPodSpec(t, bundle)
 		check(t, "decision-point", sidecarByName(t, podSpec, "decision-point"), wantDP, wantDPLim)
@@ -317,7 +346,9 @@ func TestRenderContainerResources(t *testing.T) {
 			t.Fatalf("agent should render without a resources block when the toolchain omits resources, got %#v", agent["resources"])
 		}
 		// Helper containers keep their fixed small blocks regardless.
-		check(t, "egress-proxy", sidecarByName(t, podSpec, "egress-proxy"), wantDP, wantDPLim)
+		wantEnvoy := K8sObject{"cpu": "100m", "memory": "128Mi", "ephemeral-storage": "128Mi"}
+		wantEnvoyLim := K8sObject{"cpu": "500m", "memory": "512Mi", "ephemeral-storage": "256Mi"}
+		check(t, "envoy", sidecarByName(t, podSpec, "envoy"), wantEnvoy, wantEnvoyLim)
 		check(t, "github-auth", sidecarByName(t, podSpec, "github-auth"), wantGhAuth, wantGhAuthLim)
 		check(t, "runner", podSpec["containers"].([]K8sObject)[0], wantRunner, wantRunnerLim)
 	})
@@ -407,12 +438,12 @@ func TestRenderModeEgressAndServiceAccount(t *testing.T) {
 		t.Fatalf("config.json mode = %q, want %q", rtCfg.Mode, v1alpha1.AgentModeSuggest)
 	}
 
-	squidConf := bundle.EgressConfigMap["data"].(map[string]string)["squid.conf"]
-	if !strings.Contains(squidConf, "acl allowed_domains dstdomain staging.internal.example\n") {
-		t.Fatalf("squid.conf missing deployment egress host:\n%s", squidConf)
+	bootstrapYAML := staticEgressBootstrap(t, bundle)
+	if !strings.Contains(bootstrapYAML, "domains: ['staging.internal.example']") {
+		t.Fatalf("static envoy bootstrap missing deployment egress host:\n%s", bootstrapYAML)
 	}
-	if got := strings.Count(squidConf, "acl allowed_domains dstdomain proxy.golang.org\n"); got != 1 {
-		t.Fatalf("expected deduplicated proxy.golang.org ACL, got %d occurrences:\n%s", got, squidConf)
+	if got := strings.Count(bootstrapYAML, "domains: ['proxy.golang.org']"); got != 1 {
+		t.Fatalf("expected deduplicated proxy.golang.org virtual host, got %d occurrences:\n%s", got, bootstrapYAML)
 	}
 
 	podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
@@ -550,9 +581,8 @@ func TestRenderSessionSink(t *testing.T) {
 		t.Fatalf("missing session attribution headers in config.json: %+v", rtCfg.Attribution)
 	}
 
-	squidConf := bundle.EgressConfigMap["data"].(map[string]string)["squid.conf"]
-	if !strings.Contains(squidConf, "acl allowed_domains dstdomain session-hub.session-system.svc.cluster.local\n") {
-		t.Fatalf("squid.conf missing sessionSink domain:\n%s", squidConf)
+	if !strings.Contains(staticEgressBootstrap(t, bundle), "domains: ['session-hub.session-system.svc.cluster.local']") {
+		t.Fatalf("static envoy bootstrap missing sessionSink domain:\n%s", staticEgressBootstrap(t, bundle))
 	}
 
 	egressRules := bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
@@ -733,11 +763,9 @@ func TestRenderMCPServers(t *testing.T) {
 		t.Fatalf("unexpected MCPServer[1]: %+v", rtCfg.MCPServers[1])
 	}
 
-	squidConf := bundle.EgressConfigMap["data"].(map[string]string)["squid.conf"]
+	bootstrapYAML := staticEgressBootstrap(t, bundle)
 	for _, want := range []string{"docs-mcp-v2.platform.svc.cluster.local", "mcp-helper.internal.example"} {
-		if !strings.Contains(squidConf, "acl allowed_domains dstdomain "+want+"\n") {
-			t.Fatalf("squid.conf missing MCP domain %q:\n%s", want, squidConf)
-		}
+		wantStaticEgressHost(t, bootstrapYAML, want)
 	}
 
 	egressRules := bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
@@ -801,11 +829,9 @@ func TestRenderMCPExternalNotInNoProxy(t *testing.T) {
 		t.Fatalf("Render failed: %v", err)
 	}
 
-	squidConf := bundle.EgressConfigMap["data"].(map[string]string)["squid.conf"]
+	bootstrapYAML := staticEgressBootstrap(t, bundle)
 	for _, want := range []string{"docs-mcp.platform.svc.cluster.local", "mcp.external.example"} {
-		if !strings.Contains(squidConf, "acl allowed_domains dstdomain "+want+"\n") {
-			t.Fatalf("squid.conf missing %q:\n%s", want, squidConf)
-		}
+		wantStaticEgressHost(t, bootstrapYAML, want)
 	}
 
 	agentEnv := map[string]string{}
@@ -1017,7 +1043,13 @@ func TestRenderBuildCacheAndSecurityContext(t *testing.T) {
 	})
 }
 
-func TestRenderSquidBackendUnchanged(t *testing.T) {
+// TestRenderStaticEnvoyModeUnchanged pins the default (static) render shape:
+// an unset egress, an explicit mode: static, and mode: static alongside
+// dynamic-only options (decision-point image, proctor address, Kubernetes-API
+// CIDRs) must all produce the identical static-mode bundle. Squid is gone
+// (EGR-00): backend: squid is rejected by Validate, so there is no longer a
+// backend axis to keep unchanged.
+func TestRenderStaticEnvoyModeUnchanged(t *testing.T) {
 	baseDep, baseTC := sampleInputs()
 	baseBundle, err := Render(baseDep, baseTC, Options{})
 	if err != nil {
@@ -1034,16 +1066,13 @@ func TestRenderSquidBackendUnchanged(t *testing.T) {
 		options Options
 	}{
 		{name: "egress unset", egress: nil},
-		{name: "explicit squid backend", egress: &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendSquid}},
-		{name: "explicit squid backend with envoy options set",
-			egress: &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendSquid},
+		{name: "explicit static mode", egress: &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeStatic}},
+		{name: "explicit static mode with dynamic-only options set",
+			egress: &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeStatic},
 			options: Options{
-				DefaultEnvoyImage:         "envoyproxy/envoy:custom",
 				DefaultDecisionPointImage: "ghcr.io/org/decision-point:custom",
-				EgressProxyPort:           12345,
 				EgressProctorAddress:      "proctor.example.com:9443",
 				KubernetesAPIEgressCIDRs:  []string{"10.0.0.0/8"},
-				EgressStrictPrivateBlock:  true,
 			},
 		},
 	}
@@ -1056,14 +1085,153 @@ func TestRenderSquidBackendUnchanged(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Render failed: %v", err)
 			}
+			if bundle.DecisionPointServiceAccount != nil || bundle.DecisionPointRole != nil || bundle.DecisionPointRoleBinding != nil || bundle.DecisionPointServerOptionsConfigMap != nil {
+				t.Fatal("static mode must not emit decision-point objects")
+			}
 			got, err := json.Marshal(bundle.Objects())
 			if err != nil {
 				t.Fatalf("marshal bundle: %v", err)
 			}
 			if !bytes.Equal(got, baseJSON) {
-				t.Fatalf("rendered bundle changed for squid backend; diff:\nbase: %s\ngot:  %s", baseJSON, got)
+				t.Fatalf("rendered bundle changed for static mode; diff:\nbase: %s\ngot:  %s", baseJSON, got)
 			}
 		})
+	}
+
+	// The deprecated backend: envoy alias must render the dynamic shape, not
+	// the static one.
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
+	alias, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	if alias.DecisionPointServiceAccount == nil {
+		t.Fatal("backend: envoy alias must render the dynamic (decision-point) shape")
+	}
+}
+
+// TestRenderStaticEnvoyShape pins the static-mode (default) pod shape:
+// exactly one enforcement native sidecar (envoy), the 6-object bundle (no
+// decision-point SA/Role/RoleBinding, no server-options ConfigMap), no
+// kube-api-token volume, automount disabled, and a generated bootstrap that
+// enforces the merged allowlist without ext_proc.
+func TestRenderStaticEnvoyShape(t *testing.T) {
+	dep, tc := sampleInputs()
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+
+	// Object set: exactly 6 objects in apply order.
+	objects := bundle.Objects()
+	if len(objects) != 6 {
+		t.Fatalf("expected 6 objects, got %d", len(objects))
+	}
+	type objRef struct{ kind, name string }
+	var refs []objRef
+	for _, obj := range objects {
+		kind, _ := obj["kind"].(string)
+		name := obj["metadata"].(K8sObject)["name"].(string)
+		refs = append(refs, objRef{kind, name})
+	}
+	want := []objRef{
+		{"ConfigMap", "go-reviewer-agent-config"},
+		{"ConfigMap", "go-reviewer-envoy-bootstrap"},
+		{"NetworkPolicy", "go-reviewer-egress"},
+		{"Role", "agentic-go-review-arc-manager"},
+		{"RoleBinding", "agentic-go-review-arc-manager"},
+		{"AutoscalingRunnerSet", "agentic-go-review"},
+	}
+	for i, w := range want {
+		if refs[i] != w {
+			t.Fatalf("object %d = %+v, want %+v", i, refs[i], w)
+		}
+	}
+
+	podSpec := envoyPodSpec(t, bundle)
+	inits := podSpec["initContainers"].([]K8sObject)
+	var envoyCount int
+	for _, ic := range inits {
+		switch ic["name"] {
+		case "envoy":
+			envoyCount++
+			if ic["restartPolicy"] != "Always" {
+				t.Fatalf("envoy missing restartPolicy: Always (native sidecar)")
+			}
+		case "decision-point", "egress-proxy":
+			t.Fatalf("%s sidecar must not render in static mode", ic["name"])
+		}
+	}
+	if envoyCount != 1 {
+		t.Fatalf("expected exactly one envoy native sidecar, got %d", envoyCount)
+	}
+
+	// No Kubernetes API access: no SA, automount off, and no projected
+	// kube-api-token / server-options volumes.
+	if _, ok := podSpec["serviceAccountName"]; ok {
+		t.Fatalf("static pod must not set serviceAccountName, got %v", podSpec["serviceAccountName"])
+	}
+	if got := podSpec["automountServiceAccountToken"]; got != false {
+		t.Fatalf("static pod automountServiceAccountToken = %#v, want false", got)
+	}
+	vols := map[string]K8sObject{}
+	for _, v := range podSpec["volumes"].([]K8sObject) {
+		vols[v["name"].(string)] = v
+	}
+	for _, gone := range []string{"kube-api-token", "server-options", "egress-config"} {
+		if _, ok := vols[gone]; ok {
+			t.Fatalf("static pod must not define the %q volume", gone)
+		}
+	}
+	if bootstrapVol := vols["envoy-bootstrap"]["configMap"].(K8sObject); bootstrapVol["name"] != "go-reviewer-envoy-bootstrap" {
+		t.Fatalf("envoy-bootstrap volume = %#v", vols["envoy-bootstrap"])
+	}
+
+	// Proxy env targets the loopback Envoy listener.
+	agent := sidecarByName(t, podSpec, "agent")
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		for _, e := range agent["env"].([]K8sObject) {
+			if e["name"] == key {
+				if v, _ := e["value"].(string); v != "http://127.0.0.1:10000" {
+					t.Fatalf("%s = %q, want http://127.0.0.1:10000", key, v)
+				}
+			}
+		}
+	}
+
+	// Generated bootstrap: no ext_proc / decision-point plumbing (config-level
+	// keys, not prose), the CONNECT + strip invariants, per-host
+	// virtual_hosts with :443-scoped CONNECT routes, and the catch-all 403.
+	y := staticEgressBootstrap(t, bundle)
+	for _, unwanted := range []string{
+		"name: envoy.filters.http.ext_proc",
+		"strip_matching_host_port: true",
+		"name: decision-point",
+	} {
+		if strings.Contains(y, unwanted) {
+			t.Fatalf("static bootstrap must not contain %q", unwanted)
+		}
+	}
+	for _, want := range []string{
+		"port_value: 10000",
+		"upgrade_type: \"CONNECT\"",
+		"strip_any_host_port: true",
+		"dns_cache_config:\n            name: egress-dns-cache",
+		"domains: ['api.github.com']",
+		"domains: ['proxy.golang.org']",
+		"domains: ['agent-gateway.internal']",
+		"connect_matcher: {}",
+		"regex: '^api\\.github\\.com(:443)?$'",
+		"domains: [\"*\"]",
+		"direct_response:",
+		"status: 403",
+		"x-agentrunner-egress-reason",
+		"EGRESS_HOST_NOT_ALLOWED",
+	} {
+		if !strings.Contains(y, want) {
+			t.Fatalf("static bootstrap missing %q:\n%s", want, y)
+		}
 	}
 }
 
@@ -1078,9 +1246,6 @@ func TestOptionsEgressDefaults(t *testing.T) {
 	if o.EgressProxyPort != DefaultEgressProxyPort {
 		t.Fatalf("expected EgressProxyPort=%d, got %d", DefaultEgressProxyPort, o.EgressProxyPort)
 	}
-	if o.EgressProxyPort == DefaultProxyPort {
-		t.Fatalf("Envoy egress proxy port must differ from squid ProxyPort %d", DefaultProxyPort)
-	}
 	if o.EgressProctorAddress != DefaultEgressProctorAddress {
 		t.Fatalf("expected EgressProctorAddress=%q, got %q", DefaultEgressProctorAddress, o.EgressProctorAddress)
 	}
@@ -1092,12 +1257,12 @@ func TestOptionsEgressDefaults(t *testing.T) {
 	}
 }
 
-// --- Envoy backend (issue #208) ---
+// --- Envoy egress (issue #208, EGR-00) ---
 
 func envoyRenderBundle(t *testing.T) (*Bundle, *v1alpha1.AgenticRunnerDeployment, *v1alpha1.AgenticRunnerToolchain) {
 	t.Helper()
 	dep, tc := sampleInputs()
-	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 	bundle, err := Render(dep, tc, Options{})
 	if err != nil {
 		t.Fatalf("Render failed: %v", err)
@@ -1317,11 +1482,8 @@ func TestChartEnvoyImageMatchesDefault(t *testing.T) {
 func TestRenderEnvoyBackendShape(t *testing.T) {
 	bundle, _, _ := envoyRenderBundle(t)
 
-	// Object set: no squid egress-config; the two envoy ConfigMaps are
-	// emitted in apply order after the agent ConfigMap.
-	if bundle.EgressConfigMap != nil {
-		t.Fatal("expected no squid egress-config ConfigMap for envoy backend")
-	}
+	// Object set: the two envoy ConfigMaps are emitted in apply order after
+	// the agent ConfigMap.
 	objects := bundle.Objects()
 	if len(objects) != 10 {
 		t.Fatalf("expected 10 objects, got %d", len(objects))
@@ -1381,7 +1543,7 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 	}
 	for _, ic := range inits {
 		if ic["name"] == "egress-proxy" {
-			t.Fatal("squid egress-proxy sidecar must not render for envoy backend")
+			t.Fatal("egress-proxy sidecar must never render (Squid was removed; EGR-00)")
 		}
 	}
 
@@ -1480,13 +1642,13 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 
 	// Volumes: server-options, envoy-bootstrap (key remap), and the projected
 	// kube-api-token trio. The projected token volume is mounted ONLY in
-	// decision-point; no container mounts the squid egress-config.
+	// decision-point; no container mounts a removed-egress config volume.
 	vols := map[string]K8sObject{}
 	for _, v := range podSpec["volumes"].([]K8sObject) {
 		vols[v["name"].(string)] = v
 	}
 	if _, ok := vols["egress-config"]; ok {
-		t.Fatal("squid egress-config volume must not render for envoy backend")
+		t.Fatal("egress-config volume must never render (Squid was removed; EGR-00)")
 	}
 	if cm := vols["server-options"]["configMap"].(K8sObject); cm["name"] != "go-reviewer-decision-point-server-options" {
 		t.Fatalf("server-options volume = %#v", vols["server-options"])
@@ -1529,7 +1691,7 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 	}
 
 	// Agent container proxy env: Envoy port 10000 in both casings, extended
-	// NO_PROXY, and JAVA_TOOL_OPTIONS on the Envoy port (not squid's).
+	// NO_PROXY, and JAVA_TOOL_OPTIONS on the Envoy port 10000.
 	agent := sidecarByName(t, podSpec, "agent")
 	agentEnv := map[string]string{}
 	for _, e := range agent["env"].([]K8sObject) {
@@ -1575,7 +1737,7 @@ func containsInt(vals []int, v int) bool {
 
 // TestEnvoyNetworkPolicyAllowsProctorPort guards the review finding that the
 // decision-point sidecar reports to the central proctor (default port 8443)
-// from the agent pod: with only 443 endpoints, an envoy-backend NetworkPolicy
+// from the agent pod: with only 443 endpoints, a dynamic-mode NetworkPolicy
 // built from endpointPorts alone would block decision-point -> proctor.
 func TestEnvoyNetworkPolicyAllowsProctorPort(t *testing.T) {
 	newDep := func() (*v1alpha1.AgenticRunnerDeployment, *v1alpha1.AgenticRunnerToolchain) {
@@ -1586,7 +1748,7 @@ func TestEnvoyNetworkPolicyAllowsProctorPort(t *testing.T) {
 	}
 
 	dep, tc := newDep()
-	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 	bundle, err := Render(dep, tc, Options{})
 	if err != nil {
 		t.Fatalf("Render failed: %v", err)
@@ -1595,14 +1757,14 @@ func TestEnvoyNetworkPolicyAllowsProctorPort(t *testing.T) {
 		t.Fatalf("envoy-backend NetworkPolicy missing default proctor port 8443: %v", ports)
 	}
 
-	// squid renders are unchanged: no proctor port added.
-	squidDep, squidTC := newDep()
-	squidBundle, err := Render(squidDep, squidTC, Options{})
+	// Static renders are unchanged: no proctor port added.
+	staticDep, staticTC := newDep()
+	staticBundle, err := Render(staticDep, staticTC, Options{})
 	if err != nil {
 		t.Fatalf("Render failed: %v", err)
 	}
-	if ports := netPolicyTCPPorts(squidBundle); containsInt(ports, 8443) {
-		t.Fatalf("squid-backend NetworkPolicy unexpectedly includes proctor port 8443: %v", ports)
+	if ports := netPolicyTCPPorts(staticBundle); containsInt(ports, 8443) {
+		t.Fatalf("static-mode NetworkPolicy unexpectedly includes proctor port 8443: %v", ports)
 	}
 }
 
@@ -1611,7 +1773,7 @@ func TestEnvoyNetworkPolicyAllowsProctorPort(t *testing.T) {
 // once when it collides with an endpoint port).
 func TestEnvoyNetworkPolicyCustomProctorPort(t *testing.T) {
 	dep, tc := sampleInputs()
-	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 	bundle, err := Render(dep, tc, Options{EgressProctorAddress: "proctor.agentrunner-egress.svc.cluster.local:9443"})
 	if err != nil {
 		t.Fatalf("Render failed: %v", err)
@@ -1622,7 +1784,7 @@ func TestEnvoyNetworkPolicyCustomProctorPort(t *testing.T) {
 
 	// Dedup: default proctor port 8443 collides with the sample gateway port.
 	dep, tc = sampleInputs()
-	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 	bundle, err = Render(dep, tc, Options{})
 	if err != nil {
 		t.Fatalf("Render failed: %v", err)
@@ -1640,32 +1802,32 @@ func TestEnvoyNetworkPolicyCustomProctorPort(t *testing.T) {
 
 // TestEnvoyBackendRejectsCustomEgressProxyPort guards the review finding that
 // a non-default --egress-proxy-port renders an internally contradictory pod:
-// the vendored static bootstrap hard-codes the loopback listener at
-// 127.0.0.1:10000, so Render must fail instead of emitting mismatched
-// env/probes. squid renders keep honoring the override.
+// both the vendored dynamic-mode bootstrap and the generated static-mode
+// bootstrap hard-code the loopback listener at 127.0.0.1:10000, so Render
+// must fail instead of emitting mismatched env/probes — in every mode.
 func TestEnvoyBackendRejectsCustomEgressProxyPort(t *testing.T) {
 	dep, tc := sampleInputs()
-	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 	_, err := Render(dep, tc, Options{EgressProxyPort: 12345})
 	if err == nil {
-		t.Fatal("expected envoy backend to reject a custom egressProxyPort")
+		t.Fatal("expected dynamic mode to reject a custom egressProxyPort")
 	} else if !strings.Contains(err.Error(), "10000") || !strings.Contains(err.Error(), "12345") {
 		t.Fatalf("error should name both ports, got: %v", err)
 	}
 
-	// The default port renders fine, and squid keeps honoring overrides.
+	// The default port renders fine, and static mode rejects overrides too.
 	if _, err := Render(dep, tc, Options{EgressProxyPort: DefaultEgressProxyPort}); err != nil {
 		t.Fatalf("default egressProxyPort should render: %v", err)
 	}
-	squidDep, squidTC := sampleInputs()
-	if _, err := Render(squidDep, squidTC, Options{EgressProxyPort: 12345}); err != nil {
-		t.Fatalf("squid backend should not reject egressProxyPort override: %v", err)
+	staticDep, staticTC := sampleInputs()
+	if _, err := Render(staticDep, staticTC, Options{EgressProxyPort: 12345}); err == nil {
+		t.Fatal("static mode must reject a custom egressProxyPort too")
 	}
 }
 
 func TestRenderEnvoyBackendImageOverrides(t *testing.T) {
 	dep, tc := sampleInputs()
-	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 	bundle, err := Render(dep, tc, Options{
 		DefaultEnvoyImage:         "registry.example.com/envoy:custom",
 		DefaultDecisionPointImage: "registry.example.com/decision-point:custom",
@@ -1700,7 +1862,7 @@ func envoyNetPolicyRules(t *testing.T, bundle *Bundle) []K8sObject {
 // "go-reviewer-decision-point", read-only Role with exactly get/list/watch on
 // egressgrants.egress.agentrunner.dev (never the proctor's cluster CRUD),
 // RoleBinding binding them, and apply order (SA before RoleBinding before the
-// runner set). The squid path emits none.
+// runner set). The static path emits none.
 func TestEnvoyDecisionPointRBAC(t *testing.T) {
 	bundle, _, _ := envoyRenderBundle(t)
 
@@ -1781,28 +1943,28 @@ func TestEnvoyDecisionPointRBAC(t *testing.T) {
 		t.Fatalf("unexpected apply order %v (SA=%d, binding=%d, netpol=%d, rs=%d)", order, saIdx, bindingIdx, netPolIdx, rsIdx)
 	}
 
-	// The squid path emits none of the trio.
-	squidDep, squidTC := sampleInputs()
-	squidBundle, err := Render(squidDep, squidTC, Options{
+	// The static path emits none of the trio.
+	staticDep, staticTC := sampleInputs()
+	staticBundle, err := Render(staticDep, staticTC, Options{
 		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/8"},
 		EgressStrictPrivateBlock: true,
 	})
 	if err != nil {
-		t.Fatalf("squid Render failed: %v", err)
+		t.Fatalf("static Render failed: %v", err)
 	}
-	if squidBundle.DecisionPointServiceAccount != nil || squidBundle.DecisionPointRole != nil || squidBundle.DecisionPointRoleBinding != nil {
-		t.Fatal("squid backend must not emit the decision-point RBAC trio")
+	if staticBundle.DecisionPointServiceAccount != nil || staticBundle.DecisionPointRole != nil || staticBundle.DecisionPointRoleBinding != nil {
+		t.Fatal("static mode must not emit the decision-point RBAC trio")
 	}
 }
 
-// TestEnvoyPodServiceAccountAndAutomount covers the pod wiring: envoy-backend
-// pods run as the per-deployment decision-point SA with automount disabled (the
-// projected kube-api-token trio supplies credentials), while an explicit
-// spec.runner.serviceAccountName takes precedence. Squid pods keep today's
-// behavior (no SA unless explicit, no automount key).
+// TestEnvoyPodServiceAccountAndAutomount covers the pod wiring: dynamic-mode
+// pods run as the per-deployment decision-point SA with automount disabled
+// (the projected kube-api-token trio supplies credentials), while an explicit
+// spec.runner.serviceAccountName takes precedence. Static pods set no SA by
+// default (no Kubernetes API consumer at all) but still disable automount.
 func TestEnvoyPodServiceAccountAndAutomount(t *testing.T) {
 	dep, tc := sampleInputs()
-	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 	bundle, err := Render(dep, tc, Options{})
 	if err != nil {
 		t.Fatalf("Render failed: %v", err)
@@ -1818,7 +1980,7 @@ func TestEnvoyPodServiceAccountAndAutomount(t *testing.T) {
 	// Explicit runner SA wins on the pod (grant scope follows
 	// EGRESS_SERVICE_ACCOUNT = actual pod SA either way).
 	dep, tc = sampleInputs()
-	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 	dep.Spec.Runner.ServiceAccountName = "custom-runner-sa"
 	bundle, err = Render(dep, tc, Options{})
 	if err != nil {
@@ -1856,18 +2018,18 @@ func TestEnvoyPodServiceAccountAndAutomount(t *testing.T) {
 		t.Fatalf("RoleBinding subjects = %v, want both %q and the explicit runner SA", subjects, "go-reviewer-decision-point")
 	}
 
-	// Squid pods: unchanged (no SA/automount wiring).
-	squidDep, squidTC := sampleInputs()
-	squidBundle, err := Render(squidDep, squidTC, Options{})
+	// Static pods: no SA wiring, automount still disabled.
+	staticDep, staticTC := sampleInputs()
+	staticBundle, err := Render(staticDep, staticTC, Options{})
 	if err != nil {
-		t.Fatalf("squid Render failed: %v", err)
+		t.Fatalf("static Render failed: %v", err)
 	}
-	squidPodSpec := squidBundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
-	if _, ok := squidPodSpec["serviceAccountName"]; ok {
-		t.Fatal("squid pod must not set serviceAccountName by default")
+	staticPodSpec := staticBundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+	if _, ok := staticPodSpec["serviceAccountName"]; ok {
+		t.Fatal("static pod must not set serviceAccountName by default")
 	}
-	if _, ok := squidPodSpec["automountServiceAccountToken"]; ok {
-		t.Fatal("squid pod must not set automountServiceAccountToken")
+	if got := staticPodSpec["automountServiceAccountToken"]; got != false {
+		t.Fatalf("static pod automountServiceAccountToken = %#v, want false", got)
 	}
 }
 
@@ -1882,7 +2044,7 @@ func TestEnvoyTwoDeploymentsNoNameCollision(t *testing.T) {
 		dep, tc := sampleInputs()
 		dep.Metadata.Name = name
 		dep.Spec.Runner.RunnerScaleSetName = scaleSetName
-		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 		bundle, err := Render(dep, tc, Options{})
 		if err != nil {
 			t.Fatalf("Render(%s) failed: %v", name, err)
@@ -1960,7 +2122,7 @@ func TestEnvoyNetworkPolicyKubernetesAPIEgress(t *testing.T) {
 	render := func(t *testing.T, opts Options) *Bundle {
 		t.Helper()
 		dep, tc := sampleInputs()
-		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 		bundle, err := Render(dep, tc, opts)
 		if err != nil {
 			t.Fatalf("Render failed: %v", err)
@@ -2036,17 +2198,17 @@ func TestEnvoyNetworkPolicyKubernetesAPIEgress(t *testing.T) {
 		t.Fatalf("strict configured rule to = %#v, want [10.0.0.0/16]", got)
 	}
 
-	// Squid renders are untouched even with the options set.
-	squidDep, squidTC := sampleInputs()
-	squidBundle, err := Render(squidDep, squidTC, Options{
+	// Static renders never emit grant-watch rules, even with the options set.
+	staticDep, staticTC := sampleInputs()
+	staticBundle, err := Render(staticDep, staticTC, Options{
 		KubernetesAPIEgressCIDRs: []string{"10.0.0.0/8"},
 		EgressStrictPrivateBlock: true,
 	})
 	if err != nil {
-		t.Fatalf("squid Render failed: %v", err)
+		t.Fatalf("static Render failed: %v", err)
 	}
-	if rules := squidBundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject); len(rules) != 2 {
-		t.Fatalf("squid NetworkPolicy must keep exactly the DNS + ports rules, got %d", len(rules))
+	if rules := staticBundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject); len(rules) != 2 {
+		t.Fatalf("static NetworkPolicy must keep exactly the DNS + ports rules, got %d", len(rules))
 	}
 }
 
@@ -2070,7 +2232,7 @@ func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
 	bundle := func(t *testing.T, opts Options) *Bundle {
 		t.Helper()
 		dep, tc := sampleInputs()
-		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 		b, err := Render(dep, tc, opts)
 		if err != nil {
 			t.Fatalf("Render failed: %v", err)
@@ -2140,14 +2302,14 @@ func TestEnvoyNetworkPolicyProctorNamespace(t *testing.T) {
 		t.Fatal("strict render with non-cluster proctor must not open the proctor port on the generic rule")
 	}
 
-	// Squid renders never emit it.
-	squidDep, squidTC := sampleInputs()
-	squidBundle, err := Render(squidDep, squidTC, Options{})
+	// Static renders never emit a proctor rule (no decision-point reports).
+	staticDep, staticTC := sampleInputs()
+	staticBundle, err := Render(staticDep, staticTC, Options{})
 	if err != nil {
-		t.Fatalf("squid Render failed: %v", err)
+		t.Fatalf("static Render failed: %v", err)
 	}
-	if rules := squidBundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject); len(rules) != 2 {
-		t.Fatalf("squid NetworkPolicy must keep exactly the DNS + ports rules, got %d", len(rules))
+	if rules := staticBundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject); len(rules) != 2 {
+		t.Fatalf("static NetworkPolicy must keep exactly the DNS + ports rules, got %d", len(rules))
 	}
 }
 
@@ -2159,7 +2321,7 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 	render := func(t *testing.T, opts Options) *Bundle {
 		t.Helper()
 		dep, tc := sampleInputs()
-		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 		bundle, err := Render(dep, tc, opts)
 		if err != nil {
 			t.Fatalf("Render failed: %v", err)
@@ -2203,15 +2365,23 @@ func TestEnvoyNetworkPolicyStrictPrivateBlock(t *testing.T) {
 		t.Fatalf("strict except must include the cloud metadata IP: %#v", except)
 	}
 
-	// Squid renders are untouched even with strict on.
-	squidDep, squidTC := sampleInputs()
-	squidBundle, err := Render(squidDep, squidTC, Options{EgressStrictPrivateBlock: true})
+	// Static renders get the same envoy-shaped strict scoping (EGR-00: the
+	// envoy-shaped policy applies to all renders), minus the dynamic-only
+	// grant-watch rules.
+	staticDep, staticTC := sampleInputs()
+	staticBundle, err := Render(staticDep, staticTC, Options{EgressStrictPrivateBlock: true})
 	if err != nil {
-		t.Fatalf("squid Render failed: %v", err)
+		t.Fatalf("static Render failed: %v", err)
 	}
-	squidRules := squidBundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
-	if len(squidRules) != 2 || squidRules[1]["to"] != nil {
-		t.Fatalf("squid NetworkPolicy must keep today's unscoped rules, got %#v", squidRules)
+	staticRules := staticBundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
+	if len(staticRules) != 2 {
+		t.Fatalf("static strict NetworkPolicy must keep exactly the DNS + ports rules, got %d", len(staticRules))
+	}
+	if staticRules[0]["to"] != nil {
+		t.Fatalf("strict DNS rule must stay unscoped, got %#v", staticRules[0]["to"])
+	}
+	if to := staticRules[1]["to"]; to == nil {
+		t.Fatal("strict static ports rule must be scoped like the envoy-shaped rule")
 	}
 }
 
@@ -2239,7 +2409,7 @@ func portListContains(ports []K8sObject, port int) bool {
 // kubectl apply time. Empty/whitespace entries are skipped as before.
 func TestKubernetesAPIEgressCIDRValidation(t *testing.T) {
 	dep, tc := sampleInputs()
-	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Backend: v1alpha1.EgressBackendEnvoy}
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 	for _, bad := range []string{"not-a-cidr", "10.0.0.0/33", "10.0.0"} {
 		if _, err := Render(dep, tc, Options{KubernetesAPIEgressCIDRs: []string{"10.0.0.0/16", bad}}); err == nil {
 			t.Fatalf("Render accepted invalid CIDR %q", bad)
@@ -2248,10 +2418,10 @@ func TestKubernetesAPIEgressCIDRValidation(t *testing.T) {
 	if _, err := Render(dep, tc, Options{KubernetesAPIEgressCIDRs: []string{"10.0.0.0/16", "  ", "192.168.7.0/24"}}); err != nil {
 		t.Fatalf("Render rejected valid CIDRs (with a blank entry): %v", err)
 	}
-	// Squid renders share the option surface and validate too.
-	squidDep, squidTC := sampleInputs()
-	if _, err := Render(squidDep, squidTC, Options{KubernetesAPIEgressCIDRs: []string{"bogus"}}); err == nil {
-		t.Fatal("squid Render accepted an invalid Kubernetes-API egress CIDR")
+	// Static renders share the option surface and validate too.
+	staticDep, staticTC := sampleInputs()
+	if _, err := Render(staticDep, staticTC, Options{KubernetesAPIEgressCIDRs: []string{"bogus"}}); err == nil {
+		t.Fatal("static Render accepted an invalid Kubernetes-API egress CIDR")
 	}
 }
 
@@ -2336,7 +2506,7 @@ func TestEgressDocsOnboardingChecklist(t *testing.T) {
 	doc := string(data)
 
 	for _, want := range []string{
-		"spec.agent.egress.backend: envoy",
+		"spec.agent.egress.mode: dynamic",
 		"--decision-point-image",
 		"--envoy-image",
 		"--egress-proctor-address",
@@ -2366,5 +2536,21 @@ func TestEgressDocsOnboardingChecklist(t *testing.T) {
 		if !strings.Contains(string(doctorSrc), `"`+flag+`"`) {
 			t.Errorf("agentrunner-doctor does not register --%s (ONBOARDING.md tells operators to run it)", flag)
 		}
+	}
+}
+
+func TestStaticEnvoyBootstrapParsesAsYAML(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.MCPServers = []v1alpha1.InlineMCPServerSpec{
+		{Name: "external", AgenticRunnerMCPServerSpec: v1alpha1.AgenticRunnerMCPServerSpec{URL: "https://mcp.external.com:9443/mcp"}},
+	}
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	bootstrap := staticEgressBootstrap(t, bundle)
+	var parsed map[string]any
+	if err := yaml.Unmarshal([]byte(bootstrap), &parsed); err != nil {
+		t.Fatalf("generated static envoy bootstrap must parse as YAML: %v\n%s", err, bootstrap)
 	}
 }

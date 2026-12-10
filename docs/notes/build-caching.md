@@ -89,8 +89,8 @@ Platform-injected remote caching has one critical security property that filesys
    - **Rule:** `readOnly: true` on `AgenticRunnerBuildCache` (or `spec.buildCacheRef.readOnly: true` for `review` deployments) **must translate into read-only mode + read-only credentials** (`SCCACHE_GCS_RW_MODE=READ_ONLY`, `GOCACHEPROG` read-only flag, `readOnly` GCS IAM service account / scoped S3/HTTP token — never merely client-side opt-out flags).
    - **Ideal isolation:** Separate cache prefixes/buckets by trust tier or branch (`main` baseline cache readable by all, branch caches scoped per deployment/mode).
 2. **Credential injection without exposing keys to `runner`:**
-   - **GCP Workload Identity / AWS IRSA:** Preferred — bind a read-only K8s `ServiceAccount` (`spec.runner.serviceAccountName`) for `review` runner pods and a read-write `ServiceAccount` for `author` runner pods (note: metadata server access vs Squid/NetworkPolicy must be carefully scoped so only cache endpoints/ADC tokens work and nothing leaks cross-service).
-   - **Scoped `authSecretRef` / in-cluster cache proxy (cleanest Squid-compatible model):** Run a tiny authenticated cache proxy in the cluster (or mount a short-lived/bucket-scoped token Secret on the `agent` sidecar), or route GCS/S3 HTTP requests through `egress-proxy` with `storage.googleapis.com` / bucket host added automatically to the Squid allowlist and `NetworkPolicy` — keeping IAM/GCP metadata endpoints completely blocked from the pod.
+   - **GCP Workload Identity / AWS IRSA:** Preferred — bind a read-only K8s `ServiceAccount` (`spec.runner.serviceAccountName`) for `review` runner pods and a read-write `ServiceAccount` for `author` runner pods (note: metadata server access vs the Envoy allowlist/NetworkPolicy must be carefully scoped so only cache endpoints/ADC tokens work and nothing leaks cross-service).
+   - **Scoped `authSecretRef` / in-cluster cache proxy (cleanest allowlist-compatible model):** Run a tiny authenticated cache proxy in the cluster (or mount a short-lived/bucket-scoped token Secret on the `agent` sidecar), or route GCS/S3 HTTP requests through the Envoy egress proxy with `storage.googleapis.com` / bucket host added automatically to the Envoy allowlist and `NetworkPolicy` — keeping IAM/GCP metadata endpoints completely blocked from the pod.
 
 ### Exploratory `AgenticRunnerBuildCache` `spec.remote` Shape
 
@@ -118,7 +118,7 @@ spec:
     readOnly: false # review deployments can still override to true via spec.buildCacheRef.readOnly
 ```
 
-Notice how `reconciler.go` + `render.go` already resolve `AgenticRunnerBuildCache` before building both `buildEgressConfigMap` and `buildAutoscalingRunnerSet`: adding `spec.remote` automatically lets the renderer append the remote cache host (e.g. `storage.googleapis.com` or `minio.infra.svc`) to Squid's allowlist + `NetworkPolicy` port list and inject the tool env vars/secrets into the `agent` sidecar in one place.
+Notice how `reconciler.go` + `render.go` already resolve `AgenticRunnerBuildCache` before rendering: adding `spec.remote` automatically lets the renderer append the remote cache host (e.g. `storage.googleapis.com` or `minio.infra.svc`) to the Envoy allowlist + `NetworkPolicy` port list and inject the tool env vars/secrets into the `agent` sidecar in one place.
 
 ---
 
@@ -138,7 +138,7 @@ Notice how `reconciler.go` + `render.go` already resolve `AgenticRunnerBuildCach
 
 ## 5. Open Questions for Future `spec.remote` Work
 
-1. **GCS / S3 access from Squid-isolated `agent` pods:** Should toolchain cache clients (`gocacheprog`, `sccache`, Gradle) talk to GCS/S3 directly via Squid allowlist (`storage.googleapis.com` + mounted Secret), or talk over cluster-internal HTTP (`NO_PROXY`) to an in-cluster cache proxy/gateway (`http://build-cache.infra.svc`) that handles GCS/S3 auth and enforces read-only vs read-write by caller token/IP (avoiding putting cloud credentials inside untrusted `agent` pods)?
+1. **GCS / S3 access from allowlist-isolated `agent` pods:** Should toolchain cache clients (`gocacheprog`, `sccache`, Gradle) talk to GCS/S3 directly via the Envoy allowlist (`storage.googleapis.com` + mounted Secret), or talk over cluster-internal HTTP (`NO_PROXY`) to an in-cluster cache proxy/gateway (`http://build-cache.infra.svc`) that handles GCS/S3 auth and enforces read-only vs read-write by caller token/IP (avoiding putting cloud credentials inside untrusted `agent` pods)?
 2. **Go `GOCACHEPROG` binary choice:** Use an upstream small client (`gocacheprog` / `s3` / `gcs` / `http`) or ship a tiny ~150-line subcommand in `cmd/` inside the `golang` toolchain image?
 3. **Hybrid vs. strict XOR validation:** When `spec.remote` is added to `AgenticRunnerBuildCache`, should `spec.persistentVolumeClaim` / `spec.hostPath` become optional alongside `spec.remote` so operators can choose pure-remote OR hybrid (local/RWX deps + remote compiled objects)?
 4. **Per-repo namespace isolation:** Default cache key/prefix isolation via `spec.buildCacheRef.subPath` (already present in `v0.2.0`!) so sharing one bucket across multiple repos never leaks cross-repo build artifacts.

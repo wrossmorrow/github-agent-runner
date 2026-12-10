@@ -196,14 +196,16 @@ Create the toolchain and deployment manifests (namespaced):
   - [ ] (Optional) **Session-sink** — `spec.agent.sessionSink: {endpoint, authSecretRef}`
   - [ ] (Optional) **Shared build cache** — create an `AgenticRunnerBuildCache` (examples: [build-cache-pvc.yaml](../examples/build-cache-pvc.yaml) for controller-managed or BYO RWX PVC, [build-cache-hostpath.yaml](../examples/build-cache-hostpath.yaml) for dedicated single-tenant/kind node pools) and set `spec.buildCacheRef.name` on your `AgenticRunnerDeployment` to persist `/home/runner/_work/_cache` across ephemeral runner pods (without any GitHub Actions cache API calls or `actions: write` grants; controller-managed PVCs are created once — resize/recreate the PVC directly if growing storage, and avoid `hostPath` in shared multi-tenant clusters).
 
-## 6a. Envoy egress backend (optional)
+## 6a. Dynamic egress mode (optional)
 
-The default egress backend is Squid. To opt a deployment into the Envoy backend
-(`spec.agent.egress.backend: envoy` — decision-point + Envoy forward-proxy
-sidecar pair, denial conventions, and topology in
-[ARCHITECTURE.md](ARCHITECTURE.md#egress-backends)), work through this checklist:
+Envoy is the always-on egress proxy in every mode, and the default (`static`)
+enforces the allowlist inside the generated Envoy route config with no external
+dependency. To opt a deployment into dynamic mode
+(`spec.agent.egress.mode: dynamic` — decision-point + Envoy sidecar pair,
+denial conventions, and topology in
+[ARCHITECTURE.md](ARCHITECTURE.md#egress-modes)), work through this checklist:
 
-- [ ] **Deploy the proctor first.** The envoy backend has an external
+- [ ] **Deploy the proctor first.** Dynamic mode has an external
   prerequisite: the `agentrunner-envoyegress` proctor and the `EgressGrant`
   CRD (`egress.agentrunner.dev/v1alpha1`) must be installed in the
   `agentrunner-egress` namespace (see the sibling repo's
@@ -226,11 +228,12 @@ sidecar pair, denial conventions, and topology in
     NetworkPolicy egress rule renders off and dynamic grants will not resolve
     (doctor warns). See the GKE Autopilot runbook below for how to discover
     these CIDRs.
-- [ ] **Opt in per deployment**: set `spec.agent.egress.backend: envoy` on the
-  `AgenticRunnerDeployment`(s) that should use it (parallel-run: unset stays
-  Squid).
+- [ ] **Opt in per deployment**: set `spec.agent.egress.mode: dynamic` on the
+  `AgenticRunnerDeployment`(s) that should use it (unset stays `static`). The
+  deprecated `spec.agent.egress.backend: envoy` still works as an alias;
+  `backend: squid` is rejected (Squid was removed — delete the field).
 - [ ] **Clean up pre-rc3 un-prefixed resources after upgrading the controller**
-  (only if envoy-backend deployments ran before the upgrade): the decision-point
+  (only if dynamic-mode deployments ran before the upgrade): the decision-point
   resources are now deployment-name-prefixed, so the old un-prefixed
   `decision-point-server-options` ConfigMap, `agentrunner-envoyegress-decision-point`
   Role/RoleBinding, and `decision-point` ServiceAccount are no longer in the
@@ -239,7 +242,7 @@ sidecar pair, denial conventions, and topology in
   references). Delete the stale `decision-point` ServiceAccount **promptly** — until it is
   removed, any pod in the namespace that sets `serviceAccountName: decision-point` keeps
   `get/list/watch` access on egressgrants.
-- [ ] **Re-scope existing EgressGrants after upgrading the controller** (only if envoy-backend
+- [ ] **Re-scope existing EgressGrants after upgrading the controller** (only if dynamic-mode
   deployments were granted access before the upgrade): grant scope is
   `{namespace, serviceAccount}`, and the decision-point pods now run as
   `<deployment>-decision-point` instead of the old fixed `decision-point`, so any `EgressGrant`
@@ -249,7 +252,7 @@ sidecar pair, denial conventions, and topology in
   per-deployment SA. Find them with `kubectl get egressgrants -A` and inspect each grant's
   serviceAccount selector; re-issue any naming the old `decision-point` SA (e.g. via the
   `/egress-request` comment flow or `proctor approve`).
-- [ ] **Verify with `agentrunner-doctor`**: with envoy-backend deployments
+- [ ] **Verify with `agentrunner-doctor`**: with dynamic-mode deployments
   present, the Kubernetes checks
   `k8s.egress_grant_crd` (CRD present — FAIL when missing),
   `k8s.egress_proctor_address` (valid `host:port`), and
@@ -277,7 +280,7 @@ sidecar pair, denial conventions, and topology in
 - **DNS needs no special handling.** The rendered egress NetworkPolicy already
   allows UDP/TCP port 53 unscoped, which covers the cluster DNS ClusterIP and
   the `169.254.20.10` NodeLocal DNSCache path — no extra rule is required for
-  envoy-backend pods.
+  Envoy-proxied pods.
 - **Envoy container restrictions are already handled by the render.** GKE
   Autopilot rejects root containers; the render already runs envoy as its own
   non-root uid/gid `101`, and its readiness/startup check is an exec probe
@@ -361,15 +364,15 @@ Follow the ramp-up before relying on auto-merge:
 ## Resource & timeout sizing (GKE Autopilot)
 
 - **Compiled toolchains (Go/Rust/Java)**: budget `memory: 4Gi` at the request level and more than the default 1 GiB ephemeral-storage; raise to `memory: 4Gi`–`8Gi` and `ephemeral-storage: 8Gi+` in the toolchain's `resources.requests/limits`. On GKE Autopilot, a default ~1 GiB ephemeral-storage reservation (the platform default pod budget) can evict compiled-toolchain pods mid-build; raise ephemeral-storage and memory before running repo-wide lints or full builds.
-- **Toolchain `resources` size the agent sidecar only**: the helper sidecars (`decision-point`, `envoy`, `egress-proxy`, `github-auth`) and the stock `runner` container get fixed, intentionally small, non-configurable requests/limits from `pkg/render` (they only wait for jobs / proxy traffic). Build headroom therefore has to come from the toolchain — and if the toolchain omits `resources` entirely, the agent renders with no `resources` block at all and GKE Autopilot's platform defaults (500m CPU / 2Gi memory / 1Gi ephemeral-storage) apply, so set `resources` on every toolchain running on Autopilot.
+- **Toolchain `resources` size the agent sidecar only**: the helper sidecars (`envoy`, `decision-point` (dynamic mode only), `github-auth`) and the stock `runner` container get fixed, intentionally small, non-configurable requests/limits from `pkg/render` (they only wait for jobs / proxy traffic). Build headroom therefore has to come from the toolchain — and if the toolchain omits `resources` entirely, the agent renders with no `resources` block at all and GKE Autopilot's platform defaults (500m CPU / 2Gi memory / 1Gi ephemeral-storage) apply, so set `resources` on every toolchain running on Autopilot.
 - **Reasoning models on write-branch author deployments**: set `spec.agent.limits.maxTokens: 32768` and `spec.agent.limits.maxDuration: 15m`. Reasoning-heavy models can consume most of the budget before the workspace-write stage; the doctor warns when `maxTokens < 16384` (default 32768 is well above that floor).
 - **Reviewer agents**: `maxDuration: 10m` (the worked example) with `maxTurns: 25` and `maxTokens` left at the default is usually sufficient for read-only reviews.
 
 ## Egress allowlist quirks
 
-- **`proxy.golang.org` redirects** — Go module proxy traffic redirects to `storage.googleapis.com` (e.g. for the actual `.zip` payload). The allowlist must include `storage.googleapis.com` in addition to `proxy.golang.org`, otherwise the agent gets a Squid 403 partway through `go mod download`. (`sum.golang.org` is only consulted for the checksum verification step; keep it.)
-- **Squid 5.x rejects overlapping apex + wildcard dstdomain entries** — do not list both `example.com` and `*.example.com` (or the Squid ACL `.example.com`) for the same hostname; the proxy refuses to start. Use one entry per host — either the apex or the wildcard (`*.example.com`), not both.
-- **Session-sink / MCP hosts** — the host from `spec.agent.sessionSink.endpoint` / `mcpServers[].url` is added to the Squid allowlist automatically whether the endpoint is external or in-cluster; in-cluster hosts are additionally put into `NO_PROXY` (so they bypass Squid — the allowlist entry is redundant for them).
+- **`proxy.golang.org` redirects** — Go module proxy traffic redirects to `storage.googleapis.com` (e.g. for the actual `.zip` payload). The allowlist must include `storage.googleapis.com` in addition to `proxy.golang.org`, otherwise the agent gets an Envoy 403 partway through `go mod download`. (`sum.golang.org` is only consulted for the checksum verification step; keep it.)
+- **Leading-dot wildcard entries are rejected** — use the `*.`-prefix form (`*.example.com`); render validation rejects entries like `.example.com` at apply time. With the Envoy allowlist, apex and wildcard are separate allowlist entries: `example.com` and `*.example.com` match different hosts, so list both when you need both.
+- **Session-sink / MCP hosts** — the host from `spec.agent.sessionSink.endpoint` / `mcpServers[].url` is added to the Envoy allowlist automatically whether the endpoint is external or in-cluster; in-cluster hosts are additionally put into `NO_PROXY` (so they bypass the proxy — the allowlist entry is redundant for them).
 - **Pin the expected hosts** — the platform only enforces what the allowlist says; add every host the agent needs (plus the redirect target) rather than loosening the proxy.
 
 ## Related docs

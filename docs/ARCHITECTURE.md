@@ -12,7 +12,7 @@ stock `ghcr.io/actions/actions-runner` image stays unmodified; the toolchain and
 its security boundary are Kubernetes 1.29+ native sidecars (initContainers with
 `restartPolicy: Always`). Internal hosts (loopback, cluster-local DNS, `.svc`,
 `.svc.cluster.local`, `.internal`, private/loopback IPs) are excluded from the
-proxy via `NO_PROXY`; everything else is routed through a local Squid egress
+proxy via `NO_PROXY`; everything else is routed through a local Envoy egress
 proxy that allowlists only the configured domains.
 
 ```text
@@ -24,9 +24,12 @@ proxy that allowlists only the configured domains.
 |                                                                    │ │
 |  initContainers (restartPolicy: Always)                            │ │
 |                                                                    │ │
-|  egress-proxy (Squid)                                              │ │
+|  envoy (sidecar)                                                    | |
 |    allowlist: cluster + toolchain + deployment + MCP +             │ │
-|    gateway/session-sink endpoint hosts                             │ │
+|    gateway/session-sink endpoint hosts (static mode: enforced      │ │
+|    in the generated route config; dynamic mode: delegated to the  │ │
+|    decision-point ext_proc sidecar)                                │ │
+|    loopback forward proxy at 127.0.0.1:10000                       │ │
 |    NO_PROXY: localhost, 127.0.0.1, ::1 + in-cluster hosts only     │ │
 |                                                                    │ │
 |  github-auth (sidecar)  ──► writes repo-scoped token               │ │
@@ -35,7 +38,7 @@ proxy that allowlists only the configured domains.
 |                                                                    │ │
 |  agent (AgenticRunnerToolchain image)                              │ │
 |    agentrunnerd + pi --mode rpc  /tokens (RO tmpfs)                │ │
-|    HTTP_PROXY=http://127.0.0.1:<port> (agent sidecar only)         │ │
+|    HTTP_PROXY=http://127.0.0.1:10000 (agent sidecar only)           │ │
 |    /etc/agentrunner (RO ConfigMap: config.json + prompt fragments) │ │
 |    repo checkout in $HOME (from work volume)                        │ │
 +----------------------------------------------------------------------+
@@ -48,7 +51,7 @@ proxy that allowlists only the configured domains.
 | `runner` (stock) | trusted-ish (runs thin `uses: ./action`) | Never holds agent credentials; `work` volume only; no mounted token files. |
 | `agent` sidecar | less trusted (holds model + GitHub token) | Reads `/etc/agentrunner/config.json` (RO), token from tmpfs `/tokens` (RO), repo checkout from `work`; `NO_PROXY` scoped to in-cluster hosts only. |
 | `github-auth` sidecar | trusted (holds App key) | Runs only in the pod; mints short-lived repo-scoped tokens via `images/github-auth/github-token.sh`; never writes key material into the repo checkout or the stock runner. |
-| `egress-proxy` sidecar | trusted (holds allowlist) | Holds only the sorted/deduped domain list; only the agent sidecar is proxied (HTTP_PROXY env) — the stock runner has no proxy configuration and never talks to it. |
+| `envoy` sidecar | trusted (holds allowlist) | Holds the allowlist (static mode route config, or the static `--allow` base the decision-point evaluates on top of in dynamic mode); only the agent sidecar is proxied (HTTP_PROXY env) — the stock runner has no proxy configuration and never talks to it. |
 
 Isolation properties:
 
@@ -58,24 +61,34 @@ Isolation properties:
 - The in-namespace `*-arc-manager` Role (rendered by the renderer for the ARC controller's service account) grants: pods create/delete/get, pods/status get, secrets create/delete/get/list/patch/update, serviceaccounts create/delete/get/patch/update, roles/rolebindings create/delete/get/list/patch/update/watch in the runner namespace.
 - The `agentrunner-controller` chart's ClusterRole grants the agentrunner controller: read on all four CRDs, status update, RW on configmaps/networkpolicies/roles/rolebindings/autoscalingrunnersets (create/delete/get/list/patch/update/watch), create/get/list/watch on persistentvolumeclaims (for controller-managed build caches), create/delete/get on pods (plus pods/status get), create/delete/get/list/patch/update on secrets, create/delete/get/patch/update on serviceaccounts, and read-only on Deployments.
 
-## Egress backends
+## Egress modes
 
-Runner egress has two selectable backends, chosen per deployment via
-`spec.agent.egress.backend` (`squid` | `envoy`; default `squid`). The design is
-**parallel-run, not migrate**: an unset field keeps today's Squid topology, and
-operators opt individual deployments into Envoy one at a time.
+Envoy is the **always-on in-pod egress proxy** in every mode (EGR-00: Squid was
+removed). Each deployment selects one of two enforcement modes via
+`spec.agent.egress.mode` (`static` | `dynamic`; default `static`). The
+deprecated `spec.agent.egress.backend` field remains as an alias: `envoy`
+means `dynamic`, and `backend: squid` is rejected at validation with a
+migration hint.
 
-### Squid backend (default)
+### Static mode (default, `spec.agent.egress.mode: static`)
 
-The `egress-proxy` sidecar runs Squid with a rendered domain allowlist (see the
-[Security / isolation boundary](#security--isolation-boundary) section above).
-Host policy is enforced inside Squid via its dstdomain ACLs; there is no TLS
-interception and no external dependency.
+The pod carries exactly one enforcement native sidecar: Envoy running a
+**generated per-deployment bootstrap** (`<dep>-envoy-bootstrap` ConfigMap).
+The merged allowlist (cluster defaults + toolchain + deployment + MCP +
+gateway/session-sink endpoint hosts) is enforced inside Envoy's route config:
+one `virtual_host` per allowlisted host plus a catch-all `domains: ["*"]`
+virtual host that returns the ratified 403 `EGRESS_HOST_NOT_ALLOWED`
+direct_response (carrying the `x-agentrunner-egress-reason` header). There is
+no ext_proc filter, no decision-point sidecar, no `EgressGrant` CRD, and no
+external dependency — the pod runs with
+`automountServiceAccountToken: false` and no Kubernetes API access at all.
+CONNECT targets are port-scoped (`:443` plus any explicit external HTTPS
+endpoint port); everything else on the CONNECT path is denied.
 
-### Envoy backend (`spec.agent.egress.backend: envoy`)
+### Dynamic mode (`spec.agent.egress.mode: dynamic`)
 
-The Envoy backend replaces the Squid sidecar with an **Envoy + decision-point
-sidecar pair** (both Kubernetes native sidecars, decision-point first):
+Dynamic mode adds the **decision-point sidecar** to the Envoy sidecar pair
+(both Kubernetes native sidecars, decision-point first):
 
 - Envoy is an **explicit forward proxy at `127.0.0.1:10000`**: the runner/agent
   container points `HTTP_PROXY`/`HTTPS_PROXY` at the loopback listener (no
@@ -93,7 +106,7 @@ sidecar pair** (both Kubernetes native sidecars, decision-point first):
   dedicated, deployment-name-prefixed ServiceAccount + namespaced read-only
   Role/RoleBinding (`get/list/watch` on `egressgrants.egress.agentrunner.dev`)
   with the projected-token trio mounted only in the decision-point container,
-  so multiple envoy-backend deployments can coexist in one namespace — and the
+  so multiple dynamic-mode deployments can coexist in one namespace — and the
   grant-scope identity `{namespace, serviceAccount}` is per deployment (each
   deployment gets its own distinct identity in proctor escalations and
   `EgressGrant` specs).
@@ -102,7 +115,7 @@ sidecar pair** (both Kubernetes native sidecars, decision-point first):
 
 > **Upgrade note (rc3)**: the four decision-point resources (server-options
 > ConfigMap, SA, Role, RoleBinding) are now deployment-name-prefixed, so
-> multiple envoy-backend deployments can share a namespace. After upgrading the
+> multiple dynamic-mode deployments can share a namespace. After upgrading the
 > controller, previously-applied **un-prefixed** resources
 > (`decision-point-server-options`, `agentrunner-envoyegress-decision-point`
 > Role/RoleBinding, `decision-point` SA) are no longer in the desired bundle
@@ -116,9 +129,9 @@ sidecar pair** (both Kubernetes native sidecars, decision-point first):
 > promptly — until then, any pod in the namespace that sets `serviceAccountName: decision-point`
 > keeps `get/list/watch` access on egressgrants.
 
-### External proctor prerequisite
+### External proctor prerequisite (dynamic mode only)
 
-The Envoy backend requires an external install of the sibling
+The dynamic mode requires an external install of the sibling
 `agentrunner-envoyegress` system — the **proctor and the `EgressGrant` CRD
 (`egress.agentrunner.dev/v1alpha1`) deployed in the `agentrunner-egress`
 namespace** (see the sibling repo's `deploy/README.md`). The controller's
@@ -251,15 +264,16 @@ Deployments by name.
 | `spec.image` | yes | — | Container image for the agent sidecar (`agentrunnerd` + `pi`). |
 | `spec.resources.requests` | no | — | Arbitrary key/value map (e.g. `cpu: 2`, `memory: 4Gi`, `ephemeral-storage: 8Gi`). |
 | `spec.resources.limits` | no | — | Arbitrary key/value map (e.g. `cpu: 4`, `memory: 8Gi`). |
-| `spec.egressAllowlist` | no | `[]` (+ cluster default) | Extra egress hosts for Squid/NetworkPolicy (e.g. `proxy.golang.org`, `sum.golang.org`). |
+| `spec.egressAllowlist` | no | `[]` (+ cluster default) | Extra egress hosts for the Envoy allowlist/NetworkPolicy (e.g. `proxy.golang.org`, `sum.golang.org`). |
 | `spec.agentsMd` | no | — | AGENTS.md-style guidance appended as `15-toolchain-crd.md` to the agent prompt.
 
 `spec.resources` sizes the **agent sidecar only**. When it is omitted, the
 agent renders with no `resources` block and GKE Autopilot's platform defaults
 (500m CPU / 2Gi memory / 1Gi ephemeral-storage) apply — so toolchain resources
 are effectively required on Autopilot (see the sizing guidance in
-[ONBOARDING.md](ONBOARDING.md)). The helper sidecars (`decision-point`,
-`envoy`, `egress-proxy`, `github-auth`) and the stock `runner` container (which
+[ONBOARDING.md](ONBOARDING.md)). The helper sidecars (`envoy`,
+`decision-point` (dynamic mode only), `github-auth`) and the stock `runner`
+container (which
 only waits for jobs and runs the thin `uses: ./action` step) instead get fixed,
 intentionally small, non-configurable resources blocks from `pkg/render` —
 build/toolchain headroom is sized via the toolchain, not these containers.
@@ -290,7 +304,8 @@ ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
 | `spec.agent.protectedBranches` | no | `[main, master, HEAD]` | Branches the agent must never push to in `write-branch` mode. |
 | `spec.agent.mcpServerRefs` | no | `[]` | Names of `AgenticRunnerMCPServer` resources (resolved by controller). |
 | `spec.agent.mcpServers` | no | `[]` | Inline MCP server declarations (same shape as `spec`). |
-| `spec.agent.egress.backend` | no | `squid` | Egress backend selection: `squid` (default) or `envoy` (decision-point + Envoy forward-proxy sidecar pair; requires the external proctor + `EgressGrant` CRD — see [Egress backends](#egress-backends)). Parallel-run opt-in per deployment. |
+| `spec.agent.egress.mode` | no | `static` | Egress enforcement mode: `static` (default; Envoy enforces the merged allowlist in its generated route config — no external dependency) or `dynamic` (Envoy + decision-point sidecar pair; requires the external proctor + `EgressGrant` CRD — see [Egress modes](#egress-modes)). |
+| `spec.agent.egress.backend` | no | — | **Deprecated** (EGR-00). `envoy` is an alias for `mode: dynamic`; `squid` is rejected (Squid was removed). |
 | `spec.agent.sessionSink` | no | — | Fail-open session transcript archival (`endpoint` + `authSecretRef`). |
 | `spec.agent.systemPromptRef` | no | — | `configMapName` + `key` for the base prompt (e.g. `00-base.md`). |
 | `spec.agent.agentsMd` | no | — | Extra AGENTS.md-style instructions appended as `20-deployment.md`. |
@@ -309,7 +324,7 @@ Deployments either by name (`mcpServerRefs`) or inline (`mcpServers[]`).
 | `spec.command` | one of `url`/`command` | — | Local subprocess command (e.g. `npx`). |
 | `spec.args` / `spec.headers` | no | — | Extra subprocess args; per-request headers. |
 | `spec.authSecretRef` | no | — | Secret carrying the bearer token for the MCP server. |
-| `spec.egressAllowlist` | no | — | Extra egress hosts for Squid/NetworkPolicy (e.g. the MCP host). |
+| `spec.egressAllowlist` | no | — | Extra egress hosts for the Envoy allowlist/NetworkPolicy (e.g. the MCP host). |
 | `spec.agentsMd` | no | — | MCP-server-specific `18-mcp-<name>.md` prompt guidance. |
 
 ### AgenticRunnerBuildCache (namespaced, `arbc`)
@@ -410,7 +425,7 @@ The session-hub sink accepts two internal endpoints (both bearer-authenticated w
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `github-auth` exits 422 / token request fails | Repo missing from the App installation's repo list | Install the App on the repo (or adjust the installation list) and re-roll the pod. |
-| Agent run ends with Squid HTTP 403 on a host it needs (e.g. `storage.googleapis.com`) | Squid allowlist is missing the host | Add the host to the toolchain/deployment/MCP `egressAllowlist`, re-render, and re-roll. This also covers `proxy.golang.org` redirects to `storage.googleapis.com`. |
+| Agent run ends with Envoy HTTP 403 on a host it needs (e.g. `storage.googleapis.com`) | The allowlist is missing the host | Add the host to the toolchain/deployment/MCP `egressAllowlist`, re-render, and re-roll. This also covers `proxy.golang.org` redirects to `storage.googleapis.com`. |
 | Agent pod evicted / exit 130 (or evicted on ephemeral storage) | `ephemeral-storage` (or `memory`) request too low for the toolchain | Raise `resources.requests.ephemeral-storage` (≥ 8Gi) and `memory` (≥ 4Gi) in the toolchain/deployment for compiled toolchains (Go/Rust/Java); verify on the pod status page. |
 | `pi` says the agent "couldn't write enough" / no workspace changes | Reasoning truncation — budget for continuation was spent on reasoning | Raise `spec.agent.limits.maxTokens` (e.g. 32768) and keep `limits.maxDuration` generous (e.g. 15m) for write-branch author deployments. |
 | Automerge step says "review approval does not match current HEAD" / "no current-HEAD approval" | Stale approval — the HEAD moved since the review | Re-run the loop after a fresh review; the reusable workflow requires a current-HEAD approval. |

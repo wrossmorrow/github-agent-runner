@@ -297,7 +297,7 @@ func TestPrintSummary(t *testing.T) {
 
 	for _, want := range []string{
 		"ConfigMap/go-reviewer-agent-config",
-		"ConfigMap/go-reviewer-egress-config",
+		"ConfigMap/go-reviewer-envoy-bootstrap",
 		"NetworkPolicy/go-reviewer-egress",
 		"Role/agentic-go-review-arc-manager",
 		"RoleBinding/agentic-go-review-arc-manager",

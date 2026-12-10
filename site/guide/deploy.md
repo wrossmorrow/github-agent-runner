@@ -5,7 +5,7 @@ This guide walks through deploying `agentrunner` onto a live Kubernetes cluster 
 ## 1. Cluster Prerequisites
 
 - **Kubernetes v1.29+**: required for native sidecar `initContainers` (`restartPolicy: Always`).
-- **`NetworkPolicy`-enforcing CNI**: Cilium, Calico, GKE Dataplane V2, or AWS VPC CNI with network policy enabled (required so `agentrunner`'s generated `NetworkPolicy` restricts runner egress to Squid + DNS).
+- **`NetworkPolicy`-enforcing CNI**: Cilium, Calico, GKE Dataplane V2, or AWS VPC CNI with network policy enabled (required so `agentrunner`'s generated `NetworkPolicy` restricts runner egress to the Envoy egress proxy + DNS).
 - **ARC v2 (`gha-runner-scale-set-controller`)**: installed in the cluster (typically namespace `arc-systems`).
 
 ```bash
@@ -89,14 +89,16 @@ Confirm the controller reconciled each deployment and created the backing ARC sc
 kubectl -n actions-runners get agenticrunnerdeployments,autoscalingrunnersets
 ```
 
-## 4a. Envoy egress backend (optional)
+## 4a. Dynamic egress mode (optional)
 
-Deployments default to the Squid egress backend. To opt one into the Envoy
-backend (`spec.agent.egress.backend: envoy` — an Envoy forward proxy at
-`127.0.0.1:10000` with a decision-point ext_proc sidecar, CONNECT tunnel
-denials with structured `x-agentrunner-egress-*` headers, and dynamic
-`EgressGrant` access requests), complete the checklist in
-[Onboarding §6a](/docs/ONBOARDING#6a-envoy-egress-backend-optional):
+Envoy is the always-on egress proxy in every mode: the default (`static`)
+enforces the allowlist inside the generated Envoy route config at
+`127.0.0.1:10000` with no external dependency. To opt one deployment into
+dynamic mode (`spec.agent.egress.mode: dynamic` — an Envoy forward proxy plus
+a decision-point ext_proc sidecar, CONNECT tunnel denials with structured
+`x-agentrunner-egress-*` headers, and dynamic `EgressGrant` access requests),
+complete the checklist in
+[Onboarding §6a](/docs/ONBOARDING#6a-dynamic-egress-mode-optional):
 
 1. **Deploy the proctor first** — the sibling
    [`agentrunner-envoyegress`](https://github.com/wrossmorrow/agentrunner-envoyegress)
@@ -106,17 +108,18 @@ denials with structured `x-agentrunner-egress-*` headers, and dynamic
    `--egress-proctor-address`, and `--kubernetes-api-egress-cidrs`
    (matching `controller.*` Helm values; the GKE Autopilot runbook in the same
    section explains how to discover the API-server CIDRs).
-3. **Opt in per deployment** — set `spec.agent.egress.backend: envoy` on the
-   `AgenticRunnerDeployment`(s) that should use it.
+3. **Opt in per deployment** — set `spec.agent.egress.mode: dynamic` on the
+   `AgenticRunnerDeployment`(s) that should use it (the deprecated
+   `spec.agent.egress.backend: envoy` still works as an alias).
 4. **Verify** — run `agentrunner-doctor` with `--egress-proctor-address` and
    `--kubernetes-api-egress-cidrs`; it checks the `EgressGrant` CRD, proctor
-   address, and CIDR configuration for envoy-backend deployments.
+   address, and CIDR configuration for dynamic-mode deployments.
 
 The denial contract (the `REASON: host. guidance.` 403 body, the reason codes,
 the `x-agentrunner-egress-{reason,host,escalation,guidance}` headers, and the
 `/egress-request <host> <ttl> <reason>` comment flow with its 168h TTL cap)
 is ratified in
-[Architecture §Egress backends](/docs/ARCHITECTURE#egress-backends) — point
+[Architecture §Egress modes](/docs/ARCHITECTURE#egress-modes) — point
 agent instructions there so runners know how to react to a denial.
 
 ## 5. Configure the Target GitHub Repository

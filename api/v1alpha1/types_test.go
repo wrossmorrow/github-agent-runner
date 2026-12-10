@@ -68,6 +68,11 @@ func TestToolchainValidate(t *testing.T) {
 			mutate:  func(tc *AgenticRunnerToolchain) { tc.Spec.EgressAllowlist = []string{"proxy.golang.org/foo"} },
 			wantErr: "egressAllowlist",
 		},
+		{
+			name:    "leading-dot egress entry",
+			mutate:  func(tc *AgenticRunnerToolchain) { tc.Spec.EgressAllowlist = []string{".example.com"} },
+			wantErr: "leading-dot",
+		},
 	}
 
 	for _, tc := range cases {
@@ -111,19 +116,43 @@ func TestDeploymentValidate(t *testing.T) {
 		t.Fatalf("expected custom protectedBranches to be valid, got %v", err)
 	}
 
-	for _, backend := range []string{"", EgressBackendSquid, EgressBackendEnvoy} {
+	for _, mode := range []string{"", EgressModeStatic, EgressModeDynamic} {
 		withEgress := validDeployment()
-		withEgress.Spec.Agent.Egress = &EgressSpec{Backend: backend}
+		withEgress.Spec.Agent.Egress = &EgressSpec{Mode: mode}
 		if err := withEgress.Validate(); err != nil {
-			t.Fatalf("expected egress backend %q to be valid, got %v", backend, err)
+			t.Fatalf("expected egress mode %q to be valid, got %v", mode, err)
 		}
-		want := backend
+		want := mode
 		if want == "" {
-			want = EgressBackendSquid
+			want = EgressModeStatic
 		}
-		if got := withEgress.Spec.Agent.EgressBackend(); got != want {
-			t.Fatalf("expected egress backend %q to resolve to %q, got %q", backend, want, got)
+		if got := withEgress.Spec.Agent.EgressMode(); got != want {
+			t.Fatalf("expected egress mode %q to resolve to %q, got %q", mode, want, got)
 		}
+	}
+
+	// Unset egress spec defaults to static; the deprecated backend: envoy
+	// alias resolves to dynamic.
+	if got := validDeployment().Spec.Agent.EgressMode(); got != EgressModeStatic {
+		t.Fatalf("expected unset egress to resolve to %q, got %q", EgressModeStatic, got)
+	}
+	withBackendAlias := validDeployment()
+	withBackendAlias.Spec.Agent.Egress = &EgressSpec{Backend: EgressBackendEnvoy}
+	if err := withBackendAlias.Validate(); err != nil {
+		t.Fatalf("expected deprecated backend: envoy to be valid, got %v", err)
+	}
+	if got := withBackendAlias.Spec.Agent.EgressMode(); got != EgressModeDynamic {
+		t.Fatalf("expected backend: envoy to resolve to %q, got %q", EgressModeDynamic, got)
+	}
+
+	// Explicit mode wins over the deprecated backend alias when they agree.
+	withBoth := validDeployment()
+	withBoth.Spec.Agent.Egress = &EgressSpec{Mode: EgressModeDynamic, Backend: EgressBackendEnvoy}
+	if err := withBoth.Validate(); err != nil {
+		t.Fatalf("expected mode: dynamic + backend: envoy to be valid, got %v", err)
+	}
+	if got := withBoth.Spec.Agent.EgressMode(); got != EgressModeDynamic {
+		t.Fatalf("expected explicit mode to win, got %q", got)
 	}
 
 	emptyProtected := []string{}
@@ -264,11 +293,48 @@ func TestDeploymentValidate(t *testing.T) {
 			wantErr: "spec.agent.egressAllowlist",
 		},
 		{
-			name: "invalid agent egress backend",
+			name: "invalid agent egress mode",
+			mutate: func(d *AgenticRunnerDeployment) {
+				d.Spec.Agent.Egress = &EgressSpec{Mode: "haproxy"}
+			},
+			wantErr: "spec.agent.egress.mode",
+		},
+		{
+			name: "squid backend rejected",
+			mutate: func(d *AgenticRunnerDeployment) {
+				d.Spec.Agent.Egress = &EgressSpec{Backend: EgressBackendSquid}
+			},
+			wantErr: "Squid was removed",
+		},
+		{
+			name: "conflicting mode and backend",
+			mutate: func(d *AgenticRunnerDeployment) {
+				d.Spec.Agent.Egress = &EgressSpec{Mode: EgressModeStatic, Backend: EgressBackendEnvoy}
+			},
+			wantErr: "conflicting spec.agent.egress settings",
+		},
+		{
+			name: "unknown backend rejected",
 			mutate: func(d *AgenticRunnerDeployment) {
 				d.Spec.Agent.Egress = &EgressSpec{Backend: "haproxy"}
 			},
 			wantErr: "spec.agent.egress.backend",
+		},
+		{
+			name: "leading-dot agent egressAllowlist entry",
+			mutate: func(d *AgenticRunnerDeployment) {
+				d.Spec.Agent.EgressAllowlist = []string{".example.com"}
+			},
+			wantErr: "leading-dot",
+		},
+		{
+			name: "leading-dot inline MCP server allowlist entry",
+			mutate: func(d *AgenticRunnerDeployment) {
+				d.Spec.Agent.MCPServers = []InlineMCPServerSpec{
+					{Name: "docs", AgenticRunnerMCPServerSpec: AgenticRunnerMCPServerSpec{URL: "https://mcp.example.com/mcp", EgressAllowlist: []string{".docs.example.com"}}},
+				}
+			},
+			wantErr: "leading-dot",
 		},
 		{
 			name:    "invalid serviceAccountName with slash",
@@ -479,6 +545,11 @@ func TestMCPServerValidate(t *testing.T) {
 			name:    "authSecretRef on stdio server",
 			srv:     AgenticRunnerMCPServer{Metadata: ObjectMeta{Name: "docs"}, Spec: AgenticRunnerMCPServerSpec{Command: "/usr/local/bin/mcp", AuthSecretRef: &SecretRef{Name: "tok"}}},
 			wantErr: "only valid when url is set",
+		},
+		{
+			name:    "leading-dot egressAllowlist entry",
+			srv:     AgenticRunnerMCPServer{Metadata: ObjectMeta{Name: "docs"}, Spec: AgenticRunnerMCPServerSpec{URL: "https://mcp.example.com/mcp", EgressAllowlist: []string{".mcp.example.com"}}},
+			wantErr: "leading-dot",
 		},
 	}
 	for _, tc := range cases {
