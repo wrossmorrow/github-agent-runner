@@ -283,8 +283,14 @@ denial conventions, and topology in
   DNSCache link-local address — no extra rule is required for Envoy-proxied
   pods. Clusters with custom upstream resolvers (e.g. outside the VPC) add
   their server CIDRs via `--egress-dns-allow-cidrs` (`egressDNSAllowCIDRs`).
-  Note this is only the NetworkPolicy half of DNS egress: DNS tunneling
-  through legit cluster DNS resolution is the separate `EGR-03` item.
+  This selector assumes CoreDNS/kube-dns pods carry `k8s-app=kube-dns` in
+  `kube-system` (true on GKE/EKS/kubeadm) and that namespaces carry the
+  auto-injected `kubernetes.io/metadata.name` label; clusters whose DNS pods
+  use different labels get fail-closed DNS egress, and
+  `--egress-dns-allow-cidrs` can only add ipBlocks (resolver IPs), not an
+  alternative podSelector. Note this is only the NetworkPolicy half of DNS
+  egress: DNS tunneling through legit cluster DNS resolution is the separate
+  `EGR-03` item.
 - **Envoy container restrictions are already handled by the render.** GKE
   Autopilot rejects root containers; the render already runs envoy as its own
   non-root uid/gid `101`, and its readiness/startup check is an exec probe
