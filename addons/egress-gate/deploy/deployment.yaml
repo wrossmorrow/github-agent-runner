@@ -5,6 +5,10 @@
 # - TLS cert material is expected at /etc/egress-gate/certs via the
 #   `egress-gate-tls` Secret (see README.md `gen-cert` bootstrap for
 #   cert-manager-free clusters); an emptyDir backs /tmp.
+# - Cert rotation needs no rollout here: egress-gate serves TLS via
+#   tls.Config.GetCertificate and re-reads the Secret-mounted
+#   tls.crt/tls.key when kubelet syncs new material, so a cert-manager
+#   Certificate writing to this Secret name rotates in place.
 # - automountServiceAccountToken: true is required: the in-cluster
 #   TokenReview client authenticates with the projected ServiceAccount
 #   token and its CA bundle.

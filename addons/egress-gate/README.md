@@ -107,7 +107,7 @@ kubectl -n egress-gate create secret generic egress-gate-tls \
     --from-file=tls.key=certs/tls.key
 ```
 
-Rotation: the default validity is 365 days; re-run `gen-cert`, recreate the Secret, and `kubectl -n egress-gate rollout restart deploy/egress-gate` before expiry (or swap in a cert-manager `Certificate` that writes to the same Secret name). The CA bundle (`ca.crt`) is what in-pod Envoy trusts when dialing `egress-gate`.
+Rotation: egress-gate serves its TLS certificate through `tls.Config.GetCertificate` backed by the mounted Secret files, re-reading `tls.crt`/`tls.key` whenever they change on disk. A cert-manager `Certificate` writing to the `egress-gate-tls` Secret therefore rotates without a pod restart — kubelet syncs the new material into the volume and the next handshake picks it up (torn mid-rotation reads keep serving the last-good pair). The `gen-cert` bootstrap path still requires a restart: its 365-day self-signed cert has no in-cluster renewer, so re-run `gen-cert`, recreate the Secret, and `kubectl -n egress-gate rollout restart deploy/egress-gate` before expiry. The CA bundle (`ca.crt`) is what in-pod Envoy trusts when dialing `egress-gate`.
 
 ---
 
