@@ -278,6 +278,13 @@ denial conventions, and topology in
   `AgenticRunnerDeployment`(s) that should use it (unset stays `static`). The
   deprecated `spec.agent.egress.backend: envoy` still works as an alias;
   `backend: squid` is rejected (Squid was removed — delete the field).
+- [ ] **ext_proc transport defaults to the pod-private UDS**: dynamic-mode
+  decision-points serve ext_proc on `/var/run/decision-point/extproc.sock`
+  (bootstrap `pipe:` endpoint) — there is no loopback TCP ext_proc listener in
+  the pod. Existing dynamic deployments flip transport at their next pod roll
+  (envoy and decision-point roll together in the same pod spec; no
+  mixed-transport window). To keep the legacy loopback TCP listener, set
+  `spec.agent.egress.extProcUnixSocket: false` explicitly.
 - [ ] **Clean up pre-rc3 un-prefixed resources after upgrading the controller**
   (only if dynamic-mode deployments ran before the upgrade): the decision-point
   resources are now deployment-name-prefixed, so the old un-prefixed

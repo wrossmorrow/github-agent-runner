@@ -175,9 +175,10 @@ func TestDeploymentValidate(t *testing.T) {
 		t.Fatalf("expected explicit mode to win, got %q", got)
 	}
 
-	// extProcUnixSocket is valid in dynamic mode (explicit or via the
-	// backend: envoy alias), false/unset are always valid, and true in any
-	// static shape is rejected (static renders have no decision-point).
+	// extProcUnixSocket selects the ext_proc transport and is only valid in
+	// dynamic mode (static renders have no decision-point): unset (UDS
+	// default) renders valid, and either explicit value under a static shape
+	// is rejected (the transport cannot be selected there).
 	udsTrue, udsFalse := true, false
 	withUDS := validDeployment()
 	withUDS.Spec.Agent.Egress = &EgressSpec{Mode: EgressModeDynamic, ExtProcUnixSocket: &udsTrue}
@@ -189,15 +190,25 @@ func TestDeploymentValidate(t *testing.T) {
 	if err := withUDSAlias.Validate(); err != nil {
 		t.Fatalf("expected backend: envoy + extProcUnixSocket: true to be valid, got %v", err)
 	}
-	withUDSFalse := validDeployment()
-	withUDSFalse.Spec.Agent.Egress = &EgressSpec{ExtProcUnixSocket: &udsFalse}
-	if err := withUDSFalse.Validate(); err != nil {
-		t.Fatalf("expected static + extProcUnixSocket: false to be valid, got %v", err)
+	withTCP := validDeployment()
+	withTCP.Spec.Agent.Egress = &EgressSpec{Mode: EgressModeDynamic, ExtProcUnixSocket: &udsFalse}
+	if err := withTCP.Validate(); err != nil {
+		t.Fatalf("expected dynamic + extProcUnixSocket: false to be valid, got %v", err)
+	}
+	withUDSDefault := validDeployment()
+	withUDSDefault.Spec.Agent.Egress = &EgressSpec{Mode: EgressModeDynamic}
+	if err := withUDSDefault.Validate(); err != nil {
+		t.Fatalf("expected dynamic + unset extProcUnixSocket (UDS default) to be valid, got %v", err)
+	}
+	withStaticFalse := validDeployment()
+	withStaticFalse.Spec.Agent.Egress = &EgressSpec{Mode: EgressModeStatic, ExtProcUnixSocket: &udsFalse}
+	err := withStaticFalse.Validate()
+	if err == nil || !strings.Contains(err.Error(), "extProcUnixSocket") || !strings.Contains(err.Error(), EgressModeDynamic) {
+		t.Fatalf("expected static + extProcUnixSocket: false (TCP opt-out) to be rejected naming field and required mode, got %v", err)
 	}
 	withUDSStatic := validDeployment()
 	withUDSStatic.Spec.Agent.Egress = &EgressSpec{Mode: EgressModeStatic, ExtProcUnixSocket: &udsTrue}
-	err := withUDSStatic.Validate()
-	if err == nil || !strings.Contains(err.Error(), "extProcUnixSocket") {
+	if err := withUDSStatic.Validate(); err == nil || !strings.Contains(err.Error(), "extProcUnixSocket") {
 		t.Fatalf("expected static + extProcUnixSocket: true to be rejected, got %v", err)
 	}
 	withUDSUnsetMode := validDeployment()
@@ -205,11 +216,16 @@ func TestDeploymentValidate(t *testing.T) {
 	if err := withUDSUnsetMode.Validate(); err == nil || !strings.Contains(err.Error(), "extProcUnixSocket") {
 		t.Fatalf("expected unset mode (static) + extProcUnixSocket: true to be rejected, got %v", err)
 	}
-	if withUDS.Spec.Agent.Egress.ExtProcUnixSocketEnabled() != true {
-		t.Fatal("expected ExtProcUnixSocketEnabled() true for explicit true")
+	// Helper polarity: only an explicit false opts into the legacy TCP
+	// transport; nil (UDS default) and true both select UDS.
+	if !withTCP.Spec.Agent.Egress.ExtProcTCPEnabled() {
+		t.Fatal("expected ExtProcTCPEnabled() true for explicit false")
 	}
-	if (EgressSpec{}).ExtProcUnixSocketEnabled() || (EgressSpec{ExtProcUnixSocket: &udsFalse}).ExtProcUnixSocketEnabled() {
-		t.Fatal("expected unset/false egress.extProcUnixSocket to be disabled")
+	if withUDS.Spec.Agent.Egress.ExtProcTCPEnabled() || withUDSDefault.Spec.Agent.Egress.ExtProcTCPEnabled() {
+		t.Fatal("expected explicit true / unset extProcUnixSocket to select UDS, not TCP")
+	}
+	if (EgressSpec{}).ExtProcTCPEnabled() || (EgressSpec{ExtProcUnixSocket: &udsTrue}).ExtProcTCPEnabled() {
+		t.Fatal("expected unset/true egress.extProcUnixSocket to not enable TCP")
 	}
 
 	emptyProtected := []string{}

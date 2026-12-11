@@ -349,14 +349,15 @@ func TestNetworkPolicyClusterEndpointScoping(t *testing.T) {
 // TestNetworkPolicyDefaultDenyIngress covers EGR-07a: the runner egress
 // NetworkPolicy must carry policyTypes [Ingress, Egress] with no ingress
 // rules, so all pod-to-pod ingress on the runner pod is default-denied.
-// This shields the opt-in decision-point sidecar's 0.0.0.0:8443 (unauthenticated
-// h2c ext_proc) and :9090 (metrics) listeners from other cluster pods — but
-// that ext_proc shield only applies to the default TCP mode: with
-// spec.agent.egress.extProcUnixSocket the ext_proc listener moves off the pod
-// network entirely (pod-private Unix socket), and the default-deny posture
-// still covers the :9090 metrics listener. The posture is mode-independent:
-// both static and dynamic renders get it (K8s CNIs exempt node-local kubelet
-// probes, so liveness/readiness/startup probes are unaffected).
+// The default dynamic-mode topology serves ext_proc on a pod-private Unix
+// socket, so there is no ext_proc listener on the pod network to shield
+// anymore; default-deny still covers the :9090 metrics listener and any
+// future in-pod listener. The legacy TCP opt-out
+// (spec.agent.egress.extProcUnixSocket: false) binds 0.0.0.0:8443 on the
+// pod network, where this shield keeps other pods from reaching it. The
+// posture is mode-independent: both static and dynamic renders get it
+// (K8s CNIs exempt node-local kubelet probes, so liveness/readiness/startup
+// probes are unaffected).
 func TestNetworkPolicyDefaultDenyIngress(t *testing.T) {
 	staticDep, staticTC := sampleInputs()
 	staticBundle, err := Render(staticDep, staticTC, Options{})
@@ -1737,8 +1738,10 @@ func TestEnvoyBootstrapParity(t *testing.T) {
 		byClusterName[c["name"].(string)] = c
 	}
 
-	// ext_proc cluster: STATIC loopback endpoint 127.0.0.1:8443 with h2c via
-	// typed_extension_protocol_options (the non-deprecated form).
+	// ext_proc cluster: STATIC pod-private Unix-socket pipe endpoint (the
+	// upstream v0.1.0+ default topology) with h2c via
+	// typed_extension_protocol_options (the non-deprecated form), and no
+	// loopback TCP socket_address left for it.
 	dpCluster := byClusterName["decision-point"]
 	if dpCluster == nil {
 		t.Fatal("missing decision-point ext_proc cluster")
@@ -1757,10 +1760,12 @@ func TestEnvoyBootstrapParity(t *testing.T) {
 		t.Fatalf("expected 1 ext_proc lb endpoint group, got %d", len(endpoints))
 	}
 	lbEndpoint := asMap(t, asMap(t, endpoints[0], "lb_endpoints group")["lb_endpoints"].([]any)[0], "lb_endpoint")
-	endpoint := asMap(t, lbEndpoint["endpoint"], "endpoint")
-	sock := asMap(t, asMap(t, endpoint["address"], "address")["socket_address"], "socket_address")
-	if sock["address"] != "127.0.0.1" || sock["port_value"] != float64(8443) {
-		t.Fatalf("ext_proc cluster endpoint = %v, want 127.0.0.1:8443", sock)
+	address := asMap(t, asMap(t, lbEndpoint["endpoint"], "endpoint")["address"], "address")
+	if address["socket_address"] != nil {
+		t.Fatalf("ext_proc cluster must not carry a socket_address endpoint, got %#v", address)
+	}
+	if got := asMap(t, address["pipe"], "address.pipe")["path"]; got != "/var/run/decision-point/extproc.sock" {
+		t.Fatalf("ext_proc cluster pipe path = %v, want /var/run/decision-point/extproc.sock", got)
 	}
 
 	// dynamic_forward_proxy cluster: egress-dns-cache, V4_ONLY.
@@ -2331,7 +2336,10 @@ func TestEnvoyServerOptionsParity(t *testing.T) {
 		t.Fatalf("vendored decision-point server options do not parse: %v", err)
 	}
 	// ServerOptions replaces defaults wholesale, so every field must be
-	// spelled out and extproc_port must pin the settled 8443 contract.
+	// spelled out. extproc_port stays pinned to the settled 8443 even though
+	// upstream dropped it and the default UDS transport ignores it: the TCP
+	// opt-out (extProcUnixSocket: false) still needs the SDK TCP port pinned
+	// to the bootstrap's 127.0.0.1:8443 endpoint.
 	want := map[string]float64{
 		"extproc_port":                      8443,
 		"metrics_http_port":                 9090,
@@ -2459,8 +2467,10 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 		}
 	}
 
-	// decision-point: args (merged static allowlist + contract flags), identity
-	// env from the downward API, tcpSocket startupProbe on the ext_proc port.
+	// decision-point: args (merged static allowlist + contract flags + the
+	// default UDS flag), identity env from the downward API, httpGet
+	// /healthz startupProbe (the default UDS transport binds the socket
+	// before /healthz).
 	dp := sidecarByName(t, podSpec, "decision-point")
 	if dp["image"] != DefaultDecisionPointImage {
 		t.Fatalf("decision-point image = %v, want %v", dp["image"], DefaultDecisionPointImage)
@@ -2479,6 +2489,8 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 		// CA pin + audience-scoped projected token.
 		"--proctor-ca=" + decisionPointProctorCAMountPath + "/ca.crt",
 		"--proctor-token=" + decisionPointProctorTokenDir + "/token",
+		// Default transport: the pod-private Unix domain socket (EGR-07b).
+		"--extproc-unix-socket=" + decisionPointExtProcUDSPath,
 	}
 	if len(args) != len(wantArgs) {
 		t.Fatalf("decision-point args = %#v, want %#v", args, wantArgs)
@@ -2506,11 +2518,11 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 		}
 	}
 	startup := dp["startupProbe"].(K8sObject)
-	if startup["tcpSocket"] == nil {
-		t.Fatalf("decision-point startupProbe must be tcpSocket on the ext_proc port, got %#v", startup)
+	if startup["tcpSocket"] != nil {
+		t.Fatalf("default UDS-mode startupProbe must not be tcpSocket (no TCP ext_proc listener), got %#v", startup)
 	}
-	if got := startup["tcpSocket"].(K8sObject)["port"]; got != "grpc-extproc" {
-		t.Fatalf("decision-point startupProbe target = %v, want grpc-extproc (8443)", got)
+	if got := asMap(t, startup["httpGet"], "startup httpGet")["path"]; got != "/healthz" {
+		t.Fatalf("decision-point startupProbe target = %v, want httpGet /healthz", got)
 	}
 	if readiness := dp["readinessProbe"].(K8sObject); asMap(t, readiness["httpGet"], "readiness httpGet")["path"] != "/healthz" {
 		t.Fatalf("unexpected decision-point readinessProbe: %#v", readiness)
@@ -3062,22 +3074,36 @@ func TestEnvoyBackendRejectsCustomEgressProxyPort(t *testing.T) {
 	}
 }
 
-// TestEnvoyExtProcUnixSocketUDS pins the opt-in pod-private Unix-socket
-// ext_proc transport (spec.agent.egress.extProcUnixSocket; upstream
-// agentrunner-envoyegress #80/#82): the decision-point gains
-// --extproc-unix-socket, loses the grpc-extproc containerPort, and its
-// startupProbe becomes an httpGet /healthz gate (the binary binds the UDS
-// before /healthz); the shared emptyDir is mounted writable in
-// decision-point and read-only in envoy only; and the rendered bootstrap's
-// decision-point cluster targets a pipe endpoint instead of the
-// 127.0.0.1:8443 socket_address (h2c + STATIC kept).
+// TestEnvoyExtProcUnixSocketUDS pins the default pod-private Unix-socket
+// ext_proc transport (upstream agentrunner-envoyegress #80/#82; UDS is the
+// dynamic-mode default since issue #296): with spec.agent.egress.extProcUnixSocket
+// unset (or explicit true) the decision-point gains --extproc-unix-socket,
+// loses the grpc-extproc containerPort, and its startupProbe becomes an
+// httpGet /healthz gate (the binary binds the UDS before /healthz); the
+// shared emptyDir is mounted writable in decision-point and read-only in
+// envoy only; and the rendered bootstrap's decision-point cluster targets a
+// pipe endpoint — the verbatim vendored payload, no swap (h2c + STATIC kept).
 func TestEnvoyExtProcUnixSocketUDS(t *testing.T) {
-	dep, tc := sampleInputs()
 	yes := true
-	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic, ExtProcUnixSocket: &yes}
+	for _, tc := range []struct {
+		name  string
+		field *bool
+	}{
+		{"unset", nil},
+		{"explicit-true", &yes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			envoyExtProcUnixSocketUDSShape(t, tc.field)
+		})
+	}
+}
+
+func envoyExtProcUnixSocketUDSShape(t *testing.T, field *bool) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic, ExtProcUnixSocket: field}
 	bundle, err := Render(dep, tc, Options{})
 	if err != nil {
-		t.Fatalf("dynamic + extProcUnixSocket Render failed: %v", err)
+		t.Fatalf("dynamic + extProcUnixSocket=%v Render failed: %v", field, err)
 	}
 
 	podSpec := envoyPodSpec(t, bundle)
@@ -3202,28 +3228,60 @@ func mountSetHas(mounts []K8sObject, name, mountPath string, readOnly bool) bool
 	return false
 }
 
-// TestEnvoyExtProcUnixSocketDefaultUnchanged pins that the default (unset)
-// dynamic render keeps the TCP shape: no UDS flag, no socket volume, no pipe
-// endpoint (TestRenderEnvoyBackendShape pins the full TCP shape; this is the
-// negative companion for the new option).
-func TestEnvoyExtProcUnixSocketDefaultUnchanged(t *testing.T) {
-	bundle, _, _ := envoyRenderBundle(t)
+// TestEnvoyExtProcUnixSocketTCPOptOut pins the explicit loopback TCP
+// opt-out (spec.agent.egress.extProcUnixSocket: false): the legacy shape is
+// fully restored — no --extproc-unix-socket flag, the grpc-extproc
+// containerPort is back, the startupProbe is a tcpSocket gate on it, no
+// socket volume renders, and the bootstrap's decision-point ext_proc cluster
+// carries the swapped 127.0.0.1:8443 socket_address endpoint (the mirror of
+// the default UDS shape).
+func TestEnvoyExtProcUnixSocketTCPOptOut(t *testing.T) {
+	dep, tc := sampleInputs()
+	no := false
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic, ExtProcUnixSocket: &no}
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("dynamic + extProcUnixSocket: false Render failed: %v", err)
+	}
 	podSpec := envoyPodSpec(t, bundle)
+
+	// decision-point: no UDS flag, grpc-extproc port, tcpSocket startupProbe.
 	dp := sidecarByName(t, podSpec, "decision-point")
 	for _, a := range dp["args"].([]string) {
 		if strings.HasPrefix(a, "--extproc-unix-socket") {
-			t.Fatalf("default dynamic render must not pass --extproc-unix-socket, got %q", a)
+			t.Fatalf("TCP opt-out must not pass --extproc-unix-socket, got %q", a)
 		}
 	}
+	foundPort := false
+	for _, p := range dp["ports"].([]K8sObject) {
+		if p["name"] == "grpc-extproc" && p["containerPort"] == envoyExtProcPort {
+			foundPort = true
+		}
+	}
+	if !foundPort {
+		t.Fatal("TCP opt-out must declare the grpc-extproc containerPort")
+	}
+	startup := dp["startupProbe"].(K8sObject)
+	if startup["httpGet"] != nil {
+		t.Fatalf("TCP opt-out startupProbe must not be httpGet (gRPC listener binds after /healthz), got %#v", startup)
+	}
+	if got := asMap(t, startup["tcpSocket"], "TCP startupProbe tcpSocket")["port"]; got != "grpc-extproc" {
+		t.Fatalf("TCP opt-out startupProbe target = %v, want grpc-extproc", got)
+	}
+
+	// No socket volume anywhere in the pod.
 	for _, v := range podSpec["volumes"].([]K8sObject) {
 		if v["name"] == "decision-point-extproc" {
-			t.Fatal("default dynamic render must not carry the decision-point-extproc volume")
+			t.Fatal("TCP opt-out must not carry the decision-point-extproc volume")
 		}
 	}
+
+	// Bootstrap: the decision-point ext_proc cluster targets the swapped
+	// loopback TCP endpoint (h2c + STATIC kept), no pipe endpoint left.
 	var bootstrap map[string]any
 	bootstrapData := bundle.EnvoyBootstrapConfigMap["data"].(map[string]string)
 	if err := yaml.Unmarshal([]byte(bootstrapData["envoy.yaml"]), &bootstrap); err != nil {
-		t.Fatalf("rendered bootstrap does not parse as YAML: %v", err)
+		t.Fatalf("rendered TCP-opt-out bootstrap does not parse as YAML: %v", err)
 	}
 	statics := asMap(t, bootstrap["static_resources"], "static_resources")
 	var dpCluster map[string]any
@@ -3233,46 +3291,152 @@ func TestEnvoyExtProcUnixSocketDefaultUnchanged(t *testing.T) {
 			dpCluster = c
 		}
 	}
+	if dpCluster == nil {
+		t.Fatal("TCP opt-out bootstrap missing decision-point ext_proc cluster")
+	}
+	if dpCluster["type"] != "STATIC" {
+		t.Fatalf("TCP opt-out ext_proc cluster must stay STATIC, got %v", dpCluster["type"])
+	}
+	protoOpts := asMap(t, dpCluster["typed_extension_protocol_options"], "decision-point.typed_extension_protocol_options")
+	if protoOpts["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"] == nil {
+		t.Fatal("TCP opt-out ext_proc cluster must keep h2c typed_extension_protocol_options")
+	}
 	endpoints, _ := asMap(t, dpCluster["load_assignment"], "load_assignment")["endpoints"].([]any)
+	if len(endpoints) != 1 {
+		t.Fatalf("expected 1 ext_proc endpoint group, got %d", len(endpoints))
+	}
 	lbEndpoint := asMap(t, asMap(t, endpoints[0], "lb_endpoints group")["lb_endpoints"].([]any)[0], "lb_endpoint")
 	address := asMap(t, asMap(t, lbEndpoint["endpoint"], "endpoint")["address"], "address")
+	if address["pipe"] != nil {
+		t.Fatalf("TCP opt-out must not keep a pipe ext_proc endpoint, got %#v", address)
+	}
 	sock := asMap(t, address["socket_address"], "socket_address")
 	if sock["address"] != "127.0.0.1" || sock["port_value"] != float64(8443) {
-		t.Fatalf("default ext_proc endpoint = %v, want 127.0.0.1:8443", sock)
+		t.Fatalf("TCP opt-out ext_proc endpoint = %v, want 127.0.0.1:8443", sock)
 	}
 }
 
-// TestExtProcUnixSocketRequiresDynamicMode guards the option's dynamic-mode
-// restriction: static renders have no decision-point sidecar, so
-// extProcUnixSocket: true must be rejected by Render (same style as the
-// custom-egressProxyPort rejection), while false/unset stay valid.
+// TestSwitchExtProcEndpointToSocketFailClosed pins the render-time TCP
+// opt-out swap (switchExtProcEndpointToSocket): it fails closed on any
+// bootstrap shape it does not recognize (missing cluster, wrong endpoint
+// kind, changed pipe path) instead of silently rendering a TCP cluster
+// pointing at nothing, and the happy path re-parses to exactly the
+// 127.0.0.1:8443 socket_address with no pipe path left.
+func TestSwitchExtProcEndpointToSocketFailClosed(t *testing.T) {
+	out, err := switchExtProcEndpointToSocket(envoyBootstrapYAML)
+	if err != nil {
+		t.Fatalf("swap on the verbatim vendored bootstrap must succeed: %v", err)
+	}
+	if !strings.Contains(out, "127.0.0.1") || !strings.Contains(out, "port_value: 8443") {
+		t.Fatalf("swapped bootstrap lost the 127.0.0.1:8443 ext_proc endpoint")
+	}
+	if strings.Contains(out, decisionPointExtProcUDSPath) {
+		t.Fatal("swapped bootstrap still carries the ext_proc pipe path")
+	}
+
+	mutate := func(t *testing.T, fn func(map[string]any)) string {
+		t.Helper()
+		var boot map[string]any
+		if err := yaml.Unmarshal([]byte(envoyBootstrapYAML), &boot); err != nil {
+			t.Fatalf("vendored bootstrap does not parse: %v", err)
+		}
+		clusters, _ := asMap(t, boot["static_resources"], "static_resources")["clusters"].([]any)
+		for _, raw := range clusters {
+			c := asMap(t, raw, "cluster")
+			if c["name"] == "decision-point" {
+				fn(c)
+			}
+		}
+		out, err := yaml.Marshal(boot)
+		if err != nil {
+			t.Fatalf("marshal mutated bootstrap: %v", err)
+		}
+		return string(out)
+	}
+
+	t.Run("missing-cluster", func(t *testing.T) {
+		if _, err := switchExtProcEndpointToSocket(strings.ReplaceAll(envoyBootstrapYAML, "name: decision-point", "name: renamed-decision-point")); err == nil {
+			t.Fatal("swap must fail closed when the decision-point cluster is missing")
+		}
+	})
+	t.Run("changed-pipe-path", func(t *testing.T) {
+		bad := mutate(t, func(c map[string]any) {
+			groups, _ := asMap(t, c["load_assignment"], "load_assignment")["endpoints"].([]any)
+			lb := asMap(t, asMap(t, groups[0], "lb_endpoints group")["lb_endpoints"].([]any)[0], "lb_endpoint")
+			asMap(t, asMap(t, asMap(t, lb["endpoint"], "endpoint")["address"], "address")["pipe"], "address.pipe")["path"] = "/var/run/other.sock"
+		})
+		if _, err := switchExtProcEndpointToSocket(bad); err == nil || !strings.Contains(err.Error(), "pipe") {
+			t.Fatalf("swap must fail closed on a changed pipe path, got err=%v", err)
+		}
+	})
+	t.Run("wrong-endpoint-kind", func(t *testing.T) {
+		bad := mutate(t, func(c map[string]any) {
+			groups, _ := asMap(t, c["load_assignment"], "load_assignment")["endpoints"].([]any)
+			lb := asMap(t, asMap(t, groups[0], "lb_endpoints group")["lb_endpoints"].([]any)[0], "lb_endpoint")
+			asMap(t, asMap(t, lb["endpoint"], "endpoint")["address"], "address")["pipe"] = map[string]any{"path": 42}
+		})
+		if _, err := switchExtProcEndpointToSocket(bad); err == nil {
+			t.Fatal("swap must fail closed on a non-literal pipe path")
+		}
+	})
+	t.Run("socket-already-swapped", func(t *testing.T) {
+		// Feeding the already-swapped shape (a socket_address instead of the
+		// expected pipe) must fail closed rather than pass through.
+		bad := mutate(t, func(c map[string]any) {
+			groups, _ := asMap(t, c["load_assignment"], "load_assignment")["endpoints"].([]any)
+			lb := asMap(t, asMap(t, groups[0], "lb_endpoints group")["lb_endpoints"].([]any)[0], "lb_endpoint")
+			asMap(t, asMap(t, lb["endpoint"], "endpoint")["address"], "address")["socket_address"] = map[string]any{"address": "127.0.0.1", "port_value": 8443}
+			delete(asMap(t, asMap(t, lb["endpoint"], "endpoint")["address"], "address"), "pipe")
+		})
+		if _, err := switchExtProcEndpointToSocket(bad); err == nil {
+			t.Fatal("swap must fail closed when the pipe endpoint is missing")
+		}
+	})
+}
+
+// TestExtProcUnixSocketRequiresDynamicMode guards the field's dynamic-mode
+// restriction: static renders have no decision-point sidecar, so any
+// explicit extProcUnixSocket value (true or false) must be rejected by
+// Render (same style as the custom-egressProxyPort rejection), while unset
+// stays valid in both modes.
 func TestExtProcUnixSocketRequiresDynamicMode(t *testing.T) {
 	yes := true
-	staticDep, staticTC := sampleInputs()
-	staticDep.Spec.Agent.Egress = &v1alpha1.EgressSpec{ExtProcUnixSocket: &yes}
-	if _, err := Render(staticDep, staticTC, Options{}); err == nil {
-		t.Fatal("static mode must reject extProcUnixSocket: true")
-	} else if !strings.Contains(err.Error(), "extProcUnixSocket") || !strings.Contains(err.Error(), "dynamic") {
-		t.Fatalf("rejection should name the field and the required mode, got: %v", err)
-	}
-
-	// Explicit static + true is rejected too (EgressMode() resolves it).
-	staticExplicit, staticTC2 := sampleInputs()
-	staticExplicit.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeStatic, ExtProcUnixSocket: &yes}
-	if _, err := Render(staticExplicit, staticTC2, Options{}); err == nil {
-		t.Fatal("explicit static mode must reject extProcUnixSocket: true")
-	}
-
-	// false and unset stay valid in both modes.
-	falseVal := false
-	for _, egress := range []*v1alpha1.EgressSpec{
-		{Mode: v1alpha1.EgressModeDynamic, ExtProcUnixSocket: &falseVal},
-		{Mode: v1alpha1.EgressModeStatic, ExtProcUnixSocket: &falseVal},
+	no := false
+	for _, tc := range []struct {
+		name  string
+		field *bool
+	}{
+		{"true", &yes},
+		{"false", &no},
 	} {
-		d, tc := sampleInputs()
+		staticDep, staticTC := sampleInputs()
+		staticDep.Spec.Agent.Egress = &v1alpha1.EgressSpec{ExtProcUnixSocket: tc.field}
+		if _, err := Render(staticDep, staticTC, Options{}); err == nil {
+			t.Fatalf("static mode must reject extProcUnixSocket: %v", *tc.field)
+		} else if !strings.Contains(err.Error(), "extProcUnixSocket") || !strings.Contains(err.Error(), "dynamic") {
+			t.Fatalf("rejection should name the field and the required mode, got: %v", err)
+		}
+
+		// Explicit static + a value is rejected too (EgressMode() resolves it).
+		staticExplicit, staticTC2 := sampleInputs()
+		staticExplicit.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeStatic, ExtProcUnixSocket: tc.field}
+		if _, err := Render(staticExplicit, staticTC2, Options{}); err == nil {
+			t.Fatalf("explicit static mode must reject extProcUnixSocket: %v", *tc.field)
+		}
+	}
+
+	// Unset and dynamic renders stay valid.
+	for _, egress := range []*v1alpha1.EgressSpec{
+		{},
+		{Mode: v1alpha1.EgressModeStatic},
+		{Mode: v1alpha1.EgressModeDynamic},
+		{Mode: v1alpha1.EgressModeDynamic, ExtProcUnixSocket: &yes},
+		{Mode: v1alpha1.EgressModeDynamic, ExtProcUnixSocket: &no},
+	} {
+		d, tc2 := sampleInputs()
 		d.Spec.Agent.Egress = egress
-		if _, err := Render(d, tc, Options{}); err != nil {
-			t.Fatalf("extProcUnixSocket: false must render: %v", err)
+		if _, err := Render(d, tc2, Options{}); err != nil {
+			t.Fatalf("egress %+v must render: %v", egress, err)
 		}
 	}
 }
@@ -4257,7 +4421,7 @@ func TestEgressDocsDenialConvention(t *testing.T) {
 		"deploy/envoy/proctor-bootstrap.yaml",
 		"deploy/decision-point.yaml",
 		"agentrunner-egress",
-		"8d35ce1862c1ffe9d436d20535ad6af2a98d8169",
+		"65c64d53376abc153d0da4104723d079d73e1808",
 	} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("docs/ARCHITECTURE.md is missing %q", want)

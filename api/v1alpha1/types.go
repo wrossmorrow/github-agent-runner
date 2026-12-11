@@ -187,22 +187,28 @@ type EgressSpec struct {
 	// was removed with Squid and is rejected by Validate().
 	Backend string `json:"backend,omitempty"`
 
-	// ExtProcUnixSocket opts the decision-point's ext_proc transport into a
-	// pod-private Unix domain socket (/var/run/decision-point/extproc.sock)
-	// instead of the default loopback TCP listener (127.0.0.1:8443), removing
-	// the same-pod TCP attack surface (the agent container could otherwise
-	// dial localhost:8443 unauthenticated h2c). nil/false keeps the default
-	// TCP shape; true requires mode: dynamic (static renders are rejected by
-	// Validate() and Render()). The decision-point flag itself is optional
-	// upstream (agentrunner-envoyegress --extproc-unix-socket);
-	// options.yaml's extproc_port is ignored in socket mode.
+	// ExtProcUnixSocket selects the decision-point's ext_proc transport.
+	// The default (nil/unset) is the pod-private Unix domain socket
+	// (/var/run/decision-point/extproc.sock): the same-pod agent container
+	// has no loopback TCP ext_proc listener to reach (EGR-07b posture,
+	// matching upstream agentrunner-envoyegress v0.1.0+ deploy/decision-point.yaml,
+	// which always passes --extproc-unix-socket). Only an explicit false
+	// opts back into the legacy loopback TCP listener (127.0.0.1:8443),
+	// which exposes an unauthenticated h2c ext_proc surface to any
+	// same-pod container. Any explicit value (true or false) requires
+	// mode: dynamic — static renders have no decision-point sidecar and
+	// are rejected by Validate() and Render(). In socket mode
+	// options.yaml's extproc_port is ignored (it only configures the SDK
+	// TCP path).
 	ExtProcUnixSocket *bool `json:"extProcUnixSocket,omitempty"`
 }
 
-// ExtProcUnixSocketEnabled reports whether the egress spec opts into the
-// pod-private Unix domain socket ext_proc transport.
-func (s EgressSpec) ExtProcUnixSocketEnabled() bool {
-	return s.ExtProcUnixSocket != nil && *s.ExtProcUnixSocket
+// ExtProcTCPEnabled reports whether the egress spec explicitly opts back
+// into the legacy loopback TCP ext_proc transport. The pod-private Unix
+// domain socket transport is the default: nil (unset) and true both
+// select UDS, so only an explicit false selects the TCP shape.
+func (s EgressSpec) ExtProcTCPEnabled() bool {
+	return s.ExtProcUnixSocket != nil && !*s.ExtProcUnixSocket
 }
 
 // EgressMode returns the selected egress mode. Resolution order: an explicit
@@ -562,10 +568,11 @@ func (d *AgenticRunnerDeployment) Validate() error {
 			errs = append(errs, fmt.Errorf("unsupported spec.agent.egress.backend %q (deprecated; only %q remains, as an alias for mode: %q)",
 				backend, EgressBackendEnvoy, EgressModeDynamic))
 		}
-		// The ext_proc Unix-socket transport only exists in dynamic mode
-		// (there is no decision-point sidecar in static renders).
-		if egress.ExtProcUnixSocketEnabled() && d.Spec.Agent.EgressMode() != EgressModeDynamic {
-			errs = append(errs, fmt.Errorf("spec.agent.egress.extProcUnixSocket: only valid with spec.agent.egress.mode: %q (static mode renders no decision-point sidecar)",
+		// The ext_proc transport field only exists in dynamic mode: either
+		// explicit value selects a transport (UDS vs. loopback TCP), and
+		// static renders have no decision-point sidecar to carry one.
+		if egress.ExtProcUnixSocket != nil && d.Spec.Agent.EgressMode() != EgressModeDynamic {
+			errs = append(errs, fmt.Errorf("spec.agent.egress.extProcUnixSocket: only valid with spec.agent.egress.mode: %q (static mode renders no decision-point sidecar, so the ext_proc transport cannot be selected)",
 				EgressModeDynamic))
 		}
 	}
