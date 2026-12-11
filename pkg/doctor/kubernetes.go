@@ -285,6 +285,7 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 	}
 	checkEgressPolicyConfig(kc, opts, report)
 	checkEgressGate(kc, matching, opts, report)
+	checkEgressGateDNSLockdown(kc, matching, opts, report)
 	checkEnvoyEgress(kc, matching, opts, report)
 }
 
@@ -764,6 +765,127 @@ func checkEgressGate(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, op
 				Message:  fmt.Sprintf("egress NetworkPolicy %s/%s still contains a 0.0.0.0/0 egress rule while the egress-gate is configured: the unproxied internet escape hatch is open (stale render)", dep.Metadata.Namespace, name),
 				Hint:     "Re-render with the --egress-gate-* flags (pkg/render replaces the 0.0.0.0/0 rule with the scoped gate rule) and re-apply the NetworkPolicy.",
 			})
+		}
+	}
+}
+
+// checkEgressGateDNSLockdown verifies the EGR-03 pod DNS lockdown on gated
+// clusters (next to checkEgressPolicyConfig / checkEgressGate): with
+// --egress-gate-address set, every matching deployment's live
+// AutoscalingRunnerSet must carry the dnsPolicy/dnsConfig rendered by
+// pkg/render's EgressGateDNSLockdown (dnsPolicy "None" + cluster-scoped
+// search domains, nameservers left to the node base resolver that the EGR-02
+// NetworkPolicy rule polices). A stale render leaves the pod on the default
+// dnsPolicy: Cluster, whose base search domains/options are whatever the
+// node's resolv.conf carries, so this WARNs per deployment (stale render).
+// Silent when gating is off: ungated renders keep the default DNS posture
+// byte-identically by design, and a missing/unreadable AutoscalingRunnerSet
+// is already reported by the runner-presence checks.
+func checkEgressGateDNSLockdown(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
+	if strings.TrimSpace(opts.EgressGateAddress) == "" {
+		return
+	}
+	type arsList struct {
+		Items []struct {
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+			Spec struct {
+				Template struct {
+					Spec struct {
+						DNSPolicy string `json:"dnsPolicy"`
+						DNSConfig struct {
+							Searches []string `json:"searches"`
+						} `json:"dnsConfig"`
+					} `json:"spec"`
+				} `json:"template"`
+			} `json:"spec"`
+		} `json:"items"`
+	}
+	cache := map[string]*arsList{}
+	for _, dep := range deps {
+		ns := dep.Metadata.Namespace
+		if ns == "" {
+			ns = "default"
+		}
+		items, ok := cache[ns]
+		if !ok {
+			out, stderr, err := kc.kubectl("get", "autoscalingrunnersets", "-n", ns, "-o", "json")
+			if err != nil {
+				msg := strings.TrimSpace(string(stderr))
+				if msg == "" {
+					msg = err.Error()
+				}
+				report.Add(Check{
+					Category: CategoryKubernetes,
+					ID:       "k8s.egress_gate.dns_lockdown." + dep.Metadata.Name,
+					Status:   StatusWarn,
+					Message:  fmt.Sprintf("could not inspect AutoscalingRunnerSets in namespace %s to verify the EGR-03 DNS lockdown on %s: %s", ns, dep.Spec.Runner.RunnerScaleSetName, msg),
+					Hint:     "Manually verify: kubectl get autoscalingrunnersets " + dep.Spec.Runner.RunnerScaleSetName + " -n " + ns + " -o jsonpath='{.spec.template.spec.dnsPolicy}' (want None with cluster-scoped dnsConfig.searches).",
+				})
+				cache[ns] = nil
+				continue
+			}
+			var parsed arsList
+			if err := json.Unmarshal(out, &parsed); err != nil {
+				report.Add(Check{
+					Category: CategoryKubernetes,
+					ID:       "k8s.egress_gate.dns_lockdown." + dep.Metadata.Name,
+					Status:   StatusWarn,
+					Message:  fmt.Sprintf("could not parse the AutoscalingRunnerSet list in namespace %s while verifying the EGR-03 DNS lockdown: %v", ns, err),
+					Hint:     "Manually verify: kubectl get autoscalingrunnersets " + dep.Spec.Runner.RunnerScaleSetName + " -n " + ns + " -o jsonpath='{.spec.template.spec.dnsPolicy}' (want None).",
+				})
+				cache[ns] = nil
+				continue
+			}
+			cache[ns] = &parsed
+			items = cache[ns]
+		}
+		if items == nil {
+			continue
+		}
+		var found bool
+		for i := range items.Items {
+			if items.Items[i].Metadata.Name != dep.Spec.Runner.RunnerScaleSetName {
+				continue
+			}
+			found = true
+			spec := items.Items[i].Spec.Template.Spec
+			wantPolicy, wantConfig := render.EgressGateDNSLockdown(ns)
+			var missing []string
+			if spec.DNSPolicy != wantPolicy {
+				missing = append(missing, fmt.Sprintf("dnsPolicy=%q (want %q)", spec.DNSPolicy, wantPolicy))
+			}
+			have := map[string]bool{}
+			for _, s := range spec.DNSConfig.Searches {
+				have[s] = true
+			}
+			for _, want := range wantConfig["searches"].([]any) {
+				if !have[want.(string)] {
+					missing = append(missing, fmt.Sprintf("dnsConfig.searches missing %q", want))
+				}
+			}
+			if len(missing) > 0 {
+				report.Add(Check{
+					Category: CategoryKubernetes,
+					ID:       "k8s.egress_gate.dns_lockdown." + dep.Metadata.Name,
+					Status:   StatusWarn,
+					Message:  fmt.Sprintf("AutoscalingRunnerSet %s/%s lacks the EGR-03 DNS lockdown while the egress-gate is configured (%s; stale render): the pod still uses the default dnsPolicy with node resolv.conf search domains", ns, dep.Spec.Runner.RunnerScaleSetName, strings.Join(missing, ", ")),
+					Hint:     "Re-render with the --egress-gate-* flags (pkg/render emits dnsPolicy: None + cluster-scoped dnsConfig.searches via EgressGateDNSLockdown) and let the controller reconcile the AutoscalingRunnerSet.",
+				})
+			} else {
+				report.Add(Check{
+					Category: CategoryKubernetes,
+					ID:       "k8s.egress_gate.dns_lockdown." + dep.Metadata.Name,
+					Status:   StatusPass,
+					Message:  fmt.Sprintf("AutoscalingRunnerSet %s/%s carries the EGR-03 DNS lockdown (dnsPolicy None, cluster-scoped dnsConfig.searches)", ns, dep.Spec.Runner.RunnerScaleSetName),
+				})
+			}
+			break
+		}
+		if !found {
+			// ARS absence is already FAIL/WARNed by the runner-presence checks.
+			continue
 		}
 	}
 }

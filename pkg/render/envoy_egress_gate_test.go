@@ -798,3 +798,86 @@ func TestRenderEgressGateGitHubActionsAllowlist(t *testing.T) {
 		}
 	}
 }
+
+// TestRenderEgressGateDNSLockdown pins the EGR-03 pod DNS lockdown: with
+// gating on, every runner pod renders dnsPolicy None + a dnsConfig that
+// confines search domains to cluster-internal suffixes (namespace-scoped)
+// and pins ndots to 5, with no explicit nameservers (the node base resolver
+// — kube-dns / NodeLocal — is what the EGR-02 NetworkPolicy rule polices).
+// Gating off must leave dnsPolicy/dnsConfig absent (byte-identical posture).
+func TestRenderEgressGateDNSLockdown(t *testing.T) {
+	for _, mode := range []string{v1alpha1.EgressModeStatic, v1alpha1.EgressModeDynamic} {
+		for _, gated := range []bool{true, false} {
+			dep, tc := sampleInputs()
+			dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: mode}
+			opts := Options{}
+			if gated {
+				opts = Options{
+					EgressGateAddress:     "egress-gate.egress-gate.svc:8443",
+					EgressGateCAConfigMap: "egress-gate-ca",
+				}
+			}
+			bundle, err := Render(dep, tc, opts)
+			if err != nil {
+				t.Fatalf("Render(%s gated=%v): %v", mode, gated, err)
+			}
+			podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+
+			if !gated {
+				if _, ok := podSpec["dnsPolicy"]; ok {
+					t.Fatalf("%s gated=false: dnsPolicy unexpectedly set to %v", mode, podSpec["dnsPolicy"])
+				}
+				if _, ok := podSpec["dnsConfig"]; ok {
+					t.Fatalf("%s gated=false: dnsConfig unexpectedly present", mode)
+				}
+				continue
+			}
+
+			wantPolicy, wantConfig := EgressGateDNSLockdown("actions-runners")
+			if podSpec["dnsPolicy"] != wantPolicy {
+				t.Fatalf("%s gated: dnsPolicy = %v, want %q", mode, podSpec["dnsPolicy"], wantPolicy)
+			}
+			gotConfig, ok := podSpec["dnsConfig"].(K8sObject)
+			if !ok {
+				t.Fatalf("%s gated: dnsConfig missing or not a mapping: %#v", mode, podSpec["dnsConfig"])
+			}
+			// The rendered dnsConfig must be exactly what the exported helper
+			// (shared with doctor) prescribes: cluster-scoped searches, pinned
+			// ndots, and no explicit nameservers.
+			gotJSON, err := json.Marshal(gotConfig)
+			if err != nil {
+				t.Fatalf("marshal dnsConfig: %v", err)
+			}
+			wantJSON, err := json.Marshal(wantConfig)
+			if err != nil {
+				t.Fatalf("marshal want dnsConfig: %v", err)
+			}
+			if string(gotJSON) != string(wantJSON) {
+				t.Fatalf("%s gated: dnsConfig = %s, want %s", mode, gotJSON, wantJSON)
+			}
+			searches := gotConfig["searches"].([]any)
+			if len(searches) != 3 ||
+				searches[0] != "actions-runners.svc.cluster.local" ||
+				searches[1] != "svc.cluster.local" ||
+				searches[2] != "cluster.local" {
+				t.Fatalf("%s gated: unexpected searches %#v", mode, searches)
+			}
+			if _, ok := gotConfig["nameservers"]; ok {
+				t.Fatalf("%s gated: dnsConfig must not pin nameservers (base resolver fallback): %#v", mode, gotConfig)
+			}
+		}
+	}
+}
+
+// TestEgressGateDNSLockdownNamespaceDefault pins the namespace fallback of the
+// shared EGR-03 helper (an empty namespace resolves to "default", mirroring
+// the render's pod namespace defaulting).
+func TestEgressGateDNSLockdownNamespaceDefault(t *testing.T) {
+	_, emptyNS := EgressGateDNSLockdown("")
+	_, defaultNS := EgressGateDNSLockdown("default")
+	emptyJSON, _ := json.Marshal(emptyNS)
+	defaultJSON, _ := json.Marshal(defaultNS)
+	if string(emptyJSON) != string(defaultJSON) {
+		t.Fatalf("EgressGateDNSLockdown(\"\") = %s, want the \"default\" namespace lockdown %s", emptyJSON, defaultJSON)
+	}
+}

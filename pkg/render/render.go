@@ -1870,6 +1870,15 @@ func buildAutoscalingRunnerSet(
 		"initContainers": append(append([]K8sObject{}, enforcementSidecars...), ghAuthSidecar, agentSidecar),
 		"volumes":        volumes,
 	}
+	if opts.egressGateEnabled() {
+		// EGR-03: with the gate tunnel carrying all external name resolution
+		// (the gate dials upstream by name), confine the pod's DNS to
+		// cluster-internal names: dnsPolicy None + cluster-scoped dnsConfig
+		// (see EgressGateDNSLockdown for the rationale and the rejected
+		// in-pod-resolver alternative). Gating off keeps the default
+		// dnsPolicy: Cluster render byte-identical.
+		podSpec["dnsPolicy"], podSpec["dnsConfig"] = EgressGateDNSLockdown(ns)
+	}
 
 	runnerContainer := K8sObject{
 		"name":    "runner",

@@ -598,6 +598,48 @@ func buildEgressGateHopListenerObject(includeEgressMetadata bool) map[string]any
 	}
 }
 
+// EgressGateDNSLockdown returns the EGR-03 pod-level DNS lockdown rendered
+// into every runner pod when egress gating is enabled: dnsPolicy "None" plus
+// a dnsConfig that confines the pod's search domains to the cluster-internal
+// suffixes and pins ndots to the kubelet default (5).
+//
+// Rationale (issue #284): once gating is on, all L7 egress funnels through
+// in-pod Envoy -> egress-gate and the gate dials upstream by name, so the
+// runner pod itself no longer needs external recursive DNS resolution — the
+// only names it must still resolve are cluster-internal (the gate Service
+// FQDN via Envoy STRICT_DNS, and in-cluster NO_PROXY gateway/sessionSink/MCP
+// endpoints via kube-dns). nameservers is deliberately left unset: kubelet
+// then falls back to the base (node) resolver config — kube-dns or the GKE
+// NodeLocal DNSCache link-local address — which is exactly what the EGR-02
+// NetworkPolicy rule scopes UDP/TCP 53 to, so the pod cannot gain a DNS path
+// the policy does not already police. dnsConfig.searches replaces the base
+// search list, confining relative-name expansion to cluster scopes; external
+// FQDNs still traverse kube-dns's upstream forwarder until the cluster side
+// confines forwarding (documented residual risk in the docs/SECURITY.md
+// EGR-03 row — the rejected alternative, an in-pod resolver sidecar, would
+// need to bind port 53, which requires CAP_NET_BIND_SERVICE that EGR-09
+// drops and GKE Autopilot forbids root containers to regain, plus a whole
+// new image to ship).
+//
+// namespace is the runner pod namespace ("default" when empty). doctor uses
+// the same helper to verify live AutoscalingRunnerSets, so the render and the
+// check can never drift.
+func EgressGateDNSLockdown(namespace string) (dnsPolicy string, dnsConfig K8sObject) {
+	if strings.TrimSpace(namespace) == "" {
+		namespace = "default"
+	}
+	return "None", K8sObject{
+		"searches": []any{
+			namespace + ".svc.cluster.local",
+			"svc.cluster.local",
+			"cluster.local",
+		},
+		"options": []any{
+			K8sObject{"name": "ndots", "value": "5"},
+		},
+	}
+}
+
 // buildEgressGateVolumes returns the two pod volumes required when egress-gate
 // tunneling is enabled: the projected ServiceAccount token + SDS document
 // volume (mounted only into envoy) and the gate CA ConfigMap volume (mounted

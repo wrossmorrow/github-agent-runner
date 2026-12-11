@@ -314,9 +314,13 @@ denial conventions, and topology in
   auto-injected `kubernetes.io/metadata.name` label; clusters whose DNS pods
   use different labels get fail-closed DNS egress, and
   `--egress-dns-allow-cidrs` can only add ipBlocks (resolver IPs), not an
-  alternative podSelector. Note this is only the NetworkPolicy half of DNS
-  egress: DNS tunneling through legit cluster DNS resolution is the separate
-  `EGR-03` item.
+  alternative podSelector. This is only the NetworkPolicy half of DNS
+  egress; the recursive-tunneling half (`EGR-03`) is closed on gated
+  renders by the pod-level DNS lockdown (`dnsPolicy: None` +
+  cluster-scoped `dnsConfig.searches`, see `pkg/render`
+  `EgressGateDNSLockdown`), with the residual kube-dns upstream-forwarding
+  risk documented in the `EGR-03` row of
+  [SECURITY.md](SECURITY.md).
 - **Envoy container restrictions are already handled by the render.** GKE
   Autopilot rejects root containers; the render already runs envoy as its own
   non-root uid/gid `101`, and its readiness/startup check is an exec probe
@@ -425,6 +429,19 @@ Rollout order (each step must land before the next):
   `codeload.github.com`, `*.actions.githubusercontent.com`, results-receiver /
   pipelines subdomains, and `*.blob.core.windows.net` for artifact/cache SAS
   URLs) are allowlisted in the in-pod Envoy automatically.
+
+  Renders also apply the `EGR-03` DNS lockdown to every runner pod:
+  `dnsPolicy: None` plus a `dnsConfig` confining search domains to
+  `<ns>.svc.cluster.local` / `svc.cluster.local` / `cluster.local` (`ndots`
+  pinned to `5`, no pinned nameservers — the node's kube-dns/NodeLocal
+  resolver stays, the same target the `EGR-02` `NetworkPolicy` rule scopes
+  port 53 to). Proxied hostnames no longer resolve in-pod (CONNECT tunnels
+  ride end-to-end and `egress-gate` dials upstream by name); only
+  cluster-internal names still resolve. Residual: kube-dns itself still
+  forwards external queries upstream, so full closure of DNS tunneling
+  needs the cluster DNS confined too (e.g. a `cluster.local`-only CoreDNS
+  view for runner namespaces) — see the `EGR-03` row in
+  [SECURITY.md](SECURITY.md).
 - [ ] **Check external non-443 endpoints before flipping the flags:** with
   `0.0.0.0/0` gone, only the gate tunnel remains — and the tunnel always
   rides port 443 (`--allowed-ports=443` on the gate by default). In-cluster
@@ -439,8 +456,10 @@ Rollout order (each step must land before the next):
   `agentrunner-doctor`** — pass the same `--egress-gate-address` /
   `--egress-gate-namespace` flags. Doctor's `k8s.egress_gate*` checks FAIL
   when the gate `Service`/endpoints are missing, a runner namespace is
-  unlabeled, or a rendered `NetworkPolicy` still contains `0.0.0.0/0`, and
-  WARN on the reverse drift (gate deployed while the flags are unset).
+  unlabeled, or a rendered `NetworkPolicy` still contains `0.0.0.0/0`, WARN
+  when `k8s.egress_gate.dns_lockdown.*` spots a stale `AutoscalingRunnerSet`
+  predating the `EGR-03` DNS lockdown, and WARN on the reverse drift (gate
+  deployed while the flags are unset).
 
 > **CNI caveat:** default kind (kindnet) does not enforce `NetworkPolicy`, so
 > the replacement rule itself needs Calico/Cilium or a GKE Autopilot cluster
