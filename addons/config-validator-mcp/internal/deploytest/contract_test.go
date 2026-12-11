@@ -356,3 +356,32 @@ func TestDockerfileRuntimeBase(t *testing.T) {
 		t.Error("Dockerfile missing USER 65532:65532")
 	}
 }
+
+// TestDockerfileEnvoyPin locks in the policy that the baked envoy binary is
+// pinned to an exact patch release (never a drifting tag like v1.40-latest),
+// so validated bootstraps model the Envoy the controller actually renders.
+func TestDockerfileEnvoyPin(t *testing.T) {
+	raw, err := os.ReadFile("../../Dockerfile")
+	if err != nil {
+		t.Fatalf("read Dockerfile: %v", err)
+	}
+
+	var pins []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "COPY --from=envoyproxy/envoy:") {
+			pins = append(pins, trimmed)
+		}
+	}
+	if len(pins) != 1 {
+		t.Fatalf("expected exactly one COPY --from=envoyproxy/envoy:... line, got %d", len(pins))
+	}
+
+	ref := strings.Fields(strings.TrimPrefix(pins[0], "COPY --from=envoyproxy/envoy:"))[0]
+	// Exact-patch semantic-version pin (e.g. v1.40.2); reject floating tags
+	// (v1.40-latest, v1.40) which would drift away from the runtime line.
+	exactPatch := regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
+	if !exactPatch.MatchString(ref) {
+		t.Errorf("envoy pin = %q, want an exact-patch tag like v1.40.2 (no -latest/drift)", ref)
+	}
+}
