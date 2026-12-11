@@ -216,11 +216,13 @@ a hard cutover — there is no dual-stack period:
    `--proctor-ca`/`--proctor-token` args and the volumes), then restart runner
    pods to pick up the new sidecar args.
 
-**Migration hazard:** an old render (v0.2.0-unaware, plaintext) pointed at an
-already-upgraded v0.2.0 proctor fails the TLS handshake — dynamic grants and
-escalations degrade to fail-closed denials until the controller and runner pods
-are rolled. Upgrade the controller *before* or *with* the proctor cutover,
-never after.
+**Migration hazard:** the cutover fails closed in both directions — an old
+(plaintext) render pointed at the already-upgraded v0.2.0 proctor cannot
+complete the TLS handshake, and a new (TLS-required) render pointed at a
+not-yet-upgraded v0.1.0 proctor cannot either. Dynamic grants and escalations
+degrade to fail-closed denials until both sides run v0.2.0. Roll the proctor
+upgrade and the controller + runner-pod rollout in one maintenance window;
+never leave the two sides mismatched for longer than that.
 
 **Port contract (v0.2.0).** The proctor's `:8443` listener is gRPC-only;
 health/metrics moved to `--health-addr` (default `:8080`). Update any proctor

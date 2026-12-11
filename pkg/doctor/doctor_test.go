@@ -1201,7 +1201,7 @@ func TestRunStaticEgressModeNoEnvoyChecks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
-	for _, id := range []string{"k8s.egress_grant_crd", "k8s.egress_proctor_address", "k8s.kubernetes_api_egress_cidrs"} {
+	for _, id := range []string{"k8s.egress_grant_crd", "k8s.egress_proctor_address", "k8s.egress_proctor_ca", "k8s.kubernetes_api_egress_cidrs"} {
 		if hasCheck(report, id) {
 			t.Fatalf("expected no %s check for static-mode deployments", id)
 		}
