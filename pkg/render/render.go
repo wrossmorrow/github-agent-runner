@@ -29,11 +29,22 @@ const (
 	DefaultAgentRunnerPort        = 8788
 	DefaultEgressProxyPort        = 10000
 	DefaultEgressProctorAddress   = "agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443"
-	DefaultEnvoyImage             = "envoyproxy/envoy:v1.40-latest"
-	DefaultDecisionPointImage     = "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest"
-	SharedWorkPath                = "/home/runner/_work"
-	SharedCachePath               = SharedWorkPath + "/_cache"
-	SharedFSGroup                 = 1001
+	// DefaultEgressProctorCAConfigMap is the ConfigMap name (in each runner
+	// namespace) holding the proctor TLS CA bundle (ca.crt): the name
+	// agentrunner-envoyegress v0.2.0 distributes per caller namespace
+	// (deploy/install-proctor.sh TLS_DISTRIBUTION_NAMESPACES or a
+	// trust-manager Bundle).
+	DefaultEgressProctorCAConfigMap = "proctor-ca"
+	// DefaultEgressProctorTokenAudience is the projected ServiceAccount token
+	// audience the decision-point presents for proctor TokenReview auth
+	// (agentrunner-envoyegress v0.2.0; matches the proctor's --auth-audience
+	// default).
+	DefaultEgressProctorTokenAudience = "agentrunner-egress-proctor"
+	DefaultEnvoyImage                 = "envoyproxy/envoy:v1.40-latest"
+	DefaultDecisionPointImage         = "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest"
+	SharedWorkPath                    = "/home/runner/_work"
+	SharedCachePath                   = SharedWorkPath + "/_cache"
+	SharedFSGroup                     = 1001
 
 	// egressGrantAPIGroup is the API group of the EgressGrant CRD the
 	// decision-point watches in its own namespace.
@@ -65,6 +76,22 @@ const (
 	// UDS: decision-point mounts it writable (readOnlyRootFilesystem: true),
 	// envoy mounts it readOnly; no other container mounts it.
 	decisionPointExtProcUDSDir = "/var/run/decision-point"
+	// decisionPointProctorCAMountPath is where the proctor-ca ConfigMap
+	// (key ca.crt) is mounted in the decision-point container, pinned for the
+	// v0.2.0 authenticated decision-point -> proctor dial. It is deliberately
+	// nested inside the read-only /etc/envoyegress server-options mount (same
+	// pattern the upstream deploy/decision-point.yaml reference manifest
+	// ships); nested mounts are a supported kubelet volumeMount shape.
+	decisionPointProctorCAMountPath = "/etc/envoyegress/proctor-ca"
+	// decisionPointProctorTokenDir is where the projected
+	// serviceAccountToken volume (audience
+	// DefaultEgressProctorTokenAudience, path "token") is mounted in the
+	// decision-point container. Token separation: the projected proctor token
+	// and the kube-api-token API credentials are separate volumes, both
+	// mounted ONLY in decision-point — never envoy, agent, or runner — so a
+	// leaked proctor token cannot authenticate to the Kubernetes API and vice
+	// versa.
+	decisionPointProctorTokenDir = "/var/run/secrets/agentrunner/proctor-token"
 	// envoyHealthPort is the decision-point /healthz port (internal/healthz).
 	envoyHealthPort = 8080
 	// envoySidecarUID/GID is the envoy image's own non-root user; GKE
@@ -315,6 +342,19 @@ type Options struct {
 	// EgressProctorAddress is the host:port of the central Envoy egress
 	// proctor that the decision-point sidecar reports to.
 	EgressProctorAddress string
+	// EgressProctorCAConfigMap is the ConfigMap name (in each runner
+	// namespace) carrying the proctor TLS CA bundle (ca.crt) the
+	// decision-point pins when dialing the proctor over TLS
+	// (agentrunner-envoyegress >= v0.2.0). Defaults to
+	// DefaultEgressProctorCAConfigMap = "proctor-ca" (the name upstream
+	// distributes per caller namespace).
+	EgressProctorCAConfigMap string
+	// EgressProctorTokenAudience is the projected ServiceAccount token
+	// audience the decision-point presents for proctor TokenReview auth
+	// (--auth-mode=required). Defaults to
+	// DefaultEgressProctorTokenAudience = "agentrunner-egress-proctor" (the
+	// proctor's --auth-audience default).
+	EgressProctorTokenAudience string
 	// KubernetesAPIEgressCIDRs lists CIDRs for Kubernetes API server egress
 	// in envoy-backend deployments. Empty means the render (and doctor)
 	// treat Kubernetes API egress as fail-closed/unroutable.
@@ -410,6 +450,14 @@ func (o Options) withDefaults() Options {
 	}
 	if strings.TrimSpace(o.EgressProctorAddress) == "" {
 		o.EgressProctorAddress = DefaultEgressProctorAddress
+	}
+	o.EgressProctorCAConfigMap = strings.TrimSpace(o.EgressProctorCAConfigMap)
+	if o.EgressProctorCAConfigMap == "" {
+		o.EgressProctorCAConfigMap = DefaultEgressProctorCAConfigMap
+	}
+	o.EgressProctorTokenAudience = strings.TrimSpace(o.EgressProctorTokenAudience)
+	if o.EgressProctorTokenAudience == "" {
+		o.EgressProctorTokenAudience = DefaultEgressProctorTokenAudience
 	}
 	o.EgressGateAddress = strings.TrimSpace(o.EgressGateAddress)
 	if strings.TrimSpace(o.EgressGateNamespace) == "" {
@@ -1236,16 +1284,49 @@ func buildEnvoyBootstrapVolume(bootstrapCMName string) K8sObject {
 // buildEnvoyEgressVolumes returns the pod volumes the dynamic-mode envoy
 // sidecar pair needs: the decision-point server-options ConfigMap, the
 // per-deployment Envoy bootstrap ConfigMap (key remapped to the bootstrap.yaml
-// path envoy loads), and the projected kube-api-token volume carrying the full
-// client-go InClusterConfig trio (token + ca.crt + downwardAPI namespace).
-// The projected volume is mounted ONLY in the decision-point container.
-func buildEnvoyEgressVolumes(bootstrapCMName, serverOptionsCMName string) []K8sObject {
+// path envoy loads), the projected kube-api-token volume carrying the full
+// client-go InClusterConfig trio, and the v0.2.0 authenticated proctor-dial
+// pair: the proctor-ca ConfigMap (ca.crt, CA pin for the decision-point ->
+// proctor TLS dial) and the proctor-token projected volume (audience-scoped
+// ServiceAccount token for proctor TokenReview auth). The projected
+// kube-api-token, proctor-ca, and proctor-token volumes are mounted ONLY in
+// the decision-point container.
+//
+// No NetworkPolicy rule backs either proctor volume: the TLS dial rides the
+// existing namespace-scoped proctor :8443 rule, and the projected audience
+// token is issued by the kubelet (no Kubernetes API egress) — do not "helpfully"
+// widen any egress rule for these volumes (pinned by
+// TestDynamicProctorTLSChannelNetworkPolicyUnchanged).
+func buildEnvoyEgressVolumes(bootstrapCMName, serverOptionsCMName string, opts Options) []K8sObject {
 	return []K8sObject{
 		{
 			"name":      "server-options",
 			"configMap": K8sObject{"name": serverOptionsCMName},
 		},
 		buildEnvoyBootstrapVolume(bootstrapCMName),
+		{
+			"name": "proctor-ca",
+			"configMap": K8sObject{
+				"name": opts.EgressProctorCAConfigMap,
+				"items": []K8sObject{
+					{"key": "ca.crt", "path": "ca.crt"},
+				},
+			},
+		},
+		{
+			"name": "proctor-token",
+			"projected": K8sObject{
+				"sources": []K8sObject{
+					{
+						"serviceAccountToken": K8sObject{
+							"audience":          opts.EgressProctorTokenAudience,
+							"expirationSeconds": 3600,
+							"path":              "token",
+						},
+					},
+				},
+			},
+		},
 		{
 			"name": "kube-api-token",
 			"projected": K8sObject{
@@ -1330,6 +1411,12 @@ func buildDecisionPointSidecar(allowlist []string, opts Options, extProcUDS bool
 		"--health-addr=:8080",
 		"--server-options=/etc/envoyegress/options.yaml",
 		"--proctor-address="+opts.EgressProctorAddress,
+		// v0.2.0 authenticated decision-point -> proctor dial: the CA pin and
+		// the audience-scoped projected token are REQUIRED (upstream removed
+		// the plaintext fallback and the binary fails at startup without the
+		// pair) — no toggle.
+		"--proctor-ca="+decisionPointProctorCAMountPath+"/ca.crt",
+		"--proctor-token="+decisionPointProctorTokenDir+"/token",
 	)
 	if extProcUDS {
 		// The UDS flag flips the binary to the socket transport; the socket
@@ -1366,6 +1453,13 @@ func buildDecisionPointSidecar(allowlist []string, opts Options, extProcUDS bool
 		// The projected API credentials are mounted ONLY in decision-point
 		// (the sole container that talks to the Kubernetes API).
 		{"name": "kube-api-token", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount", "readOnly": true},
+		// v0.2.0 proctor-dial credentials, mounted ONLY in decision-point
+		// (token separation: envoy/agent/runner never see the CA pin or the
+		// audience-scoped proctor token). The CA mount nests inside the
+		// read-only /etc/envoyegress server-options mount — the same shape
+		// upstream deploy/decision-point.yaml ships.
+		{"name": "proctor-ca", "mountPath": decisionPointProctorCAMountPath, "readOnly": true},
+		{"name": "proctor-token", "mountPath": decisionPointProctorTokenDir, "readOnly": true},
 	}
 	if extProcUDS {
 		// Writable mount: the decision-point creates the socket in this
@@ -1552,7 +1646,7 @@ func buildAutoscalingRunnerSet(
 		{"name": "agent-config", "configMap": K8sObject{"name": agentCMName}},
 	}
 	if dynamic {
-		volumes = append(volumes, buildEnvoyEgressVolumes(envoyBootstrapCMName, decisionPointServerOptionsConfigMapName(dep))...)
+		volumes = append(volumes, buildEnvoyEgressVolumes(envoyBootstrapCMName, decisionPointServerOptionsConfigMapName(dep), opts)...)
 		if extProcUDS {
 			// Pod-private ext_proc socket: decision-point mounts it writable
 			// (it creates the socket there), envoy mounts it read-only. No
@@ -2600,8 +2694,13 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 		// agentrunner-egress); namespace is overridable via the proctor
 		// address. Skipped for non-cluster DNS addresses. The podSelector
 		// further narrows egress to proctor pods rather than every pod in the
-		// namespace (EGR-06). The pod labels below were verified against the
-		// upstream chart (wrossmorrow/agentrunner-envoyegress
+		// namespace (EGR-06). The v0.2.0 authenticated decision-point ->
+		// proctor TLS dial (--proctor-ca / --proctor-token) rides this same
+		// :8443 rule, and the projected audience token is issued by the
+		// kubelet (no Kubernetes API egress), so the authenticated channel
+		// must NOT add or widen any egress rule here (pinned by
+		// TestDynamicProctorTLSChannelNetworkPolicyUnchanged). The pod labels
+		// below were verified against the upstream chart (wrossmorrow/agentrunner-envoyegress
 		// deploy/proctor-deployment.yaml pod template labels); if you deploy a
 		// fork with different pod labels, adjust both here and the
 		// verification step in docs/ONBOARDING.md — otherwise the scoped proctor

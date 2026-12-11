@@ -1060,6 +1060,11 @@ func envoyHealthyMockRunner() *mockRunner {
 	m.responses["kubectl get crd egressgrants.egress.agentrunner.dev -o name"] = mockResp{
 		stdout: "customresourcedefinition.apiextensions.k8s.io/egressgrants.egress.agentrunner.dev\n",
 	}
+	// v0.2.0 proctor-dial prerequisite: the proctor-ca ConfigMap with ca.crt
+	// distributed into the runner namespace (k8s.egress_proctor_ca).
+	m.responses["kubectl get configmap proctor-ca -n actions-runners -o json"] = mockResp{
+		stdout: `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"proctor-ca","namespace":"actions-runners"},"data":{"ca.crt":"-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n"}}`,
+	}
 	return m
 }
 
@@ -1086,6 +1091,9 @@ func TestRunEnvoyEgressHealthy(t *testing.T) {
 	}
 	if got := findCheck(t, report, "k8s.egress_proctor_address"); got.Status != StatusPass {
 		t.Fatalf("expected k8s.egress_proctor_address PASS, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if got := findCheck(t, report, "k8s.egress_proctor_ca"); got.Status != StatusPass {
+		t.Fatalf("expected k8s.egress_proctor_ca PASS, got %s (msg=%q)", got.Status, got.Message)
 	}
 	if hasCheck(report, "k8s.kubernetes_api_egress_cidrs") {
 		t.Fatalf("expected no k8s.kubernetes_api_egress_cidrs warning when CIDRs configured:\n%+v", report.Checks)
@@ -1123,6 +1131,63 @@ func TestRunEnvoyEgressInvalidProctorAddress(t *testing.T) {
 	}
 	if got := findCheck(t, report, "k8s.egress_proctor_address"); got.Status != StatusFail {
 		t.Fatalf("expected k8s.egress_proctor_address FAIL, got %s (msg=%q)", got.Status, got.Message)
+	}
+}
+
+// k8s.egress_proctor_ca mirrors the k8s.egress_proctor_address tests: the
+// check FAILs when the proctor-ca ConfigMap is missing from the runner
+// namespace (or lacks the ca.crt key), because a v0.2.0 decision-point fails
+// at startup without the CA pin.
+func TestRunEnvoyEgressMissingProctorCA(t *testing.T) {
+	m := envoyHealthyMockRunner()
+	delete(m.responses, "kubectl get configmap proctor-ca -n actions-runners -o json")
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.egress_proctor_ca")
+	if got.Status != StatusFail {
+		t.Fatalf("expected k8s.egress_proctor_ca FAIL, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "proctor-ca") || !strings.Contains(got.Message, "actions-runners") {
+		t.Fatalf("expected the failure message to name the ConfigMap and namespace, got %q", got.Message)
+	}
+	if !strings.Contains(got.Hint, "TLS_DISTRIBUTION_NAMESPACES") {
+		t.Fatalf("expected the hint to point at TLS_DISTRIBUTION_NAMESPACES, got %q", got.Hint)
+	}
+}
+
+func TestRunEnvoyEgressProctorCAMissingCAKey(t *testing.T) {
+	m := envoyHealthyMockRunner()
+	// ConfigMap present but without the ca.crt key.
+	m.responses["kubectl get configmap proctor-ca -n actions-runners -o json"] = mockResp{
+		stdout: `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"proctor-ca","namespace":"actions-runners"},"data":{"README.md":"not a CA bundle"}}`,
+	}
+
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if got := findCheck(t, report, "k8s.egress_proctor_ca"); got.Status != StatusFail {
+		t.Fatalf("expected k8s.egress_proctor_ca FAIL, got %s (msg=%q)", got.Status, got.Message)
+	}
+}
+
+func TestRunEnvoyEgressProctorCAOverrideConfigMapName(t *testing.T) {
+	m := envoyHealthyMockRunner()
+	m.responses["kubectl get configmap custom-proctor-ca -n actions-runners -o json"] = m.responses["kubectl get configmap proctor-ca -n actions-runners -o json"]
+	delete(m.responses, "kubectl get configmap proctor-ca -n actions-runners -o json")
+
+	report, err := Run(context.Background(), m, Options{
+		Repo:                     "acme/demo",
+		EgressProctorCAConfigMap: "custom-proctor-ca",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if got := findCheck(t, report, "k8s.egress_proctor_ca"); got.Status != StatusPass {
+		t.Fatalf("expected k8s.egress_proctor_ca PASS with the overridden ConfigMap name, got %s (msg=%q)", got.Status, got.Message)
 	}
 }
 

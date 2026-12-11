@@ -39,6 +39,17 @@ controller:
   decisionPointImage: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest
   egressProxyPort: 10000
   egressProctorAddress: agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
+  # v0.2.0 authenticated decision-point -> proctor dial (--proctor-ca /
+  # --proctor-token, both required upstream — no plaintext fallback):
+  # egressProctorCAConfigMap names the ConfigMap (in each runner namespace)
+  # carrying the proctor CA bundle (ca.crt, distributed by the proctor
+  # install via TLS_DISTRIBUTION_NAMESPACES or a trust-manager Bundle), and
+  # egressProctorTokenAudience is the projected ServiceAccount token audience
+  # for proctor TokenReview auth (must match the proctor's --auth-audience).
+  # Empty keeps the controller binary defaults (proctor-ca /
+  # agentrunner-egress-proctor), matching the egressProctorAddress style.
+  egressProctorCAConfigMap: ""
+  egressProctorTokenAudience: ""
   kubernetesAPIEgressCIDRs: []
   # Additional CIDRs allowed for DNS (port 53) egress on top of cluster DNS
   # (kube-dns pods + GKE NodeLocal DNSCache 169.254.20.10/32). Use for custom

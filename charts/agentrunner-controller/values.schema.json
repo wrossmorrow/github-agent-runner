@@ -124,6 +124,12 @@
         "egressProctorAddress": {
           "type": "string"
         },
+        "egressProctorCAConfigMap": {
+          "type": "string"
+        },
+        "egressProctorTokenAudience": {
+          "type": "string"
+        },
         "kubernetesAPIEgressCIDRs": {
           "type": "array",
           "items": {

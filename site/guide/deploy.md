@@ -102,8 +102,15 @@ complete the checklist in
 
 1. **Deploy the proctor first** — the sibling
    [`agentrunner-envoyegress`](https://github.com/wrossmorrow/agentrunner-envoyegress)
-   repo's `deploy/README.md` install (proctor + `EgressGrant` CRD in the
-   `agentrunner-egress` namespace); agentrunner never reads `EgressGrant` itself.
+   repo's `deploy/README.md` install (proctor **v0.2.0 or newer** — TLS +
+   `--auth-mode=required`, no opt-out — plus the `EgressGrant` CRD in the
+   `agentrunner-egress` namespace); agentrunner never reads `EgressGrant`
+   itself. Every runner namespace must carry the proctor CA ConfigMap
+   (`ConfigMap/proctor-ca`, key `ca.crt` — distributed via
+   `TLS_DISTRIBUTION_NAMESPACES` in `deploy/install-proctor.sh` or a
+   trust-manager Bundle): the rendered decision-point dials the proctor over
+   TLS with that CA pin and a projected audience token, and fails at startup
+   without them.
 2. **Configure the controller** — `--decision-point-image`, `--envoy-image`,
    `--egress-proctor-address`, and `--kubernetes-api-egress-cidrs`
    (matching `controller.*` Helm values; the GKE Autopilot runbook in the same
@@ -122,7 +129,8 @@ complete the checklist in
    upstream (the binary defaults to the SDK TCP path).
 4. **Verify** — run `agentrunner-doctor` with `--egress-proctor-address` and
    `--kubernetes-api-egress-cidrs`; it checks the `EgressGrant` CRD, proctor
-   address, and CIDR configuration for dynamic-mode deployments.
+   address, proctor CA ConfigMap (`k8s.egress_proctor_ca`), and CIDR
+   configuration for dynamic-mode deployments.
 
 The denial contract (the `REASON: host. guidance.` 403 body, the reason codes,
 the `x-agentrunner-egress-{reason,host,escalation,guidance}` headers, and the

@@ -205,14 +205,37 @@ dependency. To opt a deployment into dynamic mode
 denial conventions, and topology in
 [ARCHITECTURE.md](ARCHITECTURE.md#egress-modes)), work through this checklist:
 
-- [ ] **Deploy the proctor first.** Dynamic mode has an external
-  prerequisite: the `agentrunner-envoyegress` proctor and the `EgressGrant`
+- [ ] **Deploy the proctor first (≥ v0.2.0, TLS + required auth).** Dynamic mode
+  has an external
+  prerequisite: the `agentrunner-envoyegress` proctor **v0.2.0 or newer** and
+  the `EgressGrant`
   CRD (`egress.agentrunner.dev/v1alpha1`) must be installed in the
   `agentrunner-egress` namespace (see the sibling repo's
   [`deploy/README.md`](https://github.com/wrossmorrow/agentrunner-envoyegress/blob/main/deploy/README.md)).
+  v0.2.0 runs the proctor with **TLS + `--auth-mode=required` (TokenReview),
+  no opt-out** — cert-manager-based PKI via `deploy/install-proctor.sh`, or the
+  `charts/envoyegress-proctor` Helm chart. In v0.2.0 the proctor's `:8443`
+  listener is **gRPC-only**: health/metrics moved to `--health-addr` (default
+  `:8080`), so update any proctor probes/scrapes that targeted `:8443`.
   agentrunner never installs or reads `EgressGrant` itself — the decision-point
   sidecar only watches the CR in its own namespace, and the decision-point's
   grant-watch informer fails closed without the CRD.
+- [ ] **Confirm the proctor CA ConfigMap is distributed.** Each runner
+  namespace must carry `ConfigMap/proctor-ca` (key `ca.crt`): v0.2.0's
+  decision-point dials the proctor over TLS with that CA pin
+  (`--proctor-ca`) plus an audience-`agentrunner-egress-proctor` projected
+  ServiceAccount token (`--proctor-token`), and **fails at startup without the
+  pair** (the v0.1.0 plaintext fallback is gone). The proctor install
+  distributes the CA per caller namespace via
+  `TLS_DISTRIBUTION_NAMESPACES` in `deploy/install-proctor.sh` (or a
+  trust-manager Bundle) — add every runner namespace to that list, then verify:
+
+  ```sh
+  kubectl get configmap proctor-ca -n <runner-namespace> -o jsonpath='{.data.ca\.crt}'
+  ```
+
+  `agentrunner-doctor` enforces this with the `k8s.egress_proctor_ca` check
+  (FAIL when the ConfigMap or its `ca.crt` key is missing).
 - [ ] **Verify the proctor pod labels.** The rendered runner NetworkPolicy
   scopes proctor egress to pods labeled
   `app.kubernetes.io/name=agentrunner-envoyegress` +
@@ -238,6 +261,13 @@ denial conventions, and topology in
   - `--egress-proctor-address` (chart `controller.egressProctorAddress`,
     default `agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443`)
     — must match where the proctor Service actually lives.
+  - `--egress-proctor-ca-configmap` (chart
+    `controller.egressProctorCAConfigMap`, default `proctor-ca`) and
+    `--egress-proctor-token-audience` (chart
+    `controller.egressProctorTokenAudience`, default
+    `agentrunner-egress-proctor`) — the v0.2.0 authenticated proctor-dial
+    knobs; override only when the CA ConfigMap name or the proctor's
+    `--auth-audience` differs from the defaults.
   - `--kubernetes-api-egress-cidrs`
     (chart `controller.kubernetesAPIEgressCIDRs`) — CIDRs of the Kubernetes API
     server(s) the decision-point watches for grants; when empty, the grant-watch
@@ -271,7 +301,9 @@ denial conventions, and topology in
 - [ ] **Verify with `agentrunner-doctor`**: with dynamic-mode deployments
   present, the Kubernetes checks
   `k8s.egress_grant_crd` (CRD present — FAIL when missing),
-  `k8s.egress_proctor_address` (valid `host:port`), and
+  `k8s.egress_proctor_address` (valid `host:port`),
+  `k8s.egress_proctor_ca` (`ConfigMap/proctor-ca` with `ca.crt` present in
+  each runner namespace — FAIL when missing), and
   `k8s.kubernetes_api_egress_cidrs` (WARN when empty) run automatically:
 
   ```sh
