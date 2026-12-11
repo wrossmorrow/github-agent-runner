@@ -111,6 +111,15 @@ complete the checklist in
 3. **Opt in per deployment** — set `spec.agent.egress.mode: dynamic` on the
    `AgenticRunnerDeployment`(s) that should use it (the deprecated
    `spec.agent.egress.backend: envoy` still works as an alias).
+   Optionally also set `spec.agent.egress.extProcUnixSocket: true` to move
+   the decision-point's ext_proc listener off loopback TCP (`127.0.0.1:8443`)
+   onto a pod-private Unix socket
+   (`/var/run/decision-point/extproc.sock`). The default TCP listener is
+   already shielded from other pods by the default-deny ingress
+   NetworkPolicy; the UDS option additionally removes the same-pod
+   unauthenticated-h2c exposure on `localhost:8443` entirely. Dynamic mode
+   only, and the decision-point's `--extproc-unix-socket` flag is optional
+   upstream (the binary defaults to the SDK TCP path).
 4. **Verify** — run `agentrunner-doctor` with `--egress-proctor-address` and
    `--kubernetes-api-egress-cidrs`; it checks the `EgressGrant` CRD, proctor
    address, and CIDR configuration for dynamic-mode deployments.

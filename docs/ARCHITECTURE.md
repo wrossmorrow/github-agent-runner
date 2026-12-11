@@ -130,6 +130,26 @@ Dynamic mode adds the **decision-point sidecar** to the Envoy sidecar pair
   `EgressGrant` specs).
 - **Fail-closed**: Envoy's ext_proc filter uses `failure_mode_allow: false`, so
   an ext_proc failure fails the stream rather than allowing traffic through.
+- **Ext_proc transport (opt-in UDS)**: by default the decision-point serves
+  ext_proc on the loopback TCP listener `127.0.0.1:8443` and Envoy's
+  ext_proc cluster dials that literal. Setting
+  `spec.agent.egress.extProcUnixSocket: true` (dynamic mode only) instead
+  renders the decision-point with `--extproc-unix-socket` on the pod-private
+  Unix socket `/var/run/decision-point/extproc.sock` (shared emptyDir:
+  decision-point writable, envoy read-only, no other container), rewrites the
+  bootstrap's ext_proc cluster endpoint to `pipe: {path: …}` (STATIC + h2c
+  kept), drops the `grpc-extproc` containerPort, and gates envoy on the
+  decision-point's `httpGet /healthz` (in socket mode the binary binds the
+  socket **before** `/healthz`, so a green health check is a valid cold-start
+  gate). Trade-off: the default TCP listener is already shielded from other
+  pods by the default-deny ingress NetworkPolicy, but it remains reachable by
+  any process in the pod itself (unauthenticated h2c on `localhost:8443`);
+  UDS removes that loopback ext_proc listener entirely. The socket stays at
+  the binary's `0666` default so envoy (uid 101) reaches it without a pod
+  fsGroup, and `options.yaml`'s `extproc_port` is ignored in socket mode (it
+  only configures the SDK TCP path). The decision-point flag is optional
+  upstream — its binary defaults to the SDK TCP path — so the render opts in
+  explicitly on both sides.
 
 > **Upgrade note (rc3)**: the four decision-point resources (server-options
 > ConfigMap, SA, Role, RoleBinding) are now deployment-name-prefixed, so
@@ -413,6 +433,7 @@ ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
 | `spec.agent.mcpServers` | no | `[]` | Inline MCP server declarations (same shape as `spec`). |
 | `spec.agent.egress.mode` | no | `static` | Egress enforcement mode: `static` (default; Envoy enforces the merged allowlist in its generated route config — no external dependency) or `dynamic` (Envoy + decision-point sidecar pair; requires the external proctor + `EgressGrant` CRD — see [Egress modes](#egress-modes)). |
 | `spec.agent.egress.backend` | no | — | **Deprecated** (EGR-00). `envoy` is an alias for `mode: dynamic`; `squid` is rejected (Squid was removed). |
+| `spec.agent.egress.extProcUnixSocket` | no | `false` | Opt in to the pod-private Unix-socket ext_proc transport (`/var/run/decision-point/extproc.sock`) instead of the default loopback TCP `127.0.0.1:8443`. Dynamic mode only (static renders are rejected). See [Egress modes](#egress-modes). |
 | `spec.agent.sessionSink` | no | — | Fail-open session transcript archival (`endpoint` + `authSecretRef`). |
 | `spec.agent.runAuthSecretRef` | no | `key: token` | Optional shared bearer token (`name` + `key`; `key` defaults to `token` when omitted) that `agentrunnerd` requires on `POST /run` / `POST /review` (`AGENTRUNNER_RUN_TOKEN_FILE`, mounted read-only into `agent` and `runner`; the composite action presents it automatically). When unset, the endpoints rely on the `127.0.0.1` bind and the pod network boundary. |
 | `spec.agent.systemPromptRef` | no | — | `configMapName` + `key` for the base prompt (e.g. `00-base.md`). |

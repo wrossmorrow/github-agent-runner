@@ -148,6 +148,9 @@ spec:
                           description: "Deprecated (EGR-00). Legacy squid/envoy selector; backend: envoy is a deprecated alias for mode: dynamic and backend: squid is rejected (Squid was removed). Prefer mode."
                           type: string
                           enum: [squid, envoy]
+                        extProcUnixSocket:
+                          description: "Opt in to the pod-private Unix domain socket ext_proc transport (/var/run/decision-point/extproc.sock) between Envoy and the decision-point sidecar instead of the default loopback TCP listener (127.0.0.1:8443), removing the same-pod TCP attack surface. Omitted or false keeps the default TCP shape. Only valid with mode: dynamic (rejected otherwise); the decision-point's --extproc-unix-socket flag is optional upstream."
+                          type: boolean
                     protectedBranches:
                       type: array
                       default: [main, master, HEAD]

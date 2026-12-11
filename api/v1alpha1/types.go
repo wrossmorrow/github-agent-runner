@@ -186,6 +186,23 @@ type EgressSpec struct {
 	// backend: envoy is a deprecated alias for mode: dynamic; backend: squid
 	// was removed with Squid and is rejected by Validate().
 	Backend string `json:"backend,omitempty"`
+
+	// ExtProcUnixSocket opts the decision-point's ext_proc transport into a
+	// pod-private Unix domain socket (/var/run/decision-point/extproc.sock)
+	// instead of the default loopback TCP listener (127.0.0.1:8443), removing
+	// the same-pod TCP attack surface (the agent container could otherwise
+	// dial localhost:8443 unauthenticated h2c). nil/false keeps the default
+	// TCP shape; true requires mode: dynamic (static renders are rejected by
+	// Validate() and Render()). The decision-point flag itself is optional
+	// upstream (agentrunner-envoyegress --extproc-unix-socket);
+	// options.yaml's extproc_port is ignored in socket mode.
+	ExtProcUnixSocket *bool `json:"extProcUnixSocket,omitempty"`
+}
+
+// ExtProcUnixSocketEnabled reports whether the egress spec opts into the
+// pod-private Unix domain socket ext_proc transport.
+func (s EgressSpec) ExtProcUnixSocketEnabled() bool {
+	return s.ExtProcUnixSocket != nil && *s.ExtProcUnixSocket
 }
 
 // EgressMode returns the selected egress mode. Resolution order: an explicit
@@ -544,6 +561,12 @@ func (d *AgenticRunnerDeployment) Validate() error {
 		default:
 			errs = append(errs, fmt.Errorf("unsupported spec.agent.egress.backend %q (deprecated; only %q remains, as an alias for mode: %q)",
 				backend, EgressBackendEnvoy, EgressModeDynamic))
+		}
+		// The ext_proc Unix-socket transport only exists in dynamic mode
+		// (there is no decision-point sidecar in static renders).
+		if egress.ExtProcUnixSocketEnabled() && d.Spec.Agent.EgressMode() != EgressModeDynamic {
+			errs = append(errs, fmt.Errorf("spec.agent.egress.extProcUnixSocket: only valid with spec.agent.egress.mode: %q (static mode renders no decision-point sidecar)",
+				EgressModeDynamic))
 		}
 	}
 	if d.Spec.Agent.ProtectedBranches != nil {

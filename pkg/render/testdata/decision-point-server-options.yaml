@@ -1,6 +1,12 @@
 # ext_proc port pinned to the settled 8443 contract; remaining values
 # mirror the SDK defaults (ServerOptions replaces defaults wholesale,
 # so every field must be spelled out).
+# NOTE: extproc_port only configures the decision-point's SDK TCP path.
+# When the render opts into the pod-private Unix-socket transport
+# (spec.agent.egress.extProcUnixSocket -> --extproc-unix-socket), the
+# binary serves ext_proc on /var/run/decision-point/extproc.sock and
+# ignores this port entirely (upstream agentrunner-envoyegress #82);
+# the value is kept for the default TCP mode.
 extproc_port: 8443
 metrics_http_port: 9090
 max_concurrent_streams: 1000
