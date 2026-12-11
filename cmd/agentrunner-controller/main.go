@@ -35,6 +35,10 @@ func main() {
 		egressDNSAllowCIDRs      string
 		egressPrivateAllowCIDRs  string
 		egressStrictPrivateBlock bool
+		egressGateAddress        string
+		egressGateNamespace      string
+		egressGateCAConfigMap    string
+		egressGateAudience       string
 	)
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "Address the metrics endpoint binds to.")
@@ -53,6 +57,10 @@ func main() {
 	flag.StringVar(&egressDNSAllowCIDRs, "egress-dns-allow-cidrs", "", "Comma-separated CIDRs allowed for DNS (port 53) egress on top of cluster DNS (kube-dns + GKE NodeLocal DNSCache 169.254.20.10/32).")
 	flag.StringVar(&egressPrivateAllowCIDRs, "egress-private-allow-cidrs", "", "Comma-separated CIDRs allowed for internet :443/endpoint-port egress despite strict mode (escape hatch for non-K8s private endpoints: private-VPC gateways, .internal hostnames on NO_PROXY). No-op with --egress-strict-private-block=false; cloud-metadata CIDRs are never carved out. Invalid entries are ignored (fail-closed: the corresponding ranges stay blocked).")
 	flag.BoolVar(&egressStrictPrivateBlock, "egress-strict-private-block", true, "Block private egress (default on, EGR-05b): RFC1918, link-local 169.254.0.0/16 (including 169.254.169.254/32 cloud metadata), and CGNAT 100.64.0.0/10 are excluded from the internet egress rule. Pass --egress-strict-private-block=false only as an explicit opt-out; prefer --egress-private-allow-cidrs to re-allow specific private ranges. Behavior changes for existing deployments: dynamic mode with empty --kubernetes-api-egress-cidrs renders the fail-closed 192.0.2.1/32 placeholder (set the API CIDRs), and strict mode with a non-cluster DNS proctor address renders no proctor egress path.")
+	flag.StringVar(&egressGateAddress, "egress-gate-address", "", "host:port of the cluster egress-gate Service (1B-Gate / EGR-01). Empty disables egress gating (default off).")
+	flag.StringVar(&egressGateNamespace, "egress-gate-namespace", render.DefaultEgressGateNamespace, "Namespace hosting the egress-gate Service, used for the NetworkPolicy egress rule and the UpstreamTlsContext SNI (egress-gate.<ns>.svc). A namespace embedded in a cluster-scoped --egress-gate-address (<svc>.<ns>.svc) wins over this flag for both.")
+	flag.StringVar(&egressGateCAConfigMap, "egress-gate-ca-configmap", "", "ConfigMap name (in each runner namespace) containing the ca.crt key trusted by in-pod Envoy when dialing egress-gate over TLS.")
+	flag.StringVar(&egressGateAudience, "egress-gate-audience", render.DefaultEgressGateAudience, "Projected ServiceAccount token audience for egress-gate TokenReview auth (must match egress-gate --audience).")
 
 	zapOpts := zap.Options{Development: true}
 	zapOpts.BindFlags(flag.CommandLine)
@@ -89,6 +97,10 @@ func main() {
 			EgressDNSAllowCIDRs:         splitCSV(egressDNSAllowCIDRs),
 			EgressPrivateAllowCIDRs:     splitCSV(egressPrivateAllowCIDRs),
 			EgressStrictPrivateBlock:    &egressStrictPrivateBlock,
+			EgressGateAddress:           egressGateAddress,
+			EgressGateNamespace:         egressGateNamespace,
+			EgressGateCAConfigMap:       egressGateCAConfigMap,
+			EgressGateAudience:          egressGateAudience,
 		},
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {

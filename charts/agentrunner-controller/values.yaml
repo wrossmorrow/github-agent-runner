@@ -60,6 +60,24 @@ controller:
   # path. Prefer egressPrivateAllowCIDRs to re-allow specific private
   # networks instead of opting out.
   egressStrictPrivateBlock: true
+  # Opt-in 1B-Gate (EGR-01) outer egress-gate tunneling: empty
+  # egressGateAddress leaves gating off (byte-identical to pre-EGR-01 renders).
+  # When set (e.g. egress-gate.egress-gate.svc:8443), in-pod Envoy tunnels
+  # SNI-validated CONNECT traffic through egress-gate over HTTP/2 TLS with a
+  # projected ServiceAccount token mounted only in the envoy sidecar, and the
+  # rendered NetworkPolicy gains a TCP egress rule for the gate port scoped to
+  # the gate namespace — required because the gate
+  # ClusterIP is inside the RFC1918 range that strict private-block mode
+  # excludes. The gate namespace used for both the rule and the UpstreamTlsContext
+  # SNI (egress-gate.<ns>.svc) is taken from egressGateNamespace unless the
+  # egressGateAddress host itself is cluster-scoped DNS (<svc>.<ns>.svc), in
+  # which case its namespace component wins. Scope note: only CONNECT/HTTPS tunnels transit the gate; plain
+  # HTTP absolute-form requests still bypass it (and therefore never see the
+  # credential_injector hop).
+  egressGateAddress: ""
+  egressGateNamespace: egress-gate
+  egressGateCAConfigMap: ""
+  egressGateAudience: agentrunner-egress-gate
 
 podAnnotations: {}
 

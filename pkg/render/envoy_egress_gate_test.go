@@ -1,0 +1,574 @@
+package render
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
+	"sigs.k8s.io/yaml"
+)
+
+func TestRenderEgressGateOffIsByteIdentical(t *testing.T) {
+	dep, tc := sampleInputs()
+
+	base, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render(default): %v", err)
+	}
+	explicitOff, err := Render(dep, tc, Options{
+		EgressGateAddress:     "",
+		EgressGateNamespace:   "custom-ns",
+		EgressGateCAConfigMap: "unused-ca",
+		EgressGateAudience:    "custom-aud",
+	})
+	if err != nil {
+		t.Fatalf("Render(gating off): %v", err)
+	}
+
+	b1, err := json.Marshal(base.Objects())
+	if err != nil {
+		t.Fatalf("marshal base: %v", err)
+	}
+	b2, err := json.Marshal(explicitOff.Objects())
+	if err != nil {
+		t.Fatalf("marshal explicitOff: %v", err)
+	}
+	if string(b1) != string(b2) {
+		t.Fatalf("gating-off render differed from default render")
+	}
+	if strings.Contains(string(b1), "egress_gate") || strings.Contains(string(b1), "egress-gate-token") {
+		t.Fatalf("gating-off render unexpectedly contains egress-gate artifacts")
+	}
+}
+
+func TestRenderEgressGateValidationErrors(t *testing.T) {
+	dep, tc := sampleInputs()
+
+	cases := []struct {
+		name string
+		opts Options
+		want string
+	}{
+		{
+			name: "missing port",
+			opts: Options{
+				EgressGateAddress:     "egress-gate.egress-gate.svc",
+				EgressGateCAConfigMap: "egress-gate-ca",
+			},
+			want: "must be host:port",
+		},
+		{
+			name: "invalid port",
+			opts: Options{
+				EgressGateAddress:     "egress-gate.egress-gate.svc:99999",
+				EgressGateCAConfigMap: "egress-gate-ca",
+			},
+			want: "invalid port",
+		},
+		{
+			name: "missing CA configmap",
+			opts: Options{
+				EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+			},
+			want: "egressGateCAConfigMap is required",
+		},
+	}
+	for _, tcCase := range cases {
+		t.Run(tcCase.name, func(t *testing.T) {
+			_, err := Render(dep, tc, tcCase.opts)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tcCase.want)
+			}
+			if !strings.Contains(err.Error(), tcCase.want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tcCase.want)
+			}
+		})
+	}
+}
+
+func TestRenderEgressGateStaticMode(t *testing.T) {
+	dep, tc := sampleInputs()
+	opts := Options{
+		EgressGateAddress:     "egress-gate.custom-gate.svc:8443",
+		EgressGateNamespace:   "custom-gate",
+		EgressGateCAConfigMap: "egress-gate-ca",
+		EgressGateAudience:    "custom-gate-aud",
+	}
+
+	bundle, err := Render(dep, tc, opts)
+	if err != nil {
+		t.Fatalf("Render(static + egress-gate): %v", err)
+	}
+
+	// Verify bootstrap ConfigMap contains both envoy.yaml and sds.yaml.
+	cm := findEnvoyBootstrapCM(t, bundle)
+	data := cm["data"].(map[string]string)
+	envoyYAML := data["envoy.yaml"]
+	sdsYAML := data["sds.yaml"]
+
+	if envoyYAML == "" {
+		t.Fatalf("envoy.yaml missing from bootstrap ConfigMap")
+	}
+	if !strings.Contains(sdsYAML, "/var/run/secrets/tokens/egress-gate-token") ||
+		!strings.Contains(sdsYAML, "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret") {
+		t.Fatalf("unexpected sds.yaml:\n%s", sdsYAML)
+	}
+
+	// EGR-00 invariant: no strip-port options on outer HCM.
+	if strings.Contains(envoyYAML, "strip_any_host_port:") || strings.Contains(envoyYAML, "strip_matching_host_port:") {
+		t.Fatalf("strip-port option unexpectedly enabled in static gating bootstrap")
+	}
+
+	// Parse bootstrap YAML and verify structure.
+	var boot map[string]any
+	if err := yaml.Unmarshal([]byte(envoyYAML), &boot); err != nil {
+		t.Fatalf("unmarshal static gating bootstrap: %v", err)
+	}
+	node, ok := boot["node"].(map[string]any)
+	if !ok || node["id"] == "" || node["cluster"] == "" {
+		t.Fatalf("expected top-level node.id and node.cluster for filesystem SDS, got %#v", boot["node"])
+	}
+
+	statics := boot["static_resources"].(map[string]any)
+	clusters := indexByName(statics["clusters"].([]any))
+	if _, ok := clusters["egress_gate"]; !ok {
+		t.Fatalf("missing egress_gate cluster")
+	}
+	if _, ok := clusters["egress_gate_hop_cluster"]; !ok {
+		t.Fatalf("missing egress_gate_hop_cluster")
+	}
+
+	// Verify egress_gate cluster SNI, CA, and socket address.
+	gateCluster := clusters["egress_gate"]
+	ts := gateCluster["transport_socket"].(map[string]any)["typed_config"].(map[string]any)
+	if got := ts["sni"]; got != "egress-gate.custom-gate.svc" {
+		t.Fatalf("egress_gate SNI = %v, want egress-gate.custom-gate.svc", got)
+	}
+
+	listeners := indexByName(statics["listeners"].([]any))
+	tlsInspect, ok := listeners["tls-inspect"]
+	if !ok {
+		t.Fatalf("missing tls-inspect internal listener")
+	}
+	tlsInspectYAML, _ := yaml.Marshal(tlsInspect)
+	if strings.Contains(string(tlsInspectYAML), "sni_dynamic_forward_proxy") {
+		t.Fatalf("tls-inspect should route to egress_gate_hop_cluster, not sni_dynamic_forward_proxy:\n%s", tlsInspectYAML)
+	}
+	if !strings.Contains(string(tlsInspectYAML), "egress_gate_hop_cluster") ||
+		!strings.Contains(string(tlsInspectYAML), "%REQUESTED_SERVER_NAME%:443") {
+		t.Fatalf("tls-inspect missing egress_gate_hop_cluster tunneling_config:\n%s", tlsInspectYAML)
+	}
+
+	hopListener, ok := listeners["egress_gate_hop"]
+	if !ok {
+		t.Fatalf("missing egress_gate_hop internal listener")
+	}
+	hopYAML, _ := yaml.Marshal(hopListener)
+	for _, want := range []string{
+		"envoy.filters.http.credential_injector",
+		"Proxy-Authorization",
+		"Bearer ",
+		// header_value_prefix (Generic field 3, Envoy >= v1.37) must survive
+		// renders: egress-gate auth requires the "Bearer " scheme.
+		"header_value_prefix",
+		"/var/run/secrets/tokens/sds.yaml",
+		"watched_directory",
+		"cluster: egress_gate",
+	} {
+		if !strings.Contains(string(hopYAML), want) {
+			t.Fatalf("egress_gate_hop missing %q:\n%s", want, hopYAML)
+		}
+	}
+	if strings.Contains(string(hopYAML), "connect_config") {
+		t.Fatalf("egress_gate_hop must not set connect_config (must proxy CONNECT end-to-end):\n%s", hopYAML)
+	}
+
+	// Verify mounts & volumes isolation (envoy only; never agent/runner/github-auth).
+	assertEgressGatePodMounts(t, bundle, "custom-gate-aud", "egress-gate-ca", false)
+
+	// Static mode must still emit no decision-point RBAC.
+	if bundle.DecisionPointServiceAccount != nil || bundle.DecisionPointRole != nil || bundle.DecisionPointRoleBinding != nil {
+		t.Fatalf("static mode with egress-gate must not add decision-point RBAC")
+	}
+}
+
+func TestRenderEgressGateDynamicMode(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
+	opts := Options{
+		EgressGateAddress:        "egress-gate.egress-gate.svc:8443",
+		EgressGateCAConfigMap:    "egress-gate-ca",
+		KubernetesAPIEgressCIDRs: []string{"10.96.0.1/32"},
+	}
+
+	bundle, err := Render(dep, tc, opts)
+	if err != nil {
+		t.Fatalf("Render(dynamic + egress-gate): %v", err)
+	}
+
+	cm := findEnvoyBootstrapCM(t, bundle)
+	data := cm["data"].(map[string]string)
+	if data["sds.yaml"] == "" {
+		t.Fatalf("dynamic gating bootstrap ConfigMap missing sds.yaml")
+	}
+
+	var boot map[string]any
+	if err := yaml.Unmarshal([]byte(data["envoy.yaml"]), &boot); err != nil {
+		t.Fatalf("unmarshal dynamic gating bootstrap: %v", err)
+	}
+	statics := boot["static_resources"].(map[string]any)
+	clusters := indexByName(statics["clusters"].([]any))
+	if _, ok := clusters["egress_gate"]; !ok {
+		t.Fatalf("dynamic gating bootstrap missing egress_gate cluster")
+	}
+	if _, ok := clusters["egress_gate_hop_cluster"]; !ok {
+		t.Fatalf("dynamic gating bootstrap missing egress_gate_hop_cluster")
+	}
+
+	listeners := indexByName(statics["listeners"].([]any))
+	sniExtProc, ok := listeners["sni_ext_proc"]
+	if !ok {
+		t.Fatalf("dynamic gating bootstrap missing sni_ext_proc listener")
+	}
+	sniYAML, _ := yaml.Marshal(sniExtProc)
+	if !strings.Contains(string(sniYAML), "envoy.filters.http.ext_proc") {
+		t.Fatalf("sni_ext_proc lost ext_proc filter:\n%s", sniYAML)
+	}
+	if !strings.Contains(string(sniYAML), "cluster: egress_gate_hop_cluster") {
+		t.Fatalf("sni_ext_proc not retargeted to egress_gate_hop_cluster:\n%s", sniYAML)
+	}
+	if strings.Contains(string(sniYAML), "connect_config") {
+		t.Fatalf("sni_ext_proc should omit connect_config when forwarding to egress_gate_hop:\n%s", sniYAML)
+	}
+	hopListener, ok := listeners["egress_gate_hop"]
+	if !ok {
+		t.Fatalf("dynamic gating bootstrap missing egress_gate_hop listener")
+	}
+	// The dynamic-mode hop listener must carry the same credential_injector
+	// Generic credential (with header_value_prefix) as the static mode.
+	hopYAML, _ := yaml.Marshal(hopListener)
+	if !strings.Contains(string(hopYAML), "header_value_prefix") || !strings.Contains(string(hopYAML), "Bearer ") {
+		t.Fatalf("dynamic egress_gate_hop missing header_value_prefix/Bearer injection:\n%s", hopYAML)
+	}
+
+	assertEgressGatePodMounts(t, bundle, DefaultEgressGateAudience, "egress-gate-ca", true)
+}
+
+func findEnvoyBootstrapCM(t *testing.T, bundle *Bundle) K8sObject {
+	t.Helper()
+	if bundle.EnvoyBootstrapConfigMap == nil {
+		t.Fatalf("EnvoyBootstrapConfigMap is nil")
+	}
+	return bundle.EnvoyBootstrapConfigMap
+}
+
+func indexByName(items []any) map[string]map[string]any {
+	out := make(map[string]map[string]any, len(items))
+	for _, raw := range items {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, _ := m["name"].(string); name != "" {
+			out[name] = m
+		}
+	}
+	return out
+}
+
+func assertEgressGatePodMounts(t *testing.T, bundle *Bundle, wantAudience, wantCACM string, expectDecisionPoint bool) {
+	t.Helper()
+	spec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)
+	podSpec := spec["template"].(K8sObject)["spec"].(K8sObject)
+
+	if automount, ok := podSpec["automountServiceAccountToken"].(bool); !ok || automount {
+		t.Fatalf("pod automountServiceAccountToken = %v, want false", podSpec["automountServiceAccountToken"])
+	}
+
+	// Check volumes include egress-gate-token (projected SA token + sds.yaml) and egress-gate-ca.
+	vols := podSpec["volumes"].([]K8sObject)
+	var foundTokenVol, foundCAVol bool
+	for _, v := range vols {
+		switch v["name"] {
+		case "egress-gate-token":
+			foundTokenVol = true
+			proj := v["projected"].(K8sObject)
+			sources := proj["sources"].([]K8sObject)
+			var hasSA, hasSDS bool
+			for _, src := range sources {
+				if sat, ok := src["serviceAccountToken"].(K8sObject); ok {
+					hasSA = true
+					if sat["audience"] != wantAudience {
+						t.Fatalf("serviceAccountToken.audience = %v, want %q", sat["audience"], wantAudience)
+					}
+					if sat["expirationSeconds"] != 3600 {
+						t.Fatalf("serviceAccountToken.expirationSeconds = %v, want 3600", sat["expirationSeconds"])
+					}
+					if sat["path"] != "egress-gate-token" {
+						t.Fatalf("serviceAccountToken.path = %v, want egress-gate-token", sat["path"])
+					}
+				}
+				if cm, ok := src["configMap"].(K8sObject); ok {
+					hasSDS = true
+					items := cm["items"].([]K8sObject)
+					if len(items) != 1 || items[0]["key"] != "sds.yaml" || items[0]["path"] != "sds.yaml" {
+						t.Fatalf("unexpected SDS configMap items: %#v", items)
+					}
+				}
+			}
+			if !hasSA || !hasSDS {
+				t.Fatalf("egress-gate-token projected volume missing serviceAccountToken (%v) or sds.yaml (%v)", hasSA, hasSDS)
+			}
+		case "egress-gate-ca":
+			foundCAVol = true
+			cm := v["configMap"].(K8sObject)
+			if cm["name"] != wantCACM {
+				t.Fatalf("egress-gate-ca configMap.name = %v, want %q", cm["name"], wantCACM)
+			}
+		}
+	}
+	if !foundTokenVol || !foundCAVol {
+		t.Fatalf("missing egress-gate volumes: token=%v ca=%v", foundTokenVol, foundCAVol)
+	}
+
+	// Check container mounts: ONLY envoy mounts egress-gate-token and egress-gate-ca.
+	allContainers := append([]K8sObject{}, podSpec["initContainers"].([]K8sObject)...)
+	allContainers = append(allContainers, podSpec["containers"].([]K8sObject)...)
+	seenEnvoy := false
+	seenDecisionPoint := false
+	for _, c := range allContainers {
+		name, _ := c["name"].(string)
+		mounts, _ := c["volumeMounts"].([]K8sObject)
+		hasToken, hasCA := false, false
+		for _, m := range mounts {
+			switch m["name"] {
+			case "egress-gate-token":
+				hasToken = true
+				if m["mountPath"] != "/var/run/secrets/tokens" || m["readOnly"] != true {
+					t.Fatalf("envoy egress-gate-token mount = %#v", m)
+				}
+			case "egress-gate-ca":
+				hasCA = true
+				if m["mountPath"] != "/etc/egress-gate" || m["readOnly"] != true {
+					t.Fatalf("envoy egress-gate-ca mount = %#v", m)
+				}
+			}
+		}
+		if name == "envoy" {
+			seenEnvoy = true
+			if !hasToken || !hasCA {
+				t.Fatalf("envoy container missing egress-gate mounts: token=%v ca=%v", hasToken, hasCA)
+			}
+		} else {
+			if name == "decision-point" {
+				seenDecisionPoint = true
+			}
+			if hasToken || hasCA {
+				t.Fatalf("container %q must NOT mount egress-gate-token (%v) or egress-gate-ca (%v)", name, hasToken, hasCA)
+			}
+		}
+	}
+	if !seenEnvoy {
+		t.Fatalf("envoy container not found in pod spec")
+	}
+	if expectDecisionPoint && !seenDecisionPoint {
+		t.Fatalf("decision-point container not found in dynamic mode pod spec")
+	}
+}
+
+// TestRenderEgressGateNetworkPolicyRule guards the EGR-01 review finding that
+// the gate was unreachable in the default render: the gate Service is a
+// ClusterIP in RFC1918 space (excluded by the strict private block, default
+// on) and its port (e.g. 8443) is outside the 443/endpoint-port allowlist, so
+// without a dedicated rule Envoy's TLS dial to the gate fails closed and all
+// egress dies. The gate port rule must exist when gating is enabled (both
+// modes) and be absent when it is off.
+func TestRenderEgressGateNetworkPolicyRule(t *testing.T) {
+	gateOpts := func(address string) Options {
+		return Options{
+			EgressGateAddress:     address,
+			EgressGateCAConfigMap: "egress-gate-ca",
+		}
+	}
+	findGateRule := func(t *testing.T, bundle *Bundle) (K8sObject, bool) {
+		t.Helper()
+		for _, rule := range envoyNetPolicyRules(t, bundle) {
+			for _, entry := range rule["to"].([]K8sObject) {
+				sel, ok := entry["namespaceSelector"].(K8sObject)
+				if !ok {
+					continue
+				}
+				pod, ok := entry["podSelector"].(K8sObject)
+				if !ok {
+					continue
+				}
+				nsLabels, _ := sel["matchLabels"].(map[string]string)
+				if nsLabels["kubernetes.io/metadata.name"] != "egress-gate" {
+					continue
+				}
+				podLabels, _ := pod["matchLabels"].(map[string]string)
+				if podLabels["app.kubernetes.io/name"] == "egress-gate" {
+					return rule, true
+				}
+			}
+		}
+		return nil, false
+	}
+
+	for _, mode := range []string{v1alpha1.EgressModeStatic, v1alpha1.EgressModeDynamic} {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: mode}
+		bundle, err := Render(dep, tc, gateOpts("egress-gate.egress-gate.svc:8443"))
+		if err != nil {
+			t.Fatalf("Render(%s + egress-gate): %v", mode, err)
+		}
+		rule, found := findGateRule(t, bundle)
+		if !found {
+			t.Fatalf("%s-mode NetworkPolicy missing the egress-gate egress rule", mode)
+		}
+		ports := rule["ports"].([]K8sObject)
+		if len(ports) != 1 || ports[0]["port"] != 8443 || ports[0]["protocol"] != "TCP" {
+			t.Fatalf("%s-mode gate rule ports = %#v, want single TCP 8443", mode, ports)
+		}
+	}
+
+	// The namespace selector follows a cluster-scoped gate address even when
+	// it deploys outside egressGateNamespace.
+	dep, tc := sampleInputs()
+	bundle, err := Render(dep, tc, gateOpts("egress-gate.custom-gate.svc:9443"))
+	if err != nil {
+		t.Fatalf("Render(custom-ns gate): %v", err)
+	}
+	found := false
+	for _, rule := range envoyNetPolicyRules(t, bundle) {
+		for _, entry := range rule["to"].([]K8sObject) {
+			sel, _ := entry["namespaceSelector"].(K8sObject)
+			nsLabels, _ := sel["matchLabels"].(map[string]string)
+			ports, _ := rule["ports"].([]K8sObject)
+			if nsLabels["kubernetes.io/metadata.name"] == "custom-gate" &&
+				len(ports) == 1 && ports[0]["port"] == 9443 {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("gate rule missing namespace-scoped selector for cluster-scoped gate address")
+	}
+
+	// Gating off (default): no rule for the gate port anywhere.
+	depOff, tcOff := sampleInputs()
+	offBundle, err := Render(depOff, tcOff, Options{})
+	if err != nil {
+		t.Fatalf("Render(gating off): %v", err)
+	}
+	for _, rule := range envoyNetPolicyRules(t, offBundle) {
+		for _, entry := range rule["to"].([]K8sObject) {
+			sel, ok := entry["namespaceSelector"].(K8sObject)
+			if !ok {
+				continue
+			}
+			nsLabels, _ := sel["matchLabels"].(map[string]string)
+			if nsLabels["kubernetes.io/metadata.name"] == "egress-gate" {
+				t.Fatalf("gating-off render unexpectedly carries an egress-gate namespace rule: %#v", rule)
+			}
+		}
+	}
+}
+
+// TestRenderEgressGateSNIMatchesNetpolNamespace pins the review fix that the
+// UpstreamTlsContext SNI and the NetworkPolicy egress rule derive the gate
+// namespace from the same function (egressGateSelectorNamespace): a
+// cluster-scoped address wins for BOTH, and a non-cluster-scoped address
+// falls back to EgressGateNamespace for both. Previously egressGateSNI
+// ignored the address, so a cross-namespace gate address opened the netpol to
+// the address namespace while Envoy still sent the flag namespace's SNI,
+// failing the gate cert's SAN check (fail-closed but dead on arrival).
+func TestRenderEgressGateSNIMatchesNetpolNamespace(t *testing.T) {
+	cases := []struct {
+		name        string
+		address     string
+		flagNS      string
+		wantSNI     string
+		wantNetpolN string
+	}{
+		{
+			name:        "cluster-scoped address beats default flag namespace",
+			address:     "egress-gate.custom-gate.svc:8443",
+			flagNS:      "", // defaulted to egress-gate by Options validation
+			wantSNI:     "egress-gate.custom-gate.svc",
+			wantNetpolN: "custom-gate",
+		},
+		{
+			name:        "cluster-scoped address beats explicit flag namespace",
+			address:     "egress-gate.custom-gate.svc:8443",
+			flagNS:      "egress-gate",
+			wantSNI:     "egress-gate.custom-gate.svc",
+			wantNetpolN: "custom-gate",
+		},
+		{
+			name:        "non-cluster-scoped address uses flag namespace for both",
+			address:     "10.96.7.42:8443",
+			flagNS:      "gate-alt",
+			wantSNI:     "egress-gate.gate-alt.svc",
+			wantNetpolN: "gate-alt",
+		},
+	}
+
+	for _, tc := range cases {
+		for _, mode := range []string{v1alpha1.EgressModeStatic, v1alpha1.EgressModeDynamic} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				dep, tcIn := sampleInputs()
+				dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: mode}
+				bundle, err := Render(dep, tcIn, Options{
+					EgressGateAddress:     tc.address,
+					EgressGateNamespace:   tc.flagNS,
+					EgressGateCAConfigMap: "egress-gate-ca",
+				})
+				if err != nil {
+					t.Fatalf("Render(%s): %v", mode, err)
+				}
+
+				// SNI on the egress_gate cluster must match wantSNI.
+				cm := findEnvoyBootstrapCM(t, bundle)
+				var boot map[string]any
+				if err := yaml.Unmarshal([]byte(cm["data"].(map[string]string)["envoy.yaml"]), &boot); err != nil {
+					t.Fatalf("unmarshal bootstrap: %v", err)
+				}
+				clusters := indexByName(boot["static_resources"].(map[string]any)["clusters"].([]any))
+				gateCluster, ok := clusters["egress_gate"]
+				if !ok {
+					t.Fatalf("missing egress_gate cluster")
+				}
+				ts := gateCluster["transport_socket"].(map[string]any)["typed_config"].(map[string]any)
+				if got := ts["sni"]; got != tc.wantSNI {
+					t.Fatalf("egress_gate SNI = %v, want %s", got, tc.wantSNI)
+				}
+
+				// NetworkPolicy must open the gate namespace the SNI implies.
+				var gateNS string
+				for _, rule := range envoyNetPolicyRules(t, bundle) {
+					for _, entry := range rule["to"].([]K8sObject) {
+						sel, ok := entry["namespaceSelector"].(K8sObject)
+						if !ok {
+							continue
+						}
+						pod, ok := entry["podSelector"].(K8sObject)
+						if !ok {
+							continue
+						}
+						nsLabels, _ := sel["matchLabels"].(map[string]string)
+						podLabels, _ := pod["matchLabels"].(map[string]string)
+						if nsLabels["kubernetes.io/metadata.name"] != "" &&
+							podLabels["app.kubernetes.io/name"] == "egress-gate" {
+							gateNS = nsLabels["kubernetes.io/metadata.name"]
+						}
+					}
+				}
+				if gateNS != tc.wantNetpolN {
+					t.Fatalf("NetworkPolicy gate namespace = %q, want %q", gateNS, tc.wantNetpolN)
+				}
+			})
+		}
+	}
+}
