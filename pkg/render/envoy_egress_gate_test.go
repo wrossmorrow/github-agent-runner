@@ -572,3 +572,228 @@ func TestRenderEgressGateSNIMatchesNetpolNamespace(t *testing.T) {
 		}
 	}
 }
+
+// TestRenderEgressGateNetpolReplacesInternetRule verifies the EGR-01
+// NetworkPolicy replacement: with the gate flags set, the rendered runner
+// NetworkPolicy carries NO 0.0.0.0/0 rule anywhere (the internet-facing
+// portsRule is dropped, not merely joined), while the kube-dns DNS rule and
+// the scoped egress-gate rule survive. Gating off keeps the 0.0.0.0/0 rule
+// (byte-identical pre-EGR-01 posture).
+func TestRenderEgressGateNetpolReplacesInternetRule(t *testing.T) {
+	gateOpts := Options{
+		EgressGateAddress:     "egress-gate.egress-gate.svc:8443",
+		EgressGateCAConfigMap: "egress-gate-ca",
+	}
+	netpolYAML := func(t *testing.T, bundle *Bundle) string {
+		t.Helper()
+		out, err := yaml.Marshal(bundle.NetworkPolicy)
+		if err != nil {
+			t.Fatalf("marshal NetworkPolicy: %v", err)
+		}
+		return string(out)
+	}
+
+	for _, mode := range []string{v1alpha1.EgressModeStatic, v1alpha1.EgressModeDynamic} {
+		t.Run(mode, func(t *testing.T) {
+			dep, tc := sampleInputs()
+			dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: mode}
+			bundle, err := Render(dep, tc, gateOpts)
+			if err != nil {
+				t.Fatalf("Render(%s + egress-gate): %v", mode, err)
+			}
+			if got := netpolYAML(t, bundle); strings.Contains(got, "0.0.0.0/0") {
+				t.Fatalf("%s-mode gated NetworkPolicy still contains 0.0.0.0/0:\n%s", mode, got)
+			}
+			// The kube-dns DNS rule is unchanged...
+			var hasDNSRule, hasGateRule bool
+			for _, rule := range envoyNetPolicyRules(t, bundle) {
+				for _, entry := range rule["to"].([]K8sObject) {
+					sel, _ := entry["namespaceSelector"].(K8sObject)
+					nsLabels, _ := sel["matchLabels"].(map[string]string)
+					if nsLabels["kubernetes.io/metadata.name"] == "kube-system" {
+						hasDNSRule = true
+					}
+					pod, _ := entry["podSelector"].(K8sObject)
+					podLabels, _ := pod["matchLabels"].(map[string]string)
+					if nsLabels["kubernetes.io/metadata.name"] == "egress-gate" &&
+						podLabels["app.kubernetes.io/name"] == "egress-gate" {
+						hasGateRule = true
+					}
+				}
+			}
+			if !hasDNSRule {
+				t.Fatalf("%s-mode gated NetworkPolicy lost the kube-dns DNS rule", mode)
+			}
+			if !hasGateRule {
+				t.Fatalf("%s-mode gated NetworkPolicy lost the scoped egress-gate rule", mode)
+			}
+		})
+	}
+
+	// Gating off: the 0.0.0.0/0 internet rule is still rendered (unchanged).
+	depOff, tcOff := sampleInputs()
+	offBundle, err := Render(depOff, tcOff, Options{})
+	if err != nil {
+		t.Fatalf("Render(gating off): %v", err)
+	}
+	if got := netpolYAML(t, offBundle); !strings.Contains(got, "0.0.0.0/0") {
+		t.Fatalf("gating-off NetworkPolicy unexpectedly dropped 0.0.0.0/0:\n%s", got)
+	}
+}
+
+// envMap indexes a container's env entries by name.
+func envMap(t *testing.T, container K8sObject) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	env, _ := container["env"].([]K8sObject)
+	for _, e := range env {
+		name, _ := e["name"].(string)
+		value, _ := e["value"].(string)
+		out[name] = value
+	}
+	return out
+}
+
+// TestRenderEgressGateProxyEnvOnRunnerAndGitHubAuth verifies the EGR-01
+// proxy-env rollout: with gating on, the stock `runner` container and the
+// `github-auth` sidecar both get HTTP_PROXY/HTTPS_PROXY/NO_PROXY (+ lowercase
+// variants) pointing at the in-pod Envoy loopback listener with the loopback
+// NO_PROXY set; with gating off, neither container gets proxy env at all.
+func TestRenderEgressGateProxyEnvOnRunnerAndGitHubAuth(t *testing.T) {
+	const (
+		proxyAddr       = "http://127.0.0.1:10000"
+		loopbackNoProxy = "localhost,127.0.0.1,::1"
+	)
+	assertProxyEnv := func(t *testing.T, c K8sObject, who string) {
+		t.Helper()
+		env := envMap(t, c)
+		for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+			if env[name] != proxyAddr {
+				t.Fatalf("%s %s = %q, want %q", who, name, env[name], proxyAddr)
+			}
+		}
+		for _, name := range []string{"NO_PROXY", "no_proxy"} {
+			if env[name] != loopbackNoProxy {
+				t.Fatalf("%s %s = %q, want %q", who, name, env[name], loopbackNoProxy)
+			}
+		}
+	}
+
+	for _, gated := range []bool{true, false} {
+		dep, tc := sampleInputs()
+		// Exercise both runner-env branches: run-token file present.
+		dep.Spec.Agent.RunAuthSecretRef = &v1alpha1.SecretRef{Name: "run-token"}
+		opts := Options{}
+		if gated {
+			opts = Options{
+				EgressGateAddress:     "egress-gate.egress-gate.svc:8443",
+				EgressGateCAConfigMap: "egress-gate-ca",
+			}
+		}
+		bundle, err := Render(dep, tc, opts)
+		if err != nil {
+			t.Fatalf("Render(gated=%v): %v", gated, err)
+		}
+		podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+
+		var runner K8sObject
+		for _, c := range podSpec["containers"].([]K8sObject) {
+			if c["name"] == "runner" {
+				runner = c
+			}
+		}
+		if runner == nil {
+			t.Fatal("runner container not found")
+		}
+		ghAuth := sidecarByName(t, podSpec, "github-auth")
+
+		if gated {
+			assertProxyEnv(t, runner, "runner")
+			assertProxyEnv(t, ghAuth, "github-auth")
+			// The run-token env entry coexists with the proxy entries.
+			if got := envMap(t, runner)["AGENTRUNNER_RUN_TOKEN_FILE"]; got == "" {
+				t.Fatal("runner lost AGENTRUNNER_RUN_TOKEN_FILE with gating on")
+			}
+			// github-auth keeps its GITHUB_APP_* env alongside the proxy env.
+			if got := envMap(t, ghAuth)["GITHUB_APP_ID"]; got == "" {
+				t.Fatalf("github-auth lost GITHUB_APP_ID with gating on: %#v", envMap(t, ghAuth))
+			}
+		} else {
+			if _, ok := envMap(t, runner)["HTTP_PROXY"]; ok {
+				t.Fatal("gating-off runner unexpectedly carries HTTP_PROXY")
+			}
+			if _, ok := envMap(t, ghAuth)["HTTP_PROXY"]; ok {
+				t.Fatal("gating-off github-auth unexpectedly carries HTTP_PROXY")
+			}
+		}
+	}
+}
+
+// TestRenderEgressGateGitHubActionsAllowlist verifies that once 0.0.0.0/0 is
+// replaced by the gate rule, the GitHub Actions service domains ARC needs
+// survive the in-pod allowlist in BOTH modes: the static bootstrap carries
+// them (route config + tls-inspect server_names) and the decision-point
+// receives them as --allow args in dynamic mode. Gating off adds none of
+// them.
+func TestRenderEgressGateGitHubActionsAllowlist(t *testing.T) {
+	want := []string{
+		"github.com",
+		"api.github.com",
+		"*.actions.githubusercontent.com",
+		"results-receiver.actions.githubusercontent.com",
+		"pipelines.actions.githubusercontent.com",
+		"*.blob.core.windows.net",
+	}
+	for _, mode := range []string{v1alpha1.EgressModeStatic, v1alpha1.EgressModeDynamic} {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: mode}
+		bundle, err := Render(dep, tc, Options{
+			EgressGateAddress:     "egress-gate.egress-gate.svc:8443",
+			EgressGateCAConfigMap: "egress-gate-ca",
+		})
+		if err != nil {
+			t.Fatalf("Render(%s + egress-gate): %v", mode, err)
+		}
+		podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+		if mode == v1alpha1.EgressModeStatic {
+			cm := findEnvoyBootstrapCM(t, bundle)
+			boot := cm["data"].(map[string]string)["envoy.yaml"]
+			for _, d := range want {
+				if !strings.Contains(boot, d) {
+					t.Fatalf("static gated bootstrap missing allowlisted domain %q", d)
+				}
+			}
+		} else {
+			dp := sidecarByName(t, podSpec, "decision-point")
+			args, _ := dp["args"].([]string)
+			joined := strings.Join(args, " ")
+			for _, d := range want {
+				if !strings.Contains(joined, "--allow="+d) {
+					t.Fatalf("decision-point missing --allow=%s: %v", d, args)
+				}
+			}
+		}
+	}
+
+	// Gating off: none of the gated domains are appended.
+	for _, mode := range []string{v1alpha1.EgressModeStatic, v1alpha1.EgressModeDynamic} {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: mode}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render(%s, gating off): %v", mode, err)
+		}
+		var text string
+		if mode == v1alpha1.EgressModeStatic {
+			text = findEnvoyBootstrapCM(t, bundle)["data"].(map[string]string)["envoy.yaml"]
+		} else {
+			podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+			text = strings.Join(sidecarByName(t, podSpec, "decision-point")["args"].([]string), " ")
+		}
+		for _, d := range []string{"*.actions.githubusercontent.com", "*.blob.core.windows.net"} {
+			if strings.Contains(text, d) {
+				t.Fatalf("gating-off %s render unexpectedly carries %q", mode, d)
+			}
+		}
+	}
+}

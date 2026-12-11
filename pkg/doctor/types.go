@@ -170,6 +170,18 @@ type Options struct {
 	// false (operator opt-out), doctor warns that RFC1918 :443 egress stays
 	// open (see EGR-05b in docs/SECURITY.md).
 	EgressStrictPrivateBlock bool
+	// EgressGateAddress mirrors the controller/render --egress-gate-address
+	// flag (EGR-01 1B-Gate): the host:port of the cluster egress-gate
+	// Service. When set, doctor verifies the gate Service and endpoints
+	// exist, runner namespaces carry the agentrunner.io/egress-gate-peers
+	// label, and the rendered runner NetworkPolicies no longer open
+	// 0.0.0.0/0; when empty, a deployed gate Service is WARNed as drift.
+	EgressGateAddress string
+	// EgressGateNamespace mirrors the --egress-gate-namespace flag
+	// (defaults to render.DefaultEgressGateNamespace); used to locate the
+	// gate Service. A namespace embedded in a cluster-scoped
+	// EgressGateAddress (<svc>.<ns>.svc...) wins over this value.
+	EgressGateNamespace string
 }
 
 // CmdRunner executes external CLI commands (`gh`, `kubectl`) for inspection.

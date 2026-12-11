@@ -375,6 +375,69 @@ the audit trail of which host each runner pod actually contacted:
 - **Dynamic mode** adds an `egress` metadata field to each line carrying the
   decision-point's caller identity; static mode omits it (no decision-point).
 
+## 6b. Egress-gate rollout (EGR-01, optional)
+
+The opt-in **egress gate** (`EGR-01` 1B-Gate in
+[SECURITY.md](SECURITY.md)) replaces the runner pod's `0.0.0.0/0` internet
+`NetworkPolicy` rule with a scoped rule to the stateless `egress-gate`
+Service: every runner container (`agent`, the stock ARC `runner`, and
+`github-auth` — all proxied through the in-pod Envoy at
+`127.0.0.1:10000`) tunnels upstream over TLS `CONNECT`, and in-pod Envoy
+injects the projected ServiceAccount JWT the gate verifies via `TokenReview`.
+With the gate flags **unset**, renders stay byte-identical to the
+pre-gate posture (direct `0.0.0.0/0` egress preserved).
+
+Rollout order (each step must land before the next):
+
+- [ ] **Deploy `addons/egress-gate` first**, per
+  [`addons/egress-gate/README.md`](../addons/egress-gate/README.md):
+  build/ship the image (`just containerize-egress-gate tag=<tag>` or
+  `go run ./cmd/egress-gate gen-cert` for local TLS material), apply the
+  `addons/egress-gate/deploy/` manifests, and fill in the gate's own
+  `NetworkPolicy` TODOs (runner-namespace peer label + kube-apiserver
+  endpoint CIDRs for `TokenReview`).
+- [ ] **Publish the gate CA** as a ConfigMap with a `ca.crt` key in each
+  runner namespace (the name you pass via `--egress-gate-ca-configmap`).
+- [ ] **Label every runner namespace** as a gate peer — the gate's ingress
+  `NetworkPolicy` admits tunnels only from namespaces carrying
+  `agentrunner.io/egress-gate-peers: "true"`:
+
+  ```sh
+  kubectl label namespace <runner-namespace> agentrunner.io/egress-gate-peers=true
+  ```
+
+- [ ] **Set the four controller flags** (or the matching Helm values —
+  `egressGateAddress`/`egressGateNamespace`/`egressGateCAConfigMap`/
+  `egressGateAudience`):
+
+  ```text
+  --egress-gate-address=egress-gate.egress-gate.svc:8443
+  --egress-gate-namespace=egress-gate
+  --egress-gate-ca-configmap=egress-gate-ca
+  --egress-gate-audience=agentrunner-egress-gate
+  ```
+
+  A namespace embedded in a cluster-scoped address (`<svc>.<ns>.svc`)
+  overrides `--egress-gate-namespace` for both the `NetworkPolicy` rule and
+  the gate's TLS SNI. Once set, rendered `NetworkPolicy` manifests carry no
+  `0.0.0.0/0` anywhere: all egress rides the gate tunnel, and the GitHub
+  Actions service domains ARC needs (`github.com`,
+  `api.github.com`, `*.actions.githubusercontent.com`, results-receiver /
+  pipelines subdomains, and `*.blob.core.windows.net` for artifact/cache SAS
+  URLs) are allowlisted in the in-pod Envoy automatically.
+- [ ] **Re-render / redeploy every `AgenticRunnerDeployment`** so the new
+  `NetworkPolicy`, proxy env, and allowlist land, then **verify with
+  `agentrunner-doctor`** — pass the same `--egress-gate-address` /
+  `--egress-gate-namespace` flags. Doctor's `k8s.egress_gate*` checks FAIL
+  when the gate `Service`/endpoints are missing, a runner namespace is
+  unlabeled, or a rendered `NetworkPolicy` still contains `0.0.0.0/0`, and
+  WARN on the reverse drift (gate deployed while the flags are unset).
+
+> **CNI caveat:** default kind (kindnet) does not enforce `NetworkPolicy`, so
+> the replacement rule itself needs Calico/Cilium or a GKE Autopilot cluster
+> to be exercised (see [KIND_TESTING.md](KIND_TESTING.md)); the proxy-path
+> portion (proxy env + allowlist + gate tunnel) is testable on default kind.
+
 ## 7. Verify with agentrunner-doctor
 
 Run after the Apps are wired and the CRDs are applied:

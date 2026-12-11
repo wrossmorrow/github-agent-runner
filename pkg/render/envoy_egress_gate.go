@@ -28,6 +28,35 @@ const (
 	egressGateHopClusterName  = "egress_gate_hop_cluster"
 )
 
+// githubActionsGatedDomains is the GitHub Actions service-domain allowlist
+// appended to every rendered allowlist (in-pod Envoy route config in static
+// mode, tls-inspect SNI server_names, and the decision-point --allow args in
+// dynamic mode) when egress-gate is enabled (EGR-01 1B-Gate). With
+// 0.0.0.0/0 replaced by the gate rule, these domains must survive the
+// in-pod allowlist or ARC's control plane and job steps break:
+//   - github.com / api.github.com: ARC runner registration and the stock
+//     runner container's GitHub API traffic (job handshake, polling).
+//   - *.actions.githubusercontent.com (with its results-receiver and
+//     pipelines subdomains spelled out for the decision-point's exact-match
+//     --allow args): job logs, cache hits, and telemetry endpoints.
+//   - *.blob.core.windows.net: GitHub artifact uploads and actions/cache
+//     hand the ARC runner process presigned Azure Blob SAS URLs (via the
+//     @actions/* libraries); with HTTPS_PROXY now set on the stock runner
+//     container under gating, those SAS hosts are dialed through the in-pod
+//     Envoy CONNECT tunnel (SNI = <account>.blob.core.windows.net), so the
+//     wildcard is required for upload-artifact/cache to survive. Kind
+//     smoke test pending (issue #283 Verification) — if a job is observed to
+//     dial Blob outside the proxy path, this entry can be narrowed; keeping
+//     it only widens the SNI allowlist for GitHub's own artifact storage.
+var githubActionsGatedDomains = []string{
+	"github.com",
+	"api.github.com",
+	"*.actions.githubusercontent.com",
+	"results-receiver.actions.githubusercontent.com",
+	"pipelines.actions.githubusercontent.com",
+	"*.blob.core.windows.net",
+}
+
 // egressGateEnabled reports whether 1B-Gate (EGR-01) outer egress-gate
 // tunneling is enabled on opts.
 func (o Options) egressGateEnabled() bool {
