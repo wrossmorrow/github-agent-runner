@@ -131,6 +131,7 @@ jobs:
           "spec": {
             "dnsPolicy": "None",
             "dnsConfig": {
+              "nameservers": ["169.254.20.10"],
               "searches": [
                 "actions-runners.svc.cluster.local",
                 "svc.cluster.local",
@@ -149,6 +150,7 @@ jobs:
           "spec": {
             "dnsPolicy": "None",
             "dnsConfig": {
+              "nameservers": ["169.254.20.10"],
               "searches": [
                 "actions-runners.svc.cluster.local",
                 "svc.cluster.local",
@@ -1603,6 +1605,59 @@ func TestRunEgressGateDNSLockdownStaleRenderWarns(t *testing.T) {
 		}
 		if !strings.Contains(got.Message, "dnsPolicy") {
 			t.Fatalf("expected the message to name the missing dnsPolicy, got %q", got.Message)
+		}
+	}
+}
+
+// TestRunEgressGateDNSLockdownNoNameserversWarns pins the EGR-03 fix: kubelet
+// gives dnsPolicy None pods an empty base DNS config (no node-resolver
+// fallback), so a live ARS with a nameserver-less dnsConfig has NO working
+// DNS and must not PASS — the check requires non-empty nameservers (and the
+// ndots:5 option) in addition to the cluster-scoped searches.
+func TestRunEgressGateDNSLockdownNoNameserversWarns(t *testing.T) {
+	m := healthyMockRunner()
+	addEgressGateMocks(m, "true", gatedNetpolJSON)
+	noServers := `{"items":[{"metadata":{"name":"github-agent-runner-review","namespace":"actions-runners"},"spec":{"template":{"spec":{"dnsPolicy":"None","dnsConfig":{"searches":["actions-runners.svc.cluster.local","svc.cluster.local","cluster.local"],"options":[{"name":"ndots","value":"5"}]}}}}},{"metadata":{"name":"github-agent-runner-author","namespace":"actions-runners"},"spec":{"template":{"spec":{"dnsPolicy":"None","dnsConfig":{"searches":["actions-runners.svc.cluster.local","svc.cluster.local","cluster.local"],"options":[{"name":"ndots","value":"5"}]}}}}}]}`
+	m.responses["kubectl get autoscalingrunnersets -n actions-runners -o json"] = mockResp{stdout: noServers}
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	for _, name := range []string{"review-runner", "author-runner"} {
+		got := findCheck(t, report, "k8s.egress_gate.dns_lockdown."+name)
+		if got.Status != StatusWarn {
+			t.Fatalf("expected k8s.egress_gate.dns_lockdown.%s WARN for nameserver-less dnsConfig, got %s (msg=%q)", name, got.Status, got.Message)
+		}
+		if !strings.Contains(got.Message, "nameservers") {
+			t.Fatalf("expected the message to name the missing nameservers, got %q", got.Message)
+		}
+	}
+}
+
+// TestRunEgressGateDNSLockdownWrongNameserversWarns pins the doctor mirror of
+// the controller --egress-gate-dns-servers flag: when set, the live ARS must
+// pin those exact cluster DNS IPs, not merely any nameservers.
+func TestRunEgressGateDNSLockdownWrongNameserversWarns(t *testing.T) {
+	m := healthyMockRunner()
+	addEgressGateMocks(m, "true", gatedNetpolJSON)
+	report, err := Run(context.Background(), m, Options{
+		Repo:                 "acme/demo",
+		EgressGateAddress:    "egress-gate.egress-gate.svc:8443",
+		EgressGateDNSServers: []string{"10.96.0.10"},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	for _, name := range []string{"review-runner", "author-runner"} {
+		got := findCheck(t, report, "k8s.egress_gate.dns_lockdown."+name)
+		if got.Status != StatusWarn {
+			t.Fatalf("expected k8s.egress_gate.dns_lockdown.%s WARN when the expected nameserver is missing, got %s (msg=%q)", name, got.Status, got.Message)
+		}
+		if !strings.Contains(got.Message, "10.96.0.10") {
+			t.Fatalf("expected the message to name the missing nameserver 10.96.0.10, got %q", got.Message)
 		}
 	}
 }

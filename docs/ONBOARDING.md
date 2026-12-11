@@ -317,7 +317,8 @@ denial conventions, and topology in
   alternative podSelector. This is only the NetworkPolicy half of DNS
   egress; the recursive-tunneling half (`EGR-03`) is closed on gated
   renders by the pod-level DNS lockdown (`dnsPolicy: None` +
-  cluster-scoped `dnsConfig.searches`, see `pkg/render`
+  cluster-scoped `dnsConfig.searches` + nameservers pinned via
+  `--egress-gate-dns-servers`, see `pkg/render`
   `EgressGateDNSLockdown`), with the residual kube-dns upstream-forwarding
   risk documented in the `EGR-03` row of
   [SECURITY.md](SECURITY.md).
@@ -410,16 +411,23 @@ Rollout order (each step must land before the next):
   kubectl label namespace <runner-namespace> agentrunner.io/egress-gate-peers=true
   ```
 
-- [ ] **Set the four controller flags** (or the matching Helm values —
+- [ ] **Set the five controller flags** (or the matching Helm values —
   `egressGateAddress`/`egressGateNamespace`/`egressGateCAConfigMap`/
-  `egressGateAudience`):
+  `egressGateAudience`/`egressGateDnsServers`):
 
   ```text
   --egress-gate-address=egress-gate.egress-gate.svc:8443
   --egress-gate-namespace=egress-gate
   --egress-gate-ca-configmap=egress-gate-ca
   --egress-gate-audience=agentrunner-egress-gate
+  --egress-gate-dns-servers=169.254.20.10,10.96.0.10
   ```
+
+  `--egress-gate-dns-servers` lists the cluster DNS resolver IPs pinned as
+  `dnsConfig.nameservers` on gated pods (required — `dnsPolicy: None` has no
+  node-resolver fallback): the GKE NodeLocal DNSCache link-local address
+  `169.254.20.10` and/or the kube-dns/CoreDNS Service ClusterIP (adjust the
+  example to the cluster's actual values).
 
   A namespace embedded in a cluster-scoped address (`<svc>.<ns>.svc`)
   overrides `--egress-gate-namespace` for both the `NetworkPolicy` rule and
@@ -431,16 +439,21 @@ Rollout order (each step must land before the next):
   URLs) are allowlisted in the in-pod Envoy automatically.
 
   Renders also apply the `EGR-03` DNS lockdown to every runner pod:
-  `dnsPolicy: None` plus a `dnsConfig` confining search domains to
+  `dnsPolicy: None` plus a `dnsConfig` that pins `nameservers` to the
+  operator-supplied cluster DNS IPs (`--egress-gate-dns-servers` — the
+  kube-dns/CoreDNS Service ClusterIP and/or the GKE NodeLocal DNSCache
+  link-local address `169.254.20.10`, the same targets the `EGR-02`
+  `NetworkPolicy` rule scopes port 53 to) and confines search domains to
   `<ns>.svc.cluster.local` / `svc.cluster.local` / `cluster.local` (`ndots`
-  pinned to `5`, no pinned nameservers — the node's kube-dns/NodeLocal
-  resolver stays, the same target the `EGR-02` `NetworkPolicy` rule scopes
-  port 53 to). Proxied hostnames no longer resolve in-pod (CONNECT tunnels
-  ride end-to-end and `egress-gate` dials upstream by name); only
-  cluster-internal names still resolve. Residual: kube-dns itself still
-  forwards external queries upstream, so full closure of DNS tunneling
-  needs the cluster DNS confined too (e.g. a `cluster.local`-only CoreDNS
-  view for runner namespaces) — see the `EGR-03` row in
+  pinned to `5`). The nameserver pins are mandatory: kubelet gives
+  `dnsPolicy: None` pods an **empty** base DNS config (no fallback to the
+  node resolver), so gated renders fail closed without
+  `--egress-gate-dns-servers`. Proxied hostnames no longer resolve in-pod
+  (CONNECT tunnels ride end-to-end and `egress-gate` dials upstream by
+  name); only cluster-internal names still resolve. Residual: kube-dns
+  itself still forwards external queries upstream, so full closure of DNS
+  tunneling needs the cluster DNS confined too (e.g. a `cluster.local`-only
+  CoreDNS view for runner namespaces) — see the `EGR-03` row in
   [SECURITY.md](SECURITY.md).
 - [ ] **Check external non-443 endpoints before flipping the flags:** with
   `0.0.0.0/0` gone, only the gate tunnel remains — and the tunnel always

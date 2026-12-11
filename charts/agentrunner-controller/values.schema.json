@@ -160,6 +160,13 @@
         "egressGateAudience": {
           "type": "string"
         },
+        "egressGateDnsServers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
         "metricsBindAddress": {
           "type": "string",
           "minLength": 1

@@ -182,6 +182,13 @@ type Options struct {
 	// gate Service. A namespace embedded in a cluster-scoped
 	// EgressGateAddress (<svc>.<ns>.svc...) wins over this value.
 	EgressGateNamespace string
+	// EgressGateDNSServers mirrors the controller/render
+	// --egress-gate-dns-servers flag (EGR-03): the cluster DNS resolver IPs
+	// pinned as nameservers in gated pods' dnsConfig. When set, the
+	// k8s.egress_gate.dns_lockdown.* check verifies the live ARS pods carry
+	// these nameservers (in addition to requiring a non-empty list); when
+	// unset it only requires the list to be non-empty.
+	EgressGateDNSServers []string
 }
 
 // CmdRunner executes external CLI commands (`gh`, `kubectl`) for inspection.

@@ -64,6 +64,8 @@ func main() {
 	egressGateNamespace := flag.String("egress-gate-namespace", render.DefaultEgressGateNamespace, "Namespace hosting the egress-gate Service, used for the NetworkPolicy egress rule and the UpstreamTlsContext SNI (egress-gate.<ns>.svc). A namespace embedded in a cluster-scoped --egress-gate-address (<svc>.<ns>.svc) wins over this flag for both.")
 	egressGateCAConfigMap := flag.String("egress-gate-ca-configmap", "", "ConfigMap name (in the runner namespace) containing the ca.crt key trusted by in-pod Envoy when dialing egress-gate over TLS.")
 	egressGateAudience := flag.String("egress-gate-audience", render.DefaultEgressGateAudience, "Projected ServiceAccount token audience for egress-gate TokenReview auth.")
+	var egressGateDNSServers multiStringFlag
+	flag.Var(&egressGateDNSServers, "egress-gate-dns-servers", "Comma-separated cluster DNS resolver IPs (e.g. the kube-dns/CoreDNS Service ClusterIP and/or the GKE NodeLocal DNSCache link-local address 169.254.20.10) pinned as dnsConfig.nameservers on gated runner pods (EGR-03). Required when egress gating is enabled.")
 	flag.Parse()
 
 	var tc *v1alpha1.AgenticRunnerToolchain
@@ -143,6 +145,7 @@ func main() {
 		EgressGateNamespace:         *egressGateNamespace,
 		EgressGateCAConfigMap:       *egressGateCAConfigMap,
 		EgressGateAudience:          *egressGateAudience,
+		EgressGateDNSServers:        egressGateDNSServers,
 	}
 
 	bundle, err := render.Render(dep, tc, opts)

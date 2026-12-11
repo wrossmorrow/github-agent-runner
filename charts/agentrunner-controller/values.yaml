@@ -78,6 +78,13 @@ controller:
   egressGateNamespace: egress-gate
   egressGateCAConfigMap: ""
   egressGateAudience: agentrunner-egress-gate
+  # EGR-03 cluster DNS pins: IPs rendered as dnsConfig.nameservers on gated
+  # runner pods (dnsPolicy None has no node-resolver fallback, so gated
+  # renders fail closed without them). Supply the kube-dns/CoreDNS Service
+  # ClusterIP and/or the GKE NodeLocal DNSCache link-local address
+  # (169.254.20.10) — the same targets the EGR-02 NetworkPolicy rule scopes
+  # port 53 to. Required when egressGateAddress is set.
+  egressGateDnsServers: []
 
 podAnnotations: {}
 

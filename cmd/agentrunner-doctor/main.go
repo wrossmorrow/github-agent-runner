@@ -40,6 +40,7 @@ func main() {
 	egressStrictPrivateBlock := flag.Bool("egress-strict-private-block", true, "mirror of the render/controller flag (default on, EGR-05b): the k8s.egress_strict_private_block WARN now signals an explicit opt-out (--egress-strict-private-block=false) that leaves RFC1918 :443 egress open; prefer --egress-private-allow-cidrs to re-allow specific private ranges")
 	egressGateAddress := flag.String("egress-gate-address", "", "mirror of the controller/render --egress-gate-address flag (EGR-01 1B-Gate): host:port of the cluster egress-gate Service. When set, doctor verifies the gate Service/endpoints, the runner-namespace gate-peer label, and that rendered NetworkPolicies no longer open 0.0.0.0/0; when empty, a deployed gate Service is warned as drift.")
 	egressGateNamespace := flag.String("egress-gate-namespace", render.DefaultEgressGateNamespace, "Namespace hosting the egress-gate Service (mirror of the controller/render flag). A namespace embedded in a cluster-scoped --egress-gate-address (<svc>.<ns>.svc) wins over this flag.")
+	egressGateDNSServers := flag.String("egress-gate-dns-servers", "", "Comma-separated cluster DNS resolver IPs (mirror of the controller/render --egress-gate-dns-servers flag, EGR-03) pinned as dnsConfig.nameservers on gated runner pods. When set, the k8s.egress_gate.dns_lockdown.* check verifies the live ARS pods carry these exact nameservers; when unset it only requires the list to be non-empty.")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -131,6 +132,7 @@ func main() {
 		EgressStrictPrivateBlock: *egressStrictPrivateBlock,
 		EgressGateAddress:        *egressGateAddress,
 		EgressGateNamespace:      *egressGateNamespace,
+		EgressGateDNSServers:     splitCSV(*egressGateDNSServers),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agentrunner-doctor: %v\n", err)

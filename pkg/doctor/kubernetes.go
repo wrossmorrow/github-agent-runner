@@ -774,13 +774,17 @@ func checkEgressGate(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, op
 // --egress-gate-address set, every matching deployment's live
 // AutoscalingRunnerSet must carry the dnsPolicy/dnsConfig rendered by
 // pkg/render's EgressGateDNSLockdown (dnsPolicy "None" + cluster-scoped
-// search domains, nameservers left to the node base resolver that the EGR-02
-// NetworkPolicy rule polices). A stale render leaves the pod on the default
-// dnsPolicy: Cluster, whose base search domains/options are whatever the
-// node's resolv.conf carries, so this WARNs per deployment (stale render).
-// Silent when gating is off: ungated renders keep the default DNS posture
-// byte-identically by design, and a missing/unreadable AutoscalingRunnerSet
-// is already reported by the runner-presence checks.
+// search domains + explicit nameservers pinned to the cluster DNS IPs, since
+// kubelet gives dnsPolicy None pods an empty base DNS config with no node
+// resolver fallback). The check requires a non-empty dnsConfig.nameservers
+// (plus the ndots:5 option) so the attested "lockdown" leaves the pod with
+// working cluster DNS, and — when --egress-gate-dns-servers mirrors the
+// controller flag — verifies those exact servers are pinned. A stale render
+// (e.g. still on the default dnsPolicy: Cluster, or a dnsConfig without
+// nameservers) WARNs per deployment. Silent when gating is off: ungated
+// renders keep the default DNS posture byte-identically by design, and a
+// missing/unreadable AutoscalingRunnerSet is already reported by the
+// runner-presence checks.
 func checkEgressGateDNSLockdown(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
 	if strings.TrimSpace(opts.EgressGateAddress) == "" {
 		return
@@ -795,7 +799,12 @@ func checkEgressGateDNSLockdown(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDep
 					Spec struct {
 						DNSPolicy string `json:"dnsPolicy"`
 						DNSConfig struct {
-							Searches []string `json:"searches"`
+							Nameservers []string `json:"nameservers"`
+							Searches    []string `json:"searches"`
+							Options     []struct {
+								Name  string `json:"name"`
+								Value string `json:"value"`
+							} `json:"options"`
 						} `json:"dnsConfig"`
 					} `json:"spec"`
 				} `json:"template"`
@@ -821,7 +830,7 @@ func checkEgressGateDNSLockdown(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDep
 					ID:       "k8s.egress_gate.dns_lockdown." + dep.Metadata.Name,
 					Status:   StatusWarn,
 					Message:  fmt.Sprintf("could not inspect AutoscalingRunnerSets in namespace %s to verify the EGR-03 DNS lockdown on %s: %s", ns, dep.Spec.Runner.RunnerScaleSetName, msg),
-					Hint:     "Manually verify: kubectl get autoscalingrunnersets " + dep.Spec.Runner.RunnerScaleSetName + " -n " + ns + " -o jsonpath='{.spec.template.spec.dnsPolicy}' (want None with cluster-scoped dnsConfig.searches).",
+					Hint:     "Manually verify: kubectl get autoscalingrunnersets " + dep.Spec.Runner.RunnerScaleSetName + " -n " + ns + " -o jsonpath='{.spec.template.spec.dnsPolicy}' (want None with dnsConfig.nameservers + cluster-scoped dnsConfig.searches).",
 				})
 				cache[ns] = nil
 				continue
@@ -851,7 +860,7 @@ func checkEgressGateDNSLockdown(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDep
 			}
 			found = true
 			spec := items.Items[i].Spec.Template.Spec
-			wantPolicy, wantConfig := render.EgressGateDNSLockdown(ns)
+			wantPolicy, wantConfig := render.EgressGateDNSLockdown(ns, opts.EgressGateDNSServers)
 			var missing []string
 			if spec.DNSPolicy != wantPolicy {
 				missing = append(missing, fmt.Sprintf("dnsPolicy=%q (want %q)", spec.DNSPolicy, wantPolicy))
@@ -865,20 +874,50 @@ func checkEgressGateDNSLockdown(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDep
 					missing = append(missing, fmt.Sprintf("dnsConfig.searches missing %q", want))
 				}
 			}
+			// EGR-03 nameservers: dnsPolicy None gives the pod an empty base
+			// DNS config (no node-resolver fallback), so a dnsConfig without
+			// nameservers means NO working DNS in the pod — fail it even when
+			// the doctor mirror flag is unset. When the mirror flag lists the
+			// cluster DNS IPs, require those exact servers.
+			haveServers := map[string]bool{}
+			for _, s := range spec.DNSConfig.Nameservers {
+				haveServers[s] = true
+			}
+			if len(spec.DNSConfig.Nameservers) == 0 {
+				missing = append(missing, "dnsConfig.nameservers empty (dnsPolicy None has no node-resolver fallback: the pod would have no DNS at all)")
+			} else if len(opts.EgressGateDNSServers) > 0 {
+				for _, want := range opts.EgressGateDNSServers {
+					if !haveServers[want] {
+						missing = append(missing, fmt.Sprintf("dnsConfig.nameservers missing %q", want))
+					}
+				}
+			}
+			// The ndots:5 option pins the search-list behavior the render
+			// prescribes; a dnsConfig that lost it expands relative names
+			// differently than the render attests.
+			var haveNdots bool
+			for _, o := range spec.DNSConfig.Options {
+				if o.Name == "ndots" && o.Value == "5" {
+					haveNdots = true
+				}
+			}
+			if !haveNdots {
+				missing = append(missing, "dnsConfig.options missing ndots=5")
+			}
 			if len(missing) > 0 {
 				report.Add(Check{
 					Category: CategoryKubernetes,
 					ID:       "k8s.egress_gate.dns_lockdown." + dep.Metadata.Name,
 					Status:   StatusWarn,
-					Message:  fmt.Sprintf("AutoscalingRunnerSet %s/%s lacks the EGR-03 DNS lockdown while the egress-gate is configured (%s; stale render): the pod still uses the default dnsPolicy with node resolv.conf search domains", ns, dep.Spec.Runner.RunnerScaleSetName, strings.Join(missing, ", ")),
-					Hint:     "Re-render with the --egress-gate-* flags (pkg/render emits dnsPolicy: None + cluster-scoped dnsConfig.searches via EgressGateDNSLockdown) and let the controller reconcile the AutoscalingRunnerSet.",
+					Message:  fmt.Sprintf("AutoscalingRunnerSet %s/%s lacks the EGR-03 DNS lockdown while the egress-gate is configured (%s; stale render): the pod does not carry the render-prescribed dnsPolicy None + pinned cluster DNS dnsConfig", ns, dep.Spec.Runner.RunnerScaleSetName, strings.Join(missing, ", ")),
+					Hint:     "Re-render with the --egress-gate-* flags (pkg/render emits dnsPolicy: None + dnsConfig.nameservers/searches via EgressGateDNSLockdown; pass the cluster DNS IPs via --egress-gate-dns-servers) and let the controller reconcile the AutoscalingRunnerSet.",
 				})
 			} else {
 				report.Add(Check{
 					Category: CategoryKubernetes,
 					ID:       "k8s.egress_gate.dns_lockdown." + dep.Metadata.Name,
 					Status:   StatusPass,
-					Message:  fmt.Sprintf("AutoscalingRunnerSet %s/%s carries the EGR-03 DNS lockdown (dnsPolicy None, cluster-scoped dnsConfig.searches)", ns, dep.Spec.Runner.RunnerScaleSetName),
+					Message:  fmt.Sprintf("AutoscalingRunnerSet %s/%s carries the EGR-03 DNS lockdown (dnsPolicy None, pinned dnsConfig.nameservers, cluster-scoped dnsConfig.searches, ndots 5)", ns, dep.Spec.Runner.RunnerScaleSetName),
 				})
 			}
 			break
