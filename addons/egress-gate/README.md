@@ -137,6 +137,17 @@ volumes:
             audience: agentrunner-egress-gate
             expirationSeconds: 3600
             path: egress-gate-token
+        # The composed filesystem-SDS document (step 3) that carries the
+        # Secret resource. Envoy's filesystem SDS parses each watched file as
+        # a DiscoveryResponse, so the raw projected JWT cannot be the SDS
+        # resource itself — this tiny document references the token by
+        # filename instead. kubelet refreshes projected configMap sources the
+        # same way as projected token sources.
+        - configMap:
+            name: egress-gate-sds
+            items:
+              - key: sds.yaml
+                path: sds.yaml
 ```
 
 ### 2. Envoy: three-hop chain (bootstrap excerpt)
@@ -272,10 +283,15 @@ static_resources:
                           credential:
                             name: egress-gate-token
                             sds_config:
-                              path_config_source:
-                                path: egress-gate-token
+                              # No path_config_source: filesystem SDS parses
+                              # every file it reads as a DiscoveryResponse, so
+                              # the resource is delivered by the composed
+                              # sds.yaml document (step 3) that the projected
+                              # volume places next to the raw token. A relative
+                              # path_config_source.path would resolve against
+                              # Envoy's cwd, not against watched_directory.
                               watched_directory:
-                                path: /var/run/secrets/tokens
+                                path: /var/run/secrets/tokens # sds.yaml + projected token
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -304,13 +320,34 @@ static_resources:
 
 ### 3. `credential_injector` + `generic_secret` (projected SA token → `Proxy-Authorization`)
 
-Use stock Envoy primitives — there is **no** operator-composed credentials file and **no** custom file-descriptor field. The `credential_injector` filter on the `egress_gate_hop` HCM adds `Proxy-Authorization: Bearer <jwt>` to the CONNECT request toward `egress-gate` from an SDS-managed generic secret. Rotation: do **not** declare the secret as a `static_resources.secrets` entry — Envoy's static generic-secret provider reads the file once at startup and registers no file watch, so kubelet rotation would never be picked up. Instead point the secret's `sds_config.path_config_source` at the projected token path (`watched_directory` in step 2), which makes the filesystem SDS subscription reload the secret whenever kubelet rotates it in place:
+The `credential_injector` filter on the `egress_gate_hop` HCM adds `Proxy-Authorization: Bearer <jwt>` to the CONNECT request toward `egress-gate` from the SDS-managed generic secret named `egress-gate-token`. Two constraints dictate the wiring:
+
+1. **The raw projected token cannot be the SDS resource.** Envoy's filesystem SDS subscription (v1.40: `FilesystemSubscriptionImpl::refreshInternal`) parses each file it reads as an `envoy.service.discovery.v3.DiscoveryResponse` whose resources carry the Secret. A bare JWT is not a `DiscoveryResponse` and never resolves, so pointing `sds_config.path_config_source` at `/var/run/secrets/tokens/egress-gate-token` delivers nothing and `credential_injector` (default `allow_request_without_credential: false`) fails every CONNECT with 401 — dead on arrival, and `envoy --mode validate` will not catch it.
+2. **kubelet does not rotate the token in place.** It swaps the symlink/files in the projected directory, so the delivery mechanism must watch (or poll) the *directory*, not just read the token file once at startup.
+
+The workable recipe: a small **composed SDS document** (still stock Envoy primitives — no custom file-descriptor field, no credentials-file format) that wraps the token via a `generic_secret` `filename` DataSource, projected into the same directory as the token (step 1) and served through the `watched_directory` from step 2. The directory watch/poll re-reads `sds.yaml` whenever kubelet swaps the token, and the generic secret re-reads the filename each time the document is delivered:
 
 ```yaml
+# The composed SDS document (runner namespace: projected configMap sources
+# must live in the pod's own namespace). Create once per runner namespace:
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: egress-gate-sds
+  namespace: <runner-namespace>
+data:
+  sds.yaml: |
+    resources:
+      - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+        name: egress-gate-token
+        generic_secret:
+          secret:
+            filename: /var/run/secrets/tokens/egress-gate-token
+---
 # No static_resources.secrets entry is declared: an SDS secret whose
 # SdsSecretConfig omits sds_config resolves through the static provider
-# (one-shot read of generic_secret.secret.filename), while the watch-driven
-# form below resolves through the filesystem provider.
+# (one-shot read of generic_secret.secret.filename, no file watch), while
+# the watch-driven form below resolves through the filesystem provider.
 # The credential_injector filter on the egress_gate_hop HCM
 # (shown inline in the step 2 excerpt):
 - name: envoy.filters.http.credential_injector
@@ -322,13 +359,15 @@ Use stock Envoy primitives — there is **no** operator-composed credentials fil
         "@type": type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic
         header: Proxy-Authorization
         header_value_prefix: "Bearer "
-        credential: # SdsSecretConfig, resolved from the watch in step 2
+        credential: # SdsSecretConfig, resolved from the directory watch
           name: egress-gate-token
           sds_config:
-            path_config_source:
-              path: egress-gate-token # projected token file
+            # Directory watch over the projection directory (holds sds.yaml
+            # and the projected token). Add poll_interval if inotify
+            # is unavailable in the runtime; either way, a kubelet symlink
+            # swap re-triggers delivery and the token is re-read.
             watched_directory:
-              path: /var/run/secrets/tokens # kubelet rotates the token in place
+              path: /var/run/secrets/tokens # sds.yaml + projected token
 ```
 
 `egress-gate` consumes the header as a bearer token (`Proxy-Authorization: Bearer <jwt>`), verifies it via `TokenReview`, then strips it before dialing upstream — nothing downstream ever sees it.
@@ -346,6 +385,8 @@ docker run --rm -v "$PWD/envoy.yaml:/etc/envoy/bootstrap.yaml:ro" \
   envoyproxy/envoy:v1.40-latest \
   envoy --mode validate -c /etc/envoy/bootstrap.yaml
 ```
+
+Note what validation cannot catch: `--mode validate` never reads the SDS files, so a mis-wired secret delivery (e.g. pointing filesystem SDS at the raw JWT instead of the composed `sds.yaml` document) validates cleanly and then 401s every CONNECT at runtime. Exercise one allowed `CONNECT` after deploying and confirm the tunnel opens before rolling out to all runners.
 
 ---
 

@@ -52,9 +52,14 @@ func TestReadmeDownstreamIntegrationShape(t *testing.T) {
 		"credential:\n      name: envoy.http.injected_credentials.generic",
 		"type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic\n",
 		"sds_config:\n",
-		"path_config_source:\n",
-		// The SdsSecretConfig resolves the secret by name from the
-		// filesystem watch on the projected token path.
+		// The credential is delivered by a composed filesystem-SDS document:
+		// filesystem SDS parses each watched file as a DiscoveryResponse, so
+		// the raw projected JWT can never be the resource itself.
+		"generic_secret:",
+		"type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret",
+		"filename: /var/run/secrets/tokens/egress-gate-token",
+		// The SdsSecretConfig resolves the secret by name from the directory
+		// watch on the projection directory (sds.yaml + token).
 		"name: egress-gate-token\n",
 		"watched_directory:",
 		"path: /var/run/secrets/tokens",
@@ -95,6 +100,16 @@ func TestReadmeDownstreamIntegrationShape(t *testing.T) {
 		t.Errorf("README has %d connect_config hops; only the hop-1 (tls_inspect) route may use connect_config", n)
 	}
 
+	// A path_config_source nested under sds_config is the dead-on-arrival
+	// wiring from the previous review round: filesystem SDS parses the
+	// pointed-at file as a DiscoveryResponse, the bare projected JWT never
+	// resolves, and the default credential_injector (allow_request_without_credential:
+	// false) would 401 every CONNECT. Prose discussing that shape (with
+	// backticks/dots) is fine; only the YAML wiring is rejected.
+	if sdsPathSourceRE.MatchString(readme) {
+		t.Error("README wires filesystem SDS via sds_config.path_config_source (raw JWT is not a DiscoveryResponse)")
+	}
+
 	// Stale/invalid constructs from the pre-#281 README must stay out:
 	// - the made-up file_descriptor: credentials-file field
 	// - the "keep strip_any_host_port: true" contradiction of EGR-00
@@ -118,7 +133,7 @@ func TestReadmeDownstreamIntegrationShape(t *testing.T) {
 		if idx < 0 {
 			break
 		}
-		ctx := readme[max(0, idx-200):idx]
+		ctx := rest[max(0, idx-200):idx]
 		if !strings.Contains(ctx, "not") && !strings.Contains(ctx, "no ") {
 			t.Errorf("README mentions strip_any_host_port outside the negative EGR-00 statement: %q", ctx)
 		}
@@ -127,6 +142,8 @@ func TestReadmeDownstreamIntegrationShape(t *testing.T) {
 }
 
 var (
+	sdsPathSourceRE = regexp.MustCompile(`sds_config:\n\s*path_config_source:`)
+
 	rootFlagRE    = regexp.MustCompile(`flag\.(?:String|Int|Bool|Duration)\("([a-z-]+)"`)
 	genCertFlagRE = regexp.MustCompile(`fs\.(?:String|Int|Bool|Duration)\("([a-z-]+)"`)
 )
