@@ -421,10 +421,19 @@ Rollout order (each step must land before the next):
   overrides `--egress-gate-namespace` for both the `NetworkPolicy` rule and
   the gate's TLS SNI. Once set, rendered `NetworkPolicy` manifests carry no
   `0.0.0.0/0` anywhere: all egress rides the gate tunnel, and the GitHub
-  Actions service domains ARC needs (`github.com`,
-  `api.github.com`, `*.actions.githubusercontent.com`, results-receiver /
+  Actions service domains ARC needs (`github.com`, `api.github.com`,
+  `codeload.github.com`, `*.actions.githubusercontent.com`, results-receiver /
   pipelines subdomains, and `*.blob.core.windows.net` for artifact/cache SAS
   URLs) are allowlisted in the in-pod Envoy automatically.
+- [ ] **Check external non-443 endpoints before flipping the flags:** with
+  `0.0.0.0/0` gone, only the gate tunnel remains — and the tunnel always
+  rides port 443 (`--allowed-ports=443` on the gate by default). In-cluster
+  endpoints keep their own `namespaceSelector` `NetworkPolicy` rules, but an
+  **external** (non-cluster) session-sink/gateway endpoint on a custom port
+  (e.g. `:8443`) becomes silently unreachable under gating, and doctor does
+  not flag it. Either move such endpoints in-cluster, add the port to the
+  gate's `--allowed-ports`, or keep the deployment in static, ungated mode
+  until then.
 - [ ] **Re-render / redeploy every `AgenticRunnerDeployment`** so the new
   `NetworkPolicy`, proxy env, and allowlist land, then **verify with
   `agentrunner-doctor`** — pass the same `--egress-gate-address` /
@@ -437,6 +446,18 @@ Rollout order (each step must land before the next):
 > the replacement rule itself needs Calico/Cilium or a GKE Autopilot cluster
 > to be exercised (see [KIND_TESTING.md](KIND_TESTING.md)); the proxy-path
 > portion (proxy env + allowlist + gate tunnel) is testable on default kind.
+>
+> **Dynamic-mode allowlist caveat:** the decision-point's `--allow` args are
+> treated as exact-match hosts, so the wildcard entries above
+> (`*.actions.githubusercontent.com` beyond the two spelled-out subdomains,
+> `*.blob.core.windows.net`) may not match there even though static mode
+> handles them via Envoy suffix matching. In practice this means
+> `actions/upload-artifact` / `actions/cache` in **dynamic** mode dial
+> `<account>.blob.core.windows.net` SAS hosts that cannot be pre-enumerated
+> and can be denied unless the decision-point build is confirmed to support
+> wildcard `--allow` entries or an `EgressGrant` covering the Blob hosts is
+> issued. Verify artifact upload/download in dynamic mode during the kind
+> smoke test (issue #283 Verification) before rolling the flags out there.
 
 ## 7. Verify with agentrunner-doctor
 

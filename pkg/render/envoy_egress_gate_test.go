@@ -739,6 +739,7 @@ func TestRenderEgressGateGitHubActionsAllowlist(t *testing.T) {
 	want := []string{
 		"github.com",
 		"api.github.com",
+		"codeload.github.com",
 		"*.actions.githubusercontent.com",
 		"results-receiver.actions.githubusercontent.com",
 		"pipelines.actions.githubusercontent.com",
