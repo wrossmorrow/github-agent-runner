@@ -366,3 +366,102 @@ func assertEgressGatePodMounts(t *testing.T, bundle *Bundle, wantAudience, wantC
 		t.Fatalf("decision-point container not found in dynamic mode pod spec")
 	}
 }
+
+// TestRenderEgressGateNetworkPolicyRule guards the EGR-01 review finding that
+// the gate was unreachable in the default render: the gate Service is a
+// ClusterIP in RFC1918 space (excluded by the strict private block, default
+// on) and its port (e.g. 8443) is outside the 443/endpoint-port allowlist, so
+// without a dedicated rule Envoy's TLS dial to the gate fails closed and all
+// egress dies. The gate port rule must exist when gating is enabled (both
+// modes) and be absent when it is off.
+func TestRenderEgressGateNetworkPolicyRule(t *testing.T) {
+	gateOpts := func(address string) Options {
+		return Options{
+			EgressGateAddress:     address,
+			EgressGateCAConfigMap: "egress-gate-ca",
+		}
+	}
+	findGateRule := func(t *testing.T, bundle *Bundle) (K8sObject, bool) {
+		t.Helper()
+		for _, rule := range envoyNetPolicyRules(t, bundle) {
+			for _, entry := range rule["to"].([]K8sObject) {
+				sel, ok := entry["namespaceSelector"].(K8sObject)
+				if !ok {
+					continue
+				}
+				pod, ok := entry["podSelector"].(K8sObject)
+				if !ok {
+					continue
+				}
+				nsLabels, _ := sel["matchLabels"].(map[string]string)
+				if nsLabels["kubernetes.io/metadata.name"] != "egress-gate" {
+					continue
+				}
+				podLabels, _ := pod["matchLabels"].(map[string]string)
+				if podLabels["app.kubernetes.io/name"] == "egress-gate" {
+					return rule, true
+				}
+			}
+		}
+		return nil, false
+	}
+
+	for _, mode := range []string{v1alpha1.EgressModeStatic, v1alpha1.EgressModeDynamic} {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: mode}
+		bundle, err := Render(dep, tc, gateOpts("egress-gate.egress-gate.svc:8443"))
+		if err != nil {
+			t.Fatalf("Render(%s + egress-gate): %v", mode, err)
+		}
+		rule, found := findGateRule(t, bundle)
+		if !found {
+			t.Fatalf("%s-mode NetworkPolicy missing the egress-gate egress rule", mode)
+		}
+		ports := rule["ports"].([]K8sObject)
+		if len(ports) != 1 || ports[0]["port"] != 8443 || ports[0]["protocol"] != "TCP" {
+			t.Fatalf("%s-mode gate rule ports = %#v, want single TCP 8443", mode, ports)
+		}
+	}
+
+	// The namespace selector follows a cluster-scoped gate address even when
+	// it deploys outside egressGateNamespace.
+	dep, tc := sampleInputs()
+	bundle, err := Render(dep, tc, gateOpts("egress-gate.custom-gate.svc:9443"))
+	if err != nil {
+		t.Fatalf("Render(custom-ns gate): %v", err)
+	}
+	found := false
+	for _, rule := range envoyNetPolicyRules(t, bundle) {
+		for _, entry := range rule["to"].([]K8sObject) {
+			sel, _ := entry["namespaceSelector"].(K8sObject)
+			nsLabels, _ := sel["matchLabels"].(map[string]string)
+			ports, _ := rule["ports"].([]K8sObject)
+			if nsLabels["kubernetes.io/metadata.name"] == "custom-gate" &&
+				len(ports) == 1 && ports[0]["port"] == 9443 {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("gate rule missing namespace-scoped selector for cluster-scoped gate address")
+	}
+
+	// Gating off (default): no rule for the gate port anywhere.
+	depOff, tcOff := sampleInputs()
+	offBundle, err := Render(depOff, tcOff, Options{})
+	if err != nil {
+		t.Fatalf("Render(gating off): %v", err)
+	}
+	for _, rule := range envoyNetPolicyRules(t, offBundle) {
+		for _, entry := range rule["to"].([]K8sObject) {
+			sel, ok := entry["namespaceSelector"].(K8sObject)
+			if !ok {
+				continue
+			}
+			nsLabels, _ := sel["matchLabels"].(map[string]string)
+			if nsLabels["kubernetes.io/metadata.name"] == "egress-gate" {
+				t.Fatalf("gating-off render unexpectedly carries an egress-gate namespace rule: %#v", rule)
+			}
+		}
+	}
+}

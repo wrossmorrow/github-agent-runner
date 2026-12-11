@@ -52,6 +52,24 @@ func (o Options) parseEgressGateTarget() (host string, port int, err error) {
 	return strings.TrimSpace(h), p, nil
 }
 
+// egressGateSelectorNamespace returns the namespace the NetworkPolicy
+// egress-gate rule is scoped to: when the EgressGateAddress host is a
+// cluster service DNS name (<svc>.<ns>.svc...), its namespace component wins
+// (so an address pointing at a gate deployed outside EgressGateNamespace is
+// still reachable), otherwise the configured EgressGateNamespace (defaulted to
+// DefaultEgressGateNamespace) applies.
+func (o Options) egressGateSelectorNamespace() string {
+	if host, _, err := o.parseEgressGateTarget(); err == nil {
+		if ns := clusterServiceNamespace(host); ns != "" {
+			return ns
+		}
+	}
+	if ns := strings.TrimSpace(o.EgressGateNamespace); ns != "" {
+		return ns
+	}
+	return DefaultEgressGateNamespace
+}
+
 func (o Options) egressGateSNI() string {
 	ns := strings.TrimSpace(o.EgressGateNamespace)
 	if ns == "" {
@@ -220,6 +238,13 @@ func buildEgressGateHopListenerYAML() string {
 	)
 }
 
+// Scope note (intentional, per EGR-01 review): only CONNECT/HTTPS tunnels
+// transit the gate. Plain-HTTP absolute-form requests still bypass it —
+// dynamic mode keeps the prefix-/ route to dynamic_forward_proxy_cluster and
+// static mode routes http://-pinned hosts the same way — so they never see
+// the credential_injector hop. The gate is the credential-tunnel choke point,
+// not a choke point for every request.
+//
 // injectEgressGateDynamic mutates the rendered dynamic-mode Envoy bootstrap to
 // route SNI-validated CONNECT tunnels from sni_ext_proc through
 // egress_gate_hop_cluster -> egress_gate_hop (credential_injector) ->

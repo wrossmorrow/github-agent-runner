@@ -2311,6 +2311,11 @@ func ipNetsIntersect(a, b *net.IPNet) bool {
 // (EGR-06), so the internet-wide rule carries only 443 + genuinely external
 // endpoint ports. In strict mode the proctor port stays out of the generic
 // internet rule so the namespaceSelector proctor rule is its only egress path.
+// When the opt-in egress-gate (EGR-01 1B-Gate) is enabled, an additional rule
+// allows TCP egress to the gate Service on the gate port (gate namespace via
+// namespaceSelector, egress-gate pods via podSelector); without it Envoy's
+// TLS dial to the gate — a ClusterIP the strict private block excludes and a
+// port outside the 443 allowlist — would fail closed and cut off all egress.
 func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpointPorts []int, clusterEndpoints []clusterEgressEndpoint, opts Options) K8sObject {
 	dynamic := dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic
 
@@ -2422,6 +2427,39 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 				},
 			},
 		})
+	}
+
+	// Egress-gate egress (EGR-01 1B-Gate): when the opt-in gate is enabled,
+	// the in-pod Envoy dials the gate Service ClusterIP on the gate port.
+	// That ClusterIP sits in the RFC1918 service CIDR — excluded by the
+	// strict private block and outside the 443/endpoint-port allowlist — so
+	// without a dedicated rule Envoy's TLS connection to the gate would be
+	// denied and every gated egress tunnel would fail closed. This is
+	// intra-cluster traffic, so the rule is rendered in every mode and
+	// regardless of the strict private block, scoped by namespaceSelector
+	// (the gate namespace) + podSelector (egress-gate pods, per
+	// addons/egress-gate/deploy) so the gate port is never opened to
+	// 0.0.0.0/0.
+	if opts.egressGateEnabled() {
+		if _, gatePort, err := opts.parseEgressGateTarget(); err == nil {
+			egress = append(egress, K8sObject{
+				"ports": []K8sObject{{"protocol": "TCP", "port": gatePort}},
+				"to": []K8sObject{
+					{
+						"namespaceSelector": K8sObject{
+							"matchLabels": map[string]string{
+								"kubernetes.io/metadata.name": opts.egressGateSelectorNamespace(),
+							},
+						},
+						"podSelector": K8sObject{
+							"matchLabels": map[string]string{
+								"app.kubernetes.io/name": "egress-gate",
+							},
+						},
+					},
+				},
+			})
+		}
 	}
 
 	if dynamic {

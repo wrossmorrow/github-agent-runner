@@ -64,7 +64,13 @@ controller:
   # egressGateAddress leaves gating off (byte-identical to pre-EGR-01 renders).
   # When set (e.g. egress-gate.egress-gate.svc:8443), in-pod Envoy tunnels
   # SNI-validated CONNECT traffic through egress-gate over HTTP/2 TLS with a
-  # projected ServiceAccount token mounted only in the envoy sidecar.
+  # projected ServiceAccount token mounted only in the envoy sidecar, and the
+  # rendered NetworkPolicy gains a TCP egress rule for the gate port scoped to
+  # egressGateNamespace (egress-gate pods) — required because the gate
+  # ClusterIP is inside the RFC1918 range that strict private-block mode
+  # excludes. Scope note: only CONNECT/HTTPS tunnels transit the gate; plain
+  # HTTP absolute-form requests still bypass it (and therefore never see the
+  # credential_injector hop).
   egressGateAddress: ""
   egressGateNamespace: egress-gate
   egressGateCAConfigMap: ""
