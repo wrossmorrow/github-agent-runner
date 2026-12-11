@@ -231,6 +231,16 @@ static_resources:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
                 stat_prefix: egress-gate-hop
                 cluster: egress_gate_hop_cluster
+                # Re-presents the sniffed SNI as the HTTP/2 CONNECT
+                # :authority toward egress_gate_hop (same pattern as the
+                # tls_inspect -> sni_ext_proc hop in the rendered static-mode
+                # bootstrap). FAIL-CLOSED: with no client SNI,
+                # %REQUESTED_SERVER_NAME% expands to "-" (Envoy's unset
+                # substitution), so the authority becomes "-:443", which
+                # egress-gate rejects — consistent with the EGR-11 posture.
+                # Do not add a fallback hostname here.
+                tunneling_config:
+                  hostname: "%REQUESTED_SERVER_NAME%:443"
 
     # Hop 3: internal HCM that injects the projected SA token and forwards
     # the HTTP/2 CONNECT to egress-gate.
@@ -242,26 +252,30 @@ static_resources:
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: egress_gate_hop
+                # egress-gate is itself an HTTP CONNECT proxy: the hop-2
+                # tunneling_config CONNECT must reach it end-to-end (the
+                # credential_injector's Proxy-Authorization rides on the
+                # CONNECT request), so CONNECT upgrades are enabled at the
+                # HCM level, mirroring the rendered sni_ext_proc listener.
+                upgrade_configs:
+                  - upgrade_type: CONNECT
                 http_filters:
                   - name: envoy.filters.http.credential_injector
                     typed_config: # see step 3 below
                       "@type": type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector
-                      credential_provider:
-                        name: egress-gate-token
+                      credential:
+                        name: envoy.http.injected_credentials.generic
                         typed_config:
-                          "@type": type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.GenericInjectedCredentials
+                          "@type": type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic
                           header: Proxy-Authorization
                           header_value_prefix: "Bearer "
-                          secret:
+                          credential:
                             name: egress-gate-token
-                            secret_provider:
-                              name: egress-gate-token-secret
-                              typed_config:
-                                "@type": type.googleapis.com/envoy.extensions.secret.generic.v3.GenericSecretConfig
-                                secret:
-                                  filename: /var/run/secrets/tokens/egress-gate-token
-                                watched_directory:
-                                  path: /var/run/secrets/tokens
+                            sds_config:
+                              path_config_source:
+                                path: egress-gate-token
+                              watched_directory:
+                                path: /var/run/secrets/tokens
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -275,40 +289,46 @@ static_resources:
                             connect_matcher: {}
                           route:
                             cluster: egress_gate
-                            # Establish the HTTP/2 CONNECT tunnel to egress-gate;
-                            # the original CONNECT target (host:443) rides inside
-                            # the tunnel and egress-gate dials it after the
-                            # TokenReview succeeds.
+                            # Proxy the hop-2 CONNECT to egress-gate as an
+                            # ordinary (end-to-end) upgrade — egress-gate is
+                            # itself a CONNECT proxy and authenticates the
+                            # tunnel via the injected Proxy-Authorization
+                            # header, so NO connect_config here (it would
+                            # terminate the CONNECT at this hop and strip the
+                            # request headers). egress-gate dials the original
+                            # CONNECT target (host:443) after the TokenReview
+                            # succeeds.
                             upgrade_configs:
                               - upgrade_type: CONNECT
-                                connect_config: {}
 ```
 
 ### 3. `credential_injector` + `generic_secret` (projected SA token → `Proxy-Authorization`)
 
-Use stock Envoy primitives — there is **no** operator-composed credentials file and **no** custom file-descriptor field. The `credential_injector` filter on the `egress_gate_hop` HCM reads the projected token straight from the secret file and adds `Proxy-Authorization: Bearer <jwt>` to the CONNECT request toward `egress-gate`; the `generic_secret` provider watches `/var/run/secrets/tokens`, so kubelet token rotation is picked up automatically without an Envoy reload:
+Use stock Envoy primitives — there is **no** operator-composed credentials file and **no** custom file-descriptor field. The `credential_injector` filter on the `egress_gate_hop` HCM adds `Proxy-Authorization: Bearer <jwt>` to the CONNECT request toward `egress-gate` from an SDS-managed generic secret. Rotation: do **not** declare the secret as a `static_resources.secrets` entry — Envoy's static generic-secret provider reads the file once at startup and registers no file watch, so kubelet rotation would never be picked up. Instead point the secret's `sds_config.path_config_source` at the projected token path (`watched_directory` in step 2), which makes the filesystem SDS subscription reload the secret whenever kubelet rotates it in place:
 
 ```yaml
-# (shown inline in the step 2 excerpt; the egress_gate_hop HCM filter chain)
+# No static_resources.secrets entry is declared: an SDS secret whose
+# SdsSecretConfig omits sds_config resolves through the static provider
+# (one-shot read of generic_secret.secret.filename), while the watch-driven
+# form below resolves through the filesystem provider.
+# The credential_injector filter on the egress_gate_hop HCM
+# (shown inline in the step 2 excerpt):
 - name: envoy.filters.http.credential_injector
   typed_config:
     "@type": type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector
-    credential_provider:
-      name: egress-gate-token
+    credential:
+      name: envoy.http.injected_credentials.generic
       typed_config:
-        "@type": type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.GenericInjectedCredentials
+        "@type": type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic
         header: Proxy-Authorization
         header_value_prefix: "Bearer "
-        secret:
+        credential: # SdsSecretConfig, resolved from the watch in step 2
           name: egress-gate-token
-          secret_provider:
-            name: egress-gate-token-secret
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.secret.generic.v3.GenericSecretConfig
-              secret:
-                filename: /var/run/secrets/tokens/egress-gate-token # projected token
-              watched_directory:
-                path: /var/run/secrets/tokens # kubelet rotates the token in place
+          sds_config:
+            path_config_source:
+              path: egress-gate-token # projected token file
+            watched_directory:
+              path: /var/run/secrets/tokens # kubelet rotates the token in place
 ```
 
 `egress-gate` consumes the header as a bearer token (`Proxy-Authorization: Bearer <jwt>`), verifies it via `TokenReview`, then strips it before dialing upstream — nothing downstream ever sees it.

@@ -40,13 +40,27 @@ func TestReadmeDownstreamIntegrationShape(t *testing.T) {
 		"server_listener_name: egress_gate_hop",
 		"envoy.filters.listener.tls_inspector",
 		`transport_protocol: "tls"`,
+		// Hop 2 must originate an HTTP CONNECT toward hop 3 (TcpProxy
+		// tunneling_config), or raw TLS bytes hit the HCM as-is.
+		"tunneling_config:\n                  hostname: \"%REQUESTED_SERVER_NAME%:443\"",
 		"envoy.filters.http.credential_injector",
 		"header: Proxy-Authorization",
 		`header_value_prefix: "Bearer "`,
-		"secret:\n",
-		"filename: /var/run/secrets/tokens/egress-gate-token",
+		// The real v1.40 API: CredentialInjector.credential (not
+		// credential_provider) carrying the generic.v3.Generic packet whose
+		// credential is an SdsSecretConfig resolved via filesystem SDS.
+		"credential:\n      name: envoy.http.injected_credentials.generic",
+		"type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic\n",
+		"sds_config:\n",
+		"path_config_source:\n",
+		// The SdsSecretConfig resolves the secret by name from the
+		// filesystem watch on the projected token path.
+		"name: egress-gate-token\n",
 		"watched_directory:",
 		"path: /var/run/secrets/tokens",
+		// Hop 3 must proxy the CONNECT end-to-end to egress-gate (no
+		// connect_config, which would strip it) with CONNECT upgrades on.
+		"upgrade_configs:\n                              - upgrade_type: CONNECT\n",
 		"audience: agentrunner-egress-gate",
 		"http2_protocol_options",
 		"UpstreamTlsContext",
@@ -58,6 +72,27 @@ func TestReadmeDownstreamIntegrationShape(t *testing.T) {
 		if !strings.Contains(readme, want) {
 			t.Errorf("README missing ratified integration detail %q", want)
 		}
+	}
+
+	// Fabricated / non-existent Envoy API from the pre-fix README must stay
+	// out (none of these types or fields exist in any Envoy release, so
+	// `envoy --mode validate` would reject the documented config).
+	for _, stale := range []string{
+		"credential_provider:",
+		"GenericInjectedCredentials",
+		"GenericSecretConfig",
+		"secret_provider:",
+		// connect_config on the egress_gate_hop route would terminate the
+		// CONNECT at hop 3 instead of proxying it to egress-gate. It is only
+		// valid on hops whose upstream cannot speak CONNECT (e.g. the hop-1
+		// route to tls_inspect_cluster), so allow at most one occurrence.
+	} {
+		if strings.Contains(readme, stale) {
+			t.Errorf("README documents non-existent Envoy API %q", stale)
+		}
+	}
+	if n := strings.Count(readme, "connect_config: {}"); n > 1 {
+		t.Errorf("README has %d connect_config hops; only the hop-1 (tls_inspect) route may use connect_config", n)
 	}
 
 	// Stale/invalid constructs from the pre-#281 README must stay out:
@@ -74,13 +109,20 @@ func TestReadmeDownstreamIntegrationShape(t *testing.T) {
 	if strings.Contains(readme, "strip matching") {
 		t.Error("README must not require a strip_* option on the outer listener")
 	}
-	if idx := strings.Index(readme, "strip_any_host_port"); idx >= 0 {
-		// Every remaining mention must be in the negative (EGR-00 invariant)
-		// statement, never an affirmative requirement.
+	// Every mention of strip_any_host_port must be in the negative (EGR-00
+	// invariant) statement, never an affirmative requirement. Iterate over
+	// ALL occurrences: strings.Index would only check the first one.
+	rest := readme
+	for {
+		idx := strings.Index(rest, "strip_any_host_port")
+		if idx < 0 {
+			break
+		}
 		ctx := readme[max(0, idx-200):idx]
 		if !strings.Contains(ctx, "not") && !strings.Contains(ctx, "no ") {
 			t.Errorf("README mentions strip_any_host_port outside the negative EGR-00 statement: %q", ctx)
 		}
+		rest = rest[idx+len("strip_any_host_port"):]
 	}
 }
 
