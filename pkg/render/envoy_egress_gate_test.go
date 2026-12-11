@@ -55,6 +55,7 @@ func TestRenderEgressGateValidationErrors(t *testing.T) {
 			opts: Options{
 				EgressGateAddress:     "egress-gate.egress-gate.svc",
 				EgressGateCAConfigMap: "egress-gate-ca",
+				EgressGateDNSServers:  []string{"169.254.20.10"},
 			},
 			want: "must be host:port",
 		},
@@ -63,6 +64,7 @@ func TestRenderEgressGateValidationErrors(t *testing.T) {
 			opts: Options{
 				EgressGateAddress:     "egress-gate.egress-gate.svc:99999",
 				EgressGateCAConfigMap: "egress-gate-ca",
+				EgressGateDNSServers:  []string{"169.254.20.10"},
 			},
 			want: "invalid port",
 		},
@@ -93,6 +95,7 @@ func TestRenderEgressGateStaticMode(t *testing.T) {
 		EgressGateAddress:     "egress-gate.custom-gate.svc:8443",
 		EgressGateNamespace:   "custom-gate",
 		EgressGateCAConfigMap: "egress-gate-ca",
+		EgressGateDNSServers:  []string{"169.254.20.10"},
 		EgressGateAudience:    "custom-gate-aud",
 	}
 
@@ -199,6 +202,7 @@ func TestRenderEgressGateDynamicMode(t *testing.T) {
 	opts := Options{
 		EgressGateAddress:        "egress-gate.egress-gate.svc:8443",
 		EgressGateCAConfigMap:    "egress-gate-ca",
+		EgressGateDNSServers:     []string{"169.254.20.10"},
 		KubernetesAPIEgressCIDRs: []string{"10.96.0.1/32"},
 	}
 
@@ -389,6 +393,7 @@ func TestRenderEgressGateNetworkPolicyRule(t *testing.T) {
 		return Options{
 			EgressGateAddress:     address,
 			EgressGateCAConfigMap: "egress-gate-ca",
+			EgressGateDNSServers:  []string{"169.254.20.10"},
 		}
 	}
 	findGateRule := func(t *testing.T, bundle *Bundle) (K8sObject, bool) {
@@ -524,6 +529,7 @@ func TestRenderEgressGateSNIMatchesNetpolNamespace(t *testing.T) {
 					EgressGateAddress:     tc.address,
 					EgressGateNamespace:   tc.flagNS,
 					EgressGateCAConfigMap: "egress-gate-ca",
+					EgressGateDNSServers:  []string{"169.254.20.10"},
 				})
 				if err != nil {
 					t.Fatalf("Render(%s): %v", mode, err)
@@ -583,6 +589,7 @@ func TestRenderEgressGateNetpolReplacesInternetRule(t *testing.T) {
 	gateOpts := Options{
 		EgressGateAddress:     "egress-gate.egress-gate.svc:8443",
 		EgressGateCAConfigMap: "egress-gate-ca",
+		EgressGateDNSServers:  []string{"169.254.20.10"},
 	}
 	netpolYAML := func(t *testing.T, bundle *Bundle) string {
 		t.Helper()
@@ -688,6 +695,7 @@ func TestRenderEgressGateProxyEnvOnRunnerAndGitHubAuth(t *testing.T) {
 			opts = Options{
 				EgressGateAddress:     "egress-gate.egress-gate.svc:8443",
 				EgressGateCAConfigMap: "egress-gate-ca",
+				EgressGateDNSServers:  []string{"169.254.20.10"},
 			}
 		}
 		bundle, err := Render(dep, tc, opts)
@@ -751,6 +759,7 @@ func TestRenderEgressGateGitHubActionsAllowlist(t *testing.T) {
 		bundle, err := Render(dep, tc, Options{
 			EgressGateAddress:     "egress-gate.egress-gate.svc:8443",
 			EgressGateCAConfigMap: "egress-gate-ca",
+			EgressGateDNSServers:  []string{"169.254.20.10"},
 		})
 		if err != nil {
 			t.Fatalf("Render(%s + egress-gate): %v", mode, err)
@@ -796,5 +805,120 @@ func TestRenderEgressGateGitHubActionsAllowlist(t *testing.T) {
 				t.Fatalf("gating-off %s render unexpectedly carries %q", mode, d)
 			}
 		}
+	}
+}
+
+// TestRenderEgressGateDNSLockdown pins the EGR-03 pod DNS lockdown: with
+// gating on, every runner pod renders dnsPolicy None + a dnsConfig that
+// pins the operator-supplied cluster DNS IPs as nameservers, confines search
+// domains to cluster-internal suffixes (namespace-scoped), and pins ndots to
+// 5. (dnsPolicy None has no node-resolver fallback, so the explicit
+// nameservers — kube-dns / NodeLocal — are what keep cluster DNS working;
+// they are the same targets the EGR-02 NetworkPolicy rule polices.)
+// Gating off must leave dnsPolicy/dnsConfig absent (byte-identical posture).
+func TestRenderEgressGateDNSLockdown(t *testing.T) {
+	for _, mode := range []string{v1alpha1.EgressModeStatic, v1alpha1.EgressModeDynamic} {
+		for _, gated := range []bool{true, false} {
+			dep, tc := sampleInputs()
+			dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: mode}
+			opts := Options{}
+			if gated {
+				opts = Options{
+					EgressGateAddress:     "egress-gate.egress-gate.svc:8443",
+					EgressGateCAConfigMap: "egress-gate-ca",
+					EgressGateDNSServers:  []string{"169.254.20.10"},
+				}
+			}
+			bundle, err := Render(dep, tc, opts)
+			if err != nil {
+				t.Fatalf("Render(%s gated=%v): %v", mode, gated, err)
+			}
+			podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+
+			if !gated {
+				if _, ok := podSpec["dnsPolicy"]; ok {
+					t.Fatalf("%s gated=false: dnsPolicy unexpectedly set to %v", mode, podSpec["dnsPolicy"])
+				}
+				if _, ok := podSpec["dnsConfig"]; ok {
+					t.Fatalf("%s gated=false: dnsConfig unexpectedly present", mode)
+				}
+				continue
+			}
+
+			wantPolicy, wantConfig := EgressGateDNSLockdown("actions-runners", []string{"169.254.20.10"})
+			if podSpec["dnsPolicy"] != wantPolicy {
+				t.Fatalf("%s gated: dnsPolicy = %v, want %q", mode, podSpec["dnsPolicy"], wantPolicy)
+			}
+			gotConfig, ok := podSpec["dnsConfig"].(K8sObject)
+			if !ok {
+				t.Fatalf("%s gated: dnsConfig missing or not a mapping: %#v", mode, podSpec["dnsConfig"])
+			}
+			// The rendered dnsConfig must be exactly what the exported helper
+			// (shared with doctor) prescribes: pinned cluster DNS nameservers,
+			// cluster-scoped searches, and pinned ndots.
+			gotJSON, err := json.Marshal(gotConfig)
+			if err != nil {
+				t.Fatalf("marshal dnsConfig: %v", err)
+			}
+			wantJSON, err := json.Marshal(wantConfig)
+			if err != nil {
+				t.Fatalf("marshal want dnsConfig: %v", err)
+			}
+			if string(gotJSON) != string(wantJSON) {
+				t.Fatalf("%s gated: dnsConfig = %s, want %s", mode, gotJSON, wantJSON)
+			}
+			searches := gotConfig["searches"].([]any)
+			if len(searches) != 3 ||
+				searches[0] != "actions-runners.svc.cluster.local" ||
+				searches[1] != "svc.cluster.local" ||
+				searches[2] != "cluster.local" {
+				t.Fatalf("%s gated: unexpected searches %#v", mode, searches)
+			}
+			servers := gotConfig["nameservers"].([]any)
+			if len(servers) != 1 || servers[0] != "169.254.20.10" {
+				t.Fatalf("%s gated: unexpected nameservers %#v", mode, servers)
+			}
+		}
+	}
+}
+
+// TestRenderEgressGateDNSLockdownRequiresNameservers pins the fail-closed
+// EGR-03 render validation: dnsPolicy None gives the pod an empty base DNS
+// config (kubelet never falls back to the node resolver), so gated renders
+// must reject an empty EgressGateDNSServers (dead DNS) and non-IP entries
+// (dnsConfig.nameservers requires resolver IPs).
+func TestRenderEgressGateDNSLockdownRequiresNameservers(t *testing.T) {
+	for _, mode := range []string{v1alpha1.EgressModeStatic, v1alpha1.EgressModeDynamic} {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: mode}
+		base := Options{
+			EgressGateAddress:     "egress-gate.egress-gate.svc:8443",
+			EgressGateCAConfigMap: "egress-gate-ca",
+		}
+		if _, err := Render(dep, tc, base); err == nil {
+			t.Fatalf("%s gated without EgressGateDNSServers: Render unexpectedly succeeded", mode)
+		} else if !strings.Contains(err.Error(), "egress-gate-dns-servers") {
+			t.Fatalf("%s gated without nameservers: want the fail-closed nameservers error, got %v", mode, err)
+		}
+		bad := base
+		bad.EgressGateDNSServers = []string{"kube-dns.kube-system.svc"}
+		if _, err := Render(dep, tc, bad); err == nil {
+			t.Fatalf("%s gated with non-IP nameserver: Render unexpectedly succeeded", mode)
+		} else if !strings.Contains(err.Error(), "not an IP address") {
+			t.Fatalf("%s gated with hostname nameserver: want the IP-validation error, got %v", mode, err)
+		}
+	}
+}
+
+// TestEgressGateDNSLockdownNamespaceDefault pins the namespace fallback of the
+// shared EGR-03 helper (an empty namespace resolves to "default", mirroring
+// the render's pod namespace defaulting).
+func TestEgressGateDNSLockdownNamespaceDefault(t *testing.T) {
+	_, emptyNS := EgressGateDNSLockdown("", []string{"169.254.20.10"})
+	_, defaultNS := EgressGateDNSLockdown("default", []string{"169.254.20.10"})
+	emptyJSON, _ := json.Marshal(emptyNS)
+	defaultJSON, _ := json.Marshal(defaultNS)
+	if string(emptyJSON) != string(defaultJSON) {
+		t.Fatalf("EgressGateDNSLockdown(\"\") = %s, want the \"default\" namespace lockdown %s", emptyJSON, defaultJSON)
 	}
 }

@@ -61,6 +61,8 @@ func main() {
 	flag.StringVar(&egressGateNamespace, "egress-gate-namespace", render.DefaultEgressGateNamespace, "Namespace hosting the egress-gate Service, used for the NetworkPolicy egress rule and the UpstreamTlsContext SNI (egress-gate.<ns>.svc). A namespace embedded in a cluster-scoped --egress-gate-address (<svc>.<ns>.svc) wins over this flag for both.")
 	flag.StringVar(&egressGateCAConfigMap, "egress-gate-ca-configmap", "", "ConfigMap name (in each runner namespace) containing the ca.crt key trusted by in-pod Envoy when dialing egress-gate over TLS.")
 	flag.StringVar(&egressGateAudience, "egress-gate-audience", render.DefaultEgressGateAudience, "Projected ServiceAccount token audience for egress-gate TokenReview auth (must match egress-gate --audience).")
+	var egressGateDNSServers string
+	flag.StringVar(&egressGateDNSServers, "egress-gate-dns-servers", "", "Comma-separated cluster DNS resolver IPs (e.g. the kube-dns/CoreDNS Service ClusterIP and/or the GKE NodeLocal DNSCache link-local address 169.254.20.10) pinned as dnsConfig.nameservers on gated runner pods (EGR-03). Required when egress gating is enabled: dnsPolicy None has no node-resolver fallback, so the render fails closed without explicit nameservers.")
 
 	zapOpts := zap.Options{Development: true}
 	zapOpts.BindFlags(flag.CommandLine)
@@ -101,6 +103,7 @@ func main() {
 			EgressGateNamespace:         egressGateNamespace,
 			EgressGateCAConfigMap:       egressGateCAConfigMap,
 			EgressGateAudience:          egressGateAudience,
+			EgressGateDNSServers:        splitCSV(egressGateDNSServers),
 		},
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {

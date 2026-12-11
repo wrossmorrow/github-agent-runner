@@ -74,6 +74,9 @@ spec:
             {{- if .Values.controller.egressGateAudience }}
             - --egress-gate-audience={{ .Values.controller.egressGateAudience }}
             {{- end }}
+            {{- if .Values.controller.egressGateDnsServers }}
+            - --egress-gate-dns-servers={{ join "," .Values.controller.egressGateDnsServers }}
+            {{- end }}
             {{- if .Values.controller.leaderElect }}
             - --leader-elect
             {{- end }}

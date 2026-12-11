@@ -365,6 +365,16 @@ type Options struct {
 	// requested for egress-gate TokenReview auth (defaults to
 	// DefaultEgressGateAudience = "agentrunner-egress-gate").
 	EgressGateAudience string
+	// EgressGateDNSServers lists the cluster DNS resolver IPs pinned as
+	// nameservers in the EGR-03 gated-pod dnsConfig (dnsPolicy None +
+	// cluster-scoped searches). Required (non-empty, IP literals) whenever
+	// egress gating is enabled: kubelet does not fall back to the node
+	// resolver for dnsPolicy None, so an unpinned dnsConfig would leave the
+	// pod with no resolv.conf nameserver at all. Supply the kube-dns/CoreDNS
+	// Service ClusterIP and/or the GKE NodeLocal DNSCache link-local address
+	// (169.254.20.10) — the same targets the EGR-02 NetworkPolicy rule scopes
+	// port 53 to.
+	EgressGateDNSServers []string
 }
 
 func (o Options) withDefaults() Options {
@@ -408,6 +418,17 @@ func (o Options) withDefaults() Options {
 	o.EgressGateCAConfigMap = strings.TrimSpace(o.EgressGateCAConfigMap)
 	if strings.TrimSpace(o.EgressGateAudience) == "" {
 		o.EgressGateAudience = DefaultEgressGateAudience
+	}
+	// Normalize EGR-03 cluster DNS pins: trim whitespace, drop empties.
+	// Non-IP entries are rejected by the gating validation below.
+	if len(o.EgressGateDNSServers) > 0 {
+		servers := make([]string, 0, len(o.EgressGateDNSServers))
+		for _, s := range o.EgressGateDNSServers {
+			if s = strings.TrimSpace(s); s != "" {
+				servers = append(servers, s)
+			}
+		}
+		o.EgressGateDNSServers = servers
 	}
 	if o.EgressStrictPrivateBlock == nil {
 		// EGR-05b: strict private block is default-on; the tri-state pointer
@@ -669,6 +690,19 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	if opts.egressGateEnabled() {
 		if _, _, err := opts.parseEgressGateTarget(); err != nil {
 			return nil, err
+		}
+		// EGR-03: dnsPolicy None gives the pod an empty base DNS config —
+		// kubelet never falls back to the node resolver — so gated renders
+		// must pin explicit cluster DNS nameservers or every in-pod
+		// resolution (gate FQDN via STRICT_DNS, in-cluster NO_PROXY
+		// endpoints) dies. Fail closed rather than render dead DNS.
+		if len(opts.EgressGateDNSServers) == 0 {
+			return nil, fmt.Errorf("egress gating requires EgressGateDNSServers (--egress-gate-dns-servers): dnsPolicy None pins no node-resolver fallback, so the gated pod dnsConfig must list the cluster DNS IPs (kube-dns/CoreDNS ClusterIP and/or GKE NodeLocal DNSCache 169.254.20.10)")
+		}
+		for _, s := range opts.EgressGateDNSServers {
+			if ip := net.ParseIP(s); ip == nil {
+				return nil, fmt.Errorf("EgressGateDNSServers: %q is not an IP address (dnsConfig.nameservers requires resolver IPs, not hostnames)", s)
+			}
 		}
 	}
 
@@ -1869,6 +1903,17 @@ func buildAutoscalingRunnerSet(
 		},
 		"initContainers": append(append([]K8sObject{}, enforcementSidecars...), ghAuthSidecar, agentSidecar),
 		"volumes":        volumes,
+	}
+	if opts.egressGateEnabled() {
+		// EGR-03: with the gate tunnel carrying all external name resolution
+		// (the gate dials upstream by name), confine the pod's DNS to
+		// cluster-internal names: dnsPolicy None + cluster-scoped dnsConfig
+		// pinned to the operator-supplied cluster DNS IPs (see
+		// EgressGateDNSLockdown for the rationale — kubelet does NOT fall
+		// back to the node resolver for dnsPolicy None, so the nameservers
+		// must be explicit). Gating off keeps the default
+		// dnsPolicy: Cluster render byte-identical.
+		podSpec["dnsPolicy"], podSpec["dnsConfig"] = EgressGateDNSLockdown(ns, opts.EgressGateDNSServers)
 	}
 
 	runnerContainer := K8sObject{
