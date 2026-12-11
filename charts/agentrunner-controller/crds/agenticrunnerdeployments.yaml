@@ -151,7 +151,6 @@ spec:
                         extProcUnixSocket:
                           description: "Selects the decision-point's ext_proc transport. Default (unset) is the pod-private Unix domain socket (/var/run/decision-point/extproc.sock), which removes the same-pod loopback TCP attack surface (EGR-07b); only an explicit false opts back into the legacy loopback TCP listener (127.0.0.1:8443). Any explicit value is only valid with mode: dynamic (rejected otherwise)."
                           type: boolean
-                          default: true
                     protectedBranches:
                       type: array
                       default: [main, master, HEAD]
