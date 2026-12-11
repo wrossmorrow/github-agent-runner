@@ -109,7 +109,10 @@ func run() error {
 		return err
 	}
 
-	tlsCertPair, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey)
+	// Eager load: a missing/unreadable pair still fails fast at startup,
+	// but rotation of the Secret-mounted files is picked up per handshake
+	// (cert-manager-friendly, no pod restart needed).
+	tlsCertPair, err := cert.NewDynamicFilePair(*tlsCert, *tlsKey)
 	if err != nil {
 		return fmt.Errorf("load tls cert/key: %w", err)
 	}
@@ -130,10 +133,14 @@ func run() error {
 	}
 }
 
-func serveConnect(ctx context.Context, addr string, certPair tls.Certificate, h http.Handler) error {
+func serveConnect(ctx context.Context, addr string, certPair *cert.DynamicFilePair, h http.Handler) error {
 	srv := &http.Server{
-		Handler:           h,
-		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{certPair}, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}},
+		Handler: h,
+		TLSConfig: &tls.Config{
+			GetCertificate: certPair.GetCertificate,
+			MinVersion:     tls.VersionTLS12,
+			NextProtos:     []string{"h2", "http/1.1"},
+		},
 		ReadHeaderTimeout: 10 * time.Second,
 		MaxHeaderBytes:    32 << 10,
 	}
