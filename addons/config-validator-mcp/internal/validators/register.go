@@ -12,7 +12,11 @@ import (
 type Config struct {
 	Runner Runner
 	// Binary paths (empty = default names resolved via PATH).
-	EnvoyBin       string
+	EnvoyBin string
+	// EnvoyBinDir holds the baked versioned envoy binaries
+	// (envoy-<version>); empty disables the optional `version`
+	// input of validate_envoy_bootstrap.
+	EnvoyBinDir    string
 	KubeconformBin string
 	HelmBin        string
 	ActionlintBin  string
@@ -22,14 +26,17 @@ type Config struct {
 
 // Register wires every validator tool into reg.
 func Register(reg *mcp.Registry, cfg Config) {
-	envoy := NewEnvoyValidator(cfg.Runner, cfg.EnvoyBin)
+	envoy := NewEnvoyValidator(cfg.Runner, cfg.EnvoyBin, cfg.EnvoyBinDir)
 	reg.Register(mcp.Tool{
 		Name:        "validate_envoy_bootstrap",
-		Description: "Validate an Envoy v3 bootstrap config by running `envoy --mode validate` in an isolated sandbox.",
+		Description: "Validate an Envoy v3 bootstrap config by running `envoy --mode validate` in an isolated sandbox. Optionally selects a baked Envoy version via `version` (defaults to the newest baked version).",
 		InputSchema: mustJSON(map[string]any{
-			"type":       "object",
-			"properties": map[string]any{"yaml": map[string]any{"type": "string", "description": "Envoy bootstrap YAML"}},
-			"required":   []string{"yaml"},
+			"type": "object",
+			"properties": map[string]any{
+				"yaml":    map[string]any{"type": "string", "description": "Envoy bootstrap YAML"},
+				"version": map[string]any{"type": "string", "description": "Optional Envoy version to validate against, e.g. \"1.38\"; defaults to the baked primary (newest) envoy binary"},
+			},
+			"required": []string{"yaml"},
 		}),
 		Handler: func(ctx context.Context, args json.RawMessage) (any, error) {
 			in, err := decodeInput[EnvoyInput](args)

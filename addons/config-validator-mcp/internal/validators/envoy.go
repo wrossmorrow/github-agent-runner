@@ -7,6 +7,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 
 	"sigs.k8s.io/yaml"
@@ -19,20 +21,93 @@ const sslCertJail = "/etc/ssl/certs"
 // EnvoyInput is the JSON arguments for validate_envoy_bootstrap.
 type EnvoyInput struct {
 	YAML string `json:"yaml"`
+	// Version optionally selects a baked versioned envoy binary
+	// (envoy-<version>, e.g. "1.38"). Empty uses the default
+	// (newest) envoy binary.
+	Version string `json:"version,omitempty"`
 }
+
+// envoyVersionRe is the accepted shape of a Version input (e.g. "1.38",
+// "v1.38.2"). Restrictive by design: the value becomes a filename in the
+// binary directory, so anything else is rejected before resolution.
+var envoyVersionRe = regexp.MustCompile(`^v?\d+\.\d+(\.\d+)?$`)
 
 // EnvoyValidator runs `envoy --mode validate` against a candidate bootstrap.
 type EnvoyValidator struct {
 	Runner Runner
 	Bin    string // defaults to "envoy"
+	// BinDir holds the versioned binaries (envoy-<version>). Empty
+	// disables version selection (fall back to Bin).
+	BinDir string
+	// binOverride is true when Bin was explicitly configured (ENVOY_BIN),
+	// in which case it wins over version selection.
+	binOverride bool
 }
 
-// NewEnvoyValidator builds an EnvoyValidator.
-func NewEnvoyValidator(r Runner, bin string) *EnvoyValidator {
+// NewEnvoyValidator builds an EnvoyValidator. An empty bin defaults to
+// "envoy" (PATH); a non-empty bin marks an explicit operator override
+// (ENVOY_BIN) that takes precedence over per-request version selection.
+func NewEnvoyValidator(r Runner, bin, binDir string) *EnvoyValidator {
+	override := bin != ""
 	if bin == "" {
 		bin = "envoy"
 	}
-	return &EnvoyValidator{Runner: r, Bin: bin}
+	return &EnvoyValidator{Runner: r, Bin: bin, BinDir: binDir, binOverride: override}
+}
+
+// resolveBin maps a Version input to a binary path. Returns the chosen
+// binary and a non-zero ValidateResult when the request is invalid (the
+// result should be returned to the caller without invoking the runner).
+func (e *EnvoyValidator) resolveBin(version string) (string, ValidateResult) {
+	version = strings.TrimSpace(version)
+	if version == "" || e.binOverride {
+		return e.Bin, ValidateResult{}
+	}
+	if !envoyVersionRe.MatchString(version) {
+		return "", ValidateResult{Valid: false, Error: fmt.Sprintf("invalid envoy version %q: want a numeric version like \"1.38\"", version)}
+	}
+	version = strings.TrimPrefix(version, "v")
+	if e.BinDir == "" {
+		return "", ValidateResult{Valid: false, Error: "envoy version selection is not configured on this server (envoy bin dir unset)"}
+	}
+	bin := filepath.Join(e.BinDir, "envoy-"+version)
+	if fi, err := os.Stat(bin); err != nil || fi.IsDir() {
+		return "", ValidateResult{Valid: false, Error: e.unknownVersionError(version)}
+	}
+	return bin, ValidateResult{}
+}
+
+// unknownVersionError lists the versioned envoy binaries actually present
+// in BinDir so callers can see what is available.
+func (e *EnvoyValidator) unknownVersionError(version string) string {
+	avail := e.availableVersions()
+	if len(avail) == 0 {
+		return fmt.Sprintf("unknown envoy version %q: no versioned envoy binaries found in %s", version, e.BinDir)
+	}
+	return fmt.Sprintf("unknown envoy version %q: available versions: %s", version, strings.Join(avail, ", "))
+}
+
+// availableVersions scans BinDir for envoy-<version> binaries and returns
+// the sorted version strings.
+func (e *EnvoyValidator) availableVersions() []string {
+	entries, err := os.ReadDir(e.BinDir)
+	if err != nil {
+		return nil
+	}
+	var versions []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		rest, ok := strings.CutPrefix(name, "envoy-")
+		if !ok || rest == "" || !envoyVersionRe.MatchString(rest) {
+			continue
+		}
+		versions = append(versions, strings.TrimPrefix(rest, "v"))
+	}
+	sort.Strings(versions)
+	return versions
 }
 
 // ValidateResult is the structured result returned to the model.
@@ -55,6 +130,11 @@ func (e *EnvoyValidator) Validate(ctx context.Context, in EnvoyInput) ValidateRe
 		return ValidateResult{Valid: false, Errors: violations}
 	}
 
+	bin, bad := e.resolveBin(in.Version)
+	if bad.Error != "" {
+		return bad
+	}
+
 	tmpDir, err := os.MkdirTemp("", "envoy-bootstrap-")
 	if err != nil {
 		return ValidateResult{Valid: false, Error: "temp dir: " + err.Error()}
@@ -66,7 +146,7 @@ func (e *EnvoyValidator) Validate(ctx context.Context, in EnvoyInput) ValidateRe
 	}
 
 	res, err := e.Runner.Run(ctx, CommandSpec{
-		Bin:  e.Bin,
+		Bin:  bin,
 		Args: []string{"--mode", "validate", "-c", cfgPath, "--log-level", "warn"},
 		Dir:  tmpDir,
 		Home: tmpDir,

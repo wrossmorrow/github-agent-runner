@@ -53,14 +53,28 @@ COPY --from=schemas /schemas /schemas
 # found via the core -schema-location template in internal/validators/k8s.go.
 COPY --from=core-schemas /out/core /schemas/core
 # Pinned validator binaries.
+# Envoy: multiple pinned lines are baked so validate_envoy_bootstrap can
+# validate against the Envoy line teams actually run (supported window,
+# e.g. 1.37/1.38/1.39 while 1.40 is newest). /usr/local/bin/envoy is the
+# default = newest; versioned copies follow the envoy-<major.minor> naming
+# consumed by the optional `version` input. Each extra binary costs roughly
+# 100 MB of image size.
 COPY --from=envoyproxy/envoy:v1.40.2 /usr/local/bin/envoy /usr/local/bin/envoy
+COPY --from=envoyproxy/envoy:v1.40.2 /usr/local/bin/envoy /usr/local/bin/envoy-1.40
+COPY --from=envoyproxy/envoy:v1.38.1 /usr/local/bin/envoy /usr/local/bin/envoy-1.38
+COPY --from=envoyproxy/envoy:v1.37.2 /usr/local/bin/envoy /usr/local/bin/envoy-1.37
 COPY --from=ghcr.io/yannh/kubeconform:v0.6.7 /kubeconform /usr/local/bin/kubeconform
 COPY --from=alpine/helm:3.17.1 /usr/bin/helm /usr/local/bin/helm
 COPY --from=rhysd/actionlint:1.7.7 /usr/local/bin/actionlint /usr/local/bin/actionlint
 
 # Fail the build (not the pod boot) if the runtime base cannot execute any of
-# the copied validator binaries (e.g. dynamically linked envoy or mismatched libc).
+# the copied validator binaries (e.g. dynamically linked envoy or mismatched
+# libc). Every baked envoy copy gets a smoke check so an incompatible binary
+# fails the build.
 RUN /usr/local/bin/envoy --version \
+    && /usr/local/bin/envoy-1.40 --version \
+    && /usr/local/bin/envoy-1.38 --version \
+    && /usr/local/bin/envoy-1.37 --version \
     && /usr/local/bin/kubeconform -v \
     && /usr/local/bin/helm version --short \
     && /usr/local/bin/actionlint -version

@@ -34,7 +34,7 @@ func writeStub(t *testing.T, dir, name, script string) string {
 
 func TestEnvoyRejectsBadYAML(t *testing.T) {
 	fr := &fakeRunner{}
-	v := NewEnvoyValidator(fr, "envoy")
+	v := NewEnvoyValidator(fr, "envoy", "")
 	res := v.Validate(context.Background(), EnvoyInput{YAML: "\tnot: valid: yaml: ["})
 	if res.Valid || len(res.Errors) == 0 || !strings.Contains(res.Errors[0], "yaml syntax error") {
 		t.Fatalf("expected yaml syntax error, got %+v", res)
@@ -46,7 +46,7 @@ func TestEnvoyRejectsBadYAML(t *testing.T) {
 
 func TestEnvoyFilenameJail(t *testing.T) {
 	fr := &fakeRunner{res: RunResult{}}
-	v := NewEnvoyValidator(fr, "envoy")
+	v := NewEnvoyValidator(fr, "envoy", "")
 
 	// Absolute path outside the jail is rejected without invoking envoy.
 	doc := `static_resources: {tls: {filename: /etc/shadow}}`
@@ -89,7 +89,7 @@ grep -q cluster "$config" || { echo "bad config" >&2; exit 2; }
 echo validated
 `)
 	fr := &fakeRunner{res: RunResult{}, err: nil}
-	v := NewEnvoyValidator(fr, stub)
+	v := NewEnvoyValidator(fr, stub, "")
 	res := v.Validate(context.Background(), EnvoyInput{YAML: "admin: {address: {socket_address: {}}}\ncluster: []\n"})
 	if !res.Valid {
 		t.Fatalf("expected valid, got %+v (stub=%s)", res, stub)
@@ -99,12 +99,108 @@ echo validated
 	}
 }
 
+// touchBinary creates an empty executable file in dir (the fake runner never
+// execs it, but resolution stats the path).
+func touchBinary(t *testing.T, dir, name string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnvoyVersionSelectsVersionedBinary(t *testing.T) {
+	dir := t.TempDir()
+	touchBinary(t, dir, "envoy-1.37")
+	touchBinary(t, dir, "envoy-1.38")
+	touchBinary(t, dir, "envoy-1.40")
+
+	fr := &fakeRunner{res: RunResult{}}
+	v := NewEnvoyValidator(fr, "", dir)
+
+	// Explicit version resolves to envoy-<version> in the bin dir.
+	res := v.Validate(context.Background(), EnvoyInput{YAML: "admin: {}\n", Version: "1.38"})
+	if !res.Valid {
+		t.Fatalf("expected valid, got %+v", res)
+	}
+	if len(fr.calls) != 1 || fr.calls[0].Bin != filepath.Join(dir, "envoy-1.38") {
+		t.Fatalf("expected envoy-1.38 invocation, got %+v", fr.calls)
+	}
+
+	// Empty version uses the default binary.
+	fr2 := &fakeRunner{res: RunResult{}}
+	NewEnvoyValidator(fr2, "", dir).Validate(context.Background(), EnvoyInput{YAML: "admin: {}\n"})
+	if len(fr2.calls) != 1 || fr2.calls[0].Bin != "envoy" {
+		t.Fatalf("expected default envoy invocation, got %+v", fr2.calls)
+	}
+}
+
 func TestEnvoyBinaryMissingIsUnavailableNotPanic(t *testing.T) {
 	fr := &fakeRunner{err: ErrBinaryNotFound}
-	v := NewEnvoyValidator(fr, "envoy")
+	v := NewEnvoyValidator(fr, "envoy", "")
 	res := v.Validate(context.Background(), EnvoyInput{YAML: "admin: {}\n"})
 	if res.Valid || !res.Unavailable || res.Error == "" {
 		t.Fatalf("expected unavailable result, got %+v", res)
+	}
+}
+
+func TestEnvoyUnknownVersionIsStructuredError(t *testing.T) {
+	dir := t.TempDir()
+	touchBinary(t, dir, "envoy-1.37")
+	touchBinary(t, dir, "envoy-1.40")
+	// Files that are not versioned binaries must not pollute the listing.
+	touchBinary(t, dir, "envoy")
+	touchBinary(t, dir, "envoy-notes")
+
+	fr := &fakeRunner{res: RunResult{}}
+	v := NewEnvoyValidator(fr, "", dir)
+	res := v.Validate(context.Background(), EnvoyInput{YAML: "admin: {}\n", Version: "9.99"})
+	if res.Valid || res.Unavailable || res.Error == "" {
+		t.Fatalf("expected structured unknown-version error, got %+v", res)
+	}
+	for _, want := range []string{"unknown envoy version", "1.37", "1.40"} {
+		if !strings.Contains(res.Error, want) {
+			t.Errorf("error %q missing %q", res.Error, want)
+		}
+	}
+	if strings.Contains(res.Error, "envoy-notes") {
+		t.Errorf("non-versioned files leaked into available versions: %q", res.Error)
+	}
+	if len(fr.calls) != 0 {
+		t.Fatalf("runner must not be invoked for unknown version: %v", fr.calls)
+	}
+}
+
+func TestEnvoyVersionValidationAndFallbacks(t *testing.T) {
+	dir := t.TempDir()
+	touchBinary(t, dir, "envoy-1.40")
+	fr := &fakeRunner{res: RunResult{}}
+
+	// Malformed / traversal-shaped versions are rejected without invoking
+	// the runner.
+	v := NewEnvoyValidator(fr, "", dir)
+	for _, version := range []string{"latest", "../1.40", "1", "1.40.2.3"} {
+		res := v.Validate(context.Background(), EnvoyInput{YAML: "admin: {}\n", Version: version})
+		if res.Valid || !strings.Contains(res.Error, "invalid envoy version") {
+			t.Fatalf("version %q: expected invalid-version error, got %+v", version, res)
+		}
+	}
+	if len(fr.calls) != 0 {
+		t.Fatalf("runner must not be invoked for invalid versions: %v", fr.calls)
+	}
+
+	// Version input without a configured bin dir is a structured error.
+	v2 := NewEnvoyValidator(fr, "", "")
+	res := v2.Validate(context.Background(), EnvoyInput{YAML: "admin: {}\n", Version: "1.40"})
+	if res.Valid || !strings.Contains(res.Error, "not configured") {
+		t.Fatalf("expected unconfigured error, got %+v", res)
+	}
+
+	// An explicit ENVOY_BIN override wins over version selection.
+	fr2 := &fakeRunner{res: RunResult{}}
+	v3 := NewEnvoyValidator(fr2, "/custom/envoy", dir)
+	res = v3.Validate(context.Background(), EnvoyInput{YAML: "admin: {}\n", Version: "1.40"})
+	if !res.Valid || len(fr2.calls) != 1 || fr2.calls[0].Bin != "/custom/envoy" {
+		t.Fatalf("expected ENVOY_BIN override to win, got %+v / %+v", res, fr2.calls)
 	}
 }
 
