@@ -2068,6 +2068,39 @@ func envoyBootstrapHCMTypeConfig(t *testing.T, bootstrap map[string]any) map[str
 
 // envoyAccessLogFields extracts and validates the stdout JSON access_log
 // entry from an HCM typed_config map, returning its json_format field map.
+// envoyBootstrapListenerHCMTypeConfig is envoyBootstrapHCMTypeConfig for an
+// arbitrary named listener: it returns the HttpConnectionManager
+// typed_config map of that listener's filter_chains[0].
+func envoyBootstrapListenerHCMTypeConfig(t *testing.T, bootstrap map[string]any, listenerName string) map[string]any {
+	t.Helper()
+	statics := asMap(t, bootstrap["static_resources"], "static_resources")
+	listeners, _ := statics["listeners"].([]any)
+	var chosen any
+	found := 0
+	for _, l := range listeners {
+		if asMap(t, l, "listener")["name"] == listenerName {
+			chosen = l
+			found++
+		}
+	}
+	if found != 1 {
+		t.Fatalf("expected exactly 1 %q listener, got %d", listenerName, found)
+	}
+	chains, _ := asMap(t, chosen, "listener")["filter_chains"].([]any)
+	if len(chains) != 1 {
+		t.Fatalf("expected exactly 1 filter_chain, got %d", len(chains))
+	}
+	filters, _ := asMap(t, chains[0], "filter_chain")["filters"].([]any)
+	if len(filters) != 1 {
+		t.Fatalf("expected exactly 1 network filter, got %d", len(filters))
+	}
+	first := asMap(t, filters[0], "network filter")
+	if got := first["name"]; got != "envoy.filters.network.http_connection_manager" {
+		t.Fatalf("first network filter name = %v, want envoy.filters.network.http_connection_manager", got)
+	}
+	return asMap(t, first["typed_config"], "hcm typed_config")
+}
+
 func envoyAccessLogFields(t *testing.T, typedConfig map[string]any) map[string]any {
 	t.Helper()
 	entries, ok := typedConfig["access_log"].([]any)
@@ -2110,8 +2143,9 @@ func wantEnvoyAccessLogFields(withEgress bool) map[string]string {
 // injection on the vendored dynamic-mode bootstrap (EGR-00 item 3):
 //
 //   - the rendered envoy.yaml equals the vendored payload plus EXACTLY the
-//     stdout JSON access_log addition on the HttpConnectionManager (removing
-//     the injected key makes the rendered config structurally identical to
+//     stdout JSON access_log additions on BOTH HttpConnectionManagers — the
+//     outer egress listener and the sni_ext_proc SNI re-check hop (removing
+//     the injected keys makes the rendered config structurally identical to
 //     the vendored one — no new clusters, listener ports, or other changes),
 //   - the access_log entry is the stdout logger with the json_format audit
 //     fields, including the dynamic-only %DYNAMIC_METADATA(egress)% field,
@@ -2125,21 +2159,25 @@ func TestDynamicEnvoyAccessLogInjection(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(rendered), &renderedFull); err != nil {
 		t.Fatalf("rendered dynamic envoy bootstrap does not parse as YAML: %v", err)
 	}
-	hcm := envoyBootstrapHCMTypeConfig(t, renderedFull)
-	fields := envoyAccessLogFields(t, hcm)
-	for key, want := range wantEnvoyAccessLogFields(true) {
-		if got, ok := fields[key]; !ok || got != want {
-			t.Errorf("dynamic access_log json_format[%q] = %v, want %q", key, got, want)
+	for _, name := range []string{"egress", "sni_ext_proc"} {
+		hcm := envoyBootstrapListenerHCMTypeConfig(t, renderedFull, name)
+		fields := envoyAccessLogFields(t, hcm)
+		for key, want := range wantEnvoyAccessLogFields(true) {
+			if got, ok := fields[key]; !ok || got != want {
+				t.Errorf("dynamic %s access_log json_format[%q] = %v, want %q", name, key, got, want)
+			}
+		}
+		if len(fields) != len(wantEnvoyAccessLogFields(true)) {
+			t.Errorf("dynamic %s access_log json_format has %d fields, want exactly %d (%#v)", name, len(fields), len(wantEnvoyAccessLogFields(true)), fields)
 		}
 	}
-	if len(fields) != len(wantEnvoyAccessLogFields(true)) {
-		t.Errorf("dynamic access_log json_format has %d fields, want exactly %d (%#v)", len(fields), len(wantEnvoyAccessLogFields(true)), fields)
-	}
 
-	// Rendered config = vendored payload + exactly the access_log addition:
-	// strip the injected key (a shared reference into renderedFull) and the
+	// Rendered config = vendored payload + exactly the access_log additions:
+	// strip both injected keys (shared references into renderedFull) and the
 	// structures must match the vendored payload exactly.
-	delete(hcm, "access_log")
+	for _, name := range []string{"egress", "sni_ext_proc"} {
+		delete(envoyBootstrapListenerHCMTypeConfig(t, renderedFull, name), "access_log")
+	}
 	var vendored map[string]any
 	if err := yaml.Unmarshal([]byte(envoyBootstrapYAML), &vendored); err != nil {
 		t.Fatalf("vendored envoy bootstrap does not parse as YAML: %v", err)
@@ -2161,9 +2199,10 @@ func TestDynamicEnvoyAccessLogInjection(t *testing.T) {
 
 // TestInjectEnvoyAccessLogFailsClosed pins the fail-closed posture of
 // injectEnvoyAccessLog: if the vendored bootstrap is ever re-synced such that
-// the first network filter is not the HttpConnectionManager, or the HCM
-// already carries an access_log, the injection must error instead of
-// attaching to the wrong filter or silently overwriting the existing sink.
+// the first network filter is not the HttpConnectionManager, the HCM already
+// carries an access_log, or an instrumented listener is missing, the
+// injection must error instead of attaching to the wrong filter, silently
+// overwriting the existing sink, or skipping an unaudited SNI hop.
 func TestInjectEnvoyAccessLogFailsClosed(t *testing.T) {
 	var base map[string]any
 	if err := yaml.Unmarshal([]byte(envoyBootstrapYAML), &base); err != nil {
@@ -2210,6 +2249,34 @@ func TestInjectEnvoyAccessLogFailsClosed(t *testing.T) {
 	}
 	if _, err := injectEnvoyAccessLog(string(withLog)); err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
 		t.Fatalf("injection over a pre-existing HCM access_log must fail closed, got err=%v", err)
+	}
+
+	// A re-vendored bootstrap missing the sni_ext_proc internal listener:
+	// the injection must fail loudly rather than leave the SNI re-check hop
+	// unaudited in the stdout access log.
+	withoutSNI := map[string]any{"static_resources": map[string]any{
+		"listeners": []any{
+			map[string]any{
+				"name": "egress",
+				"filter_chains": []any{map[string]any{
+					"filters": []any{map[string]any{
+						"name":         "envoy.filters.network.http_connection_manager",
+						"typed_config": map[string]any{},
+					}},
+				}},
+			},
+			map[string]any{
+				"name":              "tls_inspect",
+				"internal_listener": map[string]any{},
+			},
+		},
+	}}
+	withoutSNIPayload, err := yaml.Marshal(withoutSNI)
+	if err != nil {
+		t.Fatalf("marshal missing-sni_ext_proc payload: %v", err)
+	}
+	if _, err := injectEnvoyAccessLog(string(withoutSNIPayload)); err == nil || !strings.Contains(err.Error(), "missing sni_ext_proc listener") {
+		t.Fatalf("injection with a missing sni_ext_proc listener must fail loudly, got err=%v", err)
 	}
 }
 
