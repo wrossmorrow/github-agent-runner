@@ -357,31 +357,67 @@ func TestDockerfileRuntimeBase(t *testing.T) {
 	}
 }
 
-// TestDockerfileEnvoyPin locks in the policy that the baked envoy binary is
-// pinned to an exact patch release (never a drifting tag like v1.40-latest),
-// so validated bootstraps model the Envoy the controller actually renders.
+// TestDockerfileEnvoyPin locks in the policy that every baked envoy binary
+// is pinned to an exact patch release (never a drifting tag like
+// v1.40-latest), so validated bootstraps model the Envoy the controller
+// actually renders. Multiple versioned copies are allowed (version
+// selection in validate_envoy_bootstrap), but the default
+// /usr/local/bin/envoy copy must exist and every baked copy must get a
+// build-time `--version` smoke check.
 func TestDockerfileEnvoyPin(t *testing.T) {
 	raw, err := os.ReadFile("../../Dockerfile")
 	if err != nil {
 		t.Fatalf("read Dockerfile: %v", err)
 	}
 
-	var pins []string
+	type envoyCopy struct{ ref, dest string }
+	var pins []envoyCopy
 	for _, line := range strings.Split(string(raw), "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "COPY --from=envoyproxy/envoy:") {
-			pins = append(pins, trimmed)
+		if !strings.HasPrefix(trimmed, "COPY --from=envoyproxy/envoy:") {
+			continue
 		}
+		fields := strings.Fields(strings.TrimPrefix(trimmed, "COPY --from=envoyproxy/envoy:"))
+		// fields: <tag> <src> <dest>
+		if len(fields) != 3 || fields[1] != "/usr/local/bin/envoy" {
+			t.Fatalf("malformed envoy COPY line: %q", trimmed)
+		}
+		pins = append(pins, envoyCopy{ref: fields[0], dest: fields[2]})
 	}
-	if len(pins) != 1 {
-		t.Fatalf("expected exactly one COPY --from=envoyproxy/envoy:... line, got %d", len(pins))
+	if len(pins) == 0 {
+		t.Fatal("expected at least one COPY --from=envoyproxy/envoy:... line")
 	}
 
-	ref := strings.Fields(strings.TrimPrefix(pins[0], "COPY --from=envoyproxy/envoy:"))[0]
 	// Exact-patch semantic-version pin (e.g. v1.40.2); reject floating tags
 	// (v1.40-latest, v1.40) which would drift away from the runtime line.
 	exactPatch := regexp.MustCompile(`^v\d+\.\d+\.\d+$`)
-	if !exactPatch.MatchString(ref) {
-		t.Errorf("envoy pin = %q, want an exact-patch tag like v1.40.2 (no -latest/drift)", ref)
+	defaultPin := ""
+	for _, p := range pins {
+		if !exactPatch.MatchString(p.ref) {
+			t.Errorf("envoy pin %q (-> %s) is not an exact-patch tag like v1.40.2 (no -latest/drift)", p.ref, p.dest)
+		}
+		if p.dest == "/usr/local/bin/envoy" {
+			defaultPin = p.ref
+		}
+		// Every baked copy must be smoke-checked at build time so an
+		// incompatible binary fails the build, not the pod boot.
+		if !strings.Contains(string(raw), p.dest+" --version") {
+			t.Errorf("baked envoy binary %s has no build-time `--version` smoke check", p.dest)
+		}
+	}
+	if defaultPin == "" {
+		t.Error("missing default envoy copy at /usr/local/bin/envoy")
+	}
+	// Versioned copies (envoy-<major.minor>) back the optional `version`
+	// input; at least one must exist alongside the default.
+	versioned := regexp.MustCompile(`^/usr/local/bin/envoy-\d+\.\d+$`)
+	versionedCount := 0
+	for _, p := range pins {
+		if versioned.MatchString(p.dest) {
+			versionedCount++
+		}
+	}
+	if len(pins) > 1 && versionedCount == 0 {
+		t.Error("multiple envoy COPY lines but no versioned copies (envoy-<major.minor>) for version selection")
 	}
 }

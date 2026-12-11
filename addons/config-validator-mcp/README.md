@@ -15,7 +15,7 @@ are limited to the standard library plus `sigs.k8s.io/yaml` and
 
 | Tool | Arguments | Notes |
 | --- | --- | --- |
-| `validate_envoy_bootstrap` | `{ yaml }` | Parses YAML, jails `filename:` references (filename-only; other path-typed bootstrap keys are not constrained) to `/etc/ssl/certs`, runs `envoy --mode validate` in an isolated temp dir. |
+| `validate_envoy_bootstrap` | `{ yaml, version? }` | Parses YAML, jails `filename:` references (filename-only; other path-typed bootstrap keys are not constrained) to `/etc/ssl/certs`, runs `envoy --mode validate` in an isolated temp dir. The optional `version` (e.g. `"1.38"`) selects a baked versioned binary (`envoy-<version>` in the envoy bin dir); without it, the default (newest) binary is used. An unknown version returns a structured error listing the available versions. |
 | `validate_k8s_manifests` | `{ yaml, kubernetes_version?, strict? }` | Multi-document YAML checked with kubeconform against baked core + CRD schemas in `/schemas`. |
 | `validate_helm_chart` | `{ files, values_yaml?, kube_version? }` | Strict path validation, then `helm lint` + `helm template --dry-run=client` (never server-side, no dependency updates or post-renderers). |
 | `validate_github_workflow` | `{ yaml, filename? }` | Runs actionlint and returns structured line/column findings. |
@@ -27,6 +27,18 @@ alongside its result (`validate_k8s_manifests`/`validate_envoy_bootstrap`
 via `error`, `validate_helm_chart` via per-stage `lint.error` /
 `render.error`, `validate_github_workflow` via `errors`), so a missing
 binary is always distinguishable from a genuine validation failure.
+
+### Multiple baked Envoy versions
+
+The image bakes several pinned Envoy binaries covering the actively-supported
+window (e.g. `envoy-1.40`, `envoy-1.38`, `envoy-1.37`; `/usr/local/bin/envoy`
+is the default = newest) so teams on an older-but-supported line can validate
+against the semantics their runtime actually has. Each extra binary costs
+roughly **~100 MB of image size**, so prune the oldest line as it approaches
+EOL (bump the pins in the `Dockerfile`). The lookup dir is configurable via
+`CONFIG_VALIDATOR_ENVOY_BIN_DIR` (default `/usr/local/bin`); setting the
+`ENVOY_BIN` override forces every validation onto that binary regardless of
+the `version` input.
 
 ## MCP transport
 
@@ -82,6 +94,8 @@ CRDs).
 | `--validate-timeout` | `5s` | Per-invocation validator timeout. |
 | `CONFIG_VALIDATOR_AUTH_TOKEN` | unset | Optional bearer token required on `/mcp`; unset disables auth. |
 | `--auth-token-file` | unset | Read the bearer token from this file; `CONFIG_VALIDATOR_AUTH_TOKEN` takes precedence when both are set. |
+| `CONFIG_VALIDATOR_ENVOY_BIN_DIR` | `/usr/local/bin` | Directory holding the baked versioned envoy binaries (`envoy-<version>`) backing the optional `version` input. |
+| `ENVOY_BIN` | unset | Force all envoy validations onto this binary (PATH or absolute path); overrides `version` selection when set. |
 
 ## Air-gap security model
 

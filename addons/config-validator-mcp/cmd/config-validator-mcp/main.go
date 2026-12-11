@@ -45,6 +45,7 @@ func main() {
 	validators.Register(reg, validators.Config{
 		Runner:         validators.NewExecRunner(*maxConcur, *timeout),
 		EnvoyBin:       envOr("ENVOY_BIN", ""),
+		EnvoyBinDir:    envOr("CONFIG_VALIDATOR_ENVOY_BIN_DIR", "/usr/local/bin"),
 		KubeconformBin: envOr("KUBECONFORM_BIN", ""),
 		HelmBin:        envOr("HELM_BIN", ""),
 		ActionlintBin:  envOr("ACTIONLINT_BIN", ""),
