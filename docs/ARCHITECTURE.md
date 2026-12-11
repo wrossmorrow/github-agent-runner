@@ -100,6 +100,22 @@ Dynamic mode adds the **decision-point sidecar** to the Envoy sidecar pair
   checked host itself and dials the resolved address). There is **no TLS
   interception** — no MITM certificates, no baked static SNI fallback list:
   the bootstrap carries no host policy.
+- The CONNECT route never dials the upstream directly — the claimed CONNECT
+  `:authority` is only what the client *claims*, so allowed tunnels hop into a
+  `tls_inspect` internal listener (tls_inspector, single
+  `transport_protocol: "tls"` chain, enabled by the
+  `envoy.bootstrap.internal_listener` bootstrap extension) whose tcp_proxy
+  re-presents the sniffed TLS SNI as a fresh CONNECT `:authority` into a
+  `sni_ext_proc` internal listener, where the *same* ext_proc →
+  dynamic_forward_proxy → router chain re-runs the full policy against the
+  **real** SNI before any upstream dial. This defeats domain fronting (a
+  `CONNECT` to an allowed host cannot smuggle a TLS session with a different
+  SNI) and non-TLS smuggling: fail-closed corners are that a tunnel whose
+  payload isn't TLS (SSH/C2) matches no filter chain in `tls_inspect` and the
+  connection closes, and a missing/empty SNI expands Envoy's
+  `%REQUESTED_SERVER_NAME%` substitution to `-`, which the decision-point
+  denies as `EGRESS_HOST_INVALID`. Because the tunnel destination is
+  rewritten to `<SNI>:443`, the CONNECT target port is effectively unused.
 - The **decision-point** (the ext_proc server from the sibling
   [`wrossmorrow/agentrunner-envoyegress`](https://github.com/wrossmorrow/agentrunner-envoyegress)
   repo) is the only host-policy evaluator: a static `--allow` allowlist plus an
@@ -216,7 +232,10 @@ standard HTTPS clients (`curl`, `git`, Go `net/http`, Python
 `Received HTTP code 403 from proxy after CONNECT`. The header suite is the only
 client-observable denial signal on the CONNECT path: `curl -v` on a CONNECT
 denial shows the reason, host, escalation ref (when recorded), and guidance in
-the response headers.
+the response headers. One exception in dynamic mode: a `CONNECT` whose claimed
+host is allowed but whose tunneled TLS SNI is *not* is denied inside the
+tunnel — the client sees the CONNECT succeed and then the tunnel close (or a
+TLS failure), not a proxy 403.
 
 **Escalation hold** — when the decision-point can't decide (no static match, no
 covering grant, no user directive), it holds the request ~30s while it asks the
@@ -255,9 +274,11 @@ from the sibling repo):
 
 The parity tests pin the load-bearing invariants (loopback listener at
 `127.0.0.1:10000`, ext_proc against the local decision-point on 8443, no host
-policy, `extproc_port: 8443`, all SDK `ServerOptions` fields spelled out).
+policy, the `tls_inspect`/`sni_ext_proc` SNI re-check topology — CONNECT route
+on `tls_inspect_cluster`, no `default_filter_chain` on `tls_inspect` —,
+`extproc_port: 8443`, all SDK `ServerOptions` fields spelled out).
 The vendored copies correspond to upstream commit
-`cc3242fbab2414890841a0b0ae35a541fd6191e5` — use that SHA (or a newer verified
+`8d35ce1862c1ffe9d436d20535ad6af2a98d8169` — use that SHA (or a newer verified
 one) as the sync reference when upstream changes these manifests.
 
 The vendored `envoy-bootstrap.yaml` is nonetheless **modified at render time**:

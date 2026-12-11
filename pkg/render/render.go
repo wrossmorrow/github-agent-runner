@@ -198,12 +198,26 @@ func injectEnvoyAccessLog(payload string) (string, error) {
 		return "", fmt.Errorf("vendored envoy bootstrap: static_resources missing or not a mapping")
 	}
 	listeners, ok := statics["listeners"].([]any)
-	if !ok || len(listeners) != 1 {
-		return "", fmt.Errorf("vendored envoy bootstrap: expected exactly 1 listener, got %d", len(listeners))
-	}
-	listener, ok := listeners[0].(map[string]any)
 	if !ok {
-		return "", fmt.Errorf("vendored envoy bootstrap: listener[0] is not a mapping")
+		return "", fmt.Errorf("vendored envoy bootstrap: listeners missing or not a list")
+	}
+	// Select the outer "egress" HCM listener by name: the vendored bootstrap
+	// carries the tls_inspect/sni_ext_proc internal listeners of the SNI
+	// re-check hop next to it (upstream issue #76 topology), and the access_log
+	// audit entry belongs on the outer listener.
+	var listener map[string]any
+	for _, raw := range listeners {
+		l, ok := raw.(map[string]any)
+		if !ok {
+			return "", fmt.Errorf("vendored envoy bootstrap: listener entry is not a mapping")
+		}
+		if l["name"] == "egress" {
+			listener = l
+			break
+		}
+	}
+	if listener == nil {
+		return "", fmt.Errorf("vendored envoy bootstrap: missing egress listener")
 	}
 	chains, ok := listener["filter_chains"].([]any)
 	if !ok || len(chains) != 1 {

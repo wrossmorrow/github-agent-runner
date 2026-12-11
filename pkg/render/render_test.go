@@ -1716,7 +1716,10 @@ func asMap(t *testing.T, v any, path string) map[string]any {
 // upstream deploy/envoy/proctor-bootstrap.yaml's envoy.yaml payload). It
 // mirrors the sibling repo's deploy/manifests_test.go: if a vendoring refresh
 // drops one of these invariants, envoy either fails to load the config or
-// silently misbehaves (fail-closed on a healthy config).
+// silently misbehaves (fail-closed on a healthy config). The pins include the
+// upstream SNI re-check topology (tls_inspect + sni_ext_proc internal
+// listeners; the CONNECT route must hop through them, not dial the upstream
+// directly).
 func TestEnvoyBootstrapParity(t *testing.T) {
 	var bootstrap map[string]any
 	if err := yaml.Unmarshal([]byte(envoyBootstrapYAML), &bootstrap); err != nil {
@@ -1771,20 +1774,79 @@ func TestEnvoyBootstrapParity(t *testing.T) {
 		t.Fatalf("cluster dns_cache_config = %#v, want egress-dns-cache/V4_ONLY", clusterCache)
 	}
 
-	// Listener: loopback-only 127.0.0.1:10000 (envoy probes must be exec).
-	listeners, _ := statics["listeners"].([]any)
-	if len(listeners) != 1 {
-		t.Fatalf("expected 1 listener, got %d", len(listeners))
+	// bootstrap_extensions must enable the internal-listener extension: without
+	// it Envoy rejects the tls_inspect/sni_ext_proc internal listeners below.
+	extensions, _ := bootstrap["bootstrap_extensions"].([]any)
+	foundInternalListenerExt := false
+	for _, raw := range extensions {
+		ext := asMap(t, raw, "bootstrap_extension")
+		if ext["name"] != "envoy.bootstrap.internal_listener" {
+			continue
+		}
+		foundInternalListenerExt = true
+		if got := asMap(t, ext["typed_config"], "internal_listener typed_config")["@type"]; got !=
+			"type.googleapis.com/envoy.extensions.bootstrap.internal_listener.v3.InternalListener" {
+			t.Fatalf("envoy.bootstrap.internal_listener typed_config @type = %v", got)
+		}
 	}
-	lAddr := asMap(t, asMap(t, asMap(t, listeners[0], "listener")["address"], "address"), "address")["socket_address"]
-	lSock := asMap(t, lAddr, "listener socket_address")
+	if !foundInternalListenerExt {
+		t.Fatal("bootstrap_extensions must enable envoy.bootstrap.internal_listener (tls_inspect/sni_ext_proc internal listeners)")
+	}
+
+	// Internal (in-process) clusters for the SNI re-check hop: each endpoint is
+	// an envoy_internal_address naming the target internal listener — no socket,
+	// nothing leaves the process.
+	for name, wantListener := range map[string]string{
+		"tls_inspect_cluster":  "tls_inspect",
+		"sni_ext_proc_cluster": "sni_ext_proc",
+	} {
+		c := byClusterName[name]
+		if c == nil {
+			t.Fatalf("missing internal cluster %s", name)
+		}
+		if c["type"] != "STATIC" {
+			t.Errorf("cluster %s type = %v, want STATIC (internal listener endpoint)", name, c["type"])
+		}
+		endpoints, _ := asMap(t, c["load_assignment"], "load_assignment")["endpoints"].([]any)
+		if len(endpoints) != 1 {
+			t.Fatalf("cluster %s must have exactly one endpoint group", name)
+		}
+		lbEndpoint := asMap(t, asMap(t, endpoints[0], "lb_endpoints group")["lb_endpoints"].([]any)[0], "lb_endpoint")
+		addr := asMap(t, asMap(t, lbEndpoint["endpoint"], "endpoint")["address"], "address")
+		if got := asMap(t, addr["envoy_internal_address"], "envoy_internal_address")["server_listener_name"]; got != wantListener {
+			t.Errorf("cluster %s endpoint = %#v, want envoy_internal_address{server_listener_name: %q}", name, addr, wantListener)
+		}
+	}
+
+	// Listeners: egress (the socket listener) plus the tls_inspect and
+	// sni_ext_proc internal listeners of the SNI re-check hop.
+	listeners, _ := statics["listeners"].([]any)
+	if len(listeners) != 3 {
+		t.Fatalf("expected 3 listeners (egress, tls_inspect, sni_ext_proc), got %d", len(listeners))
+	}
+	byListenerName := map[string]map[string]any{}
+	for _, raw := range listeners {
+		l := asMap(t, raw, "listener")
+		byListenerName[l["name"].(string)] = l
+	}
+
+	// Egress listener: loopback-only 127.0.0.1:10000 (envoy probes must be
+	// exec), a socket listener (not internal).
+	egress := byListenerName["egress"]
+	if egress == nil {
+		t.Fatal("missing egress listener")
+	}
+	if _, ok := egress["internal_listener"].(map[string]any); ok {
+		t.Fatal("egress must remain the socket listener (127.0.0.1:10000), not an internal listener")
+	}
+	lSock := asMap(t, asMap(t, egress["address"], "listener address")["socket_address"], "listener socket_address")
 	if lSock["address"] != "127.0.0.1" || lSock["port_value"] != float64(10000) {
-		t.Fatalf("listener address = %v, want 127.0.0.1:10000", lSock)
+		t.Fatalf("egress listener address = %v, want 127.0.0.1:10000", lSock)
 	}
 
 	// Filter chain: ext_proc (ExternalProcessor) before dynamic_forward_proxy,
 	// router terminal; 45s timeouts (> escalation hold); fail-closed.
-	chainFilter := asMap(t, asMap(t, listeners[0], "listener")["filter_chains"].([]any)[0], "filter_chain")
+	chainFilter := asMap(t, egress["filter_chains"].([]any)[0], "filter_chain")
 	networkFilter := asMap(t, chainFilter["filters"].([]any)[0], "network filter")
 	if networkFilter["name"] != "envoy.filters.network.http_connection_manager" {
 		t.Fatalf("filter chain entry = %v, want the http_connection_manager", networkFilter["name"])
@@ -1824,6 +1886,144 @@ func TestEnvoyBootstrapParity(t *testing.T) {
 		t.Fatalf("last http filter = %v, want the terminal router", got)
 	}
 
+	// Egress routes: the CONNECT matcher targets tls_inspect_cluster (the SNI
+	// re-check hop) — NOT dynamic_forward_proxy_cluster — while the plain-HTTP
+	// catch-all stays on dynamic_forward_proxy_cluster.
+	routeConfig := asMap(t, filters["route_config"], "route_config")
+	egressVhosts, _ := routeConfig["virtual_hosts"].([]any)
+	if len(egressVhosts) != 1 {
+		t.Fatalf("egress route_config must define exactly 1 virtual host, got %d", len(egressVhosts))
+	}
+	egressRoutes, _ := asMap(t, egressVhosts[0], "virtual host")["routes"].([]any)
+	if len(egressRoutes) != 2 {
+		t.Fatalf("egress route_config must define exactly 2 routes (connect_matcher + catch-all), got %d", len(egressRoutes))
+	}
+	connectRoute := asMap(t, asMap(t, egressRoutes[0], "connect route")["match"], "connect route match")
+	if connectRoute["connect_matcher"] == nil {
+		t.Fatal("first egress route must match connect_matcher (HTTPS CONNECT tunnels)")
+	}
+	connectTarget := asMap(t, asMap(t, egressRoutes[0], "connect route")["route"], "connect route")
+	if got := connectTarget["cluster"]; got == "dynamic_forward_proxy_cluster" {
+		t.Fatal("CONNECT route must NOT target dynamic_forward_proxy_cluster: the tunnel must hop through tls_inspect for the SNI re-check")
+	} else if got != "tls_inspect_cluster" {
+		t.Fatalf("CONNECT route cluster = %v, want tls_inspect_cluster", got)
+	}
+	httpRoute := asMap(t, asMap(t, egressRoutes[1], "http route")["match"], "http route match")
+	if httpRoute["prefix"] != "/" {
+		t.Fatalf("second egress route prefix = %v, want /", httpRoute["prefix"])
+	}
+	if got := asMap(t, asMap(t, egressRoutes[1], "http route")["route"], "http route")["cluster"]; got != "dynamic_forward_proxy_cluster" {
+		t.Fatalf("plain-HTTP route cluster = %v, want dynamic_forward_proxy_cluster", got)
+	}
+
+	// tls_inspect internal listener: the tls_inspector listener filter and a
+	// single transport_protocol: "tls" chain whose tcp_proxy re-presents the
+	// sniffed SNI as the next-hop CONNECT :authority. Fail-closed: no
+	// default_filter_chain — non-TLS payloads match no chain and close, and a
+	// missing SNI expands %REQUESTED_SERVER_NAME% to "-" (denied downstream as
+	// EGRESS_HOST_INVALID).
+	tlsInspect := byListenerName["tls_inspect"]
+	if tlsInspect == nil {
+		t.Fatal("missing tls_inspect internal listener")
+	}
+	if _, ok := tlsInspect["internal_listener"].(map[string]any); !ok {
+		t.Fatalf("tls_inspect must declare internal_listener: {} (got %#v)", tlsInspect["internal_listener"])
+	}
+	if _, ok := tlsInspect["default_filter_chain"]; ok {
+		t.Fatal("tls_inspect must not define default_filter_chain (fail-closed: non-TLS payloads must match no chain and close)")
+	}
+	tlsListenerFilters, _ := tlsInspect["listener_filters"].([]any)
+	if len(tlsListenerFilters) != 1 || asMap(t, tlsListenerFilters[0], "listener filter")["name"] != "envoy.filters.listener.tls_inspector" {
+		t.Fatalf("tls_inspect must carry exactly the envoy.filters.listener.tls_inspector listener filter, got %#v", tlsListenerFilters)
+	}
+	tlsChains, _ := tlsInspect["filter_chains"].([]any)
+	if len(tlsChains) != 1 {
+		t.Fatalf("tls_inspect must have exactly one filter chain (fail-closed: non-TLS payloads close), got %d", len(tlsChains))
+	}
+	tlsChain := asMap(t, tlsChains[0], "tls_inspect filter_chain")
+	if got := asMap(t, tlsChain["filter_chain_match"], "filter_chain_match")["transport_protocol"]; got != "tls" {
+		t.Fatalf("tls_inspect filter_chain_match.transport_protocol = %v, want \"tls\" (non-TLS payloads must not reach an upstream)", got)
+	}
+	tlsNetworkFilters, _ := tlsChain["filters"].([]any)
+	if len(tlsNetworkFilters) != 1 || asMap(t, tlsNetworkFilters[0], "network filter")["name"] != "envoy.filters.network.tcp_proxy" {
+		t.Fatalf("tls_inspect chain must contain exactly one tcp_proxy network filter, got %#v", tlsNetworkFilters)
+	}
+	tcpProxy := asMap(t, asMap(t, tlsNetworkFilters[0], "tcp_proxy filter")["typed_config"], "tcp_proxy typed_config")
+	if tcpProxy["cluster"] != "sni_ext_proc_cluster" {
+		t.Fatalf("tls_inspect tcp_proxy cluster = %v, want sni_ext_proc_cluster", tcpProxy["cluster"])
+	}
+	if got := asMap(t, tcpProxy["tunneling_config"], "tunneling_config")["hostname"]; got != "%REQUESTED_SERVER_NAME%:443" {
+		t.Fatalf("tls_inspect tcp_proxy tunneling_config.hostname = %v, want %%REQUESTED_SERVER_NAME%%:443", got)
+	}
+
+	// sni_ext_proc internal listener: the same policy chain as the outer
+	// listener (ext_proc first, 45s timeouts, fail-closed), re-run against the
+	// real sniffed SNI, with the CONNECT route on dynamic_forward_proxy_cluster.
+	sniListener := byListenerName["sni_ext_proc"]
+	if sniListener == nil {
+		t.Fatal("missing sni_ext_proc internal listener")
+	}
+	if _, ok := sniListener["internal_listener"].(map[string]any); !ok {
+		t.Fatalf("sni_ext_proc must declare internal_listener: {} (got %#v)", sniListener["internal_listener"])
+	}
+	sniChains, _ := sniListener["filter_chains"].([]any)
+	if len(sniChains) != 1 {
+		t.Fatalf("sni_ext_proc must have exactly one filter chain, got %d", len(sniChains))
+	}
+	sniFilters, _ := asMap(t, sniChains[0], "filter_chain")["filters"].([]any)
+	if len(sniFilters) != 1 || asMap(t, sniFilters[0], "network filter")["name"] != "envoy.filters.network.http_connection_manager" {
+		t.Fatalf("sni_ext_proc chain must contain exactly the http_connection_manager network filter, got %#v", sniFilters)
+	}
+	sniHCM := asMap(t, asMap(t, sniFilters[0], "hcm filter")["typed_config"], "sni_ext_proc hcm typed_config")
+	sniUpgrades, _ := sniHCM["upgrade_configs"].([]any)
+	if len(sniUpgrades) != 1 || asMap(t, sniUpgrades[0], "upgrade_config")["upgrade_type"] != "CONNECT" {
+		t.Fatalf("sni_ext_proc HCM upgrade_configs must enable CONNECT exactly once, got %#v", sniUpgrades)
+	}
+	sniHTTPFilters, _ := sniHCM["http_filters"].([]any)
+	if len(sniHTTPFilters) != 3 {
+		t.Fatalf("sni_ext_proc must have 3 http_filters (ext_proc, dynamic_forward_proxy, router), got %d", len(sniHTTPFilters))
+	}
+	for i, wantName := range []string{
+		"envoy.filters.http.ext_proc",
+		"envoy.filters.http.dynamic_forward_proxy",
+		"envoy.filters.http.router",
+	} {
+		if got := asMap(t, sniHTTPFilters[i], "sni http filter")["name"]; got != wantName {
+			t.Fatalf("sni_ext_proc http_filters[%d] = %v, want %v (order is load-bearing: policy gates DNS, router terminal)", i, got, wantName)
+		}
+	}
+	sniExtProc := asMap(t, asMap(t, sniHTTPFilters[0], "sni ext_proc filter")["typed_config"], "sni ext_proc typed_config")
+	if got := asMap(t, sniExtProc["grpc_service"], "sni grpc_service")["timeout"]; got != "45s" {
+		t.Fatalf("sni_ext_proc grpc_service.timeout = %v, want 45s (> escalation hold)", got)
+	}
+	if got := sniExtProc["message_timeout"]; got != "45s" {
+		t.Fatalf("sni_ext_proc message_timeout = %v, want 45s (> escalation hold)", got)
+	}
+	if got := sniExtProc["failure_mode_allow"]; got != false {
+		t.Fatalf("sni_ext_proc failure_mode_allow = %v, want false (fail closed)", got)
+	}
+	if got := asMap(t, asMap(t, sniExtProc["grpc_service"], "sni grpc_service")["envoy_grpc"], "sni envoy_grpc")["cluster_name"]; got != "decision-point" {
+		t.Fatalf("sni_ext_proc grpc_service.envoy_grpc.cluster_name = %v, want decision-point", got)
+	}
+	sniDFPCache := asMap(t, asMap(t, asMap(t, sniHTTPFilters[1], "sni dfp filter")["typed_config"], "sni dfp typed_config")["dns_cache_config"], "sni dns_cache_config")
+	if sniDFPCache["name"] != clusterCache["name"] || sniDFPCache["dns_lookup_family"] != "V4_ONLY" {
+		t.Fatalf("sni_ext_proc dns_cache_config = %#v, must match the cluster cache (%v/V4_ONLY)", sniDFPCache, clusterCache["name"])
+	}
+	sniVhosts, _ := asMap(t, sniHCM["route_config"], "sni route_config")["virtual_hosts"].([]any)
+	if len(sniVhosts) != 1 {
+		t.Fatalf("sni_ext_proc route_config must define exactly 1 virtual host, got %d", len(sniVhosts))
+	}
+	sniRoutes, _ := asMap(t, sniVhosts[0], "sni virtual host")["routes"].([]any)
+	if len(sniRoutes) != 1 {
+		t.Fatalf("sni_ext_proc route_config must define exactly 1 route (connect_matcher), got %d", len(sniRoutes))
+	}
+	if asMap(t, asMap(t, sniRoutes[0], "sni route")["match"], "sni route match")["connect_matcher"] == nil {
+		t.Fatal("sni_ext_proc route must match connect_matcher (the tunneled CONNECT presents :authority = <real SNI>:443)")
+	}
+	if got := asMap(t, asMap(t, sniRoutes[0], "sni route")["route"], "sni route")["cluster"]; got != "dynamic_forward_proxy_cluster" {
+		t.Fatalf("sni_ext_proc CONNECT route cluster = %v, want dynamic_forward_proxy_cluster", got)
+	}
+
 	// The vendored bootstrap is static: it carries no host policy (no
 	// allowlist data baked into the proxy config).
 	if strings.Contains(envoyBootstrapYAML, "pypi.org") || strings.Contains(envoyBootstrapYAML, "registry.npmjs.org") {
@@ -1837,9 +2037,9 @@ func envoyBootstrapHCMTypeConfig(t *testing.T, bootstrap map[string]any) map[str
 	t.Helper()
 	statics := asMap(t, bootstrap["static_resources"], "static_resources")
 	listeners, _ := statics["listeners"].([]any)
-	// Select the "egress" listener by name: the static bootstrap carries an
-	// additional EGR-11 tls-inspect internal listener next to it, while the
-	// vendored dynamic bootstrap has only this one listener.
+	// Select the "egress" listener by name: the dynamic bootstrap carries the
+	// tls_inspect and sni_ext_proc internal listeners next to it (the SNI
+	// re-check hop), while this helper only cares about the outer listener.
 	var chosen any
 	found := 0
 	for _, l := range listeners {
@@ -1971,6 +2171,8 @@ func TestInjectEnvoyAccessLogFailsClosed(t *testing.T) {
 	}
 	statics := asMap(t, base["static_resources"], "static_resources")
 	listeners := statics["listeners"].([]any)
+	// The egress listener is the outer socket listener (listeners[0]); the SNI
+	// re-check hop's internal listeners follow it.
 	chains := asMap(t, listeners[0], "listener")["filter_chains"].([]any)
 	filters := asMap(t, chains[0], "filter_chain")["filters"].([]any)
 	hcmFilter := asMap(t, filters[0], "network filter")
@@ -1980,6 +2182,7 @@ func TestInjectEnvoyAccessLogFailsClosed(t *testing.T) {
 	renamed := hcmFilter["name"].(string) + "-reordered"
 	mutated := map[string]any{"static_resources": map[string]any{
 		"listeners": []any{map[string]any{
+			"name": "egress",
 			"filter_chains": []any{map[string]any{
 				"filters": []any{map[string]any{
 					"name":         renamed,
@@ -3535,7 +3738,7 @@ func TestEgressDocsDenialConvention(t *testing.T) {
 		"deploy/envoy/proctor-bootstrap.yaml",
 		"deploy/decision-point.yaml",
 		"agentrunner-egress",
-		"cc3242fbab2414890841a0b0ae35a541fd6191e5",
+		"8d35ce1862c1ffe9d436d20535ad6af2a98d8169",
 	} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("docs/ARCHITECTURE.md is missing %q", want)
