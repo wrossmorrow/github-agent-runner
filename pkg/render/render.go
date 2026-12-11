@@ -181,13 +181,22 @@ func envoyStdoutAccessLogEntry(includeEgressMetadata bool) map[string]any {
 	}
 }
 
-// injectEnvoyAccessLog adds the stdout JSON access_log entry to the
+// injectEnvoyAccessLog adds the stdout JSON access_log entry to every
 // HttpConnectionManager of the vendored dynamic-mode Envoy bootstrap and
 // re-marshals the result. The vendored testdata file stays verbatim (parity
 // with upstream, guarded by TestEnvoyBootstrapParity / docs/SECURITY.md
 // Pitfall #6 — changes there must land upstream first); the access_log block
 // is injected at render time instead (docs/ARCHITECTURE.md, "Vendored
 // configuration").
+//
+// Two HCMs are instrumented:
+//
+//   - the outer "egress" listener (the socket-bound proxy entry point), and
+//   - the "sni_ext_proc" internal listener of the SNI re-check hop (upstream
+//     issue #76 topology): it is the hop that evaluates the *real* TLS SNI
+//     against policy, so without an access_log there its denials would never
+//     appear in Envoy's stdout audit trail — only decision-point logs and the
+//     outer tunnel-close event would record them.
 func injectEnvoyAccessLog(payload string) (string, error) {
 	var bootstrap map[string]any
 	if err := yaml.Unmarshal([]byte(payload), &bootstrap); err != nil {
@@ -198,50 +207,76 @@ func injectEnvoyAccessLog(payload string) (string, error) {
 		return "", fmt.Errorf("vendored envoy bootstrap: static_resources missing or not a mapping")
 	}
 	listeners, ok := statics["listeners"].([]any)
-	if !ok || len(listeners) != 1 {
-		return "", fmt.Errorf("vendored envoy bootstrap: expected exactly 1 listener, got %d", len(listeners))
-	}
-	listener, ok := listeners[0].(map[string]any)
 	if !ok {
-		return "", fmt.Errorf("vendored envoy bootstrap: listener[0] is not a mapping")
+		return "", fmt.Errorf("vendored envoy bootstrap: listeners missing or not a list")
 	}
-	chains, ok := listener["filter_chains"].([]any)
-	if !ok || len(chains) != 1 {
-		return "", fmt.Errorf("vendored envoy bootstrap: expected exactly 1 filter_chain, got %d", len(chains))
+	// Select the listeners to instrument by name. The vendored bootstrap
+	// carries the tls_inspect/sni_ext_proc internal listeners of the SNI
+	// re-check hop next to the outer egress listener; both the outer HCM and
+	// the sni_ext_proc HCM need the audit entry (the tls_inspect hop is a
+	// tcp_proxy with no HCM and gets no entry).
+	byName := map[string]map[string]any{}
+	for _, raw := range listeners {
+		l, ok := raw.(map[string]any)
+		if !ok {
+			return "", fmt.Errorf("vendored envoy bootstrap: listener entry is not a mapping")
+		}
+		name, _ := l["name"].(string)
+		byName[name] = l
 	}
-	chain, ok := chains[0].(map[string]any)
-	if !ok {
-		return "", fmt.Errorf("vendored envoy bootstrap: filter_chain[0] is not a mapping")
+	for _, name := range []string{"egress", "sni_ext_proc"} {
+		listener, ok := byName[name]
+		if !ok || listener == nil {
+			return "", fmt.Errorf("vendored envoy bootstrap: missing %s listener", name)
+		}
+		if err := injectAccessLogIntoHCM(listener, name); err != nil {
+			return "", err
+		}
 	}
-	filters, ok := chain["filters"].([]any)
-	if !ok || len(filters) == 0 {
-		return "", fmt.Errorf("vendored envoy bootstrap: filter_chain[0] has no filters")
-	}
-	hcm, ok := filters[0].(map[string]any)
-	if !ok {
-		return "", fmt.Errorf("vendored envoy bootstrap: first network filter is not a mapping")
-	}
-	// Fail loudly if the first network filter is not the HCM: on a future
-	// upstream re-vendor the filter order could change, and injecting into
-	// the wrong filter would silently lose HCM-level HTTP audit logging.
-	if name, _ := hcm["name"].(string); name != "envoy.filters.network.http_connection_manager" {
-		return "", fmt.Errorf("vendored envoy bootstrap: first network filter is %q, expected envoy.filters.network.http_connection_manager", name)
-	}
-	typedConfig, ok := hcm["typed_config"].(map[string]any)
-	if !ok {
-		return "", fmt.Errorf("vendored envoy bootstrap: HttpConnectionManager typed_config is not a mapping")
-	}
-	// Fail closed rather than silently discarding an upstream-configured
-	// log sink if a re-vendored bootstrap ever gains one.
-	if _, exists := typedConfig["access_log"]; exists {
-		return "", fmt.Errorf("vendored envoy bootstrap: HttpConnectionManager already declares an access_log; refusing to overwrite it")
-	}
-	typedConfig["access_log"] = []any{envoyStdoutAccessLogEntry(true)}
 	out, err := yaml.Marshal(bootstrap)
 	if err != nil {
 		return "", fmt.Errorf("re-marshal vendored envoy bootstrap after access_log injection: %w", err)
 	}
 	return string(out), nil
+}
+
+// injectAccessLogIntoHCM attaches the stdout JSON access_log entry to the
+// single HttpConnectionManager of one listener's filter chain, failing closed
+// on any shape the injection does not understand.
+func injectAccessLogIntoHCM(listener map[string]any, listenerName string) error {
+	chains, ok := listener["filter_chains"].([]any)
+	if !ok || len(chains) != 1 {
+		return fmt.Errorf("vendored envoy bootstrap: %s listener: expected exactly 1 filter_chain, got %d", listenerName, len(chains))
+	}
+	chain, ok := chains[0].(map[string]any)
+	if !ok {
+		return fmt.Errorf("vendored envoy bootstrap: %s listener: filter_chain[0] is not a mapping", listenerName)
+	}
+	filters, ok := chain["filters"].([]any)
+	if !ok || len(filters) == 0 {
+		return fmt.Errorf("vendored envoy bootstrap: %s listener: filter_chain[0] has no filters", listenerName)
+	}
+	hcm, ok := filters[0].(map[string]any)
+	if !ok {
+		return fmt.Errorf("vendored envoy bootstrap: %s listener: first network filter is not a mapping", listenerName)
+	}
+	// Fail loudly if the first network filter is not the HCM: on a future
+	// upstream re-vendor the filter order could change, and injecting into
+	// the wrong filter would silently lose HCM-level HTTP audit logging.
+	if name, _ := hcm["name"].(string); name != "envoy.filters.network.http_connection_manager" {
+		return fmt.Errorf("vendored envoy bootstrap: %s listener: first network filter is %q, expected envoy.filters.network.http_connection_manager", listenerName, name)
+	}
+	typedConfig, ok := hcm["typed_config"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("vendored envoy bootstrap: %s listener: HttpConnectionManager typed_config is not a mapping", listenerName)
+	}
+	// Fail closed rather than silently discarding an upstream-configured
+	// log sink if a re-vendored bootstrap ever gains one.
+	if _, exists := typedConfig["access_log"]; exists {
+		return fmt.Errorf("vendored envoy bootstrap: %s listener: HttpConnectionManager already declares an access_log; refusing to overwrite it", listenerName)
+	}
+	typedConfig["access_log"] = []any{envoyStdoutAccessLogEntry(true)}
+	return nil
 }
 
 // Options customizes defaults during manifest rendering.
@@ -897,7 +932,8 @@ func egressDomainsAndPorts(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 // per-deployment ConfigMap. The bootstrap carries no host policy: enforcement
 // lives in the decision-point sidecar. The vendored file itself stays
 // verbatim; the render-time payload additionally carries the injected stdout
-// JSON access_log entry on the HttpConnectionManager (injectEnvoyAccessLog,
+// JSON access_log entry on both HttpConnectionManagers — the outer egress
+// listener and the sni_ext_proc SNI re-check hop (injectEnvoyAccessLog,
 // EGR-00 item 3).
 func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, name string) (K8sObject, error) {
 	renderedBootstrap, err := injectEnvoyAccessLog(envoyBootstrapYAML)
