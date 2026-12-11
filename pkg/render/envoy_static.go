@@ -362,6 +362,11 @@ func buildStaticEnvoyBootstrapYAML(dep *v1alpha1.AgenticRunnerDeployment, tc *v1
 	pins := endpointPortsByHost(dep, mcps)
 
 	var b strings.Builder
+	if opts.egressGateEnabled() {
+		// Envoy's GenericSecretSdsApi (used by credential_injector's
+		// filesystem SDS) requires node.id and node.cluster in the bootstrap.
+		b.WriteString("node:\n  id: agentrunner-envoy\n  cluster: agentrunner-egress\n")
+	}
 	b.WriteString(`# Static Envoy egress bootstrap, generated per deployment by agentrunner
 # (static egress mode; EGR-00). Unlike the vendored dynamic-mode bootstrap
 # (pkg/render/testdata/envoy-bootstrap.yaml, which delegates every host
@@ -412,7 +417,11 @@ static_resources:
                   address:
                     envoy_internal_address:
                       server_listener_name: tls-inspect
-  listeners:
+`)
+	if opts.egressGateEnabled() {
+		b.WriteString(buildEgressGateClustersYAML(opts))
+	}
+	b.WriteString(`  listeners:
     - name: egress
       address:
         socket_address: { address: 127.0.0.1, port_value: ` + strconv.Itoa(envoyBootstrapListenerPort) + ` }
@@ -575,8 +584,14 @@ static_resources:
 	b.WriteString(indentBlock(denyRouteYAML("deny-all-plain-http", "{ prefix: \"/\" }"), 24))
 
 	// EGR-11: the tls-inspect internal listener that terminates every
-	// allowed CONNECT tunnel and enforces the tunnel's TLS SNI.
-	b.WriteString(buildStaticTLSInspectListenerYAML(domains))
+	// allowed CONNECT tunnel and enforces the tunnel's TLS SNI. When
+	// egress-gate tunneling (EGR-01) is enabled, matching tunnels hop to
+	// egress_gate_hop (credential_injector -> egress_gate) instead of
+	// sni_dynamic_forward_proxy.
+	b.WriteString(buildStaticTLSInspectListenerYAML(domains, opts.egressGateEnabled()))
+	if opts.egressGateEnabled() {
+		b.WriteString(buildEgressGateHopListenerYAML())
+	}
 
 	return b.String()
 }
@@ -597,7 +612,36 @@ const staticTLSInspectListenerName = "tls-inspect"
 // established CONNECT tunnel carries raw bytes, so an HTTP 403 body cannot
 // ride it back — the ratified 403 EGRESS_HOST_NOT_ALLOWED direct_response
 // stays at the outer HttpConnectionManager, unchanged).
-func buildStaticTLSInspectListenerYAML(domains []string) string {
+func buildStaticTLSInspectListenerYAML(domains []string, egressGate bool) string {
+	if egressGate {
+		return fmt.Sprintf(`    # EGR-11 + EGR-01 (1B-Gate): in-process internal listener that terminates
+    # every allowed CONNECT tunnel (cluster tls-inspect above) and enforces
+    # the tunnel's TLS ClientHello SNI against the merged allowlist before
+    # tunneling the verified SNI (%s:443) into egress_gate_hop (where
+    # credential_injector attaches Proxy-Authorization: Bearer <jwt> and
+    # forwards the HTTP/2 CONNECT to egress-gate). Chains that match nothing
+    # (SNI mismatch, missing SNI, or raw non-TLS bytes) are closed fail-closed
+    # before reaching egress-gate.
+    - name: %s
+      internal_listener: {}
+      listener_filters:
+        - name: envoy.filters.listener.tls_inspector
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+      filter_chains:
+        - filter_chain_match:
+            transport_protocol: "tls"
+            server_names: %s
+          filters:
+            - name: envoy.filters.network.tcp_proxy
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+                stat_prefix: egress-gate-hop
+                cluster: %s
+                tunneling_config:
+                  hostname: "%%REQUESTED_SERVER_NAME%%:443"
+`, "%REQUESTED_SERVER_NAME%", staticTLSInspectListenerName, yamlDomainList(domains), egressGateHopClusterName)
+	}
 	return fmt.Sprintf(`    # EGR-11: in-process internal listener that terminates every allowed
     # CONNECT tunnel (cluster tls-inspect above) and inspects the tunnel's
     # TLS ClientHello SNI, so the CONNECT :authority allowlist check (EGR-10a)
@@ -687,6 +731,12 @@ func sortedInts(set map[int]struct{}) []int {
 // bootstrap as the per-deployment envoy-bootstrap ConfigMap (key envoy.yaml,
 // remapped to /etc/envoy/bootstrap.yaml by the pod volume mount).
 func buildStaticEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, ns, name string, opts Options) K8sObject {
+	data := map[string]string{
+		"envoy.yaml": buildStaticEnvoyBootstrapYAML(dep, tc, mcps, opts),
+	}
+	if opts.egressGateEnabled() {
+		data[egressGateSDSFile] = egressGateSDSDocument()
+	}
 	return K8sObject{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
@@ -695,8 +745,6 @@ func buildStaticEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, t
 			"namespace": ns,
 			"labels":    commonLabels(dep),
 		},
-		"data": map[string]string{
-			"envoy.yaml": buildStaticEnvoyBootstrapYAML(dep, tc, mcps, opts),
-		},
+		"data": data,
 	}
 }

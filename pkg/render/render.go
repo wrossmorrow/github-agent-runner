@@ -348,6 +348,20 @@ type Options struct {
 	// DNS resolvers (e.g. outside the cluster on a VPC) use this to allow
 	// them; empty means cluster DNS + NodeLocal only (EGR-02).
 	EgressDNSAllowCIDRs []string
+	// EgressGateAddress is the host:port of the cluster egress-gate Service
+	// (1B-Gate / EGR-01). Empty disables egress gating (default off).
+	EgressGateAddress string
+	// EgressGateNamespace is the namespace hosting the egress-gate Service
+	// (defaults to DefaultEgressGateNamespace = "egress-gate").
+	EgressGateNamespace string
+	// EgressGateCAConfigMap is the ConfigMap name (in each runner namespace)
+	// holding the `ca.crt` bundle trusted by in-pod Envoy when dialing
+	// egress-gate over TLS. Required when EgressGateAddress is non-empty.
+	EgressGateCAConfigMap string
+	// EgressGateAudience is the projected ServiceAccount token audience
+	// requested for egress-gate TokenReview auth (defaults to
+	// DefaultEgressGateAudience = "agentrunner-egress-gate").
+	EgressGateAudience string
 }
 
 func (o Options) withDefaults() Options {
@@ -383,6 +397,14 @@ func (o Options) withDefaults() Options {
 	}
 	if strings.TrimSpace(o.EgressProctorAddress) == "" {
 		o.EgressProctorAddress = DefaultEgressProctorAddress
+	}
+	o.EgressGateAddress = strings.TrimSpace(o.EgressGateAddress)
+	if strings.TrimSpace(o.EgressGateNamespace) == "" {
+		o.EgressGateNamespace = DefaultEgressGateNamespace
+	}
+	o.EgressGateCAConfigMap = strings.TrimSpace(o.EgressGateCAConfigMap)
+	if strings.TrimSpace(o.EgressGateAudience) == "" {
+		o.EgressGateAudience = DefaultEgressGateAudience
 	}
 	if o.EgressStrictPrivateBlock == nil {
 		// EGR-05b: strict private block is default-on; the tri-state pointer
@@ -641,6 +663,11 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	if extProcUDS && dep.Spec.Agent.EgressMode() != v1alpha1.EgressModeDynamic {
 		return nil, fmt.Errorf("spec.agent.egress.extProcUnixSocket: only valid with spec.agent.egress.mode: %q (static mode renders no decision-point sidecar)", v1alpha1.EgressModeDynamic)
 	}
+	if opts.egressGateEnabled() {
+		if _, _, err := opts.parseEgressGateTarget(); err != nil {
+			return nil, err
+		}
+	}
 
 	agentCM, err := buildAgentConfigMap(dep, tc, mcps, ns, agentCMName)
 	if err != nil {
@@ -653,7 +680,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	if dynamic {
 		// Dynamic mode: the vendored static bootstrap + decision-point
 		// server-options ConfigMaps (enforcement lives in the decision-point).
-		envoyBootstrapCM, err = buildEnvoyBootstrapConfigMap(dep, ns, envoyBootstrapCMName, extProcUDS)
+		envoyBootstrapCM, err = buildEnvoyBootstrapConfigMap(dep, ns, envoyBootstrapCMName, extProcUDS, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -1059,7 +1086,7 @@ func switchExtProcEndpointToPipe(payload string) (string, error) {
 // EGR-00 item 3). When extProcUDS is set, the decision-point ext_proc cluster
 // endpoint is swapped to the pod-private Unix domain socket pipe first
 // (switchExtProcEndpointToPipe).
-func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, name string, extProcUDS bool) (K8sObject, error) {
+func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, name string, extProcUDS bool, opts Options) (K8sObject, error) {
 	bootpayload := envoyBootstrapYAML
 	if extProcUDS {
 		var err error
@@ -1072,6 +1099,17 @@ func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, nam
 	if err != nil {
 		return nil, err
 	}
+	data := map[string]string{
+		"envoy.yaml": renderedBootstrap,
+	}
+	if opts.egressGateEnabled() {
+		renderedBootstrap, err = injectEgressGateDynamic(renderedBootstrap, opts)
+		if err != nil {
+			return nil, err
+		}
+		data["envoy.yaml"] = renderedBootstrap
+		data[egressGateSDSFile] = egressGateSDSDocument()
+	}
 	return K8sObject{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
@@ -1080,9 +1118,7 @@ func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, nam
 			"namespace": ns,
 			"labels":    commonLabels(dep),
 		},
-		"data": map[string]string{
-			"envoy.yaml": renderedBootstrap,
-		},
+		"data": data,
 	}, nil
 }
 
@@ -1390,15 +1426,16 @@ func buildEnvoySidecar(opts Options, extProcUDS bool) K8sObject {
 		},
 		"startupProbe":   startupProbe,
 		"readinessProbe": readinessProbe,
-		"volumeMounts":   envoyVolumeMounts(extProcUDS),
+		"volumeMounts":   envoyVolumeMounts(opts, extProcUDS),
 	}
 }
 
 // envoyVolumeMounts returns the envoy sidecar's volumeMounts: its bootstrap
 // ConfigMap, plus — in UDS mode — the decision-point's ext_proc socket
-// directory mounted read-only (the pipe endpoint of the decision-point
-// cluster targets it).
-func envoyVolumeMounts(extProcUDS bool) []K8sObject {
+// directory mounted read-only, plus — when egress-gate tunneling (EGR-01) is
+// enabled — the projected ServiceAccount token + SDS document directory and
+// the gate CA ConfigMap (both read-only, mounted ONLY into envoy).
+func envoyVolumeMounts(opts Options, extProcUDS bool) []K8sObject {
 	mounts := []K8sObject{
 		{"name": "envoy-bootstrap", "mountPath": "/etc/envoy", "readOnly": true},
 	}
@@ -1408,6 +1445,20 @@ func envoyVolumeMounts(extProcUDS bool) []K8sObject {
 			"mountPath": decisionPointExtProcUDSDir,
 			"readOnly":  true,
 		})
+	}
+	if opts.egressGateEnabled() {
+		mounts = append(mounts,
+			K8sObject{
+				"name":      "egress-gate-token",
+				"mountPath": egressGateTokenDir,
+				"readOnly":  true,
+			},
+			K8sObject{
+				"name":      "egress-gate-ca",
+				"mountPath": egressGateCADir,
+				"readOnly":  true,
+			},
+		)
 	}
 	return mounts
 }
@@ -1470,6 +1521,9 @@ func buildAutoscalingRunnerSet(
 		// Static mode: the envoy sidecar only mounts its own bootstrap; no
 		// server-options and no kube-api-token volume.
 		volumes = append(volumes, buildEnvoyBootstrapVolume(envoyBootstrapCMName))
+	}
+	if opts.egressGateEnabled() {
+		volumes = append(volumes, buildEgressGateVolumes(envoyBootstrapCMName, opts)...)
 	}
 
 	// Every render points runner-side clients at the Envoy loopback listener

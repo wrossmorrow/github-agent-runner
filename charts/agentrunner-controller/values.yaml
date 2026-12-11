@@ -60,6 +60,15 @@ controller:
   # path. Prefer egressPrivateAllowCIDRs to re-allow specific private
   # networks instead of opting out.
   egressStrictPrivateBlock: true
+  # Opt-in 1B-Gate (EGR-01) outer egress-gate tunneling: empty
+  # egressGateAddress leaves gating off (byte-identical to pre-EGR-01 renders).
+  # When set (e.g. egress-gate.egress-gate.svc:8443), in-pod Envoy tunnels
+  # SNI-validated CONNECT traffic through egress-gate over HTTP/2 TLS with a
+  # projected ServiceAccount token mounted only in the envoy sidecar.
+  egressGateAddress: ""
+  egressGateNamespace: egress-gate
+  egressGateCAConfigMap: ""
+  egressGateAudience: agentrunner-egress-gate
 
 podAnnotations: {}
 

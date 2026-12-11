@@ -62,6 +62,18 @@ spec:
             - --egress-private-allow-cidrs={{ join "," .Values.controller.egressPrivateAllowCIDRs }}
             {{- end }}
             - --egress-strict-private-block={{ .Values.controller.egressStrictPrivateBlock }}
+            {{- if .Values.controller.egressGateAddress }}
+            - --egress-gate-address={{ .Values.controller.egressGateAddress }}
+            {{- end }}
+            {{- if .Values.controller.egressGateNamespace }}
+            - --egress-gate-namespace={{ .Values.controller.egressGateNamespace }}
+            {{- end }}
+            {{- if .Values.controller.egressGateCAConfigMap }}
+            - --egress-gate-ca-configmap={{ .Values.controller.egressGateCAConfigMap }}
+            {{- end }}
+            {{- if .Values.controller.egressGateAudience }}
+            - --egress-gate-audience={{ .Values.controller.egressGateAudience }}
+            {{- end }}
             {{- if .Values.controller.leaderElect }}
             - --leader-elect
             {{- end }}

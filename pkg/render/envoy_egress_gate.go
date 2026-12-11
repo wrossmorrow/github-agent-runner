@@ -1,0 +1,556 @@
+package render
+
+import (
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+
+	"sigs.k8s.io/yaml"
+)
+
+const (
+	// DefaultEgressGateNamespace is the default namespace hosting the
+	// egress-gate Service (used for UpstreamTlsContext SNI).
+	DefaultEgressGateNamespace = "egress-gate"
+	// DefaultEgressGateAudience is the default projected ServiceAccount token
+	// audience for egress-gate TokenReview auth (matches addons/egress-gate).
+	DefaultEgressGateAudience = "agentrunner-egress-gate"
+
+	egressGateTokenDir        = "/var/run/secrets/tokens"
+	egressGateTokenFile       = "egress-gate-token"
+	egressGateSDSFile         = "sds.yaml"
+	egressGateCADir           = "/etc/egress-gate"
+	egressGateCAFile          = "ca.crt"
+	egressGateSecretName      = "egress-gate-token"
+	egressGateClusterName     = "egress_gate"
+	egressGateHopListenerName = "egress_gate_hop"
+	egressGateHopClusterName  = "egress_gate_hop_cluster"
+)
+
+// egressGateEnabled reports whether 1B-Gate (EGR-01) outer egress-gate
+// tunneling is enabled on opts.
+func (o Options) egressGateEnabled() bool {
+	return strings.TrimSpace(o.EgressGateAddress) != ""
+}
+
+// parseEgressGateAddress validates and splits EgressGateAddress into host and
+// port, and requires EgressGateCAConfigMap whenever gating is enabled.
+func (o Options) parseEgressGateTarget() (host string, port int, err error) {
+	addr := strings.TrimSpace(o.EgressGateAddress)
+	h, pStr, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil || strings.TrimSpace(h) == "" {
+		return "", 0, fmt.Errorf("egressGateAddress %q must be host:port", o.EgressGateAddress)
+	}
+	p, convErr := strconv.Atoi(pStr)
+	if convErr != nil || p <= 0 || p > 65535 {
+		return "", 0, fmt.Errorf("egressGateAddress %q has invalid port %q", o.EgressGateAddress, pStr)
+	}
+	if strings.TrimSpace(o.EgressGateCAConfigMap) == "" {
+		return "", 0, fmt.Errorf("egressGateCAConfigMap is required when egressGateAddress (%q) is set", o.EgressGateAddress)
+	}
+	return strings.TrimSpace(h), p, nil
+}
+
+func (o Options) egressGateSNI() string {
+	ns := strings.TrimSpace(o.EgressGateNamespace)
+	if ns == "" {
+		ns = DefaultEgressGateNamespace
+	}
+	return fmt.Sprintf("egress-gate.%s.svc", ns)
+}
+
+// egressGateSDSDocument returns the composed Envoy filesystem-SDS
+// DiscoveryResponse document projected alongside the ServiceAccount token in
+// /var/run/secrets/tokens/sds.yaml. Envoy's filesystem SDS parses the path as
+// a DiscoveryResponse (not a raw JWT), and watched_directory on
+// /var/run/secrets/tokens triggers reloads whenever kubelet rotates the
+// projected token.
+func egressGateSDSDocument() string {
+	return fmt.Sprintf(`resources:
+  - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+    name: %s
+    generic_secret:
+      secret:
+        filename: %s/%s
+`, egressGateSecretName, egressGateTokenDir, egressGateTokenFile)
+}
+
+// buildEgressGateClustersYAML renders the egress_gate_hop_cluster (internal
+// address) and egress_gate (STRICT_DNS, HTTP/2, UpstreamTlsContext) cluster
+// YAML entries for the static-mode Envoy bootstrap.
+func buildEgressGateClustersYAML(opts Options) string {
+	host, port, err := opts.parseEgressGateTarget()
+	if err != nil {
+		// Callers validate opts.parseEgressGateTarget() before rendering.
+		return ""
+	}
+	return fmt.Sprintf(`    # EGR-01 (1B-Gate): internal cluster carrying SNI-checked tunnels from
+    # tls-inspect into the egress_gate_hop credential-injecting HCM.
+    - name: %s
+      type: STATIC
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: %s
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    envoy_internal_address:
+                      server_listener_name: %s
+    # EGR-01 (1B-Gate): outer stateless egress-gate Service (TLS, HTTP/2).
+    - name: %s
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      connect_timeout: 5s
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: {}
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          sni: %s
+          common_tls_context:
+            validation_context:
+              trusted_ca:
+                filename: %s/%s
+      load_assignment:
+        cluster_name: %s
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: %s
+                      port_value: %d
+`,
+		egressGateHopClusterName,
+		egressGateHopClusterName,
+		egressGateHopListenerName,
+		egressGateClusterName,
+		yamlSingleQuoted(opts.egressGateSNI()),
+		egressGateCADir,
+		egressGateCAFile,
+		egressGateClusterName,
+		yamlSingleQuoted(host),
+		port,
+	)
+}
+
+// buildEgressGateHopListenerYAML renders the egress_gate_hop internal HCM
+// listener for static mode: injects Proxy-Authorization: Bearer <jwt> from the
+// projected ServiceAccount token via credential_injector + filesystem SDS and
+// forwards the HTTP/2 CONNECT end-to-end to the egress_gate cluster.
+func buildEgressGateHopListenerYAML() string {
+	return fmt.Sprintf(`    # EGR-01 (1B-Gate): internal HCM that injects the projected SA JWT as
+    # Proxy-Authorization via credential_injector (filesystem SDS + directory
+    # watch for kubelet token rotation) and proxies the HTTP/2 CONNECT
+    # end-to-end to egress-gate (no connect_config: egress-gate is itself a
+    # CONNECT proxy and authenticates the tunnel via Proxy-Authorization).
+    - name: %s
+      internal_listener: {}
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: %s
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        json_format:
+                          method: '%%REQ(:METHOD)%%'
+                          authority: '%%REQ(:AUTHORITY)%%'
+                          response_code: '%%RESPONSE_CODE%%'
+                          response_flags: '%%RESPONSE_FLAGS%%'
+                          bytes_received: '%%BYTES_RECEIVED%%'
+                          bytes_sent: '%%BYTES_SENT%%'
+                          duration: '%%DURATION%%'
+                          upstream_host: '%%UPSTREAM_HOST%%'
+                upgrade_configs:
+                  - upgrade_type: "CONNECT"
+                http_filters:
+                  - name: envoy.filters.http.credential_injector
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector
+                      overwrite: true
+                      credential:
+                        name: envoy.http.injected_credentials.generic
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic
+                          header: Proxy-Authorization
+                          header_value_prefix: "Bearer "
+                          credential:
+                            name: %s
+                            sds_config:
+                              path_config_source:
+                                path: %s/%s
+                                watched_directory:
+                                  path: %s
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                route_config:
+                  name: %s
+                  virtual_hosts:
+                    - name: %s
+                      domains: ["*"]
+                      routes:
+                        - match:
+                            connect_matcher: {}
+                          route:
+                            cluster: %s
+                            upgrade_configs:
+                              - upgrade_type: "CONNECT"
+`,
+		egressGateHopListenerName,
+		egressGateHopListenerName,
+		egressGateSecretName,
+		egressGateTokenDir,
+		egressGateSDSFile,
+		egressGateTokenDir,
+		egressGateHopListenerName,
+		egressGateClusterName,
+		egressGateClusterName,
+	)
+}
+
+// injectEgressGateDynamic mutates the rendered dynamic-mode Envoy bootstrap to
+// route SNI-validated CONNECT tunnels from sni_ext_proc through
+// egress_gate_hop_cluster -> egress_gate_hop (credential_injector) ->
+// egress_gate. The vendored testdata file stays verbatim so
+// TestEnvoyBootstrapParity remains unaffected.
+func injectEgressGateDynamic(payload string, opts Options) (string, error) {
+	host, port, err := opts.parseEgressGateTarget()
+	if err != nil {
+		return "", err
+	}
+	var bootstrap map[string]any
+	if err := yaml.Unmarshal([]byte(payload), &bootstrap); err != nil {
+		return "", fmt.Errorf("unmarshal dynamic envoy bootstrap for egress-gate injection: %w", err)
+	}
+	// Envoy's GenericSecretSdsApi (used by credential_injector's filesystem
+	// SDS) requires node.id and node.cluster in the bootstrap.
+	if _, hasNode := bootstrap["node"]; !hasNode {
+		bootstrap["node"] = map[string]any{
+			"id":      "agentrunner-envoy",
+			"cluster": "agentrunner-egress",
+		}
+	}
+	statics, ok := bootstrap["static_resources"].(map[string]any)
+	if !ok {
+		return "", fmt.Errorf("dynamic envoy bootstrap: static_resources missing or not a mapping")
+	}
+	clusters, ok := statics["clusters"].([]any)
+	if !ok {
+		return "", fmt.Errorf("dynamic envoy bootstrap: clusters missing or not a list")
+	}
+	listeners, ok := statics["listeners"].([]any)
+	if !ok {
+		return "", fmt.Errorf("dynamic envoy bootstrap: listeners missing or not a list")
+	}
+
+	// Append egress_gate_hop_cluster and egress_gate clusters.
+	clusters = append(clusters,
+		map[string]any{
+			"name":            egressGateHopClusterName,
+			"type":            "STATIC",
+			"connect_timeout": "1s",
+			"load_assignment": map[string]any{
+				"cluster_name": egressGateHopClusterName,
+				"endpoints": []any{
+					map[string]any{
+						"lb_endpoints": []any{
+							map[string]any{
+								"endpoint": map[string]any{
+									"address": map[string]any{
+										"envoy_internal_address": map[string]any{
+											"server_listener_name": egressGateHopListenerName,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		map[string]any{
+			"name":              egressGateClusterName,
+			"type":              "STRICT_DNS",
+			"dns_lookup_family": "V4_ONLY",
+			"connect_timeout":   "5s",
+			"typed_extension_protocol_options": map[string]any{
+				"envoy.extensions.upstreams.http.v3.HttpProtocolOptions": map[string]any{
+					"@type": "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
+					"explicit_http_config": map[string]any{
+						"http2_protocol_options": map[string]any{},
+					},
+				},
+			},
+			"transport_socket": map[string]any{
+				"name": "envoy.transport_sockets.tls",
+				"typed_config": map[string]any{
+					"@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+					"sni":   opts.egressGateSNI(),
+					"common_tls_context": map[string]any{
+						"validation_context": map[string]any{
+							"trusted_ca": map[string]any{
+								"filename": egressGateCADir + "/" + egressGateCAFile,
+							},
+						},
+					},
+				},
+			},
+			"load_assignment": map[string]any{
+				"cluster_name": egressGateClusterName,
+				"endpoints": []any{
+					map[string]any{
+						"lb_endpoints": []any{
+							map[string]any{
+								"endpoint": map[string]any{
+									"address": map[string]any{
+										"socket_address": map[string]any{
+											"address":    host,
+											"port_value": port,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	)
+	statics["clusters"] = clusters
+
+	// Retarget sni_ext_proc's CONNECT route from dynamic_forward_proxy_cluster
+	// to egress_gate_hop_cluster (keeping ext_proc intact so the real SNI is
+	// still policy-checked before reaching egress_gate_hop, and omitting
+	// connect_config so CONNECT rides through to egress_gate_hop).
+	retargeted := false
+	for _, raw := range listeners {
+		l, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, _ := l["name"].(string); name != "sni_ext_proc" {
+			continue
+		}
+		if err := retargetSNIExtProcToGateHop(l); err != nil {
+			return "", err
+		}
+		retargeted = true
+		break
+	}
+	if !retargeted {
+		return "", fmt.Errorf("dynamic envoy bootstrap: missing sni_ext_proc listener for egress-gate wiring")
+	}
+
+	// Append the egress_gate_hop internal listener (with access_log + credential_injector).
+	listeners = append(listeners, buildEgressGateHopListenerObject(true))
+	statics["listeners"] = listeners
+
+	out, err := yaml.Marshal(bootstrap)
+	if err != nil {
+		return "", fmt.Errorf("re-marshal dynamic envoy bootstrap after egress-gate injection: %w", err)
+	}
+	return string(out), nil
+}
+
+func retargetSNIExtProcToGateHop(listener map[string]any) error {
+	chains, ok := listener["filter_chains"].([]any)
+	if !ok || len(chains) != 1 {
+		return fmt.Errorf("dynamic envoy bootstrap: sni_ext_proc: expected 1 filter_chain, got %d", len(chains))
+	}
+	chain, ok := chains[0].(map[string]any)
+	if !ok {
+		return fmt.Errorf("dynamic envoy bootstrap: sni_ext_proc: filter_chain[0] not a mapping")
+	}
+	filters, ok := chain["filters"].([]any)
+	if !ok || len(filters) == 0 {
+		return fmt.Errorf("dynamic envoy bootstrap: sni_ext_proc: no filters")
+	}
+	hcm, ok := filters[0].(map[string]any)
+	if !ok {
+		return fmt.Errorf("dynamic envoy bootstrap: sni_ext_proc: filter[0] not a mapping")
+	}
+	tc, ok := hcm["typed_config"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("dynamic envoy bootstrap: sni_ext_proc: typed_config not a mapping")
+	}
+	// Drop dynamic_forward_proxy from sni_ext_proc's http_filters so no
+	// in-pod upstream DNS lookup is attempted before egress_gate_hop.
+	if httpFilters, ok := tc["http_filters"].([]any); ok {
+		kept := make([]any, 0, len(httpFilters))
+		for _, f := range httpFilters {
+			fm, ok := f.(map[string]any)
+			if ok && fm["name"] == "envoy.filters.http.dynamic_forward_proxy" {
+				continue
+			}
+			kept = append(kept, f)
+		}
+		tc["http_filters"] = kept
+	}
+	rc, ok := tc["route_config"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("dynamic envoy bootstrap: sni_ext_proc: route_config not a mapping")
+	}
+	vhosts, ok := rc["virtual_hosts"].([]any)
+	if !ok || len(vhosts) == 0 {
+		return fmt.Errorf("dynamic envoy bootstrap: sni_ext_proc: virtual_hosts missing")
+	}
+	vh, ok := vhosts[0].(map[string]any)
+	if !ok {
+		return fmt.Errorf("dynamic envoy bootstrap: sni_ext_proc: virtual_hosts[0] not a mapping")
+	}
+	routes, ok := vh["routes"].([]any)
+	if !ok || len(routes) == 0 {
+		return fmt.Errorf("dynamic envoy bootstrap: sni_ext_proc: routes missing")
+	}
+	r0, ok := routes[0].(map[string]any)
+	if !ok {
+		return fmt.Errorf("dynamic envoy bootstrap: sni_ext_proc: routes[0] not a mapping")
+	}
+	routeAction, ok := r0["route"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("dynamic envoy bootstrap: sni_ext_proc: routes[0].route not a mapping")
+	}
+	routeAction["cluster"] = egressGateHopClusterName
+	// End-to-end CONNECT upgrade to egress_gate_hop (no connect_config: {}
+	// which would terminate the CONNECT before egress_gate_hop sees it).
+	routeAction["upgrade_configs"] = []any{
+		map[string]any{
+			"upgrade_type": "CONNECT",
+		},
+	}
+	return nil
+}
+
+func buildEgressGateHopListenerObject(includeEgressMetadata bool) map[string]any {
+	return map[string]any{
+		"name":              egressGateHopListenerName,
+		"internal_listener": map[string]any{},
+		"filter_chains": []any{
+			map[string]any{
+				"filters": []any{
+					map[string]any{
+						"name": "envoy.filters.network.http_connection_manager",
+						"typed_config": map[string]any{
+							"@type":       "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+							"stat_prefix": egressGateHopListenerName,
+							"access_log":  []any{envoyStdoutAccessLogEntry(includeEgressMetadata)},
+							"upgrade_configs": []any{
+								map[string]any{"upgrade_type": "CONNECT"},
+							},
+							"http_filters": []any{
+								map[string]any{
+									"name": "envoy.filters.http.credential_injector",
+									"typed_config": map[string]any{
+										"@type":     "type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector",
+										"overwrite": true,
+										"credential": map[string]any{
+											"name": "envoy.http.injected_credentials.generic",
+											"typed_config": map[string]any{
+												"@type":               "type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic",
+												"header":              "Proxy-Authorization",
+												"header_value_prefix": "Bearer ",
+												"credential": map[string]any{
+													"name": egressGateSecretName,
+													"sds_config": map[string]any{
+														"path_config_source": map[string]any{
+															"path": egressGateTokenDir + "/" + egressGateSDSFile,
+															"watched_directory": map[string]any{
+																"path": egressGateTokenDir,
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+								map[string]any{
+									"name": "envoy.filters.http.router",
+									"typed_config": map[string]any{
+										"@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router",
+									},
+								},
+							},
+							"route_config": map[string]any{
+								"name": egressGateHopListenerName,
+								"virtual_hosts": []any{
+									map[string]any{
+										"name":    egressGateClusterName,
+										"domains": []any{"*"},
+										"routes": []any{
+											map[string]any{
+												"match": map[string]any{
+													"connect_matcher": map[string]any{},
+												},
+												"route": map[string]any{
+													"cluster": egressGateClusterName,
+													"upgrade_configs": []any{
+														map[string]any{
+															"upgrade_type": "CONNECT",
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+// buildEgressGateVolumes returns the two pod volumes required when egress-gate
+// tunneling is enabled: the projected ServiceAccount token + SDS document
+// volume (mounted only into envoy) and the gate CA ConfigMap volume (mounted
+// only into envoy).
+func buildEgressGateVolumes(envoyBootstrapCMName string, opts Options) []K8sObject {
+	return []K8sObject{
+		{
+			"name": "egress-gate-token",
+			"projected": K8sObject{
+				"sources": []K8sObject{
+					{
+						"serviceAccountToken": K8sObject{
+							"audience":          opts.EgressGateAudience,
+							"expirationSeconds": 3600,
+							"path":              egressGateTokenFile,
+						},
+					},
+					{
+						"configMap": K8sObject{
+							"name": envoyBootstrapCMName,
+							"items": []K8sObject{
+								{"key": egressGateSDSFile, "path": egressGateSDSFile},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			"name": "egress-gate-ca",
+			"configMap": K8sObject{
+				"name": opts.EgressGateCAConfigMap,
+				"items": []K8sObject{
+					{"key": egressGateCAFile, "path": egressGateCAFile},
+				},
+			},
+		},
+	}
+}

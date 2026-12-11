@@ -148,6 +148,18 @@
         "egressStrictPrivateBlock": {
           "type": "boolean"
         },
+        "egressGateAddress": {
+          "type": "string"
+        },
+        "egressGateNamespace": {
+          "type": "string"
+        },
+        "egressGateCAConfigMap": {
+          "type": "string"
+        },
+        "egressGateAudience": {
+          "type": "string"
+        },
         "metricsBindAddress": {
           "type": "string",
           "minLength": 1
