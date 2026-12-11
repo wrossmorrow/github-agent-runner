@@ -1,6 +1,6 @@
 # Network Egress & Sandbox Security Tracking
 
-This document tracks network egress controls, L7 proxy enforcement gaps, and cross-container / sideband exfiltration vectors in the Kubernetes resources rendered by `pkg/render` (and reconciled by `agentrunner-controller`).
+This document tracks L3/L4 `NetworkPolicy` and pod-network controls, L7 proxy / TLS SNI enforcement gaps, container and credential boundaries, and cross-container / sideband exfiltration vectors in the Kubernetes resources rendered by `pkg/render` (and reconciled by `agentrunner-controller`).
 
 **Design constraints:**
 - Must remain **generic Kubernetes** (`networking.k8s.io/v1` `NetworkPolicy`, standard Pod/RBAC primitives—no CNI-vendor CRDs required) while staying **GKE Autopilot compatible** (no `CAP_NET_ADMIN` / privileged init containers, non-root containers).
