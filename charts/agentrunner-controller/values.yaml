@@ -66,9 +66,12 @@ controller:
   # SNI-validated CONNECT traffic through egress-gate over HTTP/2 TLS with a
   # projected ServiceAccount token mounted only in the envoy sidecar, and the
   # rendered NetworkPolicy gains a TCP egress rule for the gate port scoped to
-  # egressGateNamespace (egress-gate pods) — required because the gate
+  # the gate namespace — required because the gate
   # ClusterIP is inside the RFC1918 range that strict private-block mode
-  # excludes. Scope note: only CONNECT/HTTPS tunnels transit the gate; plain
+  # excludes. The gate namespace used for both the rule and the UpstreamTlsContext
+  # SNI (egress-gate.<ns>.svc) is taken from egressGateNamespace unless the
+  # egressGateAddress host itself is cluster-scoped DNS (<svc>.<ns>.svc), in
+  # which case its namespace component wins. Scope note: only CONNECT/HTTPS tunnels transit the gate; plain
   # HTTP absolute-form requests still bypass it (and therefore never see the
   # credential_injector hop).
   egressGateAddress: ""

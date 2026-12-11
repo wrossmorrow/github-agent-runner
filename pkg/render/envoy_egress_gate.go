@@ -52,12 +52,14 @@ func (o Options) parseEgressGateTarget() (host string, port int, err error) {
 	return strings.TrimSpace(h), p, nil
 }
 
-// egressGateSelectorNamespace returns the namespace the NetworkPolicy
-// egress-gate rule is scoped to: when the EgressGateAddress host is a
-// cluster service DNS name (<svc>.<ns>.svc...), its namespace component wins
-// (so an address pointing at a gate deployed outside EgressGateNamespace is
-// still reachable), otherwise the configured EgressGateNamespace (defaulted to
-// DefaultEgressGateNamespace) applies.
+// egressGateSelectorNamespace returns the namespace the egress-gate lives in:
+// when the EgressGateAddress host is a cluster service DNS name
+// (<svc>.<ns>.svc...), its namespace component wins (so an address pointing at
+// a gate deployed outside EgressGateNamespace is still reachable), otherwise
+// the configured EgressGateNamespace (defaulted to DefaultEgressGateNamespace)
+// applies. Both the NetworkPolicy egress-gate rule and the UpstreamTlsContext
+// SNI (see egressGateSNI) derive from this single function, so the two can
+// never disagree about where the gate lives.
 func (o Options) egressGateSelectorNamespace() string {
 	if host, _, err := o.parseEgressGateTarget(); err == nil {
 		if ns := clusterServiceNamespace(host); ns != "" {
@@ -70,12 +72,15 @@ func (o Options) egressGateSelectorNamespace() string {
 	return DefaultEgressGateNamespace
 }
 
+// egressGateSNI returns the UpstreamTlsContext SNI for the egress_gate
+// cluster. The namespace is derived exactly like the NetworkPolicy egress rule
+// (egressGateSelectorNamespace), so a cluster-scoped address such as
+// egress-gate.custom-gate.svc:8443 produces SNI egress-gate.custom-gate.svc
+// matching the opened netpol namespace instead of a mismatched
+// egress-gate.<EgressGateNamespace>.svc that would fail the gate cert's SAN
+// check (fail-closed but dead on arrival).
 func (o Options) egressGateSNI() string {
-	ns := strings.TrimSpace(o.EgressGateNamespace)
-	if ns == "" {
-		ns = DefaultEgressGateNamespace
-	}
-	return fmt.Sprintf("egress-gate.%s.svc", ns)
+	return fmt.Sprintf("egress-gate.%s.svc", o.egressGateSelectorNamespace())
 }
 
 // egressGateSDSDocument returns the composed Envoy filesystem-SDS
@@ -483,8 +488,10 @@ func buildEgressGateHopListenerObject(includeEgressMetadata bool) map[string]any
 										"credential": map[string]any{
 											"name": "envoy.http.injected_credentials.generic",
 											"typed_config": map[string]any{
-												"@type":               "type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic",
-												"header":              "Proxy-Authorization",
+												"@type":  "type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic",
+												"header": "Proxy-Authorization",
+												// header_value_prefix: upstream field 3 of Generic (Envoy >= v1.37);
+												// the gate requires the "Bearer " scheme — keep (see the static-mode copy).
 												"header_value_prefix": "Bearer ",
 												"credential": map[string]any{
 													"name": egressGateSecretName,

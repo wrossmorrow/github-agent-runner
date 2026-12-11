@@ -352,7 +352,10 @@ type Options struct {
 	// (1B-Gate / EGR-01). Empty disables egress gating (default off).
 	EgressGateAddress string
 	// EgressGateNamespace is the namespace hosting the egress-gate Service
-	// (defaults to DefaultEgressGateNamespace = "egress-gate").
+	// (defaults to DefaultEgressGateNamespace = "egress-gate"). It scopes the
+	// NetworkPolicy egress rule and the UpstreamTlsContext SNI; a namespace
+	// embedded in a cluster-scoped EgressGateAddress (<svc>.<ns>.svc) takes
+	// precedence over this value for both (see egressGateSelectorNamespace).
 	EgressGateNamespace string
 	// EgressGateCAConfigMap is the ConfigMap name (in each runner namespace)
 	// holding the `ca.crt` bundle trusted by in-pod Envoy when dialing

@@ -169,6 +169,9 @@ func TestRenderEgressGateStaticMode(t *testing.T) {
 		"envoy.filters.http.credential_injector",
 		"Proxy-Authorization",
 		"Bearer ",
+		// header_value_prefix (Generic field 3, Envoy >= v1.37) must survive
+		// renders: egress-gate auth requires the "Bearer " scheme.
+		"header_value_prefix",
 		"/var/run/secrets/tokens/sds.yaml",
 		"watched_directory",
 		"cluster: egress_gate",
@@ -238,8 +241,15 @@ func TestRenderEgressGateDynamicMode(t *testing.T) {
 	if strings.Contains(string(sniYAML), "connect_config") {
 		t.Fatalf("sni_ext_proc should omit connect_config when forwarding to egress_gate_hop:\n%s", sniYAML)
 	}
-	if _, ok := listeners["egress_gate_hop"]; !ok {
+	hopListener, ok := listeners["egress_gate_hop"]
+	if !ok {
 		t.Fatalf("dynamic gating bootstrap missing egress_gate_hop listener")
+	}
+	// The dynamic-mode hop listener must carry the same credential_injector
+	// Generic credential (with header_value_prefix) as the static mode.
+	hopYAML, _ := yaml.Marshal(hopListener)
+	if !strings.Contains(string(hopYAML), "header_value_prefix") || !strings.Contains(string(hopYAML), "Bearer ") {
+		t.Fatalf("dynamic egress_gate_hop missing header_value_prefix/Bearer injection:\n%s", hopYAML)
 	}
 
 	assertEgressGatePodMounts(t, bundle, DefaultEgressGateAudience, "egress-gate-ca", true)
@@ -462,6 +472,103 @@ func TestRenderEgressGateNetworkPolicyRule(t *testing.T) {
 			if nsLabels["kubernetes.io/metadata.name"] == "egress-gate" {
 				t.Fatalf("gating-off render unexpectedly carries an egress-gate namespace rule: %#v", rule)
 			}
+		}
+	}
+}
+
+// TestRenderEgressGateSNIMatchesNetpolNamespace pins the review fix that the
+// UpstreamTlsContext SNI and the NetworkPolicy egress rule derive the gate
+// namespace from the same function (egressGateSelectorNamespace): a
+// cluster-scoped address wins for BOTH, and a non-cluster-scoped address
+// falls back to EgressGateNamespace for both. Previously egressGateSNI
+// ignored the address, so a cross-namespace gate address opened the netpol to
+// the address namespace while Envoy still sent the flag namespace's SNI,
+// failing the gate cert's SAN check (fail-closed but dead on arrival).
+func TestRenderEgressGateSNIMatchesNetpolNamespace(t *testing.T) {
+	cases := []struct {
+		name        string
+		address     string
+		flagNS      string
+		wantSNI     string
+		wantNetpolN string
+	}{
+		{
+			name:        "cluster-scoped address beats default flag namespace",
+			address:     "egress-gate.custom-gate.svc:8443",
+			flagNS:      "", // defaulted to egress-gate by Options validation
+			wantSNI:     "egress-gate.custom-gate.svc",
+			wantNetpolN: "custom-gate",
+		},
+		{
+			name:        "cluster-scoped address beats explicit flag namespace",
+			address:     "egress-gate.custom-gate.svc:8443",
+			flagNS:      "egress-gate",
+			wantSNI:     "egress-gate.custom-gate.svc",
+			wantNetpolN: "custom-gate",
+		},
+		{
+			name:        "non-cluster-scoped address uses flag namespace for both",
+			address:     "10.96.7.42:8443",
+			flagNS:      "gate-alt",
+			wantSNI:     "egress-gate.gate-alt.svc",
+			wantNetpolN: "gate-alt",
+		},
+	}
+
+	for _, tc := range cases {
+		for _, mode := range []string{v1alpha1.EgressModeStatic, v1alpha1.EgressModeDynamic} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				dep, tcIn := sampleInputs()
+				dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: mode}
+				bundle, err := Render(dep, tcIn, Options{
+					EgressGateAddress:     tc.address,
+					EgressGateNamespace:   tc.flagNS,
+					EgressGateCAConfigMap: "egress-gate-ca",
+				})
+				if err != nil {
+					t.Fatalf("Render(%s): %v", mode, err)
+				}
+
+				// SNI on the egress_gate cluster must match wantSNI.
+				cm := findEnvoyBootstrapCM(t, bundle)
+				var boot map[string]any
+				if err := yaml.Unmarshal([]byte(cm["data"].(map[string]string)["envoy.yaml"]), &boot); err != nil {
+					t.Fatalf("unmarshal bootstrap: %v", err)
+				}
+				clusters := indexByName(boot["static_resources"].(map[string]any)["clusters"].([]any))
+				gateCluster, ok := clusters["egress_gate"]
+				if !ok {
+					t.Fatalf("missing egress_gate cluster")
+				}
+				ts := gateCluster["transport_socket"].(map[string]any)["typed_config"].(map[string]any)
+				if got := ts["sni"]; got != tc.wantSNI {
+					t.Fatalf("egress_gate SNI = %v, want %s", got, tc.wantSNI)
+				}
+
+				// NetworkPolicy must open the gate namespace the SNI implies.
+				var gateNS string
+				for _, rule := range envoyNetPolicyRules(t, bundle) {
+					for _, entry := range rule["to"].([]K8sObject) {
+						sel, ok := entry["namespaceSelector"].(K8sObject)
+						if !ok {
+							continue
+						}
+						pod, ok := entry["podSelector"].(K8sObject)
+						if !ok {
+							continue
+						}
+						nsLabels, _ := sel["matchLabels"].(map[string]string)
+						podLabels, _ := pod["matchLabels"].(map[string]string)
+						if nsLabels["kubernetes.io/metadata.name"] != "" &&
+							podLabels["app.kubernetes.io/name"] == "egress-gate" {
+							gateNS = nsLabels["kubernetes.io/metadata.name"]
+						}
+					}
+				}
+				if gateNS != tc.wantNetpolN {
+					t.Fatalf("NetworkPolicy gate namespace = %q, want %q", gateNS, tc.wantNetpolN)
+				}
+			})
 		}
 	}
 }

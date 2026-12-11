@@ -390,6 +390,8 @@ docker run --rm -v "$PWD/envoy.yaml:/etc/envoy/bootstrap.yaml:ro" \
 
 Note what validation cannot catch: `--mode validate` never reads the SDS files, so a mis-wired secret delivery (e.g. pointing filesystem SDS at the raw JWT instead of the composed `sds.yaml` document) validates cleanly and then 401s every CONNECT at runtime. Exercise one allowed `CONNECT` after deploying and confirm the tunnel opens before rolling out to all runners.
 
+**`header_value_prefix` requires Envoy ≥ v1.37.** The field is `field 3` of `envoy.extensions.http.injected_credentials.generic.v3.Generic` and exists in the upstream API from tag `v1.37.0` through `v1.40.x` and `main` (checked against `api/envoy/extensions/http/injected_credentials/generic/v3/generic.proto` at each tag), so the pinned `envoyproxy/envoy:v1.40-latest` image accepts it. Envoys older than v1.37 — including the pre-#290 config-validator image bake, which pinned the EOL v1.32.2 binary — report it as `no such field: 'header_value_prefix'`; if a validator sandbox rejects the field on every version, check that the sandbox image actually contains the pinned Envoy binaries (`envoy --version`) rather than a stale bake. Do not drop the field to silence a stale validator: `egress-gate` auth requires the `Bearer ` scheme (`addons/egress-gate/internal/auth` `ExtractBearer`), so an unprefixed header fails every tunnel.
+
 ---
 
 ## Verification
