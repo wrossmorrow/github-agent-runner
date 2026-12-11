@@ -1413,3 +1413,171 @@ func TestRunReadOnlyDeploymentUninspectableBuildCacheWarns(t *testing.T) {
 		t.Fatalf("expected uninspectable-cache warning, got %q", got.Message)
 	}
 }
+
+// ---- Egress-gate checks (EGR-01 1B-Gate) ----
+
+// addEgressGateMocks registers the kubectl responses for a healthy gate
+// rollout: the gate Service + ready endpoints in namespace egress-gate, the
+// runner namespace with the given gate-peer label value ("" = label absent),
+// and the rendered runner NetworkPolicies carrying netpolJSON.
+func addEgressGateMocks(m *mockRunner, peerLabel string, netpolJSON string) {
+	m.responses["kubectl get service egress-gate -n egress-gate -o name"] = mockResp{stdout: "service/egress-gate\n"}
+	m.responses["kubectl get endpoints egress-gate -n egress-gate -o json"] = mockResp{
+		stdout: `{"subsets":[{"addresses":[{"ip":"10.0.0.5"}],"notReadyAddresses":[]}]}`,
+	}
+	nsJSON := `{"metadata":{"name":"actions-runners"`
+	if peerLabel != "" {
+		nsJSON += `,"labels":{"agentrunner.io/egress-gate-peers":"` + peerLabel + `"}}}`
+	} else {
+		nsJSON += `,"labels":{"kubernetes.io/metadata.name":"actions-runners"}}}`
+	}
+	m.responses["kubectl get namespace actions-runners -o json"] = mockResp{stdout: nsJSON}
+	for _, dep := range []string{"review-runner", "author-runner"} {
+		m.responses["kubectl get networkpolicy "+dep+"-egress -n actions-runners -o json"] = mockResp{stdout: netpolJSON}
+	}
+}
+
+// gatedNetpolJSON is a rendered-gated-policy shape: only kube-dns, the
+// cluster-endpoint rules, and the scoped gate rule — no 0.0.0.0/0.
+const gatedNetpolJSON = `{"spec":{"egress":[{"ports":[{"port":53,"protocol":"UDP"}],"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}}}]},{"ports":[{"port":8443,"protocol":"TCP"}],"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"egress-gate"}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":"egress-gate"}}}]}]}}`
+
+func TestRunEgressGateHealthy(t *testing.T) {
+	m := healthyMockRunner()
+	addEgressGateMocks(m, "true", gatedNetpolJSON)
+	report, err := Run(context.Background(), m, Options{
+		Repo:                     "acme/demo",
+		EgressStrictPrivateBlock: true,
+		EgressGateAddress:        "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.egress_gate")
+	if got.Status != StatusPass {
+		t.Fatalf("expected k8s.egress_gate PASS, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if report.Summary.Fail != 0 || report.Summary.Warn != 0 {
+		var buf bytes.Buffer
+		_ = report.FormatText(&buf)
+		t.Fatalf("expected 0 FAIL/WARN on a healthy gated cluster, got fail=%d warn=%d:\n%s",
+			report.Summary.Fail, report.Summary.Warn, buf.String())
+	}
+}
+
+func TestRunEgressGateMissingServiceFails(t *testing.T) {
+	m := healthyMockRunner()
+	addEgressGateMocks(m, "true", gatedNetpolJSON)
+	delete(m.responses, "kubectl get service egress-gate -n egress-gate -o name")
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.egress_gate.service")
+	if got.Status != StatusFail {
+		t.Fatalf("expected k8s.egress_gate.service FAIL, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "egress-gate/egress-gate") {
+		t.Fatalf("expected gate Service name/namespace in message, got %q", got.Message)
+	}
+}
+
+func TestRunEgressGateNoReadyEndpointsFails(t *testing.T) {
+	m := healthyMockRunner()
+	addEgressGateMocks(m, "true", gatedNetpolJSON)
+	m.responses["kubectl get endpoints egress-gate -n egress-gate -o json"] = mockResp{
+		stdout: `{"subsets":[{"notReadyAddresses":[{"ip":"10.0.0.5"}]}]}`,
+	}
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.egress_gate.endpoints")
+	if got.Status != StatusFail {
+		t.Fatalf("expected k8s.egress_gate.endpoints FAIL, got %s (msg=%q)", got.Status, got.Message)
+	}
+}
+
+func TestRunEgressGateMissingNamespaceLabelFails(t *testing.T) {
+	m := healthyMockRunner()
+	addEgressGateMocks(m, "", gatedNetpolJSON)
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.egress_gate.namespace.actions-runners")
+	if got.Status != StatusFail {
+		t.Fatalf("expected k8s.egress_gate.namespace.actions-runners FAIL, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Hint, "agentrunner.io/egress-gate-peers=true") {
+		t.Fatalf("expected label-fix hint, got %q", got.Hint)
+	}
+}
+
+func TestRunEgressGateNetpolWideEgressFails(t *testing.T) {
+	m := healthyMockRunner()
+	wideNetpol := `{"spec":{"egress":[{"ports":[{"port":443,"protocol":"TCP"}],"to":[{"ipBlock":{"cidr":"0.0.0.0/0","except":["169.254.169.254/32"]}}]}]}}`
+	addEgressGateMocks(m, "true", wideNetpol)
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	for _, name := range []string{"review-runner", "author-runner"} {
+		got := findCheck(t, report, "k8s.egress_gate.netpol."+name)
+		if got.Status != StatusFail {
+			t.Fatalf("expected k8s.egress_gate.netpol.%s FAIL, got %s (msg=%q)", name, got.Status, got.Message)
+		}
+	}
+}
+
+func TestRunEgressGateDriftWarnWhenGateDeployedButUnconfigured(t *testing.T) {
+	m := healthyMockRunner()
+	m.responses["kubectl get service egress-gate -n egress-gate -o name"] = mockResp{stdout: "service/egress-gate\n"}
+	report, err := Run(context.Background(), m, Options{
+		Repo:                     "acme/demo",
+		EgressStrictPrivateBlock: true,
+		// EgressGateAddress unset: gating off.
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.egress_gate.drift")
+	if got.Status != StatusWarn {
+		t.Fatalf("expected k8s.egress_gate.drift WARN, got %s (msg=%q)", got.Status, got.Message)
+	}
+}
+
+func TestEgressGateServiceNameAndSelectorNamespace(t *testing.T) {
+	cases := []struct {
+		address string
+		flagNS  string
+		wantSvc string
+		wantNS  string
+	}{
+		{"egress-gate.egress-gate.svc:8443", "", "egress-gate", "egress-gate"},
+		{"egress-gate.custom-gate.svc:8443", "egress-gate", "egress-gate", "custom-gate"},
+		{"egress-gate.custom-gate.svc.cluster.local:8443", "", "egress-gate", "custom-gate"},
+		{"gate-alt.svc:9443", "gate-flag-ns", "gate-alt", "gate-flag-ns"},
+		{"10.96.7.42:8443", "gate-alt", "egress-gate", "gate-alt"},
+		{"", "", "egress-gate", "egress-gate"},
+	}
+	for _, c := range cases {
+		if got := egressGateServiceName(c.address); got != c.wantSvc {
+			t.Errorf("egressGateServiceName(%q) = %q, want %q", c.address, got, c.wantSvc)
+		}
+		if got := egressGateSelectorNamespace(c.address, c.flagNS); got != c.wantNS {
+			t.Errorf("egressGateSelectorNamespace(%q, %q) = %q, want %q", c.address, c.flagNS, got, c.wantNS)
+		}
+	}
+}

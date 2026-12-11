@@ -886,6 +886,15 @@ func mergedEgressAllowlist(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 			addHost(h)
 		}
 	}
+	// EGR-01 (1B-Gate): once egress-gate replaces the pod's 0.0.0.0/0 egress,
+	// every dial — including ARC's own control-plane traffic from the stock
+	// runner container — rides the in-pod Envoy allowlist, so the GitHub
+	// Actions service domains ARC needs must be allowlisted in BOTH modes.
+	if opts.egressGateEnabled() {
+		for _, h := range githubActionsGatedDomains {
+			addHost(h)
+		}
+	}
 	sort.Strings(domains)
 	return domains
 }
@@ -1557,24 +1566,29 @@ func buildAutoscalingRunnerSet(
 			addNoProxy(m.runtime.URL)
 		}
 	}
+	// Gating-off byte-identical guarantee: runner and github-auth only receive
+	// the loopback NO_PROXY set (proxyEnv below) when egress-gate is enabled;
+	// agent keeps the full loopback + internal-host set.
+	const loopbackNoProxy = "localhost,127.0.0.1,::1"
 	noProxy := strings.Join(noProxyHosts, ",")
-	agentEnv := []K8sObject{
-		{"name": "HTTP_PROXY", "value": proxyAddr},
-		{"name": "HTTPS_PROXY", "value": proxyAddr},
-		{"name": "NO_PROXY", "value": noProxy},
-		{"name": "http_proxy", "value": proxyAddr},
-		{"name": "https_proxy", "value": proxyAddr},
-		{"name": "no_proxy", "value": noProxy},
-		{
+	// EGR-01 (1B-Gate): agent already proxies through the in-pod Envoy;
+	// when gating is on, runner and github-auth do too (see below), so the
+	// pod's only off-cluster egress path is Envoy -> egress-gate.
+	agentEnv := proxyEnv(proxyAddr, noProxy)
+	agentEnv = append(agentEnv,
+		K8sObject{
 			"name":  "JAVA_TOOL_OPTIONS",
 			"value": fmt.Sprintf("-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=%d -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=%d -Dhttp.nonProxyHosts=%s", proxyPort, proxyPort, strings.Join(javaNonProxyHosts, "|")),
 		},
-		{"name": "AGENTRUNNER_ADDR", "value": fmt.Sprintf("127.0.0.1:%d", opts.AgentRunnerPort)},
-		{"name": "AGENTRUNNER_CONFIG", "value": "/etc/agentrunner/config.json"},
-		{"name": "AGENTRUNNER_MODE", "value": effectiveMode(dep)},
-		{"name": "PI_CODING_AGENT_DIR", "value": "/home/node/.pi/agent"},
-		{"name": "AGENTRUNNER_CACHE_DIR", "value": SharedCachePath},
-	}
+		K8sObject{"name": "AGENTRUNNER_ADDR", "value": fmt.Sprintf("127.0.0.1:%d", opts.AgentRunnerPort)},
+		K8sObject{"name": "AGENTRUNNER_CONFIG", "value": "/etc/agentrunner/config.json"},
+		K8sObject{"name": "AGENTRUNNER_MODE", "value": effectiveMode(dep)},
+		K8sObject{"name": "PI_CODING_AGENT_DIR", "value": "/home/node/.pi/agent"},
+		K8sObject{
+			"name":  "AGENTRUNNER_CACHE_DIR",
+			"value": SharedCachePath,
+		},
+	)
 
 	if dep.Spec.Agent.Gateway.AuthSecretRef != nil {
 		key := dep.Spec.Agent.Gateway.AuthSecretRef.Key
@@ -1815,6 +1829,15 @@ func buildAutoscalingRunnerSet(
 	if repoName := extractRepoName(dep.Spec.Runner.GitHubConfigURL); repoName != "" {
 		ghAuthEnv = append(ghAuthEnv, K8sObject{"name": "GITHUB_REPO_NAME", "value": repoName})
 	}
+	if opts.egressGateEnabled() {
+		// EGR-01 (1B-Gate): github-auth mints tokens with plain curl to
+		// api.github.com (images/github-auth/github-token.sh honors
+		// HTTPS_PROXY); route it through the in-pod Envoy -> egress-gate
+		// tunnel so github-auth keeps working once 0.0.0.0/0 is gone. The
+		// loopback-only NO_PROXY set (no internal-host carve-outs) matches
+		// the runner container's gated proxy env below.
+		ghAuthEnv = append(ghAuthEnv, proxyEnv(proxyAddr, loopbackNoProxy)...)
+	}
 
 	ghAuthSidecar := K8sObject{
 		"name":            "github-auth",
@@ -1878,6 +1901,15 @@ func buildAutoscalingRunnerSet(
 			"readOnly":  true,
 		})
 	}
+	if opts.egressGateEnabled() {
+		// EGR-01 (1B-Gate): proxy ARC's stock runner container through the
+		// in-pod Envoy -> egress-gate tunnel as well: the runner's GitHub API
+		// traffic (job handshake, cache/artifact SAS URLs dialed by actions
+		// like upload-artifact and cache) must survive the 0.0.0.0/0 removal.
+		// Appended after AGENTRUNNER_RUN_TOKEN_FILE when present.
+		env, _ := runnerContainer["env"].([]K8sObject)
+		runnerContainer["env"] = append(env, proxyEnv(proxyAddr, loopbackNoProxy)...)
+	}
 	podSpec["containers"] = []K8sObject{runnerContainer}
 	if sa := strings.TrimSpace(dep.Spec.Runner.ServiceAccountName); sa != "" {
 		// An explicit runner SA takes precedence over the decision-point SA on
@@ -1922,6 +1954,22 @@ func buildAutoscalingRunnerSet(
 			"labels":    labels,
 		},
 		"spec": runnerSpec,
+	}
+}
+
+// proxyEnv renders the six HTTP(S)_PROXY/NO_PROXY env entries (uppercase +
+// lowercase variants) pointing in-pod clients at the Envoy loopback listener.
+// agent receives the full NO_PROXY set (loopback + internal gateway/
+// session-sink/MCP hosts); when egress-gate is enabled, runner and
+// github-auth receive the loopback-only set (EGR-01).
+func proxyEnv(proxyAddr, noProxy string) []K8sObject {
+	return []K8sObject{
+		{"name": "HTTP_PROXY", "value": proxyAddr},
+		{"name": "HTTPS_PROXY", "value": proxyAddr},
+		{"name": "NO_PROXY", "value": noProxy},
+		{"name": "http_proxy", "value": proxyAddr},
+		{"name": "https_proxy", "value": proxyAddr},
+		{"name": "no_proxy", "value": noProxy},
 	}
 }
 
@@ -2314,11 +2362,15 @@ func ipNetsIntersect(a, b *net.IPNet) bool {
 // (EGR-06), so the internet-wide rule carries only 443 + genuinely external
 // endpoint ports. In strict mode the proctor port stays out of the generic
 // internet rule so the namespaceSelector proctor rule is its only egress path.
-// When the opt-in egress-gate (EGR-01 1B-Gate) is enabled, an additional rule
-// allows TCP egress to the gate Service on the gate port (gate namespace via
-// namespaceSelector, egress-gate pods via podSelector); without it Envoy's
-// TLS dial to the gate — a ClusterIP the strict private block excludes and a
-// port outside the 443 allowlist — would fail closed and cut off all egress.
+// When the opt-in egress-gate (EGR-01 1B-Gate) is enabled, the internet-wide
+// 0.0.0.0/0 rule is REPLACED (not merely joined) by a TCP egress rule to the
+// gate Service on the gate port (gate namespace via namespaceSelector,
+// egress-gate pods via podSelector): every internet-facing dial rides the
+// in-pod Envoy -> egress-gate tunnel, so no 0.0.0.0/0 remains anywhere in
+// the pod policy and `curl --noproxy '*'` cannot escape on :443. Without the
+// gate rule Envoy's TLS dial to the gate — a ClusterIP the strict private
+// block excludes and a port outside the 443 allowlist — would fail closed
+// and cut off all egress.
 func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpointPorts []int, clusterEndpoints []clusterEgressEndpoint, opts Options) K8sObject {
 	dynamic := dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic
 
@@ -2371,52 +2423,61 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 			},
 			"to": dnsTo,
 		},
-		portsRule,
 	}
 
-	// Deny-by-absence: scope the internet 443/endpoint-port rule to exclude
-	// the cloud-metadata CIDRs in every render (EGR-04), so a compromised
-	// agent cannot reach IMDS or the IPv6 IMDS directly, bypassing Envoy.
-	// The rule stays IPv4-scoped (0.0.0.0/0, no ::/0) to match Envoy's
-	// V4_ONLY resolver. Strict mode (default-on, EGR-05b) additionally
-	// excludes RFC1918/link-local/CGNAT; private endpoints reached directly
-	// (NO_PROXY) are re-allowed by carving EgressPrivateAllowCIDRs out of the
-	// strict deny list below — the metadata /32s are never carved out, so
-	// IMDS stays blocked even under an over-broad allow.
-	except := append([]string{}, metadataBlockCIDRs...)
-	if strictPrivateBlockEnabled(opts) {
-		strict := strictPrivateBlockCIDRs
-		if len(opts.EgressPrivateAllowCIDRs) > 0 {
-			strict = carveAllowedCIDRs(strictPrivateBlockCIDRs, opts.EgressPrivateAllowCIDRs)
-		}
-		for _, c := range strict {
-			dup := false
-			for _, e := range except {
-				if e == c {
-					dup = true
-					break
+	// EGR-01 (1B-Gate): when egress-gate is enabled, the internet-wide
+	// portsRule is dropped entirely — the scoped gate rule rendered below is
+	// the pod's only path off-cluster (agent/runner/github-auth all proxy
+	// through the in-pod Envoy, which tunnels to the gate), so no 0.0.0.0/0
+	// remains anywhere in the rendered policy. Gating off keeps today's
+	// render byte-identical.
+	if !opts.egressGateEnabled() {
+		// Deny-by-absence: scope the internet 443/endpoint-port rule to exclude
+		// the cloud-metadata CIDRs in every render (EGR-04), so a compromised
+		// agent cannot reach IMDS or the IPv6 IMDS directly, bypassing Envoy.
+		// The rule stays IPv4-scoped (0.0.0.0/0, no ::/0) to match Envoy's
+		// V4_ONLY resolver. Strict mode (default-on, EGR-05b) additionally
+		// excludes RFC1918/link-local/CGNAT; private endpoints reached directly
+		// (NO_PROXY) are re-allowed by carving EgressPrivateAllowCIDRs out of the
+		// strict deny list below — the metadata /32s are never carved out, so
+		// IMDS stays blocked even under an over-broad allow.
+		except := append([]string{}, metadataBlockCIDRs...)
+		if strictPrivateBlockEnabled(opts) {
+			strict := strictPrivateBlockCIDRs
+			if len(opts.EgressPrivateAllowCIDRs) > 0 {
+				strict = carveAllowedCIDRs(strictPrivateBlockCIDRs, opts.EgressPrivateAllowCIDRs)
+			}
+			for _, c := range strict {
+				dup := false
+				for _, e := range except {
+					if e == c {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					except = append(except, c)
 				}
 			}
-			if !dup {
-				except = append(except, c)
-			}
 		}
-	}
-	portsRule["to"] = []K8sObject{
-		{
-			"ipBlock": K8sObject{
-				"cidr":   "0.0.0.0/0",
-				"except": except,
+		portsRule["to"] = []K8sObject{
+			{
+				"ipBlock": K8sObject{
+					"cidr":   "0.0.0.0/0",
+					"except": except,
+				},
 			},
-		},
+		}
+		egress = append(egress, portsRule)
 	}
 
 	// In-cluster endpoint egress (EGR-06): gateway/session-sink/MCP endpoints
 	// whose host is a cluster service DNS name (<svc>.<ns>.svc...) get a
 	// dedicated rule scoped to the endpoint's namespace via namespaceSelector,
-	// instead of joining the internet-wide portsRule above. Each rule carries
-	// exactly the endpoint's port, so a custom port like 8443 on an in-cluster
-	// gateway never opens :8443 to 0.0.0.0/0 for unrelated hosts.
+	// instead of joining the internet-wide portsRule above (or, under
+	// egress-gate, the in-pod Envoy tunnel). Each rule carries exactly the
+	// endpoint's port, so a custom port like 8443 on an in-cluster gateway
+	// never opens :8443 to 0.0.0.0/0 for unrelated hosts.
 	for _, ce := range clusterEndpoints {
 		egress = append(egress, K8sObject{
 			"ports": []K8sObject{{"protocol": "TCP", "port": ce.port}},
@@ -2433,13 +2494,12 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 	}
 
 	// Egress-gate egress (EGR-01 1B-Gate): when the opt-in gate is enabled,
-	// the in-pod Envoy dials the gate Service ClusterIP on the gate port.
-	// That ClusterIP sits in the RFC1918 service CIDR — excluded by the
-	// strict private block and outside the 443/endpoint-port allowlist — so
-	// without a dedicated rule Envoy's TLS connection to the gate would be
-	// denied and every gated egress tunnel would fail closed. This is
-	// intra-cluster traffic, so the rule is rendered in every mode and
-	// regardless of the strict private block, scoped by namespaceSelector
+	// the in-pod Envoy dials the gate Service ClusterIP on the gate port and
+	// the internet-wide 0.0.0.0/0 rule was dropped above, so this rule is the
+	// pod's sole path off-cluster. The gate ClusterIP sits in the RFC1918
+	// service CIDR — excluded by the strict private block — so this rule must
+	// exist regardless of mode or the strict private block. It is scoped by
+	// namespaceSelector
 	// (the gate namespace) + podSelector (egress-gate pods, per
 	// addons/egress-gate/deploy) so the gate port is never opened to
 	// 0.0.0.0/0.

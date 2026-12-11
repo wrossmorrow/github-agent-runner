@@ -284,6 +284,7 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 		checkDeploymentGuardrails(dep, report)
 	}
 	checkEgressPolicyConfig(kc, opts, report)
+	checkEgressGate(kc, matching, opts, report)
 	checkEnvoyEgress(kc, matching, opts, report)
 }
 
@@ -652,6 +653,216 @@ func checkEgressPolicyConfig(kc *k8sChecker, opts Options, report *Report) {
 			Hint:     "Enable NetworkPolicy enforcement in your CNI (NetworkPolicy support in kindnet/kind, or policy enforcement in the AWS VPC CNI) before relying on runner egress policies.",
 		})
 	}
+}
+
+// egressGatePeerNamespaceLabel is the namespace label the egress-gate
+// ingress NetworkPolicy (addons/egress-gate/deploy/networkpolicy.yaml)
+// requires on every runner namespace before gate tunnels from that
+// namespace are admitted.
+const egressGatePeerNamespaceLabel = "agentrunner.io/egress-gate-peers"
+
+// checkEgressGate verifies the egress-gate rollout (EGR-01 1B-Gate). When the
+// controller is configured with a gate address (--egress-gate-address):
+//   - the gate Service (and its endpoints) must exist in the target
+//     namespace, or every runner pod's egress tunnel is blackholed (FAIL);
+//   - every runner namespace must carry the agentrunner.io/egress-gate-peers
+//     label the gate's ingress NetworkPolicy matches on (FAIL);
+//   - the rendered runner NetworkPolicy must no longer open 0.0.0.0/0 —
+//     a stale render leaves the unproxied escape hatch open (FAIL).
+//
+// When gating is off but a gate Service is deployed, doctor warns about the
+// drift in the other direction (the gate sits unused while pods still egress
+// directly). Both directions are silent-blackhole risks, so neither direction
+// is left unreported.
+func checkEgressGate(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
+	gateNS := egressGateSelectorNamespace(opts.EgressGateAddress, opts.EgressGateNamespace)
+	gateSvc := egressGateServiceName(opts.EgressGateAddress)
+
+	if strings.TrimSpace(opts.EgressGateAddress) == "" {
+		if kc.namespacedExists("service", gateNS, gateSvc) {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       "k8s.egress_gate.drift",
+				Status:   StatusWarn,
+				Message:  fmt.Sprintf("egress-gate Service %s/%s is deployed but the gate is not configured (--egress-gate-address is unset): runner egress still goes direct to 0.0.0.0/0 and the gate is unused", gateNS, gateSvc),
+				Hint:     "Set --egress-gate-address (plus the gate CA/audience flags) to route runner egress through the gate, or remove the addons/egress-gate install.",
+			})
+		}
+		return
+	}
+
+	// 1. Gate Service + endpoints.
+	if !kc.namespacedExists("service", gateNS, gateSvc) {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.egress_gate.service",
+			Status:   StatusFail,
+			Message:  fmt.Sprintf("egress-gate Service %s/%s was not found (or could not be queried) while --egress-gate-address=%s is set: every runner pod egress tunnel would be blackholed", gateNS, gateSvc, strings.TrimSpace(opts.EgressGateAddress)),
+			Hint:     "Deploy addons/egress-gate per its README (Service named egress-gate in the gate namespace), or point --egress-gate-address at the deployed Service.",
+		})
+	} else if ready, msg := egressGateReadyEndpoints(kc, gateNS, gateSvc); msg != "" {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.egress_gate.endpoints",
+			Status:   StatusFail,
+			Message:  msg,
+			Hint:     "Confirm the egress-gate Deployment is scheduled and its pods are Ready (kubectl get pods -n " + gateNS + ").",
+		})
+	} else if ready {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.egress_gate",
+			Status:   StatusPass,
+			Message:  fmt.Sprintf("egress-gate Service %s/%s exists with ready endpoints; runner namespaces are gated", gateNS, gateSvc),
+		})
+	}
+
+	// 2. Runner namespaces must be labeled as gate peers.
+	checkedNS := map[string]bool{}
+	for _, dep := range deps {
+		ns := dep.Metadata.Namespace
+		if checkedNS[ns] {
+			continue
+		}
+		checkedNS[ns] = true
+		labels, err := kc.namespaceLabels(ns)
+		if err != nil {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       "k8s.egress_gate.namespace." + ns,
+				Status:   StatusWarn,
+				Message:  fmt.Sprintf("could not read namespace %s labels to verify the %s gate-peer label: %v", ns, egressGatePeerNamespaceLabel, err),
+				Hint:     "Manually verify: kubectl label namespace " + ns + " " + egressGatePeerNamespaceLabel + "=true",
+			})
+			continue
+		}
+		if labels[egressGatePeerNamespaceLabel] != "true" {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       "k8s.egress_gate.namespace." + ns,
+				Status:   StatusFail,
+				Message:  fmt.Sprintf("runner namespace %s is missing the %s=\"true\" label required by the egress-gate ingress NetworkPolicy: gate tunnels from this namespace would be denied", ns, egressGatePeerNamespaceLabel),
+				Hint:     "kubectl label namespace " + ns + " " + egressGatePeerNamespaceLabel + "=true",
+			})
+		}
+	}
+
+	// 3. The rendered runner NetworkPolicy must no longer open 0.0.0.0/0.
+	for _, dep := range deps {
+		name := dep.Metadata.Name + "-egress"
+		out, _, err := kc.kubectl("get", "networkpolicy", name, "-n", dep.Metadata.Namespace, "-o", "json")
+		if err != nil {
+			// Missing/unreadable policies are already FAILed by
+			// checkEgressNetworkPolicy; don't double-report.
+			continue
+		}
+		if strings.Contains(string(out), "0.0.0.0/0") {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       "k8s.egress_gate.netpol." + dep.Metadata.Name,
+				Status:   StatusFail,
+				Message:  fmt.Sprintf("egress NetworkPolicy %s/%s still contains a 0.0.0.0/0 egress rule while the egress-gate is configured: the unproxied internet escape hatch is open (stale render)", dep.Metadata.Namespace, name),
+				Hint:     "Re-render with the --egress-gate-* flags (pkg/render replaces the 0.0.0.0/0 rule with the scoped gate rule) and re-apply the NetworkPolicy.",
+			})
+		}
+	}
+}
+
+// egressGateReadyEndpoints inspects the gate Service's Endpoints object and
+// returns (hasReadyEndpoints, failMessage). failMessage is non-empty when
+// the Endpoints object is missing/unreadable or carries no ready addresses.
+func egressGateReadyEndpoints(kc *k8sChecker, ns, svc string) (hasReady bool, failMsg string) {
+	out, stderr, err := kc.kubectl("get", "endpoints", svc, "-n", ns, "-o", "json")
+	if err != nil {
+		msg := strings.TrimSpace(string(stderr))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return false, fmt.Sprintf("egress-gate Service %s/%s exists but its Endpoints could not be read: %s", ns, svc, msg)
+	}
+	var ep struct {
+		Subsets []struct {
+			Addresses         []json.RawMessage `json:"addresses"`
+			NotReadyAddresses []json.RawMessage `json:"notReadyAddresses"`
+		} `json:"subsets"`
+	}
+	if err := json.Unmarshal(out, &ep); err != nil {
+		return false, fmt.Sprintf("egress-gate Endpoints %s/%s could not be parsed: %v", ns, svc, err)
+	}
+	var readyCount, notReadyCount int
+	for _, subset := range ep.Subsets {
+		readyCount += len(subset.Addresses)
+		notReadyCount += len(subset.NotReadyAddresses)
+	}
+	if readyCount == 0 {
+		return false, fmt.Sprintf("egress-gate Service %s/%s has no ready endpoints (%d not-ready): runner egress tunnels would fail until the gate pods are Ready", ns, svc, notReadyCount)
+	}
+	return true, ""
+}
+
+// namespaceLabels returns the namespace object's metadata labels.
+func (k *k8sChecker) namespaceLabels(ns string) (map[string]string, error) {
+	out, _, err := k.kubectl("get", "namespace", ns, "-o", "json")
+	if err != nil {
+		return nil, err
+	}
+	var obj struct {
+		Metadata struct {
+			Labels map[string]string `json:"labels"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(out, &obj); err != nil {
+		return nil, err
+	}
+	return obj.Metadata.Labels, nil
+}
+
+// egressGateSelectorNamespace mirrors pkg/render's egressGateSelectorNamespace:
+// a cluster-scoped gate address (<svc>.<ns>.svc...) wins over the flag
+// namespace; otherwise the flag namespace applies (defaulted to
+// render.DefaultEgressGateNamespace).
+func egressGateSelectorNamespace(address, flagNS string) string {
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(address)); err == nil {
+		if ns := clusterServiceNamespace(host); ns != "" {
+			return ns
+		}
+	}
+	if ns := strings.TrimSpace(flagNS); ns != "" {
+		return ns
+	}
+	return render.DefaultEgressGateNamespace
+}
+
+// egressGateServiceName derives the gate Service name from the gate address
+// host (its first DNS label); IP-literal addresses fall back to the default
+// addons/egress-gate Service name (egress-gate).
+func egressGateServiceName(address string) string {
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(address)); err == nil && net.ParseIP(host) == nil {
+		if first, _, ok := strings.Cut(host, "."); ok && first != "" {
+			return first
+		}
+	}
+	return "egress-gate"
+}
+
+// clusterServiceNamespace mirrors the unexported pkg/render helper: it
+// returns the namespace component of a cluster service DNS name
+// (<svc>.<ns>.svc.<domain>) and "" for anything else (IPs, bare hostnames).
+func clusterServiceNamespace(host string) string {
+	if ip := net.ParseIP(host); ip != nil {
+		return ""
+	}
+	parts := strings.Split(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), "."), ".")
+	if len(parts) == 3 {
+		if parts[2] == "svc" && parts[1] != "" {
+			return parts[1]
+		}
+		return ""
+	}
+	if len(parts) < 4 || parts[len(parts)-3] != "svc" || parts[len(parts)-4] == "" {
+		return ""
+	}
+	return parts[len(parts)-4]
 }
 
 // kindnetDetected reports whether the kindnet CNI DaemonSets are present in
