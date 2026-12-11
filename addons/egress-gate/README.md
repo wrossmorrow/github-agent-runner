@@ -113,7 +113,13 @@ Rotation: the default validity is 365 days; re-run `gen-cert`, recreate the Secr
 
 ## Downstream integration: in-pod Envoy tunneling (`1B-Gate`)
 
-The runner pod's Envoy sidecar (`127.0.0.1:10000`, `EGR-00` static mode) owns all host/allowlist policy and forwards every allowed `CONNECT` upstream through `egress-gate` as an HTTP/2 tunnel, attaching the runner pod's projected SA token as `Proxy-Authorization`. The token must be mounted **only into the `envoy` container** (unreadable by `agent`/`runner` via filesystem or `/proc`) with `audience: agentrunner-egress-gate`.
+The runner pod's Envoy sidecar (`127.0.0.1:10000`, `EGR-00`) owns all host/allowlist policy and forwards every allowed `CONNECT` upstream through `egress-gate` as an HTTP/2 tunnel, attaching the runner pod's projected SA token as `Proxy-Authorization` via Envoy's `credential_injector` filter. The token must be mounted **only into the `envoy` container** (unreadable by `agent`/`runner` via filesystem or `/proc`) with `audience: agentrunner-egress-gate`.
+
+The ratified composition is a **three-hop chain inside the in-pod Envoy** (see the `EGR-01` / `EGR-11` mechanics in [`docs/SECURITY.md`](../../docs/SECURITY.md)):
+
+1. **Outer listener** (`127.0.0.1:10000`, HCM): enforces the merged allowlist + the `EGR-10a` port check (+ the `ext_proc` filter in dynamic mode). Its `CONNECT` routes target the `tls_inspect_cluster` internal-address cluster — not `dynamic_forward_proxy_cluster`, and not `egress-gate` directly.
+2. **`tls_inspect` internal listener** (`tls_inspector` listener filter + `server_names` filter-chain match with `transport_protocol: "tls"`): enforces the tunnel's TLS SNI against the same allowlist. Its `tcp_proxy` targets the second internal HCM listener (`egress_gate_hop`) — *not* `sni_dynamic_forward_proxy` / `dynamic_forward_proxy_cluster` (that is the static-mode direct-egress path).
+3. **`egress_gate_hop` internal listener** (HCM): runs the `credential_injector` filter (step 3 below) and forwards the HTTP/2 `CONNECT` to the `egress_gate` cluster (`http2_protocol_options` + an `UpstreamTlsContext` trusting the egress-gate CA). `egress-gate` then verifies the JWT via `TokenReview`, enforces port `443` + public IPv4 targets, strips `Proxy-Authorization`, and dials the real SNI host on `:443`.
 
 ### 1. Projected token volume (envoy container only)
 
@@ -131,13 +137,53 @@ volumes:
             audience: agentrunner-egress-gate
             expirationSeconds: 3600
             path: egress-gate-token
+        # The composed filesystem-SDS document (step 3) that carries the
+        # Secret resource. Envoy's filesystem SDS parses the file it
+        # loads as a DiscoveryResponse, so the raw projected JWT cannot
+        # be the SDS resource itself — this tiny document references the
+        # token by filename instead. kubelet refreshes projected configMap
+        # sources the same way as projected token sources.
+        - configMap:
+            name: egress-gate-sds
+            items:
+              - key: sds.yaml
+                path: sds.yaml
 ```
 
-### 2. Envoy: `egress_gate` cluster + `CONNECT` route with `tunneling_config`
+### 2. Envoy: three-hop chain (bootstrap excerpt)
 
 ```yaml
+# Required for the internal listeners (EGR-11).
+bootstrap_extensions:
+  - name: envoy.bootstrap.internal_listener
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.bootstrap.internal_listener.v3.InternalListener
+
 static_resources:
   clusters:
+    # Hop 1 -> 2: allowed CONNECT tunnels land on the SNI-inspect listener.
+    - name: tls_inspect_cluster
+      type: STATIC
+      load_assignment:
+        cluster_name: tls_inspect_cluster
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    envoy_internal_address:
+                      server_listener_name: tls_inspect
+    # Hop 2 -> 3: SNI-checked tunnels land on the credential-injecting HCM.
+    - name: egress_gate_hop_cluster
+      type: STATIC
+      load_assignment:
+        cluster_name: egress_gate_hop_cluster
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    envoy_internal_address:
+                      server_listener_name: egress_gate_hop
+    # Hop 3: the outer egress gate itself (TLS, HTTP/2).
     - name: egress_gate
       type: STRICT_DNS
       typed_extension_protocol_options:
@@ -155,51 +201,194 @@ static_resources:
               trusted_ca:
                 filename: /etc/egress-gate/ca.crt # gen-cert ca.crt (mounted read-only)
 
-  # HTTP connection manager for the sidecar listener on 127.0.0.1:10000
-  # (EGR-00 invariant: strip_any_host_port: true -- see note below)
-  #
-  # http_filters:
-  #   - name: envoy.filters.http.credential_injector
-  #     typed_config:
-  #       "@type": type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector
-  #       # File-backed credential injection: re-reads the projected token on
-  #       # rotation and adds Proxy-Authorization: Bearer <jwt> to the
-  #       # CONNECT request toward egress-gate.
-  #       file_descriptor: /etc/egress-gate/credentials/egress-gate.yaml
-  routes:
-    - match:
-        connect_matcher: {}
-      route:
-        cluster: egress_gate
-        # Establish an HTTP/2 CONNECT tunnel to egress-gate; the original
-        # CONNECT target (host:443) rides inside the tunnel and egress-gate
-        # dials it after TokenReview succeeds.
-        tunneling_config:
-          hostname: egress-gate.egress-gate.svc:8443
-          upgrade_configs:
-            - upgrade_type: CONNECT
+  listeners:
+    # Hop 1: the outer 127.0.0.1:10000 listener rendered by pkg/render
+    # (allowlisted virtual_hosts + EGR-10a port-scoped CONNECT routes; +
+    # ext_proc in dynamic mode). Each per-host CONNECT route targets
+    # tls_inspect_cluster:
+    #
+    #   routes:
+    #     - match:
+    #         connect_matcher: {}
+    #         headers: # EGR-10a: :authority host + allowed port regex
+    #           - name: ":authority"
+    #             string_match:
+    #               safe_regex:
+    #                 regex: "..."
+    #       route:
+    #         cluster: tls_inspect_cluster
+    #         upgrade_configs:
+    #           - upgrade_type: CONNECT
+    #             connect_config: {}
+    # ... plus the catch-all domains: ["*"] -> 403 EGRESS_HOST_NOT_ALLOWED
+    # direct_response fallback.
+
+    # Hop 2: internal listener that enforces the tunnel's TLS SNI (EGR-11).
+    # Chains that match nothing (SNI mismatch, missing SNI, raw non-TLS bytes)
+    # are closed fail-closed before any upstream connection is opened.
+    - name: tls_inspect
+      internal_listener: {}
+      listener_filters:
+        - name: envoy.filters.listener.tls_inspector
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+      filter_chains:
+        - filter_chain_match:
+            transport_protocol: "tls"
+            server_names: ["api.github.com", "*.github.com"] # merged allowlist
+          filters:
+            - name: envoy.filters.network.tcp_proxy
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+                stat_prefix: egress-gate-hop
+                cluster: egress_gate_hop_cluster
+                # Re-presents the sniffed SNI as the HTTP/2 CONNECT
+                # :authority toward egress_gate_hop (same pattern as the
+                # tls_inspect -> sni_ext_proc hop in the rendered static-mode
+                # bootstrap). FAIL-CLOSED: with no client SNI,
+                # %REQUESTED_SERVER_NAME% expands to "-" (Envoy's unset
+                # substitution), so the authority becomes "-:443", which
+                # egress-gate rejects — consistent with the EGR-11 posture.
+                # Do not add a fallback hostname here.
+                tunneling_config:
+                  hostname: "%REQUESTED_SERVER_NAME%:443"
+
+    # Hop 3: internal HCM that injects the projected SA token and forwards
+    # the HTTP/2 CONNECT to egress-gate.
+    - name: egress_gate_hop
+      internal_listener: {}
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: egress_gate_hop
+                # egress-gate is itself an HTTP CONNECT proxy: the hop-2
+                # tunneling_config CONNECT must reach it end-to-end (the
+                # credential_injector's Proxy-Authorization rides on the
+                # CONNECT request), so CONNECT upgrades are enabled at the
+                # HCM level, mirroring the rendered sni_ext_proc listener.
+                upgrade_configs:
+                  - upgrade_type: CONNECT
+                http_filters:
+                  - name: envoy.filters.http.credential_injector
+                    typed_config: # see step 3 below
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector
+                      credential:
+                        name: envoy.http.injected_credentials.generic
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic
+                          header: Proxy-Authorization
+                          header_value_prefix: "Bearer "
+                          credential:
+                            name: egress-gate-token
+                            sds_config:
+                              # path is the file actually loaded (the composed
+                              # sds.yaml, a valid DiscoveryResponse);
+                              # watched_directory only triggers reloads when
+                              # the projected directory changes (kubelet's
+                              # symlink swap refreshes the token).
+                              path_config_source:
+                                path: /var/run/secrets/tokens/sds.yaml
+                                watched_directory:
+                                  path: /var/run/secrets/tokens
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                route_config:
+                  name: egress_gate_hop
+                  virtual_hosts:
+                    - name: egress_gate
+                      domains: ["*"]
+                      routes:
+                        - match:
+                            connect_matcher: {}
+                          route:
+                            cluster: egress_gate
+                            # Proxy the hop-2 CONNECT to egress-gate as an
+                            # ordinary (end-to-end) upgrade — egress-gate is
+                            # itself a CONNECT proxy and authenticates the
+                            # tunnel via the injected Proxy-Authorization
+                            # header, so NO connect_config here (it would
+                            # terminate the CONNECT at this hop and strip the
+                            # request headers). egress-gate dials the original
+                            # CONNECT target (host:443) after the TokenReview
+                            # succeeds.
+                            upgrade_configs:
+                              - upgrade_type: CONNECT
 ```
 
-### 3. File-backed `credential_injector` (projected SA token → `Proxy-Authorization`)
+### 3. `credential_injector` + `generic_secret` (projected SA token → `Proxy-Authorization`)
 
-Keep the bearer credential out of the bootstrap config: a small credentials file consumed by Envoy's file-backed secret provider adds `Proxy-Authorization: Bearer <jwt>` to the CONNECT request:
+The `credential_injector` filter on the `egress_gate_hop` HCM adds `Proxy-Authorization: Bearer <jwt>` to the CONNECT request toward `egress-gate` from the SDS-managed generic secret named `egress-gate-token`. Two constraints dictate the wiring:
+
+1. **The raw projected token cannot be the SDS resource.** Envoy's filesystem SDS subscription (v1.40: `FilesystemSubscriptionImpl::refreshInternal`) parses the file it loads — `PathConfigSource.path` — as an `envoy.service.discovery.v3.DiscoveryResponse` whose resources carry the Secret; `watched_directory` is only the reload trigger, never a scan-and-parse-everything input. A bare JWT is not a `DiscoveryResponse` and never resolves, so pointing `path_config_source.path` at `/var/run/secrets/tokens/egress-gate-token` delivers nothing and `credential_injector` (default `allow_request_without_credential: false`) fails every CONNECT with 401 — dead on arrival, and `envoy --mode validate` will not catch it.
+2. **kubelet does not rotate the token in place.** It swaps the symlink/files in the projected directory, so the delivery mechanism must watch (or poll) the *directory*, not just read the token file once at startup.
+
+The workable recipe: a small **composed SDS document** (still stock Envoy primitives — no custom file-descriptor field, no credentials-file format) that wraps the token via a `generic_secret` `filename` DataSource, projected into the same directory as the token (step 1) and loaded through `sds_config.path_config_source` from step 2 (`path` points at the document, `watched_directory` on the projection directory only triggers reloads). The directory watch/poll re-reads `sds.yaml` whenever kubelet swaps the token, and the generic secret re-reads the filename each time the document is delivered:
 
 ```yaml
-# /etc/egress-gate/credentials/egress-gate.yaml (file-backed secret; Envoy
-# reloads it when the projected token rotates). The value is the projected
-# serviceAccountToken content (audience: agentrunner-egress-gate) prefixed
-# with "Bearer "; wire the token file in via your config-management layer or
-# an init step that composes it from
-# /var/run/secrets/tokens/egress-gate-token.
-headers:
-  Proxy-Authorization: "Bearer eyJhbGciOi..." # <-- projected token, file-backed
+# The composed SDS document (runner namespace: projected configMap sources
+# must live in the pod's own namespace). Create once per runner namespace:
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: egress-gate-sds
+  namespace: <runner-namespace>
+data:
+  sds.yaml: |
+    resources:
+      - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+        name: egress-gate-token
+        generic_secret:
+          secret:
+            filename: /var/run/secrets/tokens/egress-gate-token
+---
+# No static_resources.secrets entry is declared: an SDS secret whose
+# SdsSecretConfig omits sds_config resolves through the static provider
+# (one-shot read of generic_secret.secret.filename, no file watch), while
+# the watch-driven form below resolves through the filesystem provider.
+# The credential_injector filter on the egress_gate_hop HCM
+# (shown inline in the step 2 excerpt):
+- name: envoy.filters.http.credential_injector
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector
+    credential:
+      name: envoy.http.injected_credentials.generic
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic
+        header: Proxy-Authorization
+        header_value_prefix: "Bearer "
+        credential: # SdsSecretConfig, resolved from the directory watch
+          name: egress-gate-token
+          sds_config:
+            # path is the file actually loaded (the composed sds.yaml, a
+            # valid DiscoveryResponse); watched_directory is only the
+            # reload trigger for kubelet's symlink swap. Add poll_interval
+            # on path_config_source if inotify is unavailable.
+            path_config_source:
+              path: /var/run/secrets/tokens/sds.yaml
+              watched_directory:
+                path: /var/run/secrets/tokens
 ```
 
 `egress-gate` consumes the header as a bearer token (`Proxy-Authorization: Bearer <jwt>`), verifies it via `TokenReview`, then strips it before dialing upstream — nothing downstream ever sees it.
 
-### `strip_any_host_port` interplay (`EGR-00` invariant)
+### Port visibility: the `EGR-00` invariant (no port stripping)
 
-The sidecar's `HttpConnectionManager` **must** keep `strip_any_host_port: true` while `tunneling_config` routes are in play: on `CONNECT api.github.com:443` the `:authority` carries `:443` even though the sidecar listener is on `10000`, so `strip_matching_host_port` will not match allowlisted virtual hosts (see `EGR-00` in [`docs/SECURITY.md`](../../docs/SECURITY.md)). With `strip_any_host_port: true`, pair allowlisted `virtual_hosts` with an explicit `:443`/allowed-port check (`EGR-10a`) and keep the catch-all `domains: ["*"]` → `403 EGRESS_HOST_NOT_ALLOWED` fallback. The `tunneling_config` hop then carries the **original** `CONNECT host:443` target to `egress-gate` over HTTP/2, where `egress-gate` (not the sidecar listener port) defines the tunnel endpoint.
+The outer `127.0.0.1:10000` `HttpConnectionManager` must **not** set `strip_matching_host_port` or `strip_any_host_port` (the `EGR-00` critical invariant in [`docs/SECURITY.md`](../../docs/SECURITY.md)). Envoy removes the `:authority` host/authority port *before* HTTP filters and routing see the request, so enabling either option makes the `EGR-10a` port-scoped `CONNECT` check unreachable and would silently allow `CONNECT` to allowlisted hosts on **any** port. Keeping the port visible in `:authority` is what makes `EGR-10a` enforceable: each allowlisted `virtual_host` lists `host` plus `host:<allowed port>` domains, the allow route anchors on `:443` (or pinned endpoint ports), and everything else — any other port and any port-less `CONNECT` — falls through to the catch-all `domains: ["*"]` → `403 EGRESS_HOST_NOT_ALLOWED` `direct_response` fallback. The **original** `CONNECT host:443` target still rides inside the tunnel to `egress-gate` over HTTP/2, where `egress-gate` (not the sidecar listener port) defines the tunnel endpoint.
+
+### Validating the bootstrap
+
+Validate the documented config against the Envoy image the controller actually renders — `envoyproxy/envoy:v1.40-latest` (`DefaultEnvoyImage` in [`pkg/render/render.go`](../../pkg/render/render.go)) — before shipping it:
+
+```sh
+docker run --rm -v "$PWD/envoy.yaml:/etc/envoy/bootstrap.yaml:ro" \
+  envoyproxy/envoy:v1.40-latest \
+  envoy --mode validate -c /etc/envoy/bootstrap.yaml
+```
+
+Note what validation cannot catch: `--mode validate` never reads the SDS files, so a mis-wired secret delivery (e.g. pointing filesystem SDS at the raw JWT instead of the composed `sds.yaml` document) validates cleanly and then 401s every CONNECT at runtime. Exercise one allowed `CONNECT` after deploying and confirm the tunnel opens before rolling out to all runners.
 
 ---
 
