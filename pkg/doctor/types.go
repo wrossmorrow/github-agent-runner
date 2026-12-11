@@ -162,6 +162,13 @@ type Options struct {
 	// proctor; validated for dynamic-mode deployments
 	// (spec.agent.egress.mode=dynamic).
 	EgressProctorAddress string
+	// EgressProctorCAConfigMap mirrors the controller's
+	// --egress-proctor-ca-configmap flag (defaults to
+	// render.DefaultEgressProctorCAConfigMap = "proctor-ca"): the ConfigMap
+	// (in each runner namespace) carrying the ca.crt key the decision-point
+	// pins when dialing the proctor over TLS (agentrunner-envoyegress
+	// >= v0.2.0). The k8s.egress_proctor_ca check FAILs when it is missing.
+	EgressProctorCAConfigMap string
 	// KubernetesAPIEgressCIDRs lists CIDRs for Kubernetes API server egress;
 	// warned when empty and dynamic-mode deployments are present.
 	KubernetesAPIEgressCIDRs []string

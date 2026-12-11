@@ -36,6 +36,7 @@ func main() {
 	writeWorkflowsDir := flag.String("write-workflows-dir", "", "directory into which to write generated .github/workflows and automerge-policy.json")
 	force := flag.Bool("force", false, "allow overwriting existing generated workflow/policy files")
 	egressProctorAddress := flag.String("egress-proctor-address", render.DefaultEgressProctorAddress, "host:port of the central Envoy egress proctor (validated for dynamic-mode deployments with spec.agent.egress.mode=dynamic)")
+	egressProctorCAConfigMap := flag.String("egress-proctor-ca-configmap", render.DefaultEgressProctorCAConfigMap, "mirror of the controller's --egress-proctor-ca-configmap flag: ConfigMap name (in each runner namespace) carrying the proctor TLS CA bundle (ca.crt) checked for dynamic-mode deployments (agentrunner-envoyegress >= v0.2.0)")
 	kubernetesAPIEgressCIDRs := flag.String("kubernetes-api-egress-cidrs", "", "comma-separated CIDRs for Kubernetes API server egress (warns when empty and dynamic-mode deployments are present)")
 	egressStrictPrivateBlock := flag.Bool("egress-strict-private-block", true, "mirror of the render/controller flag (default on, EGR-05b): the k8s.egress_strict_private_block WARN now signals an explicit opt-out (--egress-strict-private-block=false) that leaves RFC1918 :443 egress open; prefer --egress-private-allow-cidrs to re-allow specific private ranges")
 	egressGateAddress := flag.String("egress-gate-address", "", "mirror of the controller/render --egress-gate-address flag (EGR-01 1B-Gate): host:port of the cluster egress-gate Service. When set, doctor verifies the gate Service/endpoints, the runner-namespace gate-peer label, and that rendered NetworkPolicies no longer open 0.0.0.0/0; when empty, a deployed gate Service is warned as drift.")
@@ -128,6 +129,7 @@ func main() {
 		KubeContext:              *kubeContext,
 		SkipK8s:                  *skipK8s,
 		EgressProctorAddress:     *egressProctorAddress,
+		EgressProctorCAConfigMap: *egressProctorCAConfigMap,
 		KubernetesAPIEgressCIDRs: splitCSV(*kubernetesAPIEgressCIDRs),
 		EgressStrictPrivateBlock: *egressStrictPrivateBlock,
 		EgressGateAddress:        *egressGateAddress,

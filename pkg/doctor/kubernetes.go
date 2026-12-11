@@ -293,8 +293,11 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 // spec.agent.egress.mode=dynamic (or the deprecated backend: envoy alias): the
 // EgressGrant CRD must exist in-cluster (it ships with the proctor install;
 // the decision-point informer fails closed without it), Kubernetes API egress
-// CIDRs must be configured, and the egress proctor address must be a valid
-// host:port. Static-mode deployments (the default) need no in-cluster egress
+// CIDRs must be configured, the egress proctor address must be a valid
+// host:port, and the proctor CA ConfigMap (ca.crt) must exist in each runner
+// namespace (v0.2.0 authenticated decision-point -> proctor dial; the
+// decision-point fails at startup without the pair). Static-mode deployments
+// (the default) need no in-cluster egress
 // infrastructure and are skipped.
 func checkEnvoyEgress(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
 	var envoyDeps []v1alpha1.AgenticRunnerDeployment
@@ -358,6 +361,66 @@ func checkEnvoyEgress(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, o
 			Message:  fmt.Sprintf("envoy egress proctor address %s is a valid host:port", addr),
 		})
 	}
+
+	// v0.2.0 authenticated decision-point -> proctor dial: the proctor CA
+	// ConfigMap (ca.crt) must exist in every runner namespace, or the
+	// decision-point (which requires --proctor-ca/--proctor-token, no
+	// plaintext fallback) fails at startup by design.
+	caCM := strings.TrimSpace(opts.EgressProctorCAConfigMap)
+	if caCM == "" {
+		caCM = render.DefaultEgressProctorCAConfigMap
+	}
+	var missing, present []string
+	checkedNS := map[string]struct{}{}
+	for _, dep := range envoyDeps {
+		ns := dep.Metadata.Namespace
+		if ns == "" {
+			ns = "default"
+		}
+		if _, done := checkedNS[ns]; done {
+			continue
+		}
+		checkedNS[ns] = struct{}{}
+		if proctorCAConfigMapHasCA(kc, ns, caCM) {
+			present = append(present, ns)
+		} else {
+			missing = append(missing, ns)
+		}
+	}
+	if len(missing) > 0 {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.egress_proctor_ca",
+			Status:   StatusFail,
+			Message:  fmt.Sprintf("proctor CA ConfigMap %q (key ca.crt) is missing or keyless in runner namespace(s) %s: dynamic-mode decision-points (agentrunner-envoyegress >= v0.2.0) fail at startup without --proctor-ca/--proctor-token", caCM, strings.Join(missing, ", ")),
+			Hint:     fmt.Sprintf("Add the runner namespace(s) to TLS_DISTRIBUTION_NAMESPACES in the proctor's deploy/install-proctor.sh (or distribute %s via a trust-manager Bundle); a missing CA makes the decision-point fail closed at startup by design.", caCM),
+		})
+	} else {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.egress_proctor_ca",
+			Status:   StatusPass,
+			Message:  fmt.Sprintf("proctor CA ConfigMap %q (key ca.crt) present in runner namespace(s): %s", caCM, strings.Join(present, ", ")),
+		})
+	}
+}
+
+// proctorCAConfigMapHasCA reports whether ConfigMap name exists in namespace
+// ns and carries the ca.crt key (the proctor TLS CA bundle the
+// decision-point pins for its v0.2.0 authenticated proctor dial).
+func proctorCAConfigMapHasCA(kc *k8sChecker, ns, name string) bool {
+	out, _, err := kc.kubectl("get", "configmap", name, "-n", ns, "-o", "json")
+	if err != nil {
+		return false
+	}
+	var cm struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal(out, &cm); err != nil {
+		return false
+	}
+	_, ok := cm.Data["ca.crt"]
+	return ok
 }
 
 // isValidHostPort reports whether addr parses as host:port with a non-empty

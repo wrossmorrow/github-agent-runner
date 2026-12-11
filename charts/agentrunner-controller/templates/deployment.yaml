@@ -52,6 +52,12 @@ spec:
             {{- if .Values.controller.egressProctorAddress }}
             - --egress-proctor-address={{ .Values.controller.egressProctorAddress }}
             {{- end }}
+            {{- if .Values.controller.egressProctorCAConfigMap }}
+            - --egress-proctor-ca-configmap={{ .Values.controller.egressProctorCAConfigMap }}
+            {{- end }}
+            {{- if .Values.controller.egressProctorTokenAudience }}
+            - --egress-proctor-token-audience={{ .Values.controller.egressProctorTokenAudience }}
+            {{- end }}
             {{- if .Values.controller.kubernetesAPIEgressCIDRs }}
             - --kubernetes-api-egress-cidrs={{ join "," .Values.controller.kubernetesAPIEgressCIDRs }}
             {{- end }}

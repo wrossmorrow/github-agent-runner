@@ -185,6 +185,49 @@ at that proctor service. Division of labor:
   system is by address/config only (no Go imports, no CRD handling in the
   agentrunner controller).
 
+**Authenticated decision-point → proctor channel (agentrunner-envoyegress ≥
+v0.2.0).** The decision-point dials the proctor over TLS with a pinned CA —
+`ConfigMap/proctor-ca` (key `ca.crt`, mounted `--proctor-ca`) — plus a
+projected ServiceAccount bearer scoped to the audience
+`agentrunner-egress-proctor` (mounted `--proctor-token`, TokenReview auth,
+`--auth-mode=required` on the proctor). Both flags are **required**: v0.2.0
+removed the plaintext fallback, and the decision-point fails at startup without
+the pair. The proctor install distributes the CA per caller namespace via
+`TLS_DISTRIBUTION_NAMESPACES` in `deploy/install-proctor.sh` (or a
+trust-manager Bundle) — every runner namespace must be in that list (the
+doctor's `k8s.egress_proctor_ca` check FAILs otherwise).
+
+The two credential mounts (`proctor-ca`, `proctor-token`) exist **only** in
+the decision-point container — token separation: a leaked proctor token cannot
+authenticate to the Kubernetes API, and vice versa (the kube-api-token
+projection is decision-point-only for the same reason). No NetworkPolicy rule
+backs the TLS channel: it rides the existing namespace-scoped proctor `:8443`
+rule, and the projected token is issued by the kubelet (no Kubernetes API
+egress).
+
+**Rollout order (plaintext → v0.2.0 migration).** The authenticated channel is
+a hard cutover — there is no dual-stack period:
+
+1. Install cert-manager (PKI for the proctor serving certificate; the
+   `charts/envoyegress-proctor` chart renders the same manifest).
+2. Upgrade the proctor to **v0.2.0** (TLS + `--auth-mode=required`, no opt-out)
+   and distribute the `proctor-ca` ConfigMap to every runner namespace.
+3. Roll the `agentrunner-controller` (new render emits the
+   `--proctor-ca`/`--proctor-token` args and the volumes), then restart runner
+   pods to pick up the new sidecar args.
+
+**Migration hazard:** the cutover fails closed in both directions — an old
+(plaintext) render pointed at the already-upgraded v0.2.0 proctor cannot
+complete the TLS handshake, and a new (TLS-required) render pointed at a
+not-yet-upgraded v0.1.0 proctor cannot either. Dynamic grants and escalations
+degrade to fail-closed denials until both sides run v0.2.0. Roll the proctor
+upgrade and the controller + runner-pod rollout in one maintenance window;
+never leave the two sides mismatched for longer than that.
+
+**Port contract (v0.2.0).** The proctor's `:8443` listener is gRPC-only;
+health/metrics moved to `--health-addr` (default `:8080`). Update any proctor
+probes or Prometheus scrape configs that targeted `:8443`.
+
 ### Denial convention (ratified)
 
 The authoritative definition lives in the sibling repo's

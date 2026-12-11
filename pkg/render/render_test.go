@@ -1357,7 +1357,7 @@ func TestRenderStaticEnvoyShape(t *testing.T) {
 	for _, v := range podSpec["volumes"].([]K8sObject) {
 		vols[v["name"].(string)] = v
 	}
-	for _, gone := range []string{"kube-api-token", "server-options", "egress-config"} {
+	for _, gone := range []string{"kube-api-token", "server-options", "egress-config", "proctor-ca", "proctor-token"} {
 		if _, ok := vols[gone]; ok {
 			t.Fatalf("static pod must not define the %q volume", gone)
 		}
@@ -2475,6 +2475,10 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 		"--health-addr=:8080",
 		"--server-options=/etc/envoyegress/options.yaml",
 		"--proctor-address=" + DefaultEgressProctorAddress,
+		// v0.2.0 authenticated decision-point -> proctor dial (required pair):
+		// CA pin + audience-scoped projected token.
+		"--proctor-ca=" + decisionPointProctorCAMountPath + "/ca.crt",
+		"--proctor-token=" + decisionPointProctorTokenDir + "/token",
 	}
 	if len(args) != len(wantArgs) {
 		t.Fatalf("decision-point args = %#v, want %#v", args, wantArgs)
@@ -2552,9 +2556,11 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 		t.Fatalf("envoy securityContext not hardened: %#v", envoySec)
 	}
 
-	// Volumes: server-options, envoy-bootstrap (key remap), and the projected
-	// kube-api-token trio. The projected token volume is mounted ONLY in
-	// decision-point; no container mounts a removed-egress config volume.
+	// Volumes: server-options, envoy-bootstrap (key remap), the projected
+	// kube-api-token trio, and the v0.2.0 proctor-dial pair (proctor-ca
+	// ConfigMap + proctor-token projected volume). The projected token and
+	// proctor-credential volumes are mounted ONLY in decision-point; no
+	// container mounts a removed-egress config volume.
 	vols := map[string]K8sObject{}
 	for _, v := range podSpec["volumes"].([]K8sObject) {
 		vols[v["name"].(string)] = v
@@ -2586,12 +2592,40 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 	if da := sources[2]["downwardAPI"].(K8sObject); asMap(t, da["items"].([]K8sObject)[0], "downwardAPI item")["path"] != "namespace" {
 		t.Fatalf("kube-api-token downwardAPI source = %#v", sources[2])
 	}
+	// v0.2.0 proctor-dial volumes: proctor-ca ConfigMap (ca.crt -> ca.crt)
+	// and the audience-scoped proctor-token projected volume.
+	proctorCA := vols["proctor-ca"]["configMap"].(K8sObject)
+	if proctorCA["name"] != DefaultEgressProctorCAConfigMap {
+		t.Fatalf("proctor-ca volume = %#v, want configMap %q", vols["proctor-ca"], DefaultEgressProctorCAConfigMap)
+	}
+	caItems, _ := proctorCA["items"].([]K8sObject)
+	if len(caItems) != 1 || caItems[0]["key"] != "ca.crt" || caItems[0]["path"] != "ca.crt" {
+		t.Fatalf("proctor-ca volume items = %#v, want ca.crt->ca.crt", caItems)
+	}
+	proctorSources, _ := vols["proctor-token"]["projected"].(K8sObject)["sources"].([]K8sObject)
+	if len(proctorSources) != 1 {
+		t.Fatalf("proctor-token projected sources = %#v, want exactly 1 serviceAccountToken source", proctorSources)
+	}
+	proctorTok := proctorSources[0]["serviceAccountToken"].(K8sObject)
+	if proctorTok["audience"] != DefaultEgressProctorTokenAudience || proctorTok["expirationSeconds"] != 3600 || proctorTok["path"] != "token" {
+		t.Fatalf("proctor-token serviceAccountToken source = %#v, want audience %q / 3600s / path token", proctorSources[0], DefaultEgressProctorTokenAudience)
+	}
+	// The kube-api-token trio stays untouched: default API audience (no
+	// audience field), grant-watch purposes only.
+	if apiTok := sources[0]["serviceAccountToken"].(K8sObject); apiTok["audience"] != nil {
+		t.Fatalf("kube-api-token serviceAccountToken must keep the default API audience, got %#v", apiTok)
+	}
 	const saMountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
 	for _, ic := range inits {
 		count := 0
+		proctorCount := 0
 		for _, vm := range ic["volumeMounts"].([]K8sObject) {
 			if vm["mountPath"] == saMountPath {
 				count++
+			}
+			switch vm["name"] {
+			case "proctor-ca", "proctor-token":
+				proctorCount++
 			}
 		}
 		if ic["name"] == "decision-point" && count != 1 {
@@ -2599,6 +2633,21 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 		}
 		if ic["name"] != "decision-point" && count != 0 {
 			t.Fatalf("%s must not mount the projected SA token at %s", ic["name"], saMountPath)
+		}
+		// Token separation: the proctor CA pin and audience token are
+		// decision-point-only (never envoy, agent, or runner).
+		if ic["name"] == "decision-point" && proctorCount != 2 {
+			t.Fatalf("decision-point must mount both proctor-ca and proctor-token, got %#v", ic["volumeMounts"])
+		}
+		if ic["name"] != "decision-point" && proctorCount != 0 {
+			t.Fatalf("%s must not mount the proctor-ca/proctor-token volumes, got %#v", ic["name"], ic["volumeMounts"])
+		}
+	}
+	// Same separation for the runner container.
+	runnerC := podSpec["containers"].([]K8sObject)[0]
+	for _, vm := range runnerC["volumeMounts"].([]K8sObject) {
+		if vm["name"] == "proctor-ca" || vm["name"] == "proctor-token" || vm["mountPath"] == decisionPointProctorTokenDir {
+			t.Fatalf("runner container must not mount the proctor credentials, got %#v", runnerC["volumeMounts"])
 		}
 	}
 
@@ -2622,6 +2671,191 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 	}
 	if !strings.Contains(agentEnv["JAVA_TOOL_OPTIONS"], "proxyPort=10000") || strings.Contains(agentEnv["JAVA_TOOL_OPTIONS"], "3128") {
 		t.Fatalf("JAVA_TOOL_OPTIONS must use the Envoy port, got %q", agentEnv["JAVA_TOOL_OPTIONS"])
+	}
+}
+
+// TestDecisionPointProctorTLSOptions pins the v0.2.0 authenticated
+// decision-point -> proctor dial (issue #295): the --proctor-ca/--proctor-token
+// args flow through Options overrides for the CA ConfigMap name and the
+// projected token audience, and the volumes honor the overrides.
+func TestDecisionPointProctorTLSOptions(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
+	bundle, err := Render(dep, tc, Options{
+		EgressProctorCAConfigMap:   "custom-proctor-ca",
+		EgressProctorTokenAudience: "custom-proctor-audience",
+	})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+
+	podSpec := envoyPodSpec(t, bundle)
+	dp := sidecarByName(t, podSpec, "decision-point")
+	args := dp["args"].([]string)
+	// The CA path is fixed (mount path contract with the binary); the volume
+	// behind it honors the override.
+	wantArgs := []string{
+		"--proctor-ca=" + decisionPointProctorCAMountPath + "/ca.crt",
+		"--proctor-token=" + decisionPointProctorTokenDir + "/token",
+	}
+	for _, want := range wantArgs {
+		found := false
+		for _, a := range args {
+			if a == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("decision-point args missing %q, got %#v", want, args)
+		}
+	}
+
+	vols := map[string]K8sObject{}
+	for _, v := range podSpec["volumes"].([]K8sObject) {
+		vols[v["name"].(string)] = v
+	}
+	if cm := vols["proctor-ca"]["configMap"].(K8sObject); cm["name"] != "custom-proctor-ca" {
+		t.Fatalf("proctor-ca volume = %#v, want configMap custom-proctor-ca", vols["proctor-ca"])
+	}
+	sources, _ := vols["proctor-token"]["projected"].(K8sObject)["sources"].([]K8sObject)
+	if len(sources) != 1 {
+		t.Fatalf("proctor-token projected sources = %#v, want exactly 1 source", sources)
+	}
+	if tok := sources[0]["serviceAccountToken"].(K8sObject); tok["audience"] != "custom-proctor-audience" {
+		t.Fatalf("proctor-token audience = %#v, want custom-proctor-audience", tok)
+	}
+
+	// The mount paths on the decision-point container are the settled
+	// upstream contract paths (nested CA mount + token dir).
+	mounts := map[string]K8sObject{}
+	for _, vm := range dp["volumeMounts"].([]K8sObject) {
+		mounts[vm["name"].(string)] = vm
+	}
+	if m := mounts["proctor-ca"]; m["mountPath"] != decisionPointProctorCAMountPath || m["readOnly"] != true {
+		t.Fatalf("proctor-ca mount = %#v, want readOnly %s", m, decisionPointProctorCAMountPath)
+	}
+	if m := mounts["proctor-token"]; m["mountPath"] != decisionPointProctorTokenDir || m["readOnly"] != true {
+		t.Fatalf("proctor-token mount = %#v, want readOnly %s", m, decisionPointProctorTokenDir)
+	}
+}
+
+// TestDynamicProctorTLSChannelNetworkPolicyUnchanged pins the "no
+// NetworkPolicy change" contract of the v0.2.0 authenticated proctor dial
+// (issue #295): the decision-point -> proctor TLS dial rides the existing
+// namespace-scoped proctor :8443 rule, and the projected audience token is
+// issued by the kubelet (no Kubernetes API egress), so the render must not
+// add or widen any egress rule for the proctor-ca/proctor-token volumes —
+// a future edit that "helpfully" opens new ports/destinations for them fails
+// here.
+func TestDynamicProctorTLSChannelNetworkPolicyUnchanged(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
+	bundle, err := Render(dep, tc, Options{KubernetesAPIEgressCIDRs: []string{"192.0.2.0/24"}})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	egress := bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
+	// Exactly one namespace-scoped rule targets the proctor namespace
+	// (namespaceSelector + podSelector) — the rule the v0.2.0 TLS dial
+	// rides. No second, wider rule exists for the TLS dial or the
+	// projected token (a future edit that "helpfully" widens anything
+	// fails here).
+	var proctorRules int
+	for _, rule := range egress {
+		to, _ := rule["to"].([]K8sObject)
+		if len(to) != 1 {
+			continue
+		}
+		sel, _ := to[0]["namespaceSelector"].(K8sObject)
+		if labels, _ := sel["matchLabels"].(map[string]string); labels["kubernetes.io/metadata.name"] != "agentrunner-egress" {
+			continue
+		}
+		proctorRules++
+		ports, _ := rule["ports"].([]K8sObject)
+		if len(ports) != 1 || ports[0]["port"] != 8443 || ports[0]["protocol"] != "TCP" {
+			t.Fatalf("proctor rule must carry exactly the TCP 8443 port, got %#v", rule["ports"])
+		}
+		if _, ok := to[0]["podSelector"].(K8sObject); !ok {
+			t.Fatalf("proctor rule must carry a podSelector (EGR-06), got %#v", to[0])
+		}
+	}
+	if proctorRules != 1 {
+		t.Fatalf("expected exactly 1 proctor-namespace-scoped egress rule, got %d", proctorRules)
+	}
+	// The Kubernetes-API egress rule stays a single CIDR-scoped 443 rule:
+	// the projected proctor token needs no API egress (kubelet-issued).
+	var apiRules int
+	for _, rule := range egress {
+		for _, p := range rule["ports"].([]K8sObject) {
+			if p["port"] != 443 {
+				continue
+			}
+			ipBlock, _ := rule["to"].([]K8sObject)[0]["ipBlock"].(K8sObject)
+			if cidr, _ := ipBlock["cidr"].(string); cidr == "192.0.2.0/24" {
+				apiRules++
+			}
+		}
+	}
+	if apiRules != 1 {
+		t.Fatalf("expected exactly 1 CIDR-scoped Kubernetes-API 443 egress rule, got %d", apiRules)
+	}
+}
+
+// TestChartEgressProctorTLSValues guards the chart side of the v0.2.0
+// authenticated proctor dial (issue #295): values.schema.json accepts the
+// new keys, values.yaml defaults them to empty (defer to the controller
+// binary defaults, matching the egressProctorAddress style), and
+// templates/deployment.yaml forwards them as controller flags.
+func TestChartEgressProctorTLSValues(t *testing.T) {
+	schemaData, err := os.ReadFile("../../charts/agentrunner-controller/values.schema.json")
+	if err != nil {
+		t.Fatalf("read values.schema.json: %v", err)
+	}
+	var schema struct {
+		Properties struct {
+			Controller struct {
+				Properties map[string]json.RawMessage `json:"properties"`
+			} `json:"controller"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(schemaData, &schema); err != nil {
+		t.Fatalf("parse values.schema.json: %v", err)
+	}
+	for _, key := range []string{"egressProctorCAConfigMap", "egressProctorTokenAudience"} {
+		if _, ok := schema.Properties.Controller.Properties[key]; !ok {
+			t.Errorf("values.schema.json controller.properties is missing %q", key)
+		}
+	}
+
+	valuesData, err := os.ReadFile("../../charts/agentrunner-controller/values.yaml")
+	if err != nil {
+		t.Fatalf("read chart values.yaml: %v", err)
+	}
+	var values struct {
+		Controller struct {
+			EgressProctorCAConfigMap   string `json:"egressProctorCAConfigMap"`
+			EgressProctorTokenAudience string `json:"egressProctorTokenAudience"`
+		} `json:"controller"`
+	}
+	if err := yaml.Unmarshal(valuesData, &values); err != nil {
+		t.Fatalf("parse chart values.yaml: %v", err)
+	}
+	if values.Controller.EgressProctorCAConfigMap != "" || values.Controller.EgressProctorTokenAudience != "" {
+		t.Errorf("chart defaults must keep the binary defaults (empty strings), got %q / %q",
+			values.Controller.EgressProctorCAConfigMap, values.Controller.EgressProctorTokenAudience)
+	}
+
+	tmplData, err := os.ReadFile("../../charts/agentrunner-controller/templates/deployment.yaml")
+	if err != nil {
+		t.Fatalf("read deployment.yaml: %v", err)
+	}
+	for _, want := range []string{
+		"--egress-proctor-ca-configmap={{ .Values.controller.egressProctorCAConfigMap }}",
+		"--egress-proctor-token-audience={{ .Values.controller.egressProctorTokenAudience }}",
+	} {
+		if !strings.Contains(string(tmplData), want) {
+			t.Errorf("deployment.yaml does not render %q", want)
+		}
 	}
 }
 

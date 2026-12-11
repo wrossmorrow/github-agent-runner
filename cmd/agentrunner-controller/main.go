@@ -31,6 +31,8 @@ func main() {
 		decisionPointImage       string
 		egressProxyPort          int
 		egressProctorAddress     string
+		egressProctorCAConfigMap string
+		egressProctorTokenAud    string
 		kubernetesAPIEgressCIDRs string
 		egressDNSAllowCIDRs      string
 		egressPrivateAllowCIDRs  string
@@ -53,6 +55,8 @@ func main() {
 	flag.StringVar(&decisionPointImage, "decision-point-image", render.DefaultDecisionPointImage, "Image used for the decision-point ext_proc sidecar when spec.agent.egress.mode=dynamic.")
 	flag.IntVar(&egressProxyPort, "egress-proxy-port", render.DefaultEgressProxyPort, "Port the Envoy egress forward proxy listens on (must stay 10000: the rendered bootstrap hard-codes its loopback listener).")
 	flag.StringVar(&egressProctorAddress, "egress-proctor-address", render.DefaultEgressProctorAddress, "host:port of the central Envoy egress proctor the decision-point sidecar reports to (dynamic mode only).")
+	flag.StringVar(&egressProctorCAConfigMap, "egress-proctor-ca-configmap", render.DefaultEgressProctorCAConfigMap, "ConfigMap name (in each runner namespace) carrying the proctor TLS CA bundle (ca.crt) the decision-point pins when dialing the proctor over TLS (agentrunner-envoyegress >= v0.2.0; required — the plaintext fallback is gone).")
+	flag.StringVar(&egressProctorTokenAud, "egress-proctor-token-audience", render.DefaultEgressProctorTokenAudience, "Projected ServiceAccount token audience for decision-point -> proctor TokenReview auth (must match the proctor's --auth-audience).")
 	flag.StringVar(&kubernetesAPIEgressCIDRs, "kubernetes-api-egress-cidrs", "", "Comma-separated CIDRs allowed for Kubernetes API server egress in dynamic-mode deployments.")
 	flag.StringVar(&egressDNSAllowCIDRs, "egress-dns-allow-cidrs", "", "Comma-separated CIDRs allowed for DNS (port 53) egress on top of cluster DNS (kube-dns + GKE NodeLocal DNSCache 169.254.20.10/32).")
 	flag.StringVar(&egressPrivateAllowCIDRs, "egress-private-allow-cidrs", "", "Comma-separated CIDRs allowed for internet :443/endpoint-port egress despite strict mode (escape hatch for non-K8s private endpoints: private-VPC gateways, .internal hostnames on NO_PROXY). No-op with --egress-strict-private-block=false; cloud-metadata CIDRs are never carved out. Invalid entries are ignored (fail-closed: the corresponding ranges stay blocked).")
@@ -95,6 +99,8 @@ func main() {
 			DefaultDecisionPointImage:   decisionPointImage,
 			EgressProxyPort:             egressProxyPort,
 			EgressProctorAddress:        egressProctorAddress,
+			EgressProctorCAConfigMap:    egressProctorCAConfigMap,
+			EgressProctorTokenAudience:  egressProctorTokenAud,
 			KubernetesAPIEgressCIDRs:    splitCSV(kubernetesAPIEgressCIDRs),
 			EgressDNSAllowCIDRs:         splitCSV(egressDNSAllowCIDRs),
 			EgressPrivateAllowCIDRs:     splitCSV(egressPrivateAllowCIDRs),
