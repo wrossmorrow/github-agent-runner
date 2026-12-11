@@ -175,6 +175,43 @@ func TestDeploymentValidate(t *testing.T) {
 		t.Fatalf("expected explicit mode to win, got %q", got)
 	}
 
+	// extProcUnixSocket is valid in dynamic mode (explicit or via the
+	// backend: envoy alias), false/unset are always valid, and true in any
+	// static shape is rejected (static renders have no decision-point).
+	udsTrue, udsFalse := true, false
+	withUDS := validDeployment()
+	withUDS.Spec.Agent.Egress = &EgressSpec{Mode: EgressModeDynamic, ExtProcUnixSocket: &udsTrue}
+	if err := withUDS.Validate(); err != nil {
+		t.Fatalf("expected dynamic + extProcUnixSocket: true to be valid, got %v", err)
+	}
+	withUDSAlias := validDeployment()
+	withUDSAlias.Spec.Agent.Egress = &EgressSpec{Backend: EgressBackendEnvoy, ExtProcUnixSocket: &udsTrue}
+	if err := withUDSAlias.Validate(); err != nil {
+		t.Fatalf("expected backend: envoy + extProcUnixSocket: true to be valid, got %v", err)
+	}
+	withUDSFalse := validDeployment()
+	withUDSFalse.Spec.Agent.Egress = &EgressSpec{ExtProcUnixSocket: &udsFalse}
+	if err := withUDSFalse.Validate(); err != nil {
+		t.Fatalf("expected static + extProcUnixSocket: false to be valid, got %v", err)
+	}
+	withUDSStatic := validDeployment()
+	withUDSStatic.Spec.Agent.Egress = &EgressSpec{Mode: EgressModeStatic, ExtProcUnixSocket: &udsTrue}
+	err := withUDSStatic.Validate()
+	if err == nil || !strings.Contains(err.Error(), "extProcUnixSocket") {
+		t.Fatalf("expected static + extProcUnixSocket: true to be rejected, got %v", err)
+	}
+	withUDSUnsetMode := validDeployment()
+	withUDSUnsetMode.Spec.Agent.Egress = &EgressSpec{ExtProcUnixSocket: &udsTrue}
+	if err := withUDSUnsetMode.Validate(); err == nil || !strings.Contains(err.Error(), "extProcUnixSocket") {
+		t.Fatalf("expected unset mode (static) + extProcUnixSocket: true to be rejected, got %v", err)
+	}
+	if withUDS.Spec.Agent.Egress.ExtProcUnixSocketEnabled() != true {
+		t.Fatal("expected ExtProcUnixSocketEnabled() true for explicit true")
+	}
+	if (EgressSpec{}).ExtProcUnixSocketEnabled() || (EgressSpec{ExtProcUnixSocket: &udsFalse}).ExtProcUnixSocketEnabled() {
+		t.Fatal("expected unset/false egress.extProcUnixSocket to be disabled")
+	}
+
 	emptyProtected := []string{}
 	withEmptyProtected := validDeployment()
 	withEmptyProtected.Spec.Agent.ProtectedBranches = &emptyProtected
