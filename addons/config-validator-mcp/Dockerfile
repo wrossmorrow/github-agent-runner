@@ -53,7 +53,7 @@ COPY --from=schemas /schemas /schemas
 # found via the core -schema-location template in internal/validators/k8s.go.
 COPY --from=core-schemas /out/core /schemas/core
 # Pinned validator binaries.
-COPY --from=envoyproxy/envoy:v1.32.2 /usr/local/bin/envoy /usr/local/bin/envoy
+COPY --from=envoyproxy/envoy:v1.40.2 /usr/local/bin/envoy /usr/local/bin/envoy
 COPY --from=ghcr.io/yannh/kubeconform:v0.6.7 /kubeconform /usr/local/bin/kubeconform
 COPY --from=alpine/helm:3.17.1 /usr/bin/helm /usr/local/bin/helm
 COPY --from=rhysd/actionlint:1.7.7 /usr/local/bin/actionlint /usr/local/bin/actionlint
