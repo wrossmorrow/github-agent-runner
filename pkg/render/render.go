@@ -61,16 +61,18 @@ const (
 	// cluster denies grants instead of silently widening access.
 	failClosedKubernetesAPIPlaceholderCIDR = "192.0.2.1/32"
 
-	// envoyExtProcPort is the settled ext_proc/escalation port: the
-	// decision-point gRPC listener, the port envoy's ext_proc cluster targets,
-	// and the port decision-point's native-sidecar startupProbe gates envoy on.
+	// envoyExtProcPort is the settled ext_proc port used by the explicit
+	// loopback TCP opt-out (spec.agent.egress.extProcUnixSocket: false):
+	// the decision-point gRPC listener, the port envoy's ext_proc cluster
+	// targets, and the port decision-point's native-sidecar startupProbe
+	// gates envoy on. The default UDS transport has no ext_proc listener.
+	// (Unrelated: DefaultEgressProctorAddress targets the proctor Service's
+	// own :8443 — do not conflate the two.)
 	envoyExtProcPort = 8443
 	// decisionPointExtProcUDSPath is the pod-private Unix domain socket the
-	// decision-point binds (and envoy dials via a pipe endpoint) when
-	// spec.agent.egress.extProcUnixSocket opts into the UDS transport
-	// (upstream agentrunner-envoyegress --extproc-unix-socket). The socket
-	// stays at the binary's 0666 default, so envoy (uid 101) can reach it
-	// without a pod fsGroup.
+	// decision-point binds (and envoy dials via a pipe endpoint) for the
+	// default dynamic-mode transport (upstream agentrunner-envoyegress
+	// --extproc-unix-socket, always passed since v0.1.0+).
 	decisionPointExtProcUDSPath = "/var/run/decision-point/extproc.sock"
 	// decisionPointExtProcUDSDir is the shared emptyDir mount path for the
 	// UDS: decision-point mounts it writable (readOnlyRootFilesystem: true),
@@ -162,12 +164,14 @@ var metadataBlockCIDRs = []string{
 //
 //   - envoyBootstrapYAML is the Envoy bootstrap payload of upstream
 //     deploy/envoy/proctor-bootstrap.yaml: a static, policy-free forward-proxy
-//     bootstrap (CONNECT via dynamic_forward_proxy, ext_proc against the local
-//     decision-point on 127.0.0.1:8443).
+//     bootstrap whose ext_proc cluster targets the local decision-point over
+//     the pod-private Unix socket pipe endpoint (the default topology since
+//     upstream v0.1.0+; the loopback TCP shape is a render-time swap for the
+//     explicit extProcUnixSocket: false opt-out).
 //   - decisionPointServerOptionsYAML is the options.yaml payload of upstream
-//     deploy/decision-point.yaml, pinning extproc_port to the settled 8443
-//     contract with all SDK ServerOptions fields spelled out (the SDK replaces
-//     defaults wholesale).
+//     deploy/decision-point.yaml, keeping extproc_port pinned to the settled
+//     8443 contract with all SDK ServerOptions fields spelled out (the SDK
+//     replaces defaults wholesale).
 
 //go:embed testdata/envoy-bootstrap.yaml
 var envoyBootstrapYAML string
@@ -728,12 +732,12 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 		return nil, fmt.Errorf("egress does not support egressProxyPort %d: the Envoy bootstrap hard-codes its loopback listener at 127.0.0.1:%d", opts.EgressProxyPort, envoyBootstrapListenerPort)
 	}
 
-	// The ext_proc Unix-socket transport is dynamic-mode only: static renders
-	// have no decision-point sidecar, so the option is meaningless there
-	// (same style as the custom-EgressProxyPort rejection above).
-	extProcUDS := extProcUnixSocketEnabled(dep)
-	if extProcUDS && dep.Spec.Agent.EgressMode() != v1alpha1.EgressModeDynamic {
-		return nil, fmt.Errorf("spec.agent.egress.extProcUnixSocket: only valid with spec.agent.egress.mode: %q (static mode renders no decision-point sidecar)", v1alpha1.EgressModeDynamic)
+	// The ext_proc transport field is dynamic-mode only: static renders have
+	// no decision-point sidecar, so an explicit transport selection (UDS via
+	// true, the legacy loopback TCP via false) is meaningless there (same
+	// style as the custom-EgressProxyPort rejection above).
+	if dep.Spec.Agent.Egress != nil && dep.Spec.Agent.Egress.ExtProcUnixSocket != nil && dep.Spec.Agent.EgressMode() != v1alpha1.EgressModeDynamic {
+		return nil, fmt.Errorf("spec.agent.egress.extProcUnixSocket: only valid with spec.agent.egress.mode: %q (static mode renders no decision-point sidecar, so the ext_proc transport cannot be selected)", v1alpha1.EgressModeDynamic)
 	}
 	if opts.egressGateEnabled() {
 		if _, _, err := opts.parseEgressGateTarget(); err != nil {
@@ -762,6 +766,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	var endpointPorts []int
 	var clusterEndpoints []clusterEgressEndpoint
 	dynamic := dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic
+	extProcUDS := dynamic && !extProcTCPEnabled(dep)
 	if dynamic {
 		// Dynamic mode: the vendored static bootstrap + decision-point
 		// server-options ConfigMaps (enforcement lives in the decision-point).
@@ -1067,26 +1072,28 @@ func egressDomainsAndPorts(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 	return domains, ports, clusterEndpoints
 }
 
-// extProcUnixSocketEnabled reports whether the deployment opts into the
-// pod-private Unix domain socket ext_proc transport (spec.agent.
-// egress.extProcUnixSocket; UDS mode requires dynamic).
-func extProcUnixSocketEnabled(dep *v1alpha1.AgenticRunnerDeployment) bool {
-	return dep.Spec.Agent.Egress != nil && dep.Spec.Agent.Egress.ExtProcUnixSocketEnabled()
+// extProcTCPEnabled reports whether the deployment explicitly opts back into
+// the legacy loopback TCP ext_proc transport (spec.agent.
+// egress.extProcUnixSocket: false; requires dynamic). The pod-private Unix
+// domain socket transport is the default (nil or true).
+func extProcTCPEnabled(dep *v1alpha1.AgenticRunnerDeployment) bool {
+	return dep.Spec.Agent.Egress != nil && dep.Spec.Agent.Egress.ExtProcTCPEnabled()
 }
 
-// switchExtProcEndpointToPipe rewrites the vendored dynamic-mode bootstrap's
-// decision-point ext_proc cluster endpoint from the loopback TCP literal
-// (socket_address 127.0.0.1:8443) to the pod-private Unix domain socket
-// (pipe: /var/run/decision-point/extproc.sock) rendered for
-// spec.agent.egress.extProcUnixSocket (upstream agentrunner-envoyegress
-// #80/#82). STATIC + h2c typed_extension_protocol_options are kept: a pipe
-// carries gRPC exactly like TCP. The substitution fails closed on any shape
-// it does not recognize (a re-vendored bootstrap that moves or reshapes the
-// endpoint must not silently render the default TCP cluster).
-func switchExtProcEndpointToPipe(payload string) (string, error) {
+// switchExtProcEndpointToSocket rewrites the vendored dynamic-mode bootstrap's
+// decision-point ext_proc cluster endpoint from the pod-private Unix domain
+// socket pipe (pipe: /var/run/decision-point/extproc.sock — the default,
+// verbatim from upstream) to the legacy loopback TCP literal
+// (socket_address 127.0.0.1:8443) rendered for the explicit
+// spec.agent.egress.extProcUnixSocket: false opt-out. STATIC +
+// typed_extension_protocol_options are kept: the SDK TCP path speaks gRPC
+// exactly like a pipe. The substitution fails closed on any shape it does
+// not recognize (a re-vendored bootstrap that moves or reshapes the endpoint
+// must not silently render a TCP cluster pointing at nothing).
+func switchExtProcEndpointToSocket(payload string) (string, error) {
 	var bootstrap map[string]any
 	if err := yaml.Unmarshal([]byte(payload), &bootstrap); err != nil {
-		return "", fmt.Errorf("unmarshal vendored envoy bootstrap for ext_proc pipe swap: %w", err)
+		return "", fmt.Errorf("unmarshal vendored envoy bootstrap for ext_proc socket swap: %w", err)
 	}
 	statics, ok := bootstrap["static_resources"].(map[string]any)
 	if !ok {
@@ -1138,34 +1145,35 @@ func switchExtProcEndpointToPipe(payload string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("vendored envoy bootstrap: decision-point cluster: endpoint address is not a mapping")
 	}
-	// Fail closed unless the endpoint is the expected TCP literal.
-	sock, ok := address["socket_address"].(map[string]any)
+	// Fail closed unless the endpoint is the expected pipe literal.
+	pipe, ok := address["pipe"].(map[string]any)
 	if !ok {
-		return "", fmt.Errorf("vendored envoy bootstrap: decision-point cluster: expected a socket_address endpoint, got %v", address)
+		return "", fmt.Errorf("vendored envoy bootstrap: decision-point cluster: expected a pipe endpoint, got %v", address)
 	}
-	if sock["address"] != "127.0.0.1" || sock["port_value"] != float64(envoyExtProcPort) {
-		return "", fmt.Errorf("vendored envoy bootstrap: decision-point cluster: expected socket_address 127.0.0.1:%d, got %v", envoyExtProcPort, sock)
+	if pipe["path"] != decisionPointExtProcUDSPath {
+		return "", fmt.Errorf("vendored envoy bootstrap: decision-point cluster: expected pipe %s, got %v", decisionPointExtProcUDSPath, pipe)
 	}
 	endpoint["address"] = map[string]any{
-		"pipe": map[string]any{
-			"path": decisionPointExtProcUDSPath,
+		"socket_address": map[string]any{
+			"address":    "127.0.0.1",
+			"port_value": envoyExtProcPort,
 		},
 	}
 	out, err := yaml.Marshal(bootstrap)
 	if err != nil {
-		return "", fmt.Errorf("re-marshal vendored envoy bootstrap after ext_proc pipe swap: %w", err)
+		return "", fmt.Errorf("re-marshal vendored envoy bootstrap after ext_proc socket swap: %w", err)
 	}
-	// Post-check: the swap must have taken, and no TCP ext_proc endpoint may
+	// Post-check: the swap must have taken, and no pipe ext_proc endpoint may
 	// survive (fail-closed guard against a silent re-marshal surprise).
 	var swapped map[string]any
 	if err := yaml.Unmarshal(out, &swapped); err != nil {
 		return "", fmt.Errorf("re-parse swapped envoy bootstrap: %w", err)
 	}
-	if !strings.Contains(string(out), decisionPointExtProcUDSPath) {
-		return "", fmt.Errorf("swapped envoy bootstrap lost the ext_proc pipe path %s", decisionPointExtProcUDSPath)
+	if !strings.Contains(string(out), fmt.Sprintf("port_value: %d", envoyExtProcPort)) || !strings.Contains(string(out), "127.0.0.1") {
+		return "", fmt.Errorf("swapped envoy bootstrap lost the 127.0.0.1:%d ext_proc endpoint", envoyExtProcPort)
 	}
-	if strings.Contains(string(out), "127.0.0.1") && strings.Contains(string(out), fmt.Sprintf("port_value: %d", envoyExtProcPort)) {
-		return "", fmt.Errorf("swapped envoy bootstrap still carries a 127.0.0.1:%d ext_proc endpoint", envoyExtProcPort)
+	if strings.Contains(string(out), decisionPointExtProcUDSPath) {
+		return "", fmt.Errorf("swapped envoy bootstrap still carries the ext_proc pipe path %s", decisionPointExtProcUDSPath)
 	}
 	return string(out), nil
 }
@@ -1177,14 +1185,15 @@ func switchExtProcEndpointToPipe(payload string) (string, error) {
 // verbatim; the render-time payload additionally carries the injected stdout
 // JSON access_log entry on both HttpConnectionManagers — the outer egress
 // listener and the sni_ext_proc SNI re-check hop (injectEnvoyAccessLog,
-// EGR-00 item 3). When extProcUDS is set, the decision-point ext_proc cluster
-// endpoint is swapped to the pod-private Unix domain socket pipe first
-// (switchExtProcEndpointToPipe).
+// EGR-00 item 3). The default (UDS) topology renders the verbatim pipe
+// bootstrap; only the explicit extProcUnixSocket: false TCP opt-out swaps
+// the decision-point ext_proc cluster endpoint to the loopback TCP literal
+// (switchExtProcEndpointToSocket).
 func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, name string, extProcUDS bool, opts Options) (K8sObject, error) {
 	bootpayload := envoyBootstrapYAML
-	if extProcUDS {
+	if !extProcUDS {
 		var err error
-		bootpayload, err = switchExtProcEndpointToPipe(envoyBootstrapYAML)
+		bootpayload, err = switchExtProcEndpointToSocket(envoyBootstrapYAML)
 		if err != nil {
 			return nil, err
 		}
@@ -1251,7 +1260,10 @@ func decisionPointRoleName(dep *v1alpha1.AgenticRunnerDeployment) string {
 // buildDecisionPointServerOptionsConfigMap renders the decision-point
 // server-options ConfigMap (vendored upstream options.yaml payload) pinning
 // extproc_port to the settled 8443 contract with all SDK ServerOptions fields
-// spelled out (ServerOptions replaces defaults wholesale).
+// spelled out (ServerOptions replaces defaults wholesale). The default UDS
+// transport ignores extproc_port; the pin remains for the explicit
+// extProcUnixSocket: false TCP opt-out, whose bootstrap endpoint targets
+// 127.0.0.1:8443.
 func buildDecisionPointServerOptionsConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns string) K8sObject {
 	return K8sObject{
 		"apiVersion": "v1",
@@ -1390,15 +1402,15 @@ func smallContainerResources(cpuReq, memReq, ephemeralReq, cpuLim, memLim, ephem
 
 // buildDecisionPointSidecar renders the decision-point ext_proc native sidecar
 // (initContainer with restartPolicy: Always, first in the sidecar pair).
-// Ordering alone does not wait for the ext_proc listener: kubelet only waits
-// on the previous sidecar's startupProbe, and the binary binds /healthz before
-// the gRPC listener — so in the default TCP mode the startupProbe targets the
-// ext_proc port (8443, safe as tcpSocket: decision-point binds the pod IP).
-// In the opt-in UDS mode (spec.agent.egress.extProcUnixSocket) there is no
-// TCP listener at all: the binary binds the pod-private Unix socket *before*
-// /healthz (upstream agentrunner-envoyegress #80 contract), so the
-// startupProbe becomes an httpGet /healthz check — a green health check is a
-// valid envoy cold-start gate. Caller identity
+// In the default UDS mode there is no TCP listener at all: the binary binds
+// the pod-private Unix socket *before* /healthz (upstream agentrunner-envoyegress
+// #80 contract), so the startupProbe is an httpGet /healthz check — a green
+// health check is a valid envoy cold-start gate. Only the explicit
+// extProcUnixSocket: false TCP opt-out restores the legacy shape: kubelet
+// still only waits on the previous sidecar's startupProbe, and the binary
+// binds /healthz before the gRPC listener there, so the startupProbe targets
+// the ext_proc port (8443, safe as tcpSocket: decision-point binds the pod
+// IP). Caller identity
 // (EGRESS_NAMESPACE / EGRESS_SERVICE_ACCOUNT / EGRESS_INSTANCE_ID) comes from
 // the downward API: empty identity denies every non-static host, so the render
 // must populate them.
@@ -1435,10 +1447,10 @@ func buildDecisionPointSidecar(allowlist []string, opts Options, extProcUDS bool
 	}
 	// Cold-start ordering gate for the native-sidecar pair: kubelet waits on
 	// this startupProbe before starting envoy (readiness probes do not gate
-	// sidecar ordering). In TCP mode the ext_proc gRPC listener binds after
-	// /healthz, so the probe must target the ext_proc port; in UDS mode the
-	// socket binds before /healthz, so the httpGet /healthz probe is the valid
-	// gate.
+	// sidecar ordering). In the default UDS mode the socket binds before
+	// /healthz, so the httpGet /healthz probe is the valid gate; in the TCP
+	// opt-out the ext_proc gRPC listener binds after /healthz, so the probe
+	// must target the ext_proc port there.
 	startupProbe := K8sObject{
 		"periodSeconds":    2,
 		"failureThreshold": 15,
@@ -1526,8 +1538,9 @@ func buildDecisionPointSidecar(allowlist []string, opts Options, extProcUDS bool
 // startup/readiness checks must be exec probes dialing the loopback listener —
 // a tcpSocket probe dials the pod IP and fails on GKE. Envoy is pinned to the
 // image's own non-root uid/gid (GKE Autopilot rejects root containers). In
-// UDS mode (extProcUnixSocket) envoy additionally mounts the decision-point's
-// pod-private ext_proc socket directory read-only.
+// the default UDS mode envoy additionally mounts the decision-point's
+// pod-private ext_proc socket directory read-only (the TCP opt-out has no
+// socket volume).
 func buildEnvoySidecar(opts Options, extProcUDS bool) K8sObject {
 	execProbe := K8sObject{
 		"exec": K8sObject{
@@ -1571,7 +1584,7 @@ func buildEnvoySidecar(opts Options, extProcUDS bool) K8sObject {
 }
 
 // envoyVolumeMounts returns the envoy sidecar's volumeMounts: its bootstrap
-// ConfigMap, plus — in UDS mode — the decision-point's ext_proc socket
+// ConfigMap, plus — in the default UDS mode — the decision-point's ext_proc socket
 // directory mounted read-only, plus — when egress-gate tunneling (EGR-01) is
 // enabled — the projected ServiceAccount token + SDS document directory and
 // the gate CA ConfigMap (both read-only, mounted ONLY into envoy).
@@ -1637,7 +1650,7 @@ func buildAutoscalingRunnerSet(
 	}
 
 	dynamic := dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic
-	extProcUDS := dynamic && extProcUnixSocketEnabled(dep)
+	extProcUDS := dynamic && !extProcTCPEnabled(dep)
 	envoyBootstrapCMName := dep.Metadata.Name + "-envoy-bootstrap"
 
 	volumes := []K8sObject{

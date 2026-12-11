@@ -62,6 +62,61 @@ func TestEgressModeCRDHasNoDefault(t *testing.T) {
 	}
 }
 
+// TestEgressExtProcUnixSocketCRDHasNoDefault guards the nil-is-UDS semantics
+// of egress.extProcUnixSocket against a CRD-level default. The API server
+// applies structural-schema defaults on every write, so `default: true`
+// would persist extProcUnixSocket: true for any manifest that sets an egress:
+// block but omits the field; in the default static mode Validate() then
+// rejects the object (the field is only valid with mode: dynamic), flipping
+// the deployment to InvalidSpec. The UDS default is applied in code instead.
+func TestEgressExtProcUnixSocketCRDHasNoDefault(t *testing.T) {
+	paths := []string{
+		"../../config/crd/agenticrunnerdeployments.yaml",
+		"../../charts/agentrunner-controller/crds/agenticrunnerdeployments.yaml",
+	}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			var crd map[string]any
+			if err := yaml.Unmarshal(data, &crd); err != nil {
+				t.Fatalf("unmarshal %s: %v", path, err)
+			}
+			egress, ok := findEgressSchema(crd)
+			if !ok {
+				t.Fatalf("%s: no spec.agent.egress schema found", path)
+			}
+			spec, ok := egress.(map[string]any)
+			if !ok {
+				t.Fatalf("%s: egress schema is not an object", path)
+			}
+			props, ok := spec["properties"].(map[string]any)
+			if !ok {
+				t.Fatalf("%s: egress schema has no properties", path)
+			}
+			field, ok := props["extProcUnixSocket"]
+			if !ok {
+				t.Fatalf("%s: no spec.agent.egress.extProcUnixSocket schema found", path)
+			}
+			fieldSchema, ok := field.(map[string]any)
+			if !ok {
+				t.Fatalf("%s: extProcUnixSocket schema is not an object", path)
+			}
+			if def, exists := fieldSchema["default"]; exists {
+				t.Errorf("%s: egress.extProcUnixSocket must not carry an API-server default (got %v); "+
+					"the API server persists defaults on write, so a static-mode manifest that omits the "+
+					"field would be rejected by Validate() (InvalidSpec) even though unset means UDS",
+					path, def)
+			}
+			if typ, _ := fieldSchema["type"].(string); typ != "boolean" {
+				t.Errorf("%s: expected extProcUnixSocket type boolean, got %v", path, fieldSchema["type"])
+			}
+		})
+	}
+}
+
 // TestEgressCRDCopiesInSync verifies the config/ and charts/ CRD copies of
 // the egress block are identical.
 func TestEgressCRDCopiesInSync(t *testing.T) {
