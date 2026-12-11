@@ -53,13 +53,14 @@ func TestReadmeDownstreamIntegrationShape(t *testing.T) {
 		"type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic\n",
 		"sds_config:\n",
 		// The credential is delivered by a composed filesystem-SDS document:
-		// filesystem SDS parses each watched file as a DiscoveryResponse, so
+		// filesystem SDS parses the loaded file as a DiscoveryResponse, so
 		// the raw projected JWT can never be the resource itself.
 		"generic_secret:",
 		"type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret",
 		"filename: /var/run/secrets/tokens/egress-gate-token",
-		// The SdsSecretConfig resolves the secret by name from the directory
-		// watch on the projection directory (sds.yaml + token).
+		// The SdsSecretConfig resolves the secret by name through the
+		// filesystem-SDS subscription (path_config_source loads sds.yaml;
+		// watched_directory re-triggers delivery on kubelet's symlink swap).
 		"name: egress-gate-token\n",
 		"watched_directory:",
 		"path: /var/run/secrets/tokens",
@@ -100,14 +101,33 @@ func TestReadmeDownstreamIntegrationShape(t *testing.T) {
 		t.Errorf("README has %d connect_config hops; only the hop-1 (tls_inspect) route may use connect_config", n)
 	}
 
-	// A path_config_source nested under sds_config is the dead-on-arrival
-	// wiring from the previous review round: filesystem SDS parses the
-	// pointed-at file as a DiscoveryResponse, the bare projected JWT never
-	// resolves, and the default credential_injector (allow_request_without_credential:
-	// false) would 401 every CONNECT. Prose discussing that shape (with
-	// backticks/dots) is fine; only the YAML wiring is rejected.
-	if sdsPathSourceRE.MatchString(readme) {
-		t.Error("README wires filesystem SDS via sds_config.path_config_source (raw JWT is not a DiscoveryResponse)")
+	// Every sds_config block must use the only valid filesystem-SDS
+	// subscription shape (v1.40 config_source.proto):
+	//   path_config_source:
+	//     path: <absolute path to the composed sds.yaml>
+	//     watched_directory: { path: <projection directory> }
+	// PathConfigSource.path is required (min_len: 1) and is the file
+	// actually loaded; watched_directory is only the reload trigger. Pointing
+	// path at the raw projected JWT is invalid — the bare JWT is not a
+	// DiscoveryResponse and the credential_injector (default
+	// allow_request_without_credential: false) would 401 every CONNECT.
+	// Putting watched_directory directly on sds_config is likewise invalid:
+	// ConfigSource has no such field.
+	blocks := sdsConfigBlockRE.FindAllStringSubmatch(readme, -1)
+	if len(blocks) == 0 {
+		t.Error("README has no sds_config blocks to check")
+	}
+	for _, m := range blocks {
+		block := m[1]
+		if !strings.Contains(block, "path_config_source:") {
+			t.Error("README sds_config does not use path_config_source (watched_directory is not a ConfigSource field)")
+		}
+		if !strings.Contains(block, "path: /var/run/secrets/tokens/sds.yaml") {
+			t.Error("README sds_config does not load the composed sds.yaml (PathConfigSource.path is required)")
+		}
+		if strings.Contains(block, "path: /var/run/secrets/tokens/egress-gate-token") {
+			t.Error("README points filesystem SDS at the raw projected JWT (not a DiscoveryResponse)")
+		}
 	}
 
 	// Stale/invalid constructs from the pre-#281 README must stay out:
@@ -142,7 +162,9 @@ func TestReadmeDownstreamIntegrationShape(t *testing.T) {
 }
 
 var (
-	sdsPathSourceRE = regexp.MustCompile(`sds_config:\n\s*path_config_source:`)
+	// Captures an `sds_config:` line plus its indented block body, up to the
+	// first line that dedents back to (or below) the sds_config indentation.
+	sdsConfigBlockRE = regexp.MustCompile(`sds_config:\n((?:[ \t]+.*\n)+)`)
 
 	rootFlagRE    = regexp.MustCompile(`flag\.(?:String|Int|Bool|Duration)\("([a-z-]+)"`)
 	genCertFlagRE = regexp.MustCompile(`fs\.(?:String|Int|Bool|Duration)\("([a-z-]+)"`)

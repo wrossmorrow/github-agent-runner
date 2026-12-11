@@ -138,11 +138,11 @@ volumes:
             expirationSeconds: 3600
             path: egress-gate-token
         # The composed filesystem-SDS document (step 3) that carries the
-        # Secret resource. Envoy's filesystem SDS parses each watched file as
-        # a DiscoveryResponse, so the raw projected JWT cannot be the SDS
-        # resource itself — this tiny document references the token by
-        # filename instead. kubelet refreshes projected configMap sources the
-        # same way as projected token sources.
+        # Secret resource. Envoy's filesystem SDS parses the file it
+        # loads as a DiscoveryResponse, so the raw projected JWT cannot
+        # be the SDS resource itself — this tiny document references the
+        # token by filename instead. kubelet refreshes projected configMap
+        # sources the same way as projected token sources.
         - configMap:
             name: egress-gate-sds
             items:
@@ -283,15 +283,15 @@ static_resources:
                           credential:
                             name: egress-gate-token
                             sds_config:
-                              # No path_config_source: filesystem SDS parses
-                              # every file it reads as a DiscoveryResponse, so
-                              # the resource is delivered by the composed
-                              # sds.yaml document (step 3) that the projected
-                              # volume places next to the raw token. A relative
-                              # path_config_source.path would resolve against
-                              # Envoy's cwd, not against watched_directory.
-                              watched_directory:
-                                path: /var/run/secrets/tokens # sds.yaml + projected token
+                              # path is the file actually loaded (the composed
+                              # sds.yaml, a valid DiscoveryResponse);
+                              # watched_directory only triggers reloads when
+                              # the projected directory changes (kubelet's
+                              # symlink swap refreshes the token).
+                              path_config_source:
+                                path: /var/run/secrets/tokens/sds.yaml
+                                watched_directory:
+                                  path: /var/run/secrets/tokens
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
@@ -322,10 +322,10 @@ static_resources:
 
 The `credential_injector` filter on the `egress_gate_hop` HCM adds `Proxy-Authorization: Bearer <jwt>` to the CONNECT request toward `egress-gate` from the SDS-managed generic secret named `egress-gate-token`. Two constraints dictate the wiring:
 
-1. **The raw projected token cannot be the SDS resource.** Envoy's filesystem SDS subscription (v1.40: `FilesystemSubscriptionImpl::refreshInternal`) parses each file it reads as an `envoy.service.discovery.v3.DiscoveryResponse` whose resources carry the Secret. A bare JWT is not a `DiscoveryResponse` and never resolves, so pointing `sds_config.path_config_source` at `/var/run/secrets/tokens/egress-gate-token` delivers nothing and `credential_injector` (default `allow_request_without_credential: false`) fails every CONNECT with 401 — dead on arrival, and `envoy --mode validate` will not catch it.
+1. **The raw projected token cannot be the SDS resource.** Envoy's filesystem SDS subscription (v1.40: `FilesystemSubscriptionImpl::refreshInternal`) parses the file it loads — `PathConfigSource.path` — as an `envoy.service.discovery.v3.DiscoveryResponse` whose resources carry the Secret; `watched_directory` is only the reload trigger, never a scan-and-parse-everything input. A bare JWT is not a `DiscoveryResponse` and never resolves, so pointing `path_config_source.path` at `/var/run/secrets/tokens/egress-gate-token` delivers nothing and `credential_injector` (default `allow_request_without_credential: false`) fails every CONNECT with 401 — dead on arrival, and `envoy --mode validate` will not catch it.
 2. **kubelet does not rotate the token in place.** It swaps the symlink/files in the projected directory, so the delivery mechanism must watch (or poll) the *directory*, not just read the token file once at startup.
 
-The workable recipe: a small **composed SDS document** (still stock Envoy primitives — no custom file-descriptor field, no credentials-file format) that wraps the token via a `generic_secret` `filename` DataSource, projected into the same directory as the token (step 1) and served through the `watched_directory` from step 2. The directory watch/poll re-reads `sds.yaml` whenever kubelet swaps the token, and the generic secret re-reads the filename each time the document is delivered:
+The workable recipe: a small **composed SDS document** (still stock Envoy primitives — no custom file-descriptor field, no credentials-file format) that wraps the token via a `generic_secret` `filename` DataSource, projected into the same directory as the token (step 1) and loaded through `sds_config.path_config_source` from step 2 (`path` points at the document, `watched_directory` on the projection directory only triggers reloads). The directory watch/poll re-reads `sds.yaml` whenever kubelet swaps the token, and the generic secret re-reads the filename each time the document is delivered:
 
 ```yaml
 # The composed SDS document (runner namespace: projected configMap sources
@@ -362,12 +362,14 @@ data:
         credential: # SdsSecretConfig, resolved from the directory watch
           name: egress-gate-token
           sds_config:
-            # Directory watch over the projection directory (holds sds.yaml
-            # and the projected token). Add poll_interval if inotify
-            # is unavailable in the runtime; either way, a kubelet symlink
-            # swap re-triggers delivery and the token is re-read.
-            watched_directory:
-              path: /var/run/secrets/tokens # sds.yaml + projected token
+            # path is the file actually loaded (the composed sds.yaml, a
+            # valid DiscoveryResponse); watched_directory is only the
+            # reload trigger for kubelet's symlink swap. Add poll_interval
+            # on path_config_source if inotify is unavailable.
+            path_config_source:
+              path: /var/run/secrets/tokens/sds.yaml
+              watched_directory:
+                path: /var/run/secrets/tokens
 ```
 
 `egress-gate` consumes the header as a bearer token (`Proxy-Authorization: Bearer <jwt>`), verifies it via `TokenReview`, then strips it before dialing upstream — nothing downstream ever sees it.
