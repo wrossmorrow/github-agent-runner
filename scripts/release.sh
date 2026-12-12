@@ -249,7 +249,7 @@ fi
 echo
 echo "=== Release ${VERSION} pushed (${RELEASE_SHA:0:12}) ==="
 echo "- main was NOT modified (still points to ${BASE_SHA:0:12})."
-echo "- Triggered by ${VERSION}: images-core.yml, images-toolchains.yml, chart.yml, release-notes.yml."
+echo "- Triggered by ${VERSION}: images-core.yml, images-addons.yml, images-toolchains.yml, chart.yml, release-notes.yml."
 if [ "$UPDATE_MAJOR" = "true" ]; then
   echo "- ${MAJOR} moved to ${RELEASE_SHA:0:12} (does not trigger v*.*.* workflows)."
 fi
