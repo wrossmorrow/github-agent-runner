@@ -618,17 +618,27 @@ Kubernetes/ARC runners) to verify repo settings, rulesets, workflows,
 `.github/automerge-policy.json`, Actions variables/secrets, and separation of
 powers:
 
+Download a prebuilt binary from the [GitHub Releases](https://github.com/wrossmorrow/github-agent-runner/releases) page (published for `darwin`/`linux` × `amd64`/`arm64` on every `v*.*.*` tag):
+
+```bash
+# Example for macOS Apple Silicon (swap darwin_arm64 for darwin_amd64, linux_amd64, or linux_arm64):
+curl -fsSL -o agentrunner-doctor \
+  https://github.com/wrossmorrow/github-agent-runner/releases/latest/download/agentrunner-doctor_darwin_arm64
+chmod +x agentrunner-doctor
+./agentrunner-doctor --repo owner/name
+```
+
+Or run from a local checkout:
+
 ```bash
 git clone https://github.com/wrossmorrow/github-agent-runner.git
 cd github-agent-runner
 go run ./cmd/agentrunner-doctor --repo owner/name
 ```
 
-Run the doctor from a full checkout (or a container image built from one):
-`pkg/egresswire` is an in-tree module replaced in `go.mod`, and `replace`
+(`pkg/egresswire` is an in-tree module replaced in `go.mod`, and `replace`
 directives are ignored when the repository is consumed as an external module,
-so the old `go run …/cmd/agentrunner-doctor@main` one-liner no longer
-resolves.
+so `go run …/cmd/agentrunner-doctor@main` does not resolve.)
 
 Useful flags:
 

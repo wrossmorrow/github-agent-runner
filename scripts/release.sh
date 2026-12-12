@@ -8,8 +8,9 @@ Usage: scripts/release.sh <vX.Y.Z[-prerelease]> [--push] [--no-major-tag] [--rem
 Creates a detached release commit off <base> (default: origin/main) that pins
 wrossmorrow/github-agent-runner/{action,actions/workflow-helper}@main refs in
 .github/workflows/reusable-*.yml to <vX.Y.Z[-prerelease]>, tags the detached commit as
-<vX.Y.Z[-prerelease]> (and optionally moves the floating major tag vX for stable
-releases), and leaves main untouched.
+<vX.Y.Z[-prerelease]> and pkg/egresswire/<vX.Y.Z[-prerelease]> (for Go nested-module
+consumers; optionally moves the floating major tag vX for stable releases), and
+leaves main untouched.
 
 Dry-run by default: previews the exact diff and git commands without creating
 tags or pushing. Pass --push to commit locally in a temp worktree, tag, and push.
@@ -86,6 +87,7 @@ if [[ ! "$VERSION" =~ ^v([0-9]+)\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)
   exit 2
 fi
 MAJOR="v${BASH_REMATCH[1]}"
+EGRESSWIRE_TAG="pkg/egresswire/${VERSION}"
 IS_PRERELEASE=false
 if [ -n "${BASH_REMATCH[2]:-}" ]; then
   IS_PRERELEASE=true
@@ -122,6 +124,14 @@ if git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null; then
 fi
 if [ -n "$(git ls-remote --tags "$REMOTE" "refs/tags/${VERSION}")" ]; then
   echo "error: tag ${VERSION} already exists on ${REMOTE}" >&2
+  exit 1
+fi
+if git rev-parse -q --verify "refs/tags/${EGRESSWIRE_TAG}" >/dev/null; then
+  echo "error: tag ${EGRESSWIRE_TAG} already exists locally" >&2
+  exit 1
+fi
+if [ -n "$(git ls-remote --tags "$REMOTE" "refs/tags/${EGRESSWIRE_TAG}")" ]; then
+  echo "error: tag ${EGRESSWIRE_TAG} already exists on ${REMOTE}" >&2
   exit 1
 fi
 
@@ -200,6 +210,7 @@ if [ "$PUSH" != "true" ]; then
   echo "Base commit:       ${BASE} (${BASE_SHA})"
   echo "Release commit:    release: pin reusable workflow refs to ${VERSION} (detached)"
   echo "Immutable tag:     ${VERSION}"
+  echo "Egresswire tag:    ${EGRESSWIRE_TAG}"
   if [ "$UPDATE_MAJOR" = "true" ]; then
     echo "Floating major:    ${MAJOR} -> ${VERSION}"
   elif [ "$IS_PRERELEASE" = "true" ]; then
@@ -211,6 +222,8 @@ if [ "$PUSH" != "true" ]; then
   echo "Commands that --push will run:"
   echo "  git tag -a \"${VERSION}\" <detached-release-sha> -m \"Release ${VERSION}\""
   echo "  git push \"${REMOTE}\" \"refs/tags/${VERSION}\""
+  echo "  git tag -a \"${EGRESSWIRE_TAG}\" <detached-release-sha> -m \"Release ${EGRESSWIRE_TAG}\""
+  echo "  git push \"${REMOTE}\" \"refs/tags/${EGRESSWIRE_TAG}\""
   if [ "$UPDATE_MAJOR" = "true" ]; then
     echo "  git tag -f -a \"${MAJOR}\" <detached-release-sha> -m \"Floating major tag ${MAJOR} -> ${VERSION}\""
     echo "  git push -f \"${REMOTE}\" \"refs/tags/${MAJOR}\""
@@ -233,6 +246,17 @@ if ! git push "$REMOTE" "refs/tags/${VERSION}"; then
   exit 1
 fi
 
+echo "==> Creating and pushing ${EGRESSWIRE_TAG} (${RELEASE_SHA:0:12})..."
+git tag -a "$EGRESSWIRE_TAG" "$RELEASE_SHA" -m "Release ${EGRESSWIRE_TAG}"
+if ! git push "$REMOTE" "refs/tags/${EGRESSWIRE_TAG}"; then
+  git tag -d "$EGRESSWIRE_TAG" >/dev/null 2>&1 || true
+  echo "error: ${VERSION} is already pushed to ${REMOTE}, but pushing ${EGRESSWIRE_TAG} failed (removed local tag ${EGRESSWIRE_TAG})." >&2
+  echo "hint: do NOT re-run 'just release ${VERSION} --push'; retry pushing ${EGRESSWIRE_TAG} manually with:" >&2
+  echo "  git tag -a \"${EGRESSWIRE_TAG}\" \"${RELEASE_SHA}\" -m \"Release ${EGRESSWIRE_TAG}\"" >&2
+  echo "  git push \"${REMOTE}\" \"refs/tags/${EGRESSWIRE_TAG}\"" >&2
+  exit 1
+fi
+
 if [ "$UPDATE_MAJOR" = "true" ]; then
   echo "==> Updating floating major tag ${MAJOR} -> ${VERSION}..."
   git tag -f -a "$MAJOR" "$RELEASE_SHA" -m "Floating major tag ${MAJOR} -> ${VERSION}"
@@ -249,7 +273,8 @@ fi
 echo
 echo "=== Release ${VERSION} pushed (${RELEASE_SHA:0:12}) ==="
 echo "- main was NOT modified (still points to ${BASE_SHA:0:12})."
-echo "- Triggered by ${VERSION}: images-core.yml, images-addons.yml, images-toolchains.yml, chart.yml, release-notes.yml."
+echo "- Triggered by ${VERSION}: images-core.yml, images-addons.yml, images-toolchains.yml, chart.yml, release-binaries.yml, release-notes.yml."
+echo "- ${EGRESSWIRE_TAG} pushed to ${RELEASE_SHA:0:12} (Go nested-module tag; does not trigger v*.*.* workflows)."
 if [ "$UPDATE_MAJOR" = "true" ]; then
   echo "- ${MAJOR} moved to ${RELEASE_SHA:0:12} (does not trigger v*.*.* workflows)."
 fi
