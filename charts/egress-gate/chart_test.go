@@ -118,6 +118,25 @@ func TestValuesDefaults(t *testing.T) {
 	if ns, ok := v["tlsDistributionNamespaces"].([]any); !ok || len(ns) != 0 {
 		t.Errorf("tlsDistributionNamespaces default = %v, want empty list", v["tlsDistributionNamespaces"])
 	}
+	// Peer-namespace selector for the NetworkPolicy ingress rule (required,
+	// fail-closed render when empty), extra consumers off by default, and
+	// the GKE NodeLocal DNSCache resolver in the DNS egress allow-list
+	// (gkeNodeLocalDNSCacheCIDR in pkg/render).
+	if got := toString(v["peerNamespaceLabelKey"]); got != "agentrunner.io/egress-gate-peers" {
+		t.Errorf("peerNamespaceLabelKey default = %q, want agentrunner.io/egress-gate-peers", got)
+	}
+	if got := toString(v["peerNamespaceLabelValue"]); got != "true" {
+		t.Errorf("peerNamespaceLabelValue default = %q, want \"true\"", got)
+	}
+	if peers := toStringSlice(v["extraIngressPeers"]); len(peers) != 0 {
+		t.Errorf("extraIngressPeers default = %v, want empty list", v["extraIngressPeers"])
+	}
+	if cidrs := toStringSlice(v["dnsAllowCidrs"]); len(cidrs) != 1 || cidrs[0] != "169.254.20.10/32" {
+		t.Errorf("dnsAllowCidrs default = %v, want [169.254.20.10/32] (GKE NodeLocal DNSCache)", v["dnsAllowCidrs"])
+	}
+	if got, ok := v["allowedNamespaces"]; !ok || toString(got) != "" {
+		t.Errorf("allowedNamespaces default = %v, want \"\" (any namespace, binary default)", got)
+	}
 	// The CA-distribution hook job holds a token that can read the CA
 	// secret (CA key material) and write into runner namespaces: its image
 	// must be pinned by @sha256 digest by default, never a mutable tag
@@ -166,20 +185,28 @@ func TestTemplateGuards(t *testing.T) {
 	}
 
 	// NetworkPolicy: :8443 ingress from the pod+namespace selector PAIR
-	// (a bare podSelector only matches pods in this namespace — the runner
-	// namespaces must opt in with agentrunner.io/egress-gate-peers=true),
-	// and the API server CIDR parameterized (fail-closed placeholder).
+	// (a bare podSelector only matches pods in this namespace — the peer
+	// namespaces must opt in with the peer label), the peer label
+	// parameterized with fail-closed required guards, additional shared
+	// consumers admitted via extraIngressPeers, and the API server CIDR
+	// parameterized (fail-closed placeholder).
 	for _, needle := range []string{
 		"podSelector:",
 		"app.kubernetes.io/managed-by: agentrunner",
 		"namespaceSelector:",
-		"agentrunner.io/egress-gate-peers:",
+		".Values.peerNamespaceLabelKey",
+		".Values.peerNamespaceLabelValue",
+		".Values.extraIngressPeers",
+		".Values.dnsAllowCidrs",
 		"port: 8443",
 		".Values.apiServerCidr",
 	} {
 		if !strings.Contains(netpol, needle) {
 			t.Errorf("networkpolicy template missing %q", needle)
 		}
+	}
+	if strings.Contains(netpol, "agentrunner.io/egress-gate-peers:") {
+		t.Error("networkpolicy template must not hardcode the peer label; render it from peerNamespaceLabelKey")
 	}
 	// :9090 must stay default-denied (no ingress rule opens it).
 	if strings.Contains(netpol, "port: 9090") {
@@ -205,15 +232,20 @@ func TestTemplateGuards(t *testing.T) {
 
 	// Deployment: automountServiceAccountToken is required for the
 	// in-cluster TokenReview client (deliberate difference from the
-	// proctor chart, which projects the token instead).
+	// proctor chart, which projects the token instead). The tls-certs
+	// Secret mounts 0440 with fsGroup 65532 (the kubelet writes Secret
+	// volumes root:root; group read is what lets UID 65532 open tls.key —
+	// 0400 crashloops on EACCES).
 	for _, needle := range []string{
 		"automountServiceAccountToken: true",
 		"secretName: egress-gate-tls",
-		"defaultMode: 0400",
+		"defaultMode: 0440",
+		"fsGroup: 65532",
 		"runAsNonRoot: true",
 		"readOnlyRootFilesystem: true",
 		"seccompProfile:",
 		"RuntimeDefault",
+		".Values.allowedNamespaces",
 	} {
 		if !strings.Contains(deployment, needle) {
 			t.Errorf("deployment template missing %q", needle)
@@ -327,6 +359,29 @@ func TestRenderDefaults(t *testing.T) {
 	if len(egress) != 3 {
 		t.Fatalf("networkpolicy egress must be public-443 + DNS + API server, got %d rules", len(egress))
 	}
+	// DNS rule: kube-system namespaceSelector PLUS the dnsAllowCidrs
+	// ipBlocks (GKE NodeLocal DNSCache resolver by default).
+	dnsRule := egress[1].(map[string]any)
+	var sawKubeSystem, sawNodeLocal bool
+	for _, to := range dnsRule["to"].([]any) {
+		tm := to.(map[string]any)
+		if nsSel, ok := tm["namespaceSelector"].(map[string]any); ok {
+			if nsSel["matchLabels"].(map[string]any)["kubernetes.io/metadata.name"] == "kube-system" {
+				sawKubeSystem = true
+			}
+		}
+		if blk, ok := tm["ipBlock"].(map[string]any); ok {
+			if blk["cidr"] == "169.254.20.10/32" {
+				sawNodeLocal = true
+			}
+		}
+	}
+	if !sawKubeSystem {
+		t.Error("DNS egress rule must allow kube-system namespaceSelector")
+	}
+	if !sawNodeLocal {
+		t.Error("DNS egress rule must allow the 169.254.20.10/32 ipBlock (GKE NodeLocal DNSCache, dnsAllowCidrs default)")
+	}
 
 	// Deployment: reference-manifest semantics (deploy/deployment.yaml).
 	dep, ok := docs["Deployment/egress-gate"]
@@ -345,6 +400,12 @@ func TestRenderDefaults(t *testing.T) {
 	podSC := podSpec["securityContext"].(map[string]any)
 	if podSC["runAsNonRoot"] != true || podSC["runAsUser"] != float64(65532) {
 		t.Errorf("pod securityContext = %v, want runAsNonRoot 65532", podSC)
+	}
+	// fsGroup makes the kubelet-written root:root Secret volume files
+	// group-owned by 65532 so the 0440 tls-certs mode grants the container
+	// user read (0400 alone crashloops on EACCES).
+	if podSC["fsGroup"] != float64(65532) {
+		t.Errorf("pod securityContext fsGroup = %v, want 65532 (group-readable Secret volumes)", podSC["fsGroup"])
 	}
 	if seccomp, _ := podSC["seccompProfile"].(map[string]any)["type"]; seccomp != "RuntimeDefault" {
 		t.Errorf("seccompProfile = %v, want RuntimeDefault", seccomp)
@@ -378,7 +439,8 @@ func TestRenderDefaults(t *testing.T) {
 	if !containsString(toStringSlice(caps["drop"]), "ALL") {
 		t.Errorf("container capabilities drop = %v, want [ALL]", caps)
 	}
-	// Probes on the :9090 health listener; egress-gate-tls Secret at 0400.
+	// Probes on the :9090 health listener; egress-gate-tls Secret at 0440
+	// (group read via fsGroup, not 0400 owner-only).
 	for _, probe := range []string{"readinessProbe", "livenessProbe"} {
 		pr := c[probe].(map[string]any)["httpGet"].(map[string]any)
 		if pr["path"] != "/healthz" || pr["port"] != "metrics" {
@@ -395,8 +457,8 @@ func TestRenderDefaults(t *testing.T) {
 			if sec["secretName"] != "egress-gate-tls" {
 				t.Errorf("tls-certs volume secretName = %v, want egress-gate-tls", sec["secretName"])
 			}
-			if sec["defaultMode"] != float64(256) { // 0400
-				t.Errorf("tls-certs volume defaultMode = %v, want 0400 (256)", sec["defaultMode"])
+			if sec["defaultMode"] != float64(288) { // 0440
+				t.Errorf("tls-certs volume defaultMode = %v, want 0440 (288, group read via fsGroup)", sec["defaultMode"])
 			}
 		}
 	}
@@ -450,10 +512,30 @@ func TestRenderMinimalValues(t *testing.T) {
 	}
 	// Empty tunables omit the flag entirely (binary default applies).
 	args := toStringSlice(c["args"])
-	for _, want := range []string{"--audience=", "--allowed-ports=", "--listen-addr=", "--health-addr="} {
+	for _, want := range []string{"--audience=", "--allowed-ports=", "--listen-addr=", "--health-addr=", "--allowed-namespaces="} {
 		if containsString(args, want) {
 			t.Errorf("empty server tunable must omit the flag, found %q in %v", want, args)
 		}
+	}
+	// An empty dnsAllowCidrs list leaves only the kube-system namespaceSelector.
+	dir := t.TempDir()
+	dnsFile := filepath.Join(dir, "values.yaml")
+	if err := os.WriteFile(dnsFile, []byte("dnsAllowCidrs: []\n"), 0o600); err != nil {
+		t.Fatalf("write dns values file: %v", err)
+	}
+	var np0 map[string]any
+	for _, doc := range parseDocs(runHelm(t, "template", "test-release", chartDir,
+		"--namespace", "egress-gate", "-f", dnsFile)) {
+		if doc["kind"] == "NetworkPolicy" {
+			np0 = doc
+		}
+	}
+	if np0 == nil {
+		t.Fatal("missing NetworkPolicy/egress-gate")
+	}
+	dnsTo := np0["spec"].(map[string]any)["egress"].([]any)[1].(map[string]any)["to"].([]any)
+	if len(dnsTo) != 1 {
+		t.Errorf("empty dnsAllowCidrs must render only the kube-system namespaceSelector, got %v", dnsTo)
 	}
 	np := docs["NetworkPolicy/egress-gate"]
 	if np == nil {
@@ -468,6 +550,99 @@ func TestRenderMinimalValues(t *testing.T) {
 	apiPorts := apiRule["ports"].([]any)
 	if len(apiPorts) != 2 || apiPorts[0].(map[string]any)["port"] != float64(6443) {
 		t.Errorf("api server egress ports = %v, want [6443, 443]", apiPorts)
+	}
+}
+
+// TestRenderPeerLabelParameterized guards the config-validator-mcp-derived
+// peer-label pattern: the ingress namespaceSelector renders from
+// peerNamespaceLabelKey/peerNamespaceLabelValue, and the render fails
+// closed (required guards) when the key is empty — an unfiltered
+// namespaceSelector would admit the whole cluster.
+func TestRenderPeerLabelParameterized(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	docs := renderDocs(t,
+		"--set", "peerNamespaceLabelKey=example.io/peers",
+		"--set", "peerNamespaceLabelValue=yes")
+	np := docs["NetworkPolicy/egress-gate"]
+	if np == nil {
+		t.Fatal("missing NetworkPolicy/egress-gate")
+	}
+	ingress := np["spec"].(map[string]any)["ingress"].([]any)
+	if len(ingress) != 1 {
+		t.Fatalf("networkpolicy must have exactly one ingress rule, got %d", len(ingress))
+	}
+	from := ingress[0].(map[string]any)["from"].([]any)
+	nsSel := from[0].(map[string]any)["namespaceSelector"].(map[string]any)
+	if nsSel["matchLabels"].(map[string]any)["example.io/peers"] != "yes" {
+		t.Errorf("namespaceSelector = %v, want example.io/peers: \"yes\"", nsSel)
+	}
+
+	cmd := exec.Command("helm", "template", "test-release", chartDir, "--namespace", "egress-gate",
+		"--set", "peerNamespaceLabelKey=")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatal("helm template must fail when peerNamespaceLabelKey is empty (fail closed)")
+	}
+	if !strings.Contains(stderr.String(), "peerNamespaceLabelKey") {
+		t.Errorf("render failure must name the missing value, got:\n%s", stderr.String())
+	}
+}
+
+// TestRenderExtraIngressPeers guards the multi-consumer ingress knob: each
+// extraIngressPeers entry adds a from: peer (podSelector + namespaceSelector
+// pair) on the SAME single :8443 ingress rule, so shared consumers like
+// interactive-sessions sandboxes are admitted via values alone.
+func TestRenderExtraIngressPeers(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	docs := renderDocs(t, "--set-json", `extraIngressPeers=[`+
+		`{"podSelector":{"app.kubernetes.io/component":"sandbox"},`+
+		`"namespaceSelector":{"kubernetes.io/metadata.name":"interactive-sessions"}}]`)
+	np := docs["NetworkPolicy/egress-gate"]
+	if np == nil {
+		t.Fatal("missing NetworkPolicy/egress-gate")
+	}
+	ingress := np["spec"].(map[string]any)["ingress"].([]any)
+	if len(ingress) != 1 {
+		t.Fatalf("extraIngressPeers must add peers on the same :8443 rule, got %d rules", len(ingress))
+	}
+	rule := ingress[0].(map[string]any)
+	if ports := rule["ports"].([]any); len(ports) != 1 || ports[0].(map[string]any)["port"] != float64(8443) {
+		t.Errorf("ingress ports = %v, want only 8443", ports)
+	}
+	from := rule["from"].([]any)
+	if len(from) != 2 {
+		t.Fatalf("ingress from peers = %d, want 2 (ARC default + extraIngressPeers entry)", len(from))
+	}
+	extra := from[1].(map[string]any)
+	podSel, _ := extra["podSelector"].(map[string]any)["matchLabels"].(map[string]any)
+	if podSel["app.kubernetes.io/component"] != "sandbox" {
+		t.Errorf("extra peer podSelector = %v, want app.kubernetes.io/component: sandbox", podSel)
+	}
+	nsSel, _ := extra["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)
+	if nsSel["kubernetes.io/metadata.name"] != "interactive-sessions" {
+		t.Errorf("extra peer namespaceSelector = %v, want kubernetes.io/metadata.name: interactive-sessions", nsSel)
+	}
+}
+
+// TestRenderAllowedNamespaces guards the --allowed-namespaces wiring:
+// the value feeds the container arg (empty = omitted, binary default).
+func TestRenderAllowedNamespaces(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	docs := renderDocs(t, "--set", "allowedNamespaces=interactive-sessions\\,arc-runners")
+	dep := docs["Deployment/egress-gate"]
+	if dep == nil {
+		t.Fatal("missing Deployment/egress-gate")
+	}
+	args := toStringSlice(dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)["args"])
+	if !containsString(args, "--allowed-namespaces=interactive-sessions,arc-runners") {
+		t.Errorf("deployment args missing --allowed-namespaces wiring (got %v)", args)
 	}
 }
 

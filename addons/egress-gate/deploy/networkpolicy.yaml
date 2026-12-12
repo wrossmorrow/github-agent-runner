@@ -10,9 +10,10 @@
 # - Egress: TCP 443 to the public internet except the ranges the in-pod
 #   dialer (internal/dialer) blocks — RFC1918 / CGNAT / link-local /
 #   loopback / this-network / multicast / reserved (except-CIDR pattern per
-#   EGR-04 / EGR-05a); UDP+TCP 53
-#   scoped to kube-system (EGR-02); and the Kubernetes API endpoint the
-#   TokenReview client dials (fill in for your cluster).
+#   EGR-04 / EGR-05a); UDP+TCP 53 scoped to kube-system plus the GKE
+#   NodeLocal DNSCache link-local resolver 169.254.20.10/32 (EGR-02);
+#   and the Kubernetes API endpoint the TokenReview client dials (fill in
+#   for your cluster).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -67,12 +68,16 @@ spec:
       ports:
         - port: 443
           protocol: TCP
-    # DNS only to kube-dns / CoreDNS in kube-system (EGR-02). Add a second
-    # `to:` ipBlock for 169.254.20.10/32 when using GKE NodeLocal DNSCache.
+    # DNS to kube-dns / CoreDNS in kube-system (EGR-02) plus the GKE
+    # NodeLocal DNSCache link-local resolver: on GKE clusters with
+    # NodeLocal DNSCache enabled, pod DNS goes to 169.254.20.10/32, which
+    # the kube-system namespaceSelector cannot match (no pod involved).
     - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
+        - ipBlock:
+            cidr: 169.254.20.10/32
       ports:
         - port: 53
           protocol: UDP

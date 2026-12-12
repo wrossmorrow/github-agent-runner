@@ -14,7 +14,7 @@ description: >-
   false only if you provide Secret/egress-gate-tls out of band.
 type: application
 # Chart version. Bump on every chart change.
-version: 0.1.1
+version: 0.2.0
 keywords:
   - egress
   - envoy

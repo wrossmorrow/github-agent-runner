@@ -4,20 +4,26 @@ NetworkPolicy, mirroring deploy/networkpolicy.yaml
 
 - Ingress: TCP 8443 ONLY from agentrunner-managed pods
   (`app.kubernetes.io/managed-by: agentrunner`) running in namespaces
-  labeled `agentrunner.io/egress-gate-peers: "true"` (the podSelector +
+  labeled peerNamespaceLabelKey/peerNamespaceLabelValue (the podSelector +
   namespaceSelector PAIR — a bare podSelector would only match pods in this
-  namespace, so the runner namespaces must be opted in with that label).
-  Everything else, including :9090 metrics/health, is default-denied
-  (node-local kubelet probes are exempted by standard CNIs).
+  namespace, so the peer namespaces must be opted in with that label).
+  Additional shared consumers (e.g. interactive-sessions sandboxes) can be
+  admitted via extraIngressPeers without out-of-band patches. Everything
+  else, including :9090 metrics/health, is default-denied (node-local
+  kubelet probes are exempted by standard CNIs).
 - Egress: TCP 443 to the public internet except the ranges the in-pod
   dialer (internal/dialer) blocks — RFC1918 / CGNAT / link-local /
   loopback / this-network / multicast / reserved (except-CIDR pattern per
-  EGR-04 / EGR-05a); UDP+TCP 53 scoped to kube-system (EGR-02); and the
-  Kubernetes API endpoints the TokenReview client dials, from
-  apiServerCidr/apiServerPorts. The apiServerCidr default is an UNROUTABLE
-  placeholder (192.0.2.1/32) that fails closed when applied unedited — set
-  it to your cluster's kube-apiserver endpoints before install.
+  EGR-04 / EGR-05a); UDP+TCP 53 scoped to kube-system plus the
+  dnsAllowCidrs list (GKE NodeLocal DNSCache link-local resolver by
+  default, EGR-02); and the Kubernetes API endpoints the TokenReview
+  client dials, from apiServerCidr/apiServerPorts. The apiServerCidr
+  default is an UNROUTABLE placeholder (192.0.2.1/32) that fails closed
+  when applied unedited — set it to your cluster's kube-apiserver
+  endpoints before install.
 */}}
+{{- $peerKey := required "peerNamespaceLabelKey is required (label each peer namespace with it)" .Values.peerNamespaceLabelKey }}
+{{- $peerValue := required "peerNamespaceLabelValue is required" .Values.peerNamespaceLabelValue }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -38,14 +44,24 @@ spec:
     # podSelector alone matches pods only in this (egress-gate) namespace,
     # so pair it with a namespaceSelector: label each namespace that runs
     # AgenticRunnerDeployment runners:
-    #   kubectl label namespace <runner-namespace> agentrunner.io/egress-gate-peers=true
+    #   kubectl label namespace <runner-namespace> {{ $peerKey }}={{ $peerValue }}
+    # extraIngressPeers admits additional shared consumers (e.g.
+    # interactive-sessions sandbox pods) on the same :8443 rule.
     - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/managed-by: agentrunner
           namespaceSelector:
             matchLabels:
-              agentrunner.io/egress-gate-peers: "true"
+              {{ $peerKey }}: {{ $peerValue | quote }}
+        {{- range .Values.extraIngressPeers }}
+        - podSelector:
+            matchLabels:
+              {{- required "extraIngressPeers entries need podSelector labels" .podSelector | toYaml | nindent 14 }}
+          namespaceSelector:
+            matchLabels:
+              {{- required "extraIngressPeers entries need namespaceSelector labels" .namespaceSelector | toYaml | nindent 14 }}
+        {{- end }}
       ports:
         - port: 8443
           protocol: TCP
@@ -71,12 +87,18 @@ spec:
       ports:
         - port: 443
           protocol: TCP
-    # DNS only to kube-dns / CoreDNS in kube-system (EGR-02). Add a second
-    # `to:` ipBlock for 169.254.20.10/32 when using GKE NodeLocal DNSCache.
+    # DNS to kube-dns / CoreDNS in kube-system (EGR-02) plus the
+    # dnsAllowCidrs list: on GKE with NodeLocal DNSCache enabled, pod DNS
+    # goes to the node link-local resolver 169.254.20.10/32, which the
+    # kube-system namespaceSelector cannot match (no pod involved).
     - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
+        {{- range .Values.dnsAllowCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
       ports:
         - port: 53
           protocol: UDP
