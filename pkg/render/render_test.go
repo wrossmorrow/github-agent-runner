@@ -322,9 +322,14 @@ func TestNetworkPolicyClusterEndpointScoping(t *testing.T) {
 		t.Fatalf("external endpoint on :8443 must stay in the global ports rule, got %v", ports)
 	}
 
-	// Review follow-up: trailing-dot FQDN spellings (valid, common) and the
-	// bare <svc>.<ns>.svc form must also scope to a namespaceSelector rule
+	// Review follow-up: trailing-dot FQDN spellings and the bare
+	// <svc>.<ns>.svc form must also scope to a namespaceSelector rule
 	// instead of silently falling back into the internet-wide portsRule.
+	// The trailing-dot case renders in dynamic mode: static mode now
+	// hard-fails trailing-dot endpoint hosts (TestStaticBootstrapRejects
+	// TrailingDotHosts) because the rendered bootstrap cannot match the
+	// dotted SNI/:authority the agent actually dials with; the NetworkPolicy
+	// scoping itself is mode-independent.
 	for _, tc := range []struct{ name, endpoint string }{
 		{"trailing-dot-fqdn", "https://agent-gateway.actions-runners.svc.cluster.local.:8443/v1"},
 		{"bare-svc-form", "https://agent-gateway.actions-runners.svc:8443/v1"},
@@ -332,6 +337,7 @@ func TestNetworkPolicyClusterEndpointScoping(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			variant, variantTC := sampleInputs()
 			variant.Spec.Agent.Gateway.Endpoint = tc.endpoint
+			variant.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 			variantBundle, err := Render(variant, variantTC, Options{})
 			if err != nil {
 				t.Fatalf("Render failed: %v", err)
@@ -753,12 +759,14 @@ func TestRenderSessionSink(t *testing.T) {
 		t.Fatalf("missing session attribution headers in config.json: %+v", rtCfg.Attribution)
 	}
 
-	// The session sink is an http:// endpoint on an explicit port, so its
-	// virtual host lists the bare host (implicit-port plain-HTTP requests),
-	// :443 (CONNECT), and the explicit :8090 http endpoint port — the
-	// authority http://host:8090/ requests carry must match the vhost
-	// instead of falling through to the deny-all 403.
-	if !strings.Contains(staticEgressBootstrap(t, bundle), "domains: ['session-hub.session-system.svc.cluster.local', 'session-hub.session-system.svc.cluster.local:443', 'session-hub.session-system.svc.cluster.local:8090']") {
+	// The session sink is an in-cluster endpoint (EGR-06): its http:// port
+	// gets a namespaceSelector-scoped rule instead of the internet-wide ports
+	// rule, and — because in-cluster/NO_PROXY hosts get no plain-HTTP allow
+	// route (EGR-10a) — its vhost lists only the bare host plus :443; the
+	// explicit :8090 port is denied (the vhost carries only the per-host 403
+	// deny route, and unmatched absolute-form requests fall through to the
+	// deny-all 403 — same EGRESS_HOST_NOT_ALLOWED posture either way).
+	if !strings.Contains(staticEgressBootstrap(t, bundle), "domains: ['session-hub.session-system.svc.cluster.local', 'session-hub.session-system.svc.cluster.local:443']") {
 		t.Fatalf("static envoy bootstrap missing sessionSink domain:\n%s", staticEgressBootstrap(t, bundle))
 	}
 
@@ -1445,83 +1453,127 @@ func TestOptionsEgressDefaults(t *testing.T) {
 	}
 }
 
-// TestConnectAuthorityRegexIsPortScoped covers EGR-10a: because the static
-// bootstrap deliberately does NOT strip the host/authority port, the
+// TestStaticBootstrapAuthorityRegexesArePortScoped covers EGR-10a against
+// the RENDERED static bootstrap (the regex builders live in
+// agentrunner-envoyegress pkg/egresswire since issue #306): because the
+// static bootstrap deliberately does NOT strip the host/authority port, the
 // per-host CONNECT route regex must accept only an explicit allowed port
-// (:443 plus any pinned external HTTPS endpoint port). A port-less
-// alternative would silently allow CONNECT to allowlisted hosts on ANY port
-// (the regression the reviewer flagged: strip_any_host_port made the old
-// "(:443)?$" suffix unreachable).
-func TestConnectAuthorityRegexIsPortScoped(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		host  string
-		extra []int
-		allow []string
-		deny  []string
-	}{
-		{
-			name: "allowlist host allows :443 only",
-			host: "api.github.com",
-			allow: []string{
-				"api.github.com:443",
-				"API.GITHUB.COM:443", // Envoy domain matching is case-insensitive
-			},
-			deny: []string{
-				"api.github.com",        // port-less CONNECT
-				"api.github.com:22",     // DNS-rebinding / arbitrary port
-				"api.github.com:8080",   // in-pod decision-point port
-				"api.github.com:4433",   // prefix of an allowed port
-				"notapi.github.com:443", // suffix lookalike
-			},
-		},
-		{
-			name:  "endpoint host with pinned port",
-			host:  "agent-gateway.internal",
-			extra: []int{8443},
-			allow: []string{"agent-gateway.internal:443", "agent-gateway.internal:8443"},
-			deny:  []string{"agent-gateway.internal:8080", "agent-gateway.internal:9090", "agent-gateway.internal"},
-		},
-		{
-			name:  "wildcard allowlist entry",
-			host:  "*.example.com",
-			allow: []string{"runner.example.com:443", "a.b.example.com:443"},
-			deny:  []string{"example.com:443", "runner.example.com:22", "example.com.evil.test:443"},
-		},
+// (:443 plus any pinned external HTTPS endpoint port), and the plain-HTTP
+// allow route must stay scoped to the host's declared http:// ports. A
+// port-less alternative would silently allow CONNECT to allowlisted hosts on
+// ANY port (the regression strip_any_host_port caused).
+// TestStaticBootstrapRejectsTrailingDotHosts pins the trailing-dot FQDN
+// posture for the static-mode bootstrap: a trailing-dot endpoint spelling
+// (e.g. https://gw.ns.svc.cluster.local.:8443/v1) must hard-fail Render
+// with an actionable message instead of being silently normalized. Go
+// preserves the trailing dot when dialing (SNI / CONNECT :authority keep
+// it), so a dot-less normalization would render a bootstrap whose
+// :authority regexes and server_names never match — a per-host 403 deny
+// with no render- or apply-time signal. Dynamic mode keeps working (the
+// NetworkPolicy namespaceSelector scoping is mode-independent).
+func TestStaticBootstrapRejectsTrailingDotHosts(t *testing.T) {
+	for _, tc := range []struct{ name, endpoint, clusterAllowlistEntry, wantHost string }{
+		{"gateway-endpoint", "https://agent-gateway.actions-runners.svc.cluster.local.:8443/v1", "", "agent-gateway.actions-runners.svc.cluster.local."},
+		{"cluster-allowlist-entry", "", "sum.golang.org.", "sum.golang.org."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			re, err := regexp.Compile(connectAuthorityRegex(tc.host, tc.extra))
-			if err != nil {
-				t.Fatalf("connectAuthorityRegex(%q, %v) is not a valid RE2 regex: %v", tc.host, tc.extra, err)
+			dep, tc2 := sampleInputs()
+			opts := Options{}
+			if tc.endpoint != "" {
+				dep.Spec.Agent.Gateway.Endpoint = tc.endpoint
 			}
-			for _, authority := range tc.allow {
-				if !re.MatchString(authority) {
-					t.Errorf("regex %q must allow CONNECT authority %q", re.String(), authority)
+			if tc.clusterAllowlistEntry != "" {
+				opts = Options{ClusterEgressAllowlist: []string{tc.clusterAllowlistEntry}}
+			}
+			_, err := Render(dep, tc2, opts)
+			if err == nil {
+				t.Fatal("static Render must fail closed on a trailing-dot FQDN host")
+			}
+			for _, want := range []string{"trailing-dot", "drop the trailing dot", tc.wantHost} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("static Render error must be actionable (want %q in %q)", want, err)
 				}
 			}
-			for _, authority := range tc.deny {
-				if re.MatchString(authority) {
-					t.Errorf("regex %q must reject CONNECT authority %q", re.String(), authority)
-				}
+
+			// Dynamic mode renders fine: the NetworkPolicy scoping is
+			// unaffected by this static-bootstrap validation.
+			dynDep, dynTC := sampleInputs()
+			dynDep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
+			if tc.endpoint != "" {
+				dynDep.Spec.Agent.Gateway.Endpoint = tc.endpoint
+			}
+			if _, err := Render(dynDep, dynTC, opts); err != nil {
+				t.Fatalf("dynamic Render must not be affected by the static trailing-dot validation: %v", err)
 			}
 		})
 	}
 }
 
-// TestConnectDomainsEnumerateAllowedPorts asserts each allowlisted virtual
-// host gets the bare host domain (absolute-form plain-HTTP requests) plus one
-// port-suffixed domain per allowed CONNECT port, sorted and deduped.
-func TestConnectDomainsEnumerateAllowedPorts(t *testing.T) {
-	got := connectDomains("api.github.com", []int{8443, 443})
-	want := []string{"api.github.com", "api.github.com:443", "api.github.com:8443"}
-	if len(got) != len(want) {
-		t.Fatalf("connectDomains() = %#v, want %#v", got, want)
+func TestStaticBootstrapAuthorityRegexesArePortScoped(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.EgressAllowlist = append(dep.Spec.Agent.EgressAllowlist, "*.example.com")
+	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+		Endpoint: "http://sink.example.com:8080/ingest",
 	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("connectDomains() = %#v, want %#v", got, want)
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	y := staticEgressBootstrap(t, bundle)
+
+	routeRegex := func(t *testing.T, routeName string) string {
+		t.Helper()
+		idx := strings.Index(y, "- name: "+routeName+"\n")
+		if idx < 0 {
+			t.Fatalf("rendered static bootstrap missing route %q", routeName)
 		}
+		m := regexp.MustCompile(`regex: '([^']+)'`).FindStringSubmatch(y[idx:])
+		if m == nil {
+			t.Fatalf("route %q has no safe_regex", routeName)
+		}
+		return m[1]
 	}
+
+	t.Run("CONNECT regex is port-scoped", func(t *testing.T) {
+		// agent-gateway.internal pins explicit non-443 HTTPS port 8443.
+		re := regexp.MustCompile(routeRegex(t, "allow-agent-gateway.internal-connect"))
+		for _, allow := range []string{"agent-gateway.internal:443", "agent-gateway.internal:8443", "AGENT-GATEWAY.INTERNAL:443"} {
+			if !re.MatchString(allow) {
+				t.Errorf("regex %q must allow CONNECT authority %q", re.String(), allow)
+			}
+		}
+		for _, deny := range []string{"agent-gateway.internal", "agent-gateway.internal:22", "agent-gateway.internal:9090", "agent-gateway.internal:4433", "notagent-gateway.internal:443"} {
+			if re.MatchString(deny) {
+				t.Errorf("regex %q must reject CONNECT authority %q", re.String(), deny)
+			}
+		}
+		// Wildcard allowlist entry: any subdomain's :443, never the bare apex.
+		wild := regexp.MustCompile(routeRegex(t, "allow-*.example.com-connect"))
+		for _, allow := range []string{"runner.example.com:443", "a.b.example.com:443"} {
+			if !wild.MatchString(allow) {
+				t.Errorf("wildcard regex %q must allow CONNECT authority %q", wild.String(), allow)
+			}
+		}
+		for _, deny := range []string{"example.com:443", "runner.example.com:22"} {
+			if wild.MatchString(deny) {
+				t.Errorf("wildcard regex %q must reject CONNECT authority %q", wild.String(), deny)
+			}
+		}
+	})
+
+	t.Run("plain-HTTP regex requires the declared port", func(t *testing.T) {
+		// sink.example.com pins only explicit http port 8080: port 80 must not
+		// be silently opened (no implicit-80 allow).
+		re := regexp.MustCompile(routeRegex(t, "allow-sink.example.com-plain-http"))
+		if !re.MatchString("sink.example.com:8080") {
+			t.Errorf("plain-HTTP regex %q must allow sink.example.com:8080", re.String())
+		}
+		for _, deny := range []string{"sink.example.com", "sink.example.com:80", "sink.example.com:443"} {
+			if re.MatchString(deny) {
+				t.Errorf("plain-HTTP regex %q must reject %q", re.String(), deny)
+			}
+		}
+	})
 }
 
 // --- Envoy egress (issue #208, EGR-00) ---
@@ -1651,31 +1703,6 @@ func TestStaticEnvoyPlainHTTPInternalHostDeny(t *testing.T) {
 	}
 	if !strings.Contains(y, "allow-sink.internal-plain-http-deny\n") {
 		t.Fatalf("static bootstrap missing %q:\n%s", "allow-sink.internal-plain-http-deny\n", y)
-	}
-}
-
-// TestPlainAuthorityRegex pins the :authority constraint for plain-HTTP
-// allow routes: port 80 (bare host + explicit :80) is allowed only when an
-// implicit-port or explicit-:80 http:// endpoint is declared, and wildcard
-// hosts require at least one subdomain label (+, never matching bare apex).
-func TestPlainAuthorityRegex(t *testing.T) {
-	for _, tc := range []struct {
-		host       string
-		implicit80 bool
-		ports      []int
-		wantRegex  string
-	}{
-		{"api.github.com", true, nil, `(?i)^api\.github\.com(?::80)?$`},
-		{"api.github.com", false, []int{8080}, `(?i)^api\.github\.com:8080$`},
-		{"api.github.com", false, []int{8080, 9090}, `(?i)^api\.github\.com(?::8080|:9090)$`},
-		{"api.github.com", true, []int{8080, 80}, `(?i)^api\.github\.com(?::80|:8080)?$`},
-		{"api.github.com", false, []int{8080, 80}, `(?i)^api\.github\.com(?::80|:8080)?$`},
-		{"*.example.com", false, []int{8080}, `(?i)^(?:[A-Za-z0-9-]+\.)+example\.com:8080$`},
-		{"*.example.com", true, []int{8080}, `(?i)^(?:[A-Za-z0-9-]+\.)+example\.com(?::80|:8080)?$`},
-	} {
-		if got := plainAuthorityRegex(tc.host, tc.implicit80, tc.ports); got != tc.wantRegex {
-			t.Errorf("plainAuthorityRegex(%q, %v, %v) = %q, want %q", tc.host, tc.implicit80, tc.ports, got, tc.wantRegex)
-		}
 	}
 }
 
