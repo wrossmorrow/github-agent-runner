@@ -51,7 +51,8 @@ mode: "stdout"
 
 # Local DuckDB buffer path (USAGE_SINK_DUCKDB_PATH, binary default
 # /tmp/usage.duckdb). /tmp is an emptyDir volume so
-# readOnlyRootFilesystem: true stays compatible.
+# readOnlyRootFilesystem: true stays compatible. Any path outside /tmp
+# is not writable by the container and will crash-loop it.
 duckdbPath: "/tmp/usage.duckdb"
 
 # Periodic MotherDuck flush interval (USAGE_SINK_FLUSH_INTERVAL,

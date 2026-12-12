@@ -601,6 +601,20 @@ func TestRenderInvalidInputs(t *testing.T) {
 	if !strings.Contains(stderr.String(), "motherduck.existingSecret") {
 		t.Errorf("render failure must name motherduck.existingSecret, got:\n%s", stderr.String())
 	}
+
+	// Same silent-ignore applies to the database: the explicit mode wins
+	// in the binary's resolveMode, so MOTHERDUCK_DATABASE would never be
+	// read with mode=stdout. Fail fast symmetrically.
+	cmd = exec.Command("helm", "template", "test-release", chartDir, "--namespace", "ai-gateway",
+		"--set", "motherduck.database=usage")
+	cmd.Stderr = &stderr
+	stderr.Reset()
+	if err := cmd.Run(); err == nil {
+		t.Fatal("helm template must fail when motherduck.database is set with mode=stdout")
+	}
+	if !strings.Contains(stderr.String(), "motherduck.database") {
+		t.Errorf("render failure must name motherduck.database, got:\n%s", stderr.String())
+	}
 }
 
 func TestPackageShipsNoCRDs(t *testing.T) {

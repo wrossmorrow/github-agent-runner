@@ -48,7 +48,7 @@ packaging of the add-on, so the defaults codify the wiring documented in the
    then set `motherduck.existingSecret=md-token`,
    `motherduck.database=<db-name>` (`[A-Za-z0-9_-]+`, validated at render
    time), and `mode=duckdb` or `mode=both` (with `mode=stdout` the render
-   fails: the token would be silently ignored).
+   fails: the token and database would be silently ignored).
 
 ## Install
 
