@@ -2037,6 +2037,80 @@ func TestRunEgressGateNetpolMissingAPIRuleFails(t *testing.T) {
 	if got.Status != StatusFail {
 		t.Fatalf("expected k8s.egress_gate.netpol.api_rule FAIL, got %s (msg=%q)", got.Status, got.Message)
 	}
+	// The fail-closed heuristic only inspects ipBlock destinations; the Hint
+	// must say so so selector-based apiserver rules aren't chased as missing.
+	if !strings.Contains(got.Hint, "ipBlock") || !strings.Contains(got.Hint, "selector") {
+		t.Fatalf("expected the ipBlock-only limitation in the api_rule Hint, got %q", got.Hint)
+	}
+}
+
+// A policy edited down to Ingress-only (no "Egress" policyType) leaves the
+// gate's egress entirely unpoliced: doctor must WARN about the unconfined
+// egress, not emit the PASS that claims the gate is confined.
+func TestRunEgressGateNetpolIngressOnlyPolicyWarns(t *testing.T) {
+	m := healthyMockRunner()
+	addEgressGateMocks(m, "true", gatedNetpolJSON)
+	m.responses["kubectl get networkpolicy egress-gate -n egress-gate -o json"] = mockResp{stdout: `{"spec":{"policyTypes":["Ingress"],"egress":[{"to":[{"ipBlock":{"cidr":"10.0.0.4/32"}}],"ports":[{"port":6443,"protocol":"TCP"}]}]}}`}
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.egress_gate.netpol")
+	if got.Status != StatusWarn {
+		t.Fatalf("expected k8s.egress_gate.netpol WARN for an Ingress-only policy, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "Egress") || !strings.Contains(got.Message, "unpoliced") {
+		t.Fatalf("expected the unpoliced-egress warning message, got %q", got.Message)
+	}
+}
+
+// A block that merely encloses the TEST-NET-1 placeholder (e.g. 192.0.0.0/16)
+// is still the unfilled placeholder and must be flagged, while the default
+// route 0.0.0.0/0 must stay non-placeholder.
+func TestGateCIDRIsPlaceholder(t *testing.T) {
+	cases := []struct {
+		cidr string
+		want bool
+	}{
+		{"192.0.2.1/32", true}, // the shipped placeholder itself
+		{"192.0.2.0/24", true}, // the placeholder range exactly
+		{"192.0.0.0/16", true}, // a block enclosing the placeholder
+		{"10.0.0.4/32", false}, // a real apiserver endpoint
+		{"0.0.0.0/0", false},   // broad-but-valid public rule: carve-out
+		{"::/0", false},        // IPv6 default route
+		{"", false},            // unparseable
+		{"not-a-cidr", false},
+	}
+	for _, c := range cases {
+		if got := gateCIDRIsPlaceholder(c.cidr); got != c.want {
+			t.Errorf("gateCIDRIsPlaceholder(%q) = %v, want %v", c.cidr, got, c.want)
+		}
+	}
+}
+
+func TestRunEgressGateNetpolEnclosingPlaceholderCIDRFails(t *testing.T) {
+	m := healthyMockRunner()
+	addEgressGateMocks(m, "true", gatedNetpolJSON)
+	// The operator widened the placeholder to the enclosing /16 instead of
+	// filling in a real endpoint: still the unfilled TEST-NET-1 placeholder.
+	m.responses["kubectl get networkpolicy egress-gate -n egress-gate -o json"] = mockResp{stdout: `{"spec":{"policyTypes":["Ingress","Egress"],"egress":[{"to":[{"ipBlock":{"cidr":"192.0.0.0/16"}}],"ports":[{"port":6443,"protocol":"TCP"}]}]}}`}
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.egress_gate.netpol.api_cidr")
+	if got.Status != StatusFail {
+		t.Fatalf("expected k8s.egress_gate.netpol.api_cidr FAIL for an enclosing 192.0.0.0/16 block, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "192.0.0.0/16") {
+		t.Fatalf("expected the enclosing CIDR in the message, got %q", got.Message)
+	}
 }
 
 func TestRunEgressGateNetpolMissingPolicyWarns(t *testing.T) {
