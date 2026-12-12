@@ -1,6 +1,7 @@
 package render
 
 import (
+	"fmt"
 	"net/url"
 	"sort"
 	"strconv"
@@ -193,27 +194,39 @@ func buildStaticEnvoyBootstrapYAML(dep *v1alpha1.AgenticRunnerDeployment, tc *v1
 			PlainHTTP:    map[string]egresswire.PlainHTTPPortPin{},
 		},
 	}
-	// egresswire.RenderStaticBootstrap validates allowlist hosts
-	// fail-closed, and a trailing-dot FQDN spelling (a valid cluster
-	// spelling this repo supports) is not a valid host entry. Normalize
-	// the spelling here (both the domain list and the pin keys, which
-	// derive from the same endpoint URLs) so both spellings of the same
-	// host render one dot-less vhost.
-	normalizeHost := func(h string) string { return strings.TrimSuffix(h, ".") }
-	for _, d := range domains {
-		sopts.Domains = append(sopts.Domains, normalizeHost(d))
+	// A trailing-dot FQDN spelling ("gw.ns.svc.cluster.local.") must hard-fail
+	// instead of being silently normalized: Go dials the endpoint with the
+	// trailing dot intact, so the SNI / CONNECT :authority keep it, while the
+	// rendered domains, :authority regexes and server_names would be
+	// dot-less — every tunnel would fall into the per-host 403 deny with no
+	// render- or apply-time signal (the dot only shows up in envoy access
+	// logs). Reject the spelling up front with an actionable message
+	// (drop the trailing dot). This also removes the "h" vs "h." pin-key
+	// collision (last-writer-wins pin assignment, duplicate vhost domains)
+	// and domain duplication, since both spellings can no longer coexist.
+	// egresswire renders fail-closed on any other non-clean-DNS-label host
+	// (underscores, IP literals) too; its errors propagate through Render.
+	if err := rejectTrailingDotHosts(domains); err != nil {
+		return "", err
 	}
+	sopts.Domains = append([]string(nil), domains...)
 	for host, ports := range pins.connect {
-		sopts.EndpointPins.ConnectHTTPS[normalizeHost(host)] = sortedInts(ports)
+		if strings.HasSuffix(host, ".") {
+			return "", trailingDotHostError(host)
+		}
+		sopts.EndpointPins.ConnectHTTPS[host] = sortedInts(ports)
 	}
 	for host := range pins.plainHosts {
+		if strings.HasSuffix(host, ".") {
+			return "", trailingDotHostError(host)
+		}
 		// Only external hosts get the plain-HTTP allow route; internal
 		// (in-cluster/NO_PROXY) http endpoints use direct egress.
 		if isInternalHost(host) {
 			continue
 		}
 		_, implicit80 := pins.plainImplicit80[host]
-		sopts.EndpointPins.PlainHTTP[normalizeHost(host)] = egresswire.PlainHTTPPortPin{
+		sopts.EndpointPins.PlainHTTP[host] = egresswire.PlainHTTPPortPin{
 			Implicit80: implicit80,
 			Ports:      sortedInts(pins.plain[host]),
 		}
@@ -229,6 +242,25 @@ func buildStaticEnvoyBootstrapYAML(dep *v1alpha1.AgenticRunnerDeployment, tc *v1
 		}
 	}
 	return egresswire.RenderStaticBootstrap(sopts)
+}
+
+// rejectTrailingDotHosts fails the static render when any host uses a
+// trailing-dot FQDN spelling. The rendered bootstrap matches SNI and the
+// CONNECT :authority exactly, and Go preserves the trailing dot when
+// dialing, so a dot-less normalization would silently render a config the
+// agent can never match (per-host 403 denials with no render- or
+// apply-time signal).
+func rejectTrailingDotHosts(hosts []string) error {
+	for _, h := range hosts {
+		if strings.HasSuffix(h, ".") {
+			return trailingDotHostError(h)
+		}
+	}
+	return nil
+}
+
+func trailingDotHostError(host string) error {
+	return fmt.Errorf("static envoy bootstrap: host %q uses a trailing-dot FQDN spelling; drop the trailing dot (%s): the rendered :authority/SNI matching is exact, and Go preserves the dot when dialing, so a dot-less rendering would silently deny all egress to this host", host, strings.TrimSuffix(host, "."))
 }
 
 func sortedInts(set map[int]struct{}) []int {

@@ -322,9 +322,14 @@ func TestNetworkPolicyClusterEndpointScoping(t *testing.T) {
 		t.Fatalf("external endpoint on :8443 must stay in the global ports rule, got %v", ports)
 	}
 
-	// Review follow-up: trailing-dot FQDN spellings (valid, common) and the
-	// bare <svc>.<ns>.svc form must also scope to a namespaceSelector rule
+	// Review follow-up: trailing-dot FQDN spellings and the bare
+	// <svc>.<ns>.svc form must also scope to a namespaceSelector rule
 	// instead of silently falling back into the internet-wide portsRule.
+	// The trailing-dot case renders in dynamic mode: static mode now
+	// hard-fails trailing-dot endpoint hosts (TestStaticBootstrapRejects
+	// TrailingDotHosts) because the rendered bootstrap cannot match the
+	// dotted SNI/:authority the agent actually dials with; the NetworkPolicy
+	// scoping itself is mode-independent.
 	for _, tc := range []struct{ name, endpoint string }{
 		{"trailing-dot-fqdn", "https://agent-gateway.actions-runners.svc.cluster.local.:8443/v1"},
 		{"bare-svc-form", "https://agent-gateway.actions-runners.svc:8443/v1"},
@@ -332,6 +337,7 @@ func TestNetworkPolicyClusterEndpointScoping(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			variant, variantTC := sampleInputs()
 			variant.Spec.Agent.Gateway.Endpoint = tc.endpoint
+			variant.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
 			variantBundle, err := Render(variant, variantTC, Options{})
 			if err != nil {
 				t.Fatalf("Render failed: %v", err)
@@ -1456,6 +1462,53 @@ func TestOptionsEgressDefaults(t *testing.T) {
 // allow route must stay scoped to the host's declared http:// ports. A
 // port-less alternative would silently allow CONNECT to allowlisted hosts on
 // ANY port (the regression strip_any_host_port caused).
+// TestStaticBootstrapRejectsTrailingDotHosts pins the trailing-dot FQDN
+// posture for the static-mode bootstrap: a trailing-dot endpoint spelling
+// (e.g. https://gw.ns.svc.cluster.local.:8443/v1) must hard-fail Render
+// with an actionable message instead of being silently normalized. Go
+// preserves the trailing dot when dialing (SNI / CONNECT :authority keep
+// it), so a dot-less normalization would render a bootstrap whose
+// :authority regexes and server_names never match — a per-host 403 deny
+// with no render- or apply-time signal. Dynamic mode keeps working (the
+// NetworkPolicy namespaceSelector scoping is mode-independent).
+func TestStaticBootstrapRejectsTrailingDotHosts(t *testing.T) {
+	for _, tc := range []struct{ name, endpoint, clusterAllowlistEntry, wantHost string }{
+		{"gateway-endpoint", "https://agent-gateway.actions-runners.svc.cluster.local.:8443/v1", "", "agent-gateway.actions-runners.svc.cluster.local."},
+		{"cluster-allowlist-entry", "", "sum.golang.org.", "sum.golang.org."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dep, tc2 := sampleInputs()
+			opts := Options{}
+			if tc.endpoint != "" {
+				dep.Spec.Agent.Gateway.Endpoint = tc.endpoint
+			}
+			if tc.clusterAllowlistEntry != "" {
+				opts = Options{ClusterEgressAllowlist: []string{tc.clusterAllowlistEntry}}
+			}
+			_, err := Render(dep, tc2, opts)
+			if err == nil {
+				t.Fatal("static Render must fail closed on a trailing-dot FQDN host")
+			}
+			for _, want := range []string{"trailing-dot", "drop the trailing dot", tc.wantHost} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("static Render error must be actionable (want %q in %q)", want, err)
+				}
+			}
+
+			// Dynamic mode renders fine: the NetworkPolicy scoping is
+			// unaffected by this static-bootstrap validation.
+			dynDep, dynTC := sampleInputs()
+			dynDep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}
+			if tc.endpoint != "" {
+				dynDep.Spec.Agent.Gateway.Endpoint = tc.endpoint
+			}
+			if _, err := Render(dynDep, dynTC, opts); err != nil {
+				t.Fatalf("dynamic Render must not be affected by the static trailing-dot validation: %v", err)
+			}
+		})
+	}
+}
+
 func TestStaticBootstrapAuthorityRegexesArePortScoped(t *testing.T) {
 	dep, tc := sampleInputs()
 	dep.Spec.Agent.EgressAllowlist = append(dep.Spec.Agent.EgressAllowlist, "*.example.com")
