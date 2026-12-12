@@ -83,6 +83,12 @@ spec:
             {{- if .Values.controller.egressGateDnsServers }}
             - --egress-gate-dns-servers={{ join "," .Values.controller.egressGateDnsServers }}
             {{- end }}
+            {{- if .Values.controller.egressSinkAddress }}
+            - --egress-sink-address={{ .Values.controller.egressSinkAddress }}
+            {{- end }}
+            {{- if .Values.controller.egressSinkNamespace }}
+            - --egress-sink-namespace={{ .Values.controller.egressSinkNamespace }}
+            {{- end }}
             {{- if .Values.controller.leaderElect }}
             - --leader-elect
             {{- end }}

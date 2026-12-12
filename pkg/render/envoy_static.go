@@ -284,6 +284,16 @@ func buildStaticEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, t
 	if err != nil {
 		return K8sObject{}, err
 	}
+	if opts.egressSinkEnabled() {
+		// Optional ALS egress sink (future-addons.md §3.4): post-render
+		// injection so egresswire.RenderStaticBootstrap keeps ownership of
+		// the static-mode shape (shared with sibling repos) and the vendored
+		// testdata stays verbatim.
+		bootstrapYAML, err = injectEgressSink(bootstrapYAML, ns, dep.Metadata.Name, opts)
+		if err != nil {
+			return K8sObject{}, err
+		}
+	}
 	data := map[string]string{
 		"envoy.yaml": bootstrapYAML,
 	}

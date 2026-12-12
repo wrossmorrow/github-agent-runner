@@ -402,6 +402,22 @@ type Options struct {
 	// (169.254.20.10) — the same targets the EGR-02 NetworkPolicy rule scopes
 	// port 53 to.
 	EgressGateDNSServers []string
+	// EgressSinkAddress is the host:port of the optional Envoy ALS
+	// (AccessLogService) egress sink (docs/notes/future-addons.md §3.4).
+	// Empty disables the sink (default off — renders stay byte-identical).
+	// When set, every HCM of the rendered bootstrap streams structured
+	// HTTPAccessLogEntry protobufs to the sink over h2c alongside the stdout
+	// access log. Fail-open: Envoy drops ALS logs when the sink is
+	// unreachable; egress is never blocked by sink health.
+	EgressSinkAddress string
+	// EgressSinkNamespace is the fallback namespace hosting the egress-sink
+	// (defaults to DefaultEgressSinkNamespace = "egress-sink"). It scopes the
+	// NetworkPolicy sink rule; a namespace embedded in a cluster-scoped
+	// EgressSinkAddress (<svc>.<ns>.svc) takes precedence over this value
+	// (see egressSinkSelectorNamespace, derived exactly like
+	// egressGateSelectorNamespace so the rule can never disagree about where
+	// the sink lives).
+	EgressSinkNamespace string
 }
 
 func (o Options) withDefaults() Options {
@@ -464,6 +480,10 @@ func (o Options) withDefaults() Options {
 			}
 		}
 		o.EgressGateDNSServers = servers
+	}
+	o.EgressSinkAddress = strings.TrimSpace(o.EgressSinkAddress)
+	if strings.TrimSpace(o.EgressSinkNamespace) == "" {
+		o.EgressSinkNamespace = DefaultEgressSinkNamespace
 	}
 	if o.EgressStrictPrivateBlock == nil {
 		// EGR-05b: strict private block is default-on; the tri-state pointer
@@ -754,6 +774,14 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 			if ip := net.ParseIP(s); ip == nil {
 				return nil, fmt.Errorf("EgressGateDNSServers: %q is not an IP address (dnsConfig.nameservers requires resolver IPs, not hostnames)", s)
 			}
+		}
+	}
+	// The ALS sink address is validated fail-closed at Render time in every
+	// mode (same host:port shape as the gate address): a malformed sink
+	// address must not silently disable the audit trail.
+	if opts.egressSinkEnabled() {
+		if _, _, err := opts.parseEgressSinkTarget(); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1268,6 +1296,17 @@ func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, nam
 		}
 		data["envoy.yaml"] = renderedBootstrap
 		data[egressGateSDSFile] = egressGateSDSDocument()
+	}
+	if opts.egressSinkEnabled() {
+		// Optional ALS egress sink (future-addons.md §3.4): runs LAST so the
+		// ALS entry also lands on the egress_gate_hop HCM built by
+		// injectEgressGateDynamic, and the node enrichment sees the
+		// GenericSecretSdsApi node block (which it preserves, not clobbers).
+		renderedBootstrap, err = injectEgressSink(renderedBootstrap, ns, dep.Metadata.Name, opts)
+		if err != nil {
+			return nil, err
+		}
+		data["envoy.yaml"] = renderedBootstrap
 	}
 	return K8sObject{
 		"apiVersion": "v1",
@@ -2555,6 +2594,39 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 						"podSelector": K8sObject{
 							"matchLabels": map[string]string{
 								"app.kubernetes.io/name": "egress-gate",
+							},
+						},
+					},
+				},
+			})
+		}
+	}
+
+	// Egress-sink egress: when the optional ALS sink (future-addons.md
+	// §3.4) is enabled, the in-pod Envoy streams structured access-log
+	// protobufs to the sink Service on the sink port. Like the gate rule,
+	// the sink ClusterIP sits in RFC1918 service CIDR space (excluded by
+	// the strict private block, default-on) and the gated render has no
+	// 0.0.0.0/0 rule, so this rule must exist in EVERY mode and regardless
+	// of egressGateEnabled / strict-private-block, or Envoy's h2c dials to
+	// the sink would fail closed and the audit trail would go dark. Scoped
+	// by namespaceSelector (sink namespace via egressSinkSelectorNamespace,
+	// the same derivation as the gate rule) + podSelector (egress-sink
+	// pods) so the sink port is never opened to 0.0.0.0/0.
+	if opts.egressSinkEnabled() {
+		if _, sinkPort, err := opts.parseEgressSinkTarget(); err == nil {
+			egress = append(egress, K8sObject{
+				"ports": []K8sObject{{"protocol": "TCP", "port": sinkPort}},
+				"to": []K8sObject{
+					{
+						"namespaceSelector": K8sObject{
+							"matchLabels": map[string]string{
+								"kubernetes.io/metadata.name": opts.egressSinkSelectorNamespace(),
+							},
+						},
+						"podSelector": K8sObject{
+							"matchLabels": map[string]string{
+								"app.kubernetes.io/name": "egress-sink",
 							},
 						},
 					},

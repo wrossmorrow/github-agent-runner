@@ -42,6 +42,8 @@ func main() {
 	egressGateAddress := flag.String("egress-gate-address", "", "mirror of the controller/render --egress-gate-address flag (EGR-01 1B-Gate): host:port of the cluster egress-gate Service. When set, doctor verifies the gate Service/endpoints, the runner-namespace gate-peer label, and that rendered NetworkPolicies no longer open 0.0.0.0/0; when empty, a deployed gate Service is warned as drift.")
 	egressGateNamespace := flag.String("egress-gate-namespace", render.DefaultEgressGateNamespace, "Namespace hosting the egress-gate Service (mirror of the controller/render flag). A namespace embedded in a cluster-scoped --egress-gate-address (<svc>.<ns>.svc) wins over this flag.")
 	egressGateDNSServers := flag.String("egress-gate-dns-servers", "", "Comma-separated cluster DNS resolver IPs (mirror of the controller/render --egress-gate-dns-servers flag, EGR-03) pinned as dnsConfig.nameservers on gated runner pods. When set, the k8s.egress_gate.dns_lockdown.* check verifies the live ARS pods carry these exact nameservers; when unset it only requires the list to be non-empty.")
+	egressSinkAddress := flag.String("egress-sink-address", "", "mirror of the controller/render --egress-sink-address flag: host:port of the optional Envoy ALS (AccessLogService) egress sink (docs/notes/future-addons.md §3.4). Empty disables the sink (default off, fail-open).")
+	egressSinkNamespace := flag.String("egress-sink-namespace", render.DefaultEgressSinkNamespace, "Namespace hosting the egress-sink (mirror of the controller/render flag). A namespace embedded in a cluster-scoped --egress-sink-address (<svc>.<ns>.svc) wins over this flag.")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -135,6 +137,8 @@ func main() {
 		EgressGateAddress:        *egressGateAddress,
 		EgressGateNamespace:      *egressGateNamespace,
 		EgressGateDNSServers:     splitCSV(*egressGateDNSServers),
+		EgressSinkAddress:        *egressSinkAddress,
+		EgressSinkNamespace:      *egressSinkNamespace,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agentrunner-doctor: %v\n", err)

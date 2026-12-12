@@ -96,6 +96,21 @@ controller:
   # (169.254.20.10) — the same targets the EGR-02 NetworkPolicy rule scopes
   # port 53 to. Required when egressGateAddress is set.
   egressGateDnsServers: []
+  # Optional Envoy ALS (AccessLogService) egress sink (see
+  # docs/notes/future-addons.md §3.4): empty egressSinkAddress leaves the
+  # sink off (byte-identical to pre-sink renders). When set (e.g.
+  # egress-sink.egress-sink.svc:50051, an h2c gRPC receiver), every HCM of
+  # the in-pod Envoy bootstrap streams structured HTTPAccessLogEntry
+  # protobufs to the sink alongside the stdout access log, attributed
+  # per-deployment via node.id "<ns>.<deployment>". Fail-open: Envoy drops
+  # ALS logs when the sink is unreachable — egress is never blocked by sink
+  # health. The rendered NetworkPolicy gains a TCP egress rule for the sink
+  # port scoped to egressSinkNamespace (or the namespace embedded in a
+  # cluster-scoped egressSinkAddress, which wins) + podSelector
+  # app.kubernetes.io/name=egress-sink — required because the sink ClusterIP
+  # is inside the RFC1918 range the strict private block excludes.
+  egressSinkAddress: ""
+  egressSinkNamespace: ""
 
 podAnnotations: {}
 

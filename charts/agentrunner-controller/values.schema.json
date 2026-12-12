@@ -173,6 +173,12 @@
             "minLength": 1
           }
         },
+        "egressSinkAddress": {
+          "type": "string"
+        },
+        "egressSinkNamespace": {
+          "type": "string"
+        },
         "metricsBindAddress": {
           "type": "string",
           "minLength": 1

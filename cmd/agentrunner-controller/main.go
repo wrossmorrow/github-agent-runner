@@ -41,6 +41,8 @@ func main() {
 		egressGateNamespace      string
 		egressGateCAConfigMap    string
 		egressGateAudience       string
+		egressSinkAddress        string
+		egressSinkNamespace      string
 	)
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "Address the metrics endpoint binds to.")
@@ -67,6 +69,8 @@ func main() {
 	flag.StringVar(&egressGateAudience, "egress-gate-audience", render.DefaultEgressGateAudience, "Projected ServiceAccount token audience for egress-gate TokenReview auth (must match egress-gate --audience).")
 	var egressGateDNSServers string
 	flag.StringVar(&egressGateDNSServers, "egress-gate-dns-servers", "", "Comma-separated cluster DNS resolver IPs (e.g. the kube-dns/CoreDNS Service ClusterIP and/or the GKE NodeLocal DNSCache link-local address 169.254.20.10) pinned as dnsConfig.nameservers on gated runner pods (EGR-03). Required when egress gating is enabled: dnsPolicy None has no node-resolver fallback, so the render fails closed without explicit nameservers.")
+	flag.StringVar(&egressSinkAddress, "egress-sink-address", "", "host:port of the optional Envoy ALS (AccessLogService) egress sink (docs/notes/future-addons.md §3.4). Empty disables the sink (default off). Fail-open: Envoy drops ALS logs when the sink is unreachable; egress is never blocked by sink health.")
+	flag.StringVar(&egressSinkNamespace, "egress-sink-namespace", render.DefaultEgressSinkNamespace, "Namespace hosting the egress-sink, used for the NetworkPolicy sink egress rule. A namespace embedded in a cluster-scoped --egress-sink-address (<svc>.<ns>.svc) wins over this flag.")
 
 	zapOpts := zap.Options{Development: true}
 	zapOpts.BindFlags(flag.CommandLine)
@@ -110,6 +114,8 @@ func main() {
 			EgressGateCAConfigMap:       egressGateCAConfigMap,
 			EgressGateAudience:          egressGateAudience,
 			EgressGateDNSServers:        splitCSV(egressGateDNSServers),
+			EgressSinkAddress:           egressSinkAddress,
+			EgressSinkNamespace:         egressSinkNamespace,
 		},
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
