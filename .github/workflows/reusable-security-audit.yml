@@ -146,7 +146,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - id: run
-        uses: wrossmorrow/github-agent-runner/action@main
+        uses: wrossmorrow/github-agent-runner/action@v0.4.0
         with:
           instructions: ${{ steps.prompt.outputs.instructions }}
           model: ${{ inputs.model }}
@@ -217,7 +217,7 @@ jobs:
 
       - id: upsert
         if: steps.classify.outputs.should_upsert == 'true'
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.4.0
         with:
           mode: upsert-issue
           repo: ${{ github.repository }}
