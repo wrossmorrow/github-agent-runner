@@ -1,0 +1,148 @@
+{{/*
+Hardened Deployment, codifying the posture documented in
+addons/usage-sink/README.md:
+
+- Nonroot, read-only root filesystem, ALL capabilities dropped,
+  RuntimeDefault seccomp; the DuckDB buffer lives on an emptyDir at /tmp
+  (README explicitly targets readOnlyRootFilesystem: true + emptyDir /tmp).
+- automountServiceAccountToken: false and NO ServiceAccount/Role/RoleBinding:
+  the sink talks to MotherDuck directly, never the Kubernetes API. The pod
+  uses the namespace's default ServiceAccount identity with no token.
+- MotherDuck credentials arrive ONLY via a Secret reference
+  (motherduck.existingSecret + key -> MOTHERDUCK_TOKEN secretKeyRef); the
+  token is never rendered inline. With motherduck unset the MOTHERDUCK_*
+  env is omitted entirely (stdout/duckdb-only posture).
+*/}}
+{{- if not (has .Values.mode (list "stdout" "duckdb" "both")) -}}
+{{- fail (printf "mode must be one of stdout|duckdb|both, got %q" .Values.mode) -}}
+{{- end -}}
+{{- if .Values.motherduck.database -}}
+{{- if not (regexMatch "^[A-Za-z0-9_-]+$" .Values.motherduck.database) -}}
+{{- fail (printf "motherduck.database %q must match [A-Za-z0-9_-]+ (see addons/usage-sink README)" .Values.motherduck.database) -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.motherduck.existingSecret (eq .Values.mode "stdout") -}}
+{{- fail "motherduck.existingSecret is set but mode is \"stdout\": MotherDuck flush requires mode \"duckdb\" or \"both\" (the token would be ignored)" -}}
+{{- end -}}
+{{- if and .Values.motherduck.database (eq .Values.mode "stdout") -}}
+{{- fail "motherduck.database is set but mode is \"stdout\": MotherDuck flush requires mode \"duckdb\" or \"both\" (the database would be ignored)" -}}
+{{- end -}}
+{{- if and .Values.motherduck.existingSecret (not .Values.motherduck.database) -}}
+{{- fail "motherduck.existingSecret is set but motherduck.database is empty: MotherDuck flush requires both (the token would be silently ignored)" -}}
+{{- end -}}
+{{- if and .Values.motherduck.database (not .Values.motherduck.existingSecret) -}}
+{{- fail "motherduck.database is set but motherduck.existingSecret is empty: MotherDuck flush requires both (MOTHERDUCK_DATABASE would be silently ignored)" -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "usage-sink.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "usage-sink.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "usage-sink.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "usage-sink.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      # No ServiceAccount is created: the sink needs zero Kubernetes API
+      # access, and the projected token is never mounted.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # fsGroup makes the kubelet-created /tmp emptyDir group-writable by
+        # gid 65532: without it the volume is root:root 0755 and the duckdb
+        # sink's MkdirAll(/tmp/duckdb_ext, /tmp/duckdb_tmp) fails EACCES in
+        # mode=duckdb|both. (See charts/config-validator-mcp.)
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: usage-sink
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            # Tunables rendered from values; every default equals the
+            # binary default (addons/usage-sink README table).
+            - name: USAGE_SINK_MODE
+              value: {{ .Values.mode | quote }}
+            - name: USAGE_SINK_GRPC_ADDR
+              value: {{ printf ":%d" (int .Values.alsPort) | quote }}
+            - name: USAGE_SINK_HTTP_ADDR
+              value: {{ printf ":%d" (int .Values.healthPort) | quote }}
+            - name: USAGE_SINK_DUCKDB_PATH
+              value: {{ .Values.duckdbPath | quote }}
+            - name: USAGE_SINK_FLUSH_INTERVAL
+              value: {{ .Values.flushInterval | quote }}
+            - name: USAGE_SINK_ONLY_AI_GATEWAY
+              value: {{ .Values.onlyAIGateway | quote }}
+            {{- with .Values.motherduck.database }}
+            - name: MOTHERDUCK_DATABASE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.motherduck.existingSecret }}
+            - name: MOTHERDUCK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.motherduck.existingSecretKey }}
+            {{- end }}
+          ports:
+            - name: grpc-als
+              containerPort: {{ .Values.alsPort }}
+              protocol: TCP
+            - name: health
+              containerPort: {{ .Values.healthPort }}
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            # DuckDB buffer (USAGE_SINK_DUCKDB_PATH) + DuckDB scratch.
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            {{- if .Values.tmpSizeLimit }}
+            sizeLimit: {{ .Values.tmpSizeLimit }}
+            {{- else }}
+            {}
+            {{- end }}

@@ -1,0 +1,25 @@
+{{/*
+ClusterIP Service, mirroring the addons/usage-sink README sample: Envoy
+Gateway ALS backendRefs dial usage-sink.<ns>.svc:50051, and Envoy Gateway
+requires appProtocol: kubernetes.io/h2c on the port to speak h2c to the
+sink. The :9090 health/metrics port is deliberately NOT advertised (it
+stays default-denied by the NetworkPolicy); scrape /metrics via
+port-forward or add the port here if your Prometheus setup needs it.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "usage-sink.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "usage-sink.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "usage-sink.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: grpc-als
+      port: {{ .Values.alsPort }}
+      targetPort: grpc-als
+      protocol: TCP
+      appProtocol: kubernetes.io/h2c

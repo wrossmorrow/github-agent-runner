@@ -1,0 +1,40 @@
+{{/*
+NetworkPolicy, mirroring the addons/usage-sink README sample (decided
+posture, guarded in chart_test.go):
+
+- Ingress: TCP :50051 (the gRPC h2c ALS listener) ONLY, from Envoy proxy
+  pods selected by the gateway.envoyproxy.io/owning-gateway-namespace
+  label stamped by the Envoy Gateway on its proxy pods, in the configured
+  gateway namespace (podSelector + namespaceSelector pair so the rule also
+  holds when the sink runs outside that namespace). :9090 stays
+  default-denied (node-local kubelet probes are exempted by standard CNIs).
+- Egress: deliberately UNRESTRICTED — policyTypes is [Ingress] only, per
+  the README sample. The sink needs egress to MotherDuck (api.motherduck.com)
+  when motherduck is enabled, and pinning that here would couple the policy
+  to MotherDuck endpoints; clusters that require default-deny egress should
+  add their own egress rules alongside this policy.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "usage-sink.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "usage-sink.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "usage-sink.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              gateway.envoyproxy.io/owning-gateway-namespace: {{ .Values.gateway.namespace }}
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.gateway.namespace }}
+      ports:
+        - port: {{ .Values.alsPort }}
+          protocol: TCP

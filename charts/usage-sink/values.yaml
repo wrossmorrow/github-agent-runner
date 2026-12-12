@@ -1,0 +1,103 @@
+# Default values for usage-sink.
+#
+# There is no addons/usage-sink/deploy/ directory: this chart is the first
+# real packaging of the add-on, so the defaults codify the documented
+# wiring in addons/usage-sink/README.md (README env-var table and sample
+# Service/NetworkPolicy for the ai-gateway namespace).
+
+# Base resource name. Defaults to "usage-sink" (the README sample object
+# names); override to install side-by-side variants.
+nameOverride: ""
+
+image:
+  # Operator note: replace :latest with a versioned tag or digest before
+  # production use (same posture as the sibling charts). Build with
+  # `just containerize-usage-sink tag=<tag>`. With IfNotPresent, nodes
+  # that already pulled any agentrunner-usage-sink:latest would never pick
+  # up a newer build.
+  repository: ghcr.io/wrossmorrow/agentrunner-usage-sink
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+replicas: 1
+
+# Container resource bounds. DuckDB buffering is memory-hungry during
+# flushes; raise the limit for high-traffic gateways.
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+# --- Server tunables (README env-var table) ---------------------------------
+# Every default equals the value the binary uses; the templates render them
+# as USAGE_SINK_* env so the deployment is self-describing.
+
+# gRPC h2c listen address port for Envoy ALS (USAGE_SINK_GRPC_ADDR,
+# binary default :50051). Rendered as "port".
+alsPort: 50051
+
+# HTTP listen port serving /healthz and Prometheus /metrics
+# (USAGE_SINK_HTTP_ADDR, binary default :9090). Rendered as "port".
+healthPort: 9090
+
+# Output sink mode: stdout | duckdb | both (USAGE_SINK_MODE). The binary
+# defaults to duckdb when MOTHERDUCK_DATABASE / USAGE_SINK_DUCKDB_PATH is
+# set, else stdout; the chart pins the documented stdout default. When
+# enabling MotherDuck flush set this to duckdb or both.
+mode: "stdout"
+
+# Local DuckDB buffer path (USAGE_SINK_DUCKDB_PATH, binary default
+# /tmp/usage.duckdb). /tmp is an emptyDir volume so
+# readOnlyRootFilesystem: true stays compatible. Any path outside /tmp
+# is not writable by the container and will crash-loop it.
+duckdbPath: "/tmp/usage.duckdb"
+
+# Periodic MotherDuck flush interval (USAGE_SINK_FLUSH_INTERVAL,
+# binary default 60s; a final flush also runs on SIGTERM/SIGINT).
+flushInterval: "60s"
+
+# Drop HTTP access logs lacking io.envoy.ai_gateway metadata
+# (USAGE_SINK_ONLY_AI_GATEWAY, binary default true). Quoted string so it
+# renders verbatim into the env var.
+onlyAIGateway: "true"
+
+# sizeLimit for the emptyDir backing USAGE_SINK_DUCKDB_PATH. Size it for
+# your traffic: the DuckDB buffer accumulates between MotherDuck flushes.
+# "" omits the sizeLimit.
+tmpSizeLimit: "1Gi"
+
+# --- MotherDuck (optional periodic flush) -----------------------------------
+# Credentials are referenced via an existing Secret ONLY — the token is
+# never rendered inline in values. With both unset the chart renders the
+# stdout/duckdb-only posture and omits the MOTHERDUCK_* env entirely.
+motherduck:
+  # Target MotherDuck database name (rendered as MOTHERDUCK_DATABASE;
+  # validated against [A-Za-z0-9_-]+ per the add-on README). "" omits it.
+  database: ""
+  # Name of an existing Secret whose key holds the MotherDuck service token
+  # (rendered into MOTHERDUCK_TOKEN via secretKeyRef). "" omits the env.
+  # database and existingSecret are paired: setting one without the other
+  # fails the render (the token would be silently ignored without a database).
+  #   kubectl -n ai-gateway create secret generic md-token \
+  #     --from-literal=token=<service-token>
+  existingSecret: ""
+  # Key within motherduck.existingSecret holding the token.
+  existingSecretKey: "token"
+
+# --- Envoy Gateway wiring ----------------------------------------------------
+gateway:
+  # Namespace running the Envoy Gateway the sink receives ALS traffic from.
+  # The NetworkPolicy admits Envoy proxy pods from this namespace (matched
+  # via the gateway.envoyproxy.io/owning-gateway-namespace label the Envoy
+  # Gateway stamps on its proxy pods). Install the sink in this namespace
+  # (the README samples assume ai-gateway) so kubelet probes and Envoy
+  # backendRef resolution stay in-namespace.
+  namespace: "ai-gateway"
+
+# Pod template passthroughs.
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
