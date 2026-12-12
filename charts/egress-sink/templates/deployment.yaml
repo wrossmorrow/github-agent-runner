@@ -1,0 +1,99 @@
+{{/*
+Hardened Deployment, codifying the posture documented in
+addons/egress-sink/README.md:
+
+- Nonroot, read-only root filesystem, ALL capabilities dropped,
+  RuntimeDefault seccomp. The v1 sink is a pure-Go stdout JSONL receiver:
+  it needs no writable storage at all (chart_test.go fails the build if
+  any scratch storage creeps back in).
+- automountServiceAccountToken: false and NO ServiceAccount/Role/RoleBinding:
+  the receiver never touches the Kubernetes API. The pod uses the
+  namespace's default ServiceAccount identity with no token.
+- No credentials at all: the receiver parses protobuf ALS batches and
+  writes JSON records to stdout; the only configuration is the listen
+  addresses, rendered from values as EGRESS_SINK_* env.
+- Probes hit :9090/healthz (the HTTP listener also serves Prometheus
+  /metrics on the same port).
+*/}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "egress-sink.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "egress-sink.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "egress-sink.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "egress-sink.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      # No ServiceAccount is created: the receiver needs zero Kubernetes
+      # API access, and the projected token is never mounted.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # No fsGroup: the v1 sink has no volumes at all (read-only root
+        # filesystem, stdout-only), so there is nothing to make writable.
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: egress-sink
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            # Tunables rendered from values; every default equals the
+            # binary default (addons/egress-sink README env-var table).
+            - name: EGRESS_SINK_GRPC_ADDR
+              value: {{ printf ":%d" (int .Values.alsPort) | quote }}
+            - name: EGRESS_SINK_HTTP_ADDR
+              value: {{ printf ":%d" (int .Values.healthPort) | quote }}
+          ports:
+            - name: grpc-als
+              containerPort: {{ .Values.alsPort }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.healthPort }}
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      # No scratch storage of any kind: the v1 sink is a stateless stdout
+      # JSONL receiver. Fail-open means Envoy drops ALS logs when the sink
+      # is unreachable, so buffering to disk would only weaken the
+      # fail-open contract.

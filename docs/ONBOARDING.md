@@ -584,6 +584,45 @@ the egress-gate flags on either) — it is not tied to gating.
   gating and the default-on strict private block, because the sink ClusterIP
   is RFC1918.
 
+**Installing the reference receiver:**
+
+1. Install the `charts/egress-sink` chart (the pod label
+   `app.kubernetes.io/name: egress-sink` and the `appProtocol:
+   kubernetes.io/h2c` Service port it renders are what the rule above and
+   Envoy's h2c dial depend on — install the default render, or re-point
+   both if you override `nameOverride`):
+
+   ```sh
+   helm install egress-sink ./charts/egress-sink \
+     --namespace egress-sink --create-namespace
+   ```
+
+2. Set `controller.egressSinkAddress: egress-sink.egress-sink.svc:50051` on
+   the controller (the render/flag wiring already landed — issue #324):
+
+   ```sh
+   helm upgrade agentrunner-controller \
+     oci://ghcr.io/wrossmorrow/charts/agentrunner-controller \
+     --namespace agentrunner-system \
+     --set controller.egressSinkAddress=egress-sink.egress-sink.svc:50051
+   ```
+
+3. Verify records: run any job (one allowlisted host and one denied host is
+   the smoke-test shape — see [KIND_TESTING.md](KIND_TESTING.md) §9), then
+   check the sink pod's stdout JSONL — one record per outbound
+   CONNECT/HTTP entry, with authority, response code/flags, byte counts,
+   duration, upstream host, `node_id` attribution, and (in dynamic mode)
+   the `egress` decision metadata:
+
+   ```sh
+   kubectl -n egress-sink logs deploy/egress-sink | tail -5
+   ```
+
+> **Note:** the CI image-build wiring for `agentrunner-egress-sink`
+> (`images-addons.yml`) is maintainer follow-up — until it lands, build the
+> image locally with `just containerize-egress-sink tag=<tag>` and pin
+> `image.tag` (see `charts/egress-sink/README.md`).
+
 ## 7. Verify with agentrunner-doctor
 
 Run after the Apps are wired and the CRDs are applied:

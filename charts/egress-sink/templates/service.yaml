@@ -1,0 +1,31 @@
+{{/*
+ClusterIP Service, mirroring the addons/egress-sink README contract:
+the in-pod Envoy sidecars (pkg/render injectEgressSink) dial the rendered
+STRICT_DNS egress_sink cluster over h2c, so the gRPC port MUST carry
+appProtocol: kubernetes.io/h2c — the receiver speaks raw h2c with no TLS.
+The :9090 metrics port is advertised for Prometheus scraping, but the
+NetworkPolicy keeps it default-denied (node-local kubelet probes are
+exempted by standard CNIs); add an ingress rule if your Prometheus setup
+needs cluster-scoped access.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "egress-sink.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "egress-sink.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "egress-sink.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: grpc-als
+      port: {{ .Values.alsPort }}
+      targetPort: grpc-als
+      protocol: TCP
+      appProtocol: kubernetes.io/h2c
+    - name: metrics
+      port: {{ .Values.healthPort }}
+      targetPort: metrics
+      protocol: TCP
