@@ -18,8 +18,9 @@ image:
   # production use (same posture as the sibling charts). Build with
   # `just containerize-egress-sink tag=<tag>`. With IfNotPresent, nodes
   # that already pulled any agentrunner-egress-sink:latest would never
-  # pick up a newer build. NOTE: the images-addons.yml image-build
-  # wiring is maintainer follow-up (see addons/egress-sink/README.md).
+  # pick up a newer build. The images-addons.yml CI image-build job for
+  # this image exists (added in PR #341) and publishes multi-arch builds
+  # to GHCR; see addons/egress-sink/README.md.
   repository: ghcr.io/wrossmorrow/agentrunner-egress-sink
   tag: "latest"
   pullPolicy: IfNotPresent
