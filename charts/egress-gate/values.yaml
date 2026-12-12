@@ -46,6 +46,42 @@ allowedPorts: "443"
 listenAddr: ":8443"
 # --health-addr: health/metrics address (default :9090).
 healthAddr: ":9090"
+# --allowed-namespaces: comma-separated namespaces whose ServiceAccount
+# tokens the gate admits for TokenReview auth (default "" = any namespace,
+# matching the binary default / EGRESS_GATE_ALLOWED_NAMESPACES). "" omits
+# the flag (binary default applies).
+allowedNamespaces: ""
+
+# Peer-namespace selector for the NetworkPolicy ingress rule: only
+# agentrunner-managed runner pods (app.kubernetes.io/managed-by: agentrunner)
+# running in namespaces labeled with this key/value may reach :8443
+# (label each runner namespace with it). Both values are required; the
+# render fails when either is empty (fail closed: an unfiltered
+# namespaceSelector would admit the whole cluster).
+peerNamespaceLabelKey: agentrunner.io/egress-gate-peers
+peerNamespaceLabelValue: "true"
+
+# Additional ingress peers for shared non-ARC consumers (e.g. sandbox pods),
+# admitted on the same :8443 rule without out-of-band NetworkPolicy
+# patches. Each entry is a podSelector label map + namespaceSelector label
+# map (both required and must be non-empty — the render fails otherwise,
+# fail closed: an empty map would match all pods/all namespaces); e.g. for
+# interactive-sessions sandboxes:
+#   extraIngressPeers:
+#     - podSelector:
+#         app.kubernetes.io/component: sandbox
+#       namespaceSelector:
+#         kubernetes.io/metadata.name: interactive-sessions
+extraIngressPeers: []
+
+# Cluster DNS CIDRs the NetworkPolicy allows on UDP+TCP 53 alongside the
+# kube-system namespaceSelector. The default covers GKE NodeLocal DNSCache
+# (the node link-local resolver the gate reaches when the addon is enabled;
+# matches gkeNodeLocalDNSCacheCIDR in pkg/render). Empty list = kube-system
+# pods only.
+
+dnsAllowCidrs:
+  - "169.254.20.10/32"
 
 # Kubernetes API server reachability for the egress NetworkPolicy (the
 # TokenReview client dials the API over the Service CIDR, which the

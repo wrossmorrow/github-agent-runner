@@ -59,6 +59,10 @@ pods in such namespaces:
 kubectl label namespace <runner-namespace> agentrunner.io/egress-gate-peers=true
 ```
 
+The peer label is configurable via `peerNamespaceLabelKey` /
+`peerNamespaceLabelValue` (both required; the render fails when either is
+empty, so an unfiltered namespaceSelector can never slip in).
+
 Namespaces listed in `tlsDistributionNamespaces` receive the gate CA as
 `ConfigMap/egress-gate-ca` (key `ca.crt`) via a post-install/post-upgrade
 hook job (image pinned by `@sha256` digest — the job holds a token that can
@@ -80,6 +84,11 @@ distribute the CA by hand.
 | `allowedPorts` | `443` | `--allowed-ports`: comma-separated allowed target ports. `""` omits the flag. |
 | `listenAddr` | `:8443` | `--listen-addr`: TLS CONNECT listen address. `""` omits the flag. |
 | `healthAddr` | `:9090` | `--health-addr`: health/metrics address. `""` omits the flag. |
+| `allowedNamespaces` | `""` | `--allowed-namespaces`: comma-separated namespaces whose tokens the gate admits for TokenReview auth. `""` = any namespace (binary default); omits the flag. |
+| `peerNamespaceLabelKey` | `agentrunner.io/egress-gate-peers` | Namespace label key admitting :8443 peers. Required — the render fails when empty. |
+| `peerNamespaceLabelValue` | `"true"` | Namespace label value paired with `peerNamespaceLabelKey`. Required. |
+| `extraIngressPeers` | `[]` | Additional `from:` peers on the same :8443 rule for shared non-ARC consumers (see "Sharing the gate" below). Each entry needs `podSelector` + `namespaceSelector` label maps, both non-empty (the render fails closed otherwise). |
+| `dnsAllowCidrs` | `[169.254.20.10/32]` | Cluster DNS CIDRs allowed on UDP+TCP 53 alongside the kube-system namespaceSelector. Default covers GKE NodeLocal DNSCache (matches `gkeNodeLocalDNSCacheCIDR` in `pkg/render`); empty = kube-system pods only. |
 | `apiServerCidr` | `192.0.2.1/32` | **Set this** — fail-closed placeholder until edited (see prerequisites). |
 | `apiServerPorts` | `[6443, 443]` | kube-apiserver ports for the egress rule (the gate's TokenReview client may hit either). |
 | `tlsDistributionNamespaces` | `[]` | Namespaces receiving the CA ConfigMap via the post-install hook job. Empty = distribute manually. |
@@ -104,6 +113,34 @@ controller:
     - 169.254.20.10   # cluster DNS IPs pinned as dnsConfig.nameservers
     - 10.96.0.10      # on gated pods (required — dnsPolicy: None)
 ```
+
+## Sharing the gate with non-ARC consumers
+
+The `:8443` ingress rule defaults to ARC runner pods only
+(`app.kubernetes.io/managed-by: agentrunner` in namespaces labeled
+`agentrunner.io/egress-gate-peers=true`). To share the gate with other
+consumers — e.g. interactive-sessions sandboxes
+(`app.kubernetes.io/component: sandbox`) — admit them via values instead of
+out-of-band NetworkPolicy patches:
+
+```yaml
+# values.yaml
+extraIngressPeers:
+  - podSelector:
+      app.kubernetes.io/component: sandbox
+    namespaceSelector:
+      kubernetes.io/metadata.name: interactive-sessions
+allowedNamespaces: interactive-sessions,arc-runners
+```
+
+- `extraIngressPeers` entries render as additional `from:` peers on the
+  same single `:8443` ingress rule (each needs both a `podSelector` and a
+  `namespaceSelector` label map, both non-empty — an empty map would match
+  all pods/all namespaces, so the render fails closed).
+- `allowedNamespaces` wires the binary's `--allowed-namespaces` /
+  `EGRESS_GATE_ALLOWED_NAMESPACES` flag: app-level TokenReview namespace
+  gating, independent of the NetworkPolicy. `""` (default) admits any
+  namespace.
 
 ## `gen-cert` fallback (`pki.enabled: false`)
 

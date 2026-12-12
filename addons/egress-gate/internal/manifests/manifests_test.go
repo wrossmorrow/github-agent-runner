@@ -242,6 +242,12 @@ func TestDeploymentHardening(t *testing.T) {
 	if got := asStr(t, podSC["runAsUser"], "runAsUser"); got != "65532" {
 		t.Errorf("runAsUser = %q, want 65532", got)
 	}
+	// fsGroup makes the kubelet-written root:root Secret volume files
+	// group-owned by 65532 so the 0440 tls-certs mode grants the container
+	// user read (0400 alone crashloops on EACCES).
+	if got := asStr(t, podSC["fsGroup"], "fsGroup"); got != "65532" {
+		t.Errorf("fsGroup = %q, want 65532 (group-readable Secret volumes)", got)
+	}
 	seccomp := asMap(t, podSC["seccompProfile"], "seccompProfile")
 	if got := asStr(t, seccomp["type"], "seccompProfile.type"); got != "RuntimeDefault" {
 		t.Errorf("seccompProfile.type = %q, want RuntimeDefault", got)
@@ -303,9 +309,12 @@ func TestDeploymentHardening(t *testing.T) {
 		vm := asMap(t, v, "volume")
 		if sec, ok := vm["secret"].(map[string]any); ok {
 			sawCerts = true
-			// tls.key must not be world-readable: pin defaultMode 0400.
-			if got := asStr(t, sec["defaultMode"], "secret.defaultMode"); got != "0400" {
-				t.Errorf("tls secret volume defaultMode = %q, want 0400 (owner-read only)", got)
+			// tls.key must not be world-readable, and the nonroot user
+			// must be able to read it: pin defaultMode 0440 (group read via
+			// fsGroup — the kubelet writes Secret volumes root:root, so
+			// 0400 alone crashloops on EACCES).
+			if got := asStr(t, sec["defaultMode"], "secret.defaultMode"); got != "0440" {
+				t.Errorf("tls secret volume defaultMode = %q, want 0440 (group read via fsGroup)", got)
 			}
 		}
 		if _, ok := vm["emptyDir"]; ok {
@@ -422,9 +431,10 @@ func TestNetworkPolicy(t *testing.T) {
 			}
 		}
 
-		// DNS: UDP+TCP 53 scoped to kube-system (EGR-02).
+		// DNS: UDP+TCP 53 scoped to kube-system plus the GKE NodeLocal
+		// DNSCache link-local resolver (EGR-02).
 		if has(portNums, "53") {
-			var sawUDP, sawTCP, sawKubeSystem bool
+			var sawUDP, sawTCP, sawKubeSystem, sawNodeLocalDNS bool
 			for _, proto := range protocols {
 				switch proto {
 				case "UDP":
@@ -449,6 +459,19 @@ func TestNetworkPolicy(t *testing.T) {
 			}
 			if !sawKubeSystem {
 				t.Errorf("egress DNS rule %d must scope port 53 to kube-system via namespaceSelector", i)
+			}
+			// GKE NodeLocal DNSCache: pod DNS goes to the node link-local
+			// resolver, which no pod selector can match.
+			for _, to := range asSlice(t, r["to"], "egress to") {
+				tm := asMap(t, to, "egress to")
+				if blk, ok := tm["ipBlock"].(map[string]any); ok {
+					if asStr(t, blk["cidr"], "ipBlock.cidr") == "169.254.20.10/32" {
+						sawNodeLocalDNS = true
+					}
+				}
+			}
+			if !sawNodeLocalDNS {
+				t.Errorf("egress DNS rule %d must allow the GKE NodeLocal DNSCache ipBlock 169.254.20.10/32", i)
 			}
 			sawDNS = true
 		}
