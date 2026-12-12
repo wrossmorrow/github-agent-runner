@@ -39,12 +39,19 @@ upstream; do not clobber on re-sync:
 - `credentialproxy.go` and `credentialproxy_test.go`: the EGR-14a
   credential-injection reverse-proxy bootstrap builder
   (`CredentialProxyOptions` / `InjectCredentialProxy` /
-  `CredentialSDSDocument`), moved from `pkg/render` into this module.
+  `CredentialSDSDocuments` — one one-resource `sds-<slug>.yaml`
+  DiscoveryResponse per credential since issue #347), moved from
+  `pkg/render` into this module.
 - `testdata/golden/credential-injection-static.yaml` and
-  `testdata/golden/credential-sds.yaml`: golden fixtures for the above.
+  `testdata/golden/credential-sds-gateway.yaml` /
+  `testdata/golden/credential-sds-mcp-docs.yaml`: golden fixtures for the
+  above (issue #347 replaced the single multi-resource
+  `credential-sds.yaml` golden with one golden per per-credential SDS
+  file).
 - `dynamic_test.go`: MODIFIED from upstream — `goldenVariants` gained
-  two repo-owned entries ("credential-injection-static",
-  "credential-sds") exercising the builders above. On re-sync, re-apply
+  three repo-owned entries ("credential-injection-static",
+  "credential-sds-gateway", "credential-sds-mcp-docs") exercising the
+  builders above. On re-sync, re-apply
   that addition instead of taking the upstream file wholesale.
 
 These files are the candidate set to propose upstreaming; once upstream

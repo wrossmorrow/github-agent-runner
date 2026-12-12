@@ -14,11 +14,13 @@ import (
 // The tests below pin the bootstrap-construction contract:
 //
 //   - the injected hop listeners, credential_injector filter config (host
-//     rewrite, overwrite true, watched_directory), SDS documents, node
-//     block, and pinned upstream TLS in static, dynamic, and gated bases;
+//     rewrite, overwrite true, per-endpoint sds-<slug>.yaml path,
+//     watched_directory), the per-credential one-resource SDS documents,
+//     node block, and pinned upstream TLS in static, dynamic, and gated
+//     bases;
 //   - the strict no-op guarantee (byte-identical payload with no endpoints);
 //   - the golden fixture of the fully injected static bootstrap and the
-//     sds.yaml DiscoveryResponse (testdata/golden).
+//     per-credential SDS DiscoveryResponses (testdata/golden).
 
 // testCredentialProxyOptions is the deterministic credentialed-endpoint set
 // used by the golden and structural tests: one https gateway (SNI
@@ -59,11 +61,22 @@ func mustInjectCredentialProxy(t *testing.T, payload string, o CredentialProxyOp
 	return out
 }
 
-func mustCredentialSDSDocument(t *testing.T, o CredentialProxyOptions) string {
+func mustCredentialSDSDocuments(t *testing.T, o CredentialProxyOptions) map[string]string {
 	t.Helper()
-	doc, err := CredentialSDSDocument(o)
+	docs, err := CredentialSDSDocuments(o)
 	if err != nil {
-		t.Fatalf("CredentialSDSDocument: %v", err)
+		t.Fatalf("CredentialSDSDocuments: %v", err)
+	}
+	return docs
+}
+
+// mustCredentialSDSGoldenFile returns one per-credential SDS document by
+// filename (the golden-variant seam in dynamic_test.go).
+func mustCredentialSDSGoldenFile(t *testing.T, o CredentialProxyOptions, filename string) string {
+	t.Helper()
+	doc, ok := mustCredentialSDSDocuments(t, o)[filename]
+	if !ok {
+		t.Fatalf("CredentialSDSDocuments missing %s", filename)
 	}
 	return doc
 }
@@ -172,8 +185,10 @@ func TestCredentialProxyBootstrapInjection(t *testing.T) {
 				t.Fatalf("unexpected injection header: %#v", generic)
 			}
 			sdsConfig := generic["credential"].(map[string]any)["sds_config"].(map[string]any)["path_config_source"].(map[string]any)
-			if sdsConfig["path"] != DefaultCredentialSDSDir+"/"+CredentialSDSFile {
-				t.Fatalf("unexpected sds path: %v", sdsConfig["path"])
+			// Issue #347: each hop watches its OWN one-resource SDS file
+			// (sds-<slug>.yaml), not a shared multi-resource document.
+			if sdsConfig["path"] != DefaultCredentialSDSDir+"/sds-gateway.yaml" {
+				t.Fatalf("unexpected sds path: %v (want %s/sds-gateway.yaml)", sdsConfig["path"], DefaultCredentialSDSDir)
 			}
 			if wd := sdsConfig["watched_directory"].(map[string]any)["path"]; wd != DefaultCredentialSDSDir {
 				t.Fatalf("watched_directory must be %s, got %v", DefaultCredentialSDSDir, wd)
@@ -256,16 +271,16 @@ func TestCredentialProxyBootstrapInjection(t *testing.T) {
 }
 
 // TestInjectCredentialProxyNoOp pins the strict no-op guarantee: with no
-// endpoints the payload is returned byte-identical, and the SDS document
-// carries no resources (consumers must not project it).
+// endpoints the payload is returned byte-identical, and the SDS documents
+// map is empty (consumers must not project anything).
 func TestInjectCredentialProxyNoOp(t *testing.T) {
 	payload := mustRenderStatic(t, StaticOptions{Domains: []string{"github.com"}})
 	out := mustInjectCredentialProxy(t, payload, CredentialProxyOptions{})
 	if out != payload {
 		t.Fatal("no-endpoint injection must return the payload byte-identical")
 	}
-	if got := mustCredentialSDSDocument(t, CredentialProxyOptions{}); got != "resources:\n" {
-		t.Fatalf("no-endpoint SDS document = %q, want only the empty resources list", got)
+	if got := mustCredentialSDSDocuments(t, CredentialProxyOptions{}); len(got) != 0 {
+		t.Fatalf("no-endpoint SDS documents = %#v, want an empty map", got)
 	}
 }
 
@@ -403,23 +418,47 @@ func TestCredentialSDSSecretNameDefaults(t *testing.T) {
 	}
 }
 
-// TestCredentialSDSDocument covers the SDS DiscoveryResponse builder: one
-// Secret per endpoint referencing the projected token file inside the
-// (overridable) SDS directory.
-func TestCredentialSDSDocument(t *testing.T) {
-	doc := mustCredentialSDSDocument(t, testCredentialProxyOptions())
+// TestCredentialSDSDocuments covers the per-credential SDS DiscoveryResponse
+// builder (issue #347): one file per endpoint keyed sds-<slug>.yaml, every
+// document carrying exactly one Secret resource for its own endpoint and
+// referencing the projected token file inside the (overridable) SDS
+// directory.
+func TestCredentialSDSDocuments(t *testing.T) {
+	docs := mustCredentialSDSDocuments(t, testCredentialProxyOptions())
+	if len(docs) != 2 {
+		t.Fatalf("expected one document per endpoint, got %d: %v", len(docs), docs)
+	}
+	if _, shared := docs["sds.yaml"]; shared {
+		t.Fatal("the shared multi-resource sds.yaml layout must be gone (issue #347)")
+	}
+	gateway, ok := docs["sds-gateway.yaml"]
+	if !ok {
+		t.Fatalf("missing sds-gateway.yaml: %v", docs)
+	}
 	for _, want := range []string{
 		"name: agentrunner-cred-gateway",
-		"name: agentrunner-cred-mcp-docs",
 		"filename: " + DefaultCredentialSDSDir + "/gateway-token",
-		"filename: " + DefaultCredentialSDSDir + "/mcp-docs-token",
 	} {
-		if !strings.Contains(doc, want) {
-			t.Fatalf("credential SDS document missing %q:\n%s", want, doc)
+		if !strings.Contains(gateway, want) {
+			t.Fatalf("sds-gateway.yaml missing %q:\n%s", want, gateway)
 		}
 	}
-	if n := strings.Count(doc, "resources:"); n != 1 {
-		t.Fatalf("credential SDS document must be one resource list, got %d", n)
+	if n := strings.Count(gateway, `tls.v3.Secret`); n != 1 {
+		t.Fatalf("sds-gateway.yaml must hold exactly one Secret resource, got %d:\n%s", n, gateway)
+	}
+	if strings.Contains(gateway, "mcp-docs") {
+		t.Fatalf("sds-gateway.yaml must not reference another endpoint:\n%s", gateway)
+	}
+	mcpDocs, ok := docs["sds-mcp-docs.yaml"]
+	if !ok {
+		t.Fatalf("missing sds-mcp-docs.yaml: %v", docs)
+	}
+	if !strings.Contains(mcpDocs, "name: agentrunner-cred-mcp-docs") ||
+		!strings.Contains(mcpDocs, "filename: "+DefaultCredentialSDSDir+"/mcp-docs-token") {
+		t.Fatalf("unexpected sds-mcp-docs.yaml:\n%s", mcpDocs)
+	}
+	if n := strings.Count(mcpDocs, `tls.v3.Secret`); n != 1 {
+		t.Fatalf("sds-mcp-docs.yaml must hold exactly one Secret resource, got %d:\n%s", n, mcpDocs)
 	}
 	// Directory override reaches the projected filename.
 	custom := CredentialProxyOptions{
@@ -428,17 +467,34 @@ func TestCredentialSDSDocument(t *testing.T) {
 			{Slug: "gw", TokenFile: "gw-token"},
 		},
 	}
-	if got := mustCredentialSDSDocument(t, custom); !strings.Contains(got, "filename: /tmp/creds/gw-token") {
+	got := mustCredentialSDSDocuments(t, custom)["sds-gw.yaml"]
+	if !strings.Contains(got, "filename: /tmp/creds/gw-token") {
 		t.Fatalf("SDSDir override not honored:\n%s", got)
 	}
 }
 
-// TestCredentialSDSDocumentRejectsUnsafeFields pins the fail-closed guard on
-// the hand-composed YAML: interpolated values (SDS dir, Secret name, token
-// filename) must be plain YAML scalars — a newline, ': ', '#', quote, or
-// other metacharacter would corrupt the DiscoveryResponse instead of
-// rendering, so the builder must error rather than emit it.
-func TestCredentialSDSDocumentRejectsUnsafeFields(t *testing.T) {
+// TestCredentialSDSDocumentsRejectsDuplicateSlugs pins the duplicate-slug
+// guard: two endpoints sharing a slug would collide on one ConfigMap key /
+// filename, so the builder must fail loudly instead of dropping a document.
+func TestCredentialSDSDocumentsRejectsDuplicateSlugs(t *testing.T) {
+	o := CredentialProxyOptions{
+		Endpoints: []CredentialProxyEndpoint{
+			{Slug: "gw", TokenFile: "gw-token"},
+			{Slug: "gw", TokenFile: "gw2-token"},
+		},
+	}
+	if _, err := CredentialSDSDocuments(o); err == nil {
+		t.Fatal("CredentialSDSDocuments must reject duplicate endpoint slugs")
+	}
+}
+
+// TestCredentialSDSDocumentsRejectsUnsafeFields pins the fail-closed guard on
+// the hand-composed YAML: interpolated values (SDS dir, slug-derived
+// filename, Secret name, token filename) must be plain YAML scalars — a
+// newline, ': ', '#', quote, or other metacharacter would corrupt the
+// DiscoveryResponse instead of rendering, so the builder must error rather
+// than emit it.
+func TestCredentialSDSDocumentsRejectsUnsafeFields(t *testing.T) {
 	valid := CredentialProxyEndpoint{Slug: "gw", TokenFile: "gw-token", Address: "gw.example.com", Port: 443}
 	for _, tc := range []struct {
 		name string
@@ -476,10 +532,14 @@ func TestCredentialSDSDocumentRejectsUnsafeFields(t *testing.T) {
 			name: "sds dir with quote",
 			opts: CredentialProxyOptions{SDSDir: "/tmp/\"quoted\"", Endpoints: []CredentialProxyEndpoint{valid}},
 		},
+		{
+			name: "slug with newline",
+			opts: CredentialProxyOptions{Endpoints: []CredentialProxyEndpoint{{Slug: "gw\n- name: evil", TokenFile: "gw-token", Address: "gw.example.com", Port: 443}}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := CredentialSDSDocument(tc.opts); err == nil {
-				t.Fatal("CredentialSDSDocument must reject unsafe interpolated values")
+			if _, err := CredentialSDSDocuments(tc.opts); err == nil {
+				t.Fatal("CredentialSDSDocuments must reject unsafe interpolated values")
 			}
 		})
 	}

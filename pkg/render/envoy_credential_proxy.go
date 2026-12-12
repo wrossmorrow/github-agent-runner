@@ -21,9 +21,10 @@ import (
 // Instead, the render now:
 //
 //   - mounts each Secret only into `envoy` (uid 101) through one projected
-//     volume (egress-creds) whose token file and sds.yaml DiscoveryResponse
-//     share one directory (/var/run/secrets/egress-creds), mirroring the
-//     EGR-01 egress-gate-token volume: kubelet rotates both symlinks in the
+//     volume (egress-creds) whose per-credential sds-<slug>.yaml SDS
+//     DiscoveryResponses and token files share one directory
+//     (/var/run/secrets/egress-creds), mirroring the
+//     EGR-01 egress-gate-token volume: kubelet rotates the symlinks in the
 //     same directory, and Envoy's watched_directory SDS reload picks up the
 //     swap without a pod restart;
 //   - renders a loopback reverse-proxy listener (credential_proxy on
@@ -42,9 +43,10 @@ import (
 //
 // Since issue #335 the reusable bootstrap-construction half of this contract
 // (the :10001 listener + per-endpoint credential_injector hops and the
-// sds.yaml DiscoveryResponse) lives in pkg/egresswire as a typed options
-// builder (egresswire.CredentialProxyOptions / InjectCredentialProxy /
-// CredentialSDSDocument), mirroring the GateOptions egress-gate pattern.
+// per-credential one-resource SDS DiscoveryResponses) lives in
+// pkg/egresswire as a typed options builder (egresswire.CredentialProxyOptions /
+// InjectCredentialProxy / CredentialSDSDocuments), mirroring the GateOptions
+// egress-gate pattern.
 // What stays here is render policy per egresswire's package contract (cf.
 // the local gate/cluster-endpoint/proctor rule composition in render.go):
 // CRD/API endpoint resolution (resolveCredentialedEndpoints), the
@@ -62,9 +64,7 @@ const (
 
 	credentialVolumeName = "egress-creds"
 
-	credentialSDSDir          = egresswire.DefaultCredentialSDSDir
-	credentialSDSFile         = egresswire.CredentialSDSFile
-	credentialSDSConfigMapKey = egresswire.DefaultCredentialSDSConfigMapKey
+	credentialSDSDir = egresswire.DefaultCredentialSDSDir
 )
 
 // credentialedEndpoint is one gateway/session-sink/MCP endpoint whose
@@ -96,10 +96,20 @@ type credentialedEndpoint struct {
 }
 
 // credentialedEndpointTokenFile is the projected filename the Secret key
-// lands at inside the shared egress-creds volume; sds.yaml references it by
-// the same name in the same directory (same-directory rotation invariant).
+// lands at inside the shared egress-creds volume; the endpoint's
+// sds-<slug>.yaml DiscoveryResponse references it by the same name in the
+// same directory (same-directory rotation invariant).
 func credentialedEndpointTokenFile(ep credentialedEndpoint) string {
 	return ep.slug + "-token"
+}
+
+// credentialedEndpointSDSFile is the per-credential SDS DiscoveryResponse
+// filename (key in the bootstrap ConfigMap and projected path in the
+// egress-creds volume): "sds-<slug>.yaml", one file holding exactly one
+// tls.v3.Secret resource per endpoint (issue #347 — no shared multi-resource
+// sds.yaml).
+func credentialedEndpointSDSFile(ep credentialedEndpoint) string {
+	return egresswire.CredentialSDSFileForSlug(ep.slug)
 }
 
 // redactEndpoint returns endpoint in a form safe to interpolate into render
@@ -281,19 +291,22 @@ func injectCredentialProxy(payload string, creds []credentialedEndpoint) (string
 	return egresswire.InjectCredentialProxy(payload, credentialProxyOptions(creds))
 }
 
-// credentialSDSDocument renders the Envoy filesystem-SDS DiscoveryResponse
-// projected as credential-sds.yaml in the shared egress-creds ConfigMap via
-// the egresswire builder (issue #335).
-func credentialSDSDocument(creds []credentialedEndpoint) (string, error) {
-	return egresswire.CredentialSDSDocument(credentialProxyOptions(creds))
+// credentialSDSDocuments renders the per-credential Envoy filesystem-SDS
+// DiscoveryResponses — one sds-<slug>.yaml document per endpoint, each
+// holding exactly one tls.v3.Secret resource (issue #347) — projected as
+// separate keys of the shared egress-creds ConfigMap via the egresswire
+// builder.
+func credentialSDSDocuments(creds []credentialedEndpoint) (map[string]string, error) {
+	return egresswire.CredentialSDSDocuments(credentialProxyOptions(creds))
 }
 
 // credentialProxyVolume renders the one projected volume every credentialed
 // endpoint's bearer token rides into `envoy` (uid 101, never into agent,
 // runner, github-auth, or decision-point): one SecretProjection per endpoint
-// (key -> <slug>-token) plus the ConfigMapProjection of the SDS
-// DiscoveryResponse (sds.yaml), all in one directory so kubelet's symlink
-// swap and Envoy's watched_directory reload stay in lockstep.
+// (key -> <slug>-token) plus the ConfigMapProjection listing one item per
+// per-credential sds-<slug>.yaml SDS DiscoveryResponse (issue #347), all in
+// one directory so kubelet's symlink swap and Envoy's watched_directory
+// reload stay in lockstep.
 func credentialProxyVolume(bootstrapCMName string, creds []credentialedEndpoint) K8sObject {
 	sources := make([]K8sObject, 0, len(creds)+1)
 	for _, ep := range creds {
@@ -311,12 +324,18 @@ func credentialProxyVolume(bootstrapCMName string, creds []credentialedEndpoint)
 			},
 		})
 	}
+	// One ConfigMapProjection item per per-credential SDS document
+	// (sds-<slug>.yaml, issue #347), ordered with the resolved endpoints so
+	// the rendered manifest is deterministic.
+	cmItems := make([]K8sObject, 0, len(creds))
+	for _, ep := range creds {
+		filename := credentialedEndpointSDSFile(ep)
+		cmItems = append(cmItems, K8sObject{"key": filename, "path": filename})
+	}
 	sources = append(sources, K8sObject{
 		"configMap": K8sObject{
-			"name": bootstrapCMName,
-			"items": []K8sObject{
-				{"key": credentialSDSConfigMapKey, "path": credentialSDSFile},
-			},
+			"name":  bootstrapCMName,
+			"items": cmItems,
 		},
 	})
 	return K8sObject{

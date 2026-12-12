@@ -1372,11 +1372,16 @@ func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, nam
 			return nil, err
 		}
 		data["envoy.yaml"] = renderedBootstrap
-		sdsDoc, serr := credentialSDSDocument(creds)
+		// EGR-14a / issue #347: one ConfigMap key per credentialed endpoint
+		// (sds-<slug>.yaml), each a one-resource DiscoveryResponse; no shared
+		// multi-resource sds.yaml/credential-sds.yaml key anymore.
+		sdsDocs, serr := credentialSDSDocuments(creds)
 		if serr != nil {
 			return nil, serr
 		}
-		data[credentialSDSConfigMapKey] = sdsDoc
+		for filename, doc := range sdsDocs {
+			data[filename] = doc
+		}
 	}
 	if opts.egressSinkEnabled() {
 		// Optional ALS egress sink (future-addons.md §3.4): runs LAST so the
@@ -1830,10 +1835,11 @@ func buildAutoscalingRunnerSet(
 	volumes = append(volumes, sidecarVolumesForRender(envoyBootstrapCMName, decisionPointServerOptionsConfigMapName(dep), extProcUDS, opts, dynamic)...)
 
 	// EGR-14a: one projected volume carries every credentialed endpoint's
-	// bearer token (agent's token env vars are gone) plus the credential SDS
-	// DiscoveryResponse (sds.yaml). The token files and sds.yaml share one
+	// bearer token (agent's token env vars are gone) plus the per-credential
+	// SDS DiscoveryResponses (sds-<slug>.yaml, one file per endpoint,
+	// issue #347). The token files and the SDS documents share one
 	// directory (/var/run/secrets/egress-creds) — the EGR-01 same-directory
-	// rotation invariant: kubelet swaps the projected Secret symlinks inside
+	// rotation invariant: kubelet swaps the projected symlinks inside
 	// that directory and envoy's watched_directory SDS reload picks up the
 	// rotation without a pod restart. Tokenless renders (len(creds) == 0)
 	// render no volume at all (strict no-op, byte-identical).
@@ -2059,8 +2065,8 @@ func buildAutoscalingRunnerSet(
 		}
 	}
 	if len(creds) > 0 {
-		// EGR-14a: the egress-creds volume (bearer tokens + sds.yaml) is
-		// mounted read-only into envoy ONLY — never into agent, runner,
+		// EGR-14a: the egress-creds volume (bearer tokens + per-credential
+		// sds-<slug>.yaml SDS documents) is mounted read-only into envoy ONLY — never into agent, runner,
 		// github-auth, or decision-point (that is the whole point of
 		// EGR-14a). buildEnvoySidecar delegates to egresswire.EnvoyContainer,
 		// so the mount is appended locally here (sidecarVolumesForRender
