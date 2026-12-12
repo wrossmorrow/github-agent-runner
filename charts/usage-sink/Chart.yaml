@@ -1,0 +1,28 @@
+# Chart for the usage-sink (addons/usage-sink) optional add-on: an Envoy ALS
+# telemetry collector (stdout JSONL / DuckDB / MotherDuck flush). Unlike the
+# egress-gate chart there is no addons/usage-sink/deploy/ directory — this
+# chart is the first real packaging of the add-on, so the defaults codify
+# the wiring documented in addons/usage-sink/README.md. The chart ships NO
+# RBAC at all (the sink talks to MotherDuck directly, never the Kubernetes
+# API) and no crds/ directory.
+apiVersion: v2
+name: usage-sink
+description: >-
+  Optional out-of-band telemetry collector for Envoy Gateway + Envoy AI
+  Gateway: receives Envoy gRPC access-log streams on :50051 (h2c), parses
+  token usage and agentrunner attribution headers, and emits records to
+  stdout JSONL and/or local DuckDB with optional periodic MotherDuck flush
+  (credentials via Secret reference only). Hardened pod, h2c Service, and
+  an Ingress-only NetworkPolicy admitting Envoy proxy pods from the
+  configured gateway namespace; zero standing RBAC.
+type: application
+# Chart version. Bump on every chart change.
+version: 0.1.0
+keywords:
+  - observability
+  - telemetry
+  - envoy
+  - duckdb
+  - motherduck
+maintainers:
+  - name: wrossmorrow
