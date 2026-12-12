@@ -286,6 +286,7 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 	checkEgressPolicyConfig(kc, opts, report)
 	checkEgressGate(kc, matching, opts, report)
 	checkEgressGateExternalEndpoints(matching, opts, report)
+	checkEgressGateCredentialedEndpoints(kc, matching, opts, report)
 	checkEgressGateNetpol(kc, opts, report)
 	checkEgressGateDNSLockdown(kc, matching, opts, report)
 	checkEnvoyEgress(kc, matching, opts, report)
@@ -1147,6 +1148,111 @@ func checkEgressGateExternalEndpoints(deps []v1alpha1.AgenticRunnerDeployment, o
 				Message: fmt.Sprintf("deployment %s/%s endpoint %s=%q is external (not an in-cluster Service FQDN) on %s: with --egress-gate-address set, the runner NetworkPolicy no longer opens 0.0.0.0/0 and the gate tunnel allows only its --allowed-ports (default %s), so this endpoint would be unreachable under gating",
 					dep.Metadata.Namespace, dep.Metadata.Name, ep.label, ep.raw, portDesc, egressGateDefaultAllowedPort),
 				Hint: fmt.Sprintf("Move the endpoint in-cluster (in-cluster Services keep their own NetworkPolicy rules), move it to https://, add port %s to the egress-gate's --allowed-ports, or keep the deployment in static, ungated mode until then.", port),
+			})
+		}
+	}
+}
+
+// egressGateCredentialedExternalCheckID is the check ID of the EGR-14a
+// external credentialed endpoint failure (issue #329): an endpoint carrying
+// an authSecretRef whose address has no egress path once the egress-gate is
+// configured. The render hard-fails such deployments (the guard in
+// pkg/render rejects them), so this check is a FAIL, not a WARN: nothing the
+// deployment renders can reach the endpoint, and the fix is a spec change.
+const egressGateCredentialedExternalCheckID = "k8s.egress_gate.credentialed_external_endpoint"
+
+// checkEgressGateCredentialedEndpoints flags credentialed endpoints (EGR-14a
+// authSecretRef on spec.agent.gateway, spec.agent.sessionSink, inline
+// spec.agent.mcpServers, or a referenced AgenticRunnerMCPServer) whose address
+// has no egress path while --egress-gate-address is set (issue #329). Under
+// gating pkg/render replaces the 0.0.0.0/0 NetworkPolicy rule with the
+// gate-only rule, and the credential proxy dials its upstreams directly from
+// envoy — so only loopback addresses and cluster service DNS names (EGR-06
+// namespaceSelector rules) can reach a credentialed endpoint. The gate cannot
+// be the path instead: it carries only raw CONNECT tunnels (405 for any other
+// method), a CONNECT tunnel cannot carry the per-request Authorization header
+// the credential_injector adds, and Envoy has no absolute-form/forward-proxy
+// upstream shape to tunnel the :10001 hop through the gate. The render
+// hard-fails these deployments; this check gives doctor operators the same
+// documented signal. The reachability predicate is shared with the render
+// guard (render.CredentialProxyGatedReachable) so the two can never drift.
+// Endpoints with unparseable/empty URLs are skipped: the controller render
+// already fails loudly on those, and duplicating that validation here would
+// only add noise. AgenticRunnerMCPServerRefs are resolved best-effort via
+// kubectl; an unqueryable/missing ref is skipped (checkDeploymentRefs already
+// reports missing refs). A ref whose name matches an inline mcpServers entry
+// is skipped for parity with render's last-write-wins resolution: render
+// resolves refs first and then upserts inline servers over same-named refs,
+// so the inline spec (with its own authSecretRef, checked here directly)
+// wins and the shadowed ref's URL never rides the render — flagging it would
+// be a false positive.
+func checkEgressGateCredentialedEndpoints(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
+	if strings.TrimSpace(opts.EgressGateAddress) == "" {
+		return
+	}
+	for _, dep := range deps {
+		ns := dep.Metadata.Namespace
+		type credEndpoint struct{ label, endpoint string }
+		var endpoints []credEndpoint
+		if dep.Spec.Agent.Gateway.AuthSecretRef != nil {
+			endpoints = append(endpoints, credEndpoint{"spec.agent.gateway.endpoint", dep.Spec.Agent.Gateway.Endpoint})
+		}
+		if ss := dep.Spec.Agent.SessionSink; ss != nil && ss.AuthSecretRef != nil {
+			endpoints = append(endpoints, credEndpoint{"spec.agent.sessionSink.endpoint", ss.Endpoint})
+		}
+		inlineNames := make(map[string]struct{}, len(dep.Spec.Agent.MCPServers))
+		for i, mcp := range dep.Spec.Agent.MCPServers {
+			if name := strings.TrimSpace(mcp.Name); name != "" {
+				inlineNames[name] = struct{}{}
+			}
+			if mcp.AuthSecretRef != nil {
+				endpoints = append(endpoints, credEndpoint{fmt.Sprintf("spec.agent.mcpServers[%d].url", i), mcp.URL})
+			}
+		}
+		for _, ref := range dep.Spec.Agent.MCPServerRefs {
+			name := strings.TrimSpace(ref.Name)
+			if name == "" {
+				continue
+			}
+			if _, shadowed := inlineNames[name]; shadowed {
+				// Same-named inline MCP server wins in render's
+				// last-write-wins upsert; the inline entry above was
+				// already checked with its own authSecretRef.
+				continue
+			}
+			out, _, err := kc.kubectl("get", "agenticrunnermcpserver", name, "-n", ns, "-o", "json")
+			if err != nil {
+				continue
+			}
+			var mcp v1alpha1.AgenticRunnerMCPServer
+			if json.Unmarshal(out, &mcp) != nil {
+				continue
+			}
+			if mcp.Spec.AuthSecretRef == nil {
+				continue
+			}
+			endpoints = append(endpoints, credEndpoint{fmt.Sprintf("mcpServerRefs[%s].url", name), mcp.Spec.URL})
+		}
+		for _, ep := range endpoints {
+			u, err := url.Parse(strings.TrimSpace(ep.endpoint))
+			if err != nil || u.Hostname() == "" {
+				continue
+			}
+			if render.CredentialProxyGatedReachable(u.Hostname()) {
+				continue
+			}
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       egressGateCredentialedExternalCheckID,
+				Status:   StatusFail,
+				// The endpoint is interpolated REDACTED (render.
+				// RedactEndpoint): doctor runs against live state where a
+				// credentialed endpoint can carry userinfo/query-embedded
+				// secrets that render deliberately refuses to print — doctor
+				// output is pasted into issues, so it must never leak them.
+				Message: fmt.Sprintf("deployment %s/%s credentialed endpoint %s=%q is external (not a loopback address or in-cluster Service FQDN): with --egress-gate-address set, pkg/render hard-fails this deployment's render — the EGR-14a credential proxy dials its upstream directly from envoy, gating replaces the 0.0.0.0/0 NetworkPolicy rule with the gate-only rule, and the gate cannot carry the request instead because it tunnels only raw CONNECT bytes, which cannot carry the per-request Authorization header Envoy injects (issue #329)",
+					dep.Metadata.Namespace, dep.Metadata.Name, ep.label, render.RedactEndpoint(ep.endpoint)),
+				Hint: "Move the endpoint to a cluster service DNS name (or loopback) so the EGR-06 namespaceSelector NetworkPolicy rule covers its dial, or keep the deployment ungated; tokenless endpoints (no authSecretRef) are unaffected.",
 			})
 		}
 	}

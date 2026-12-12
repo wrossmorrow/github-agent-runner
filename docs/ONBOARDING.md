@@ -516,6 +516,19 @@ Rollout order (each step must land before the next):
   in-cluster (or to `https://`), add the port to the gate's
   `--allowed-ports`, or keep the deployment in static, ungated mode until
   then.
+- [ ] **Check external *credentialed* endpoints before flipping the flags:**
+  endpoints carrying an `authSecretRef` (gateway, session-sink, MCP) route
+  their bearer token through the in-pod `:10001` credential proxy, which
+  dials the upstream directly from envoy — under gating the `0.0.0.0/0`
+  rule is gone, and the gate cannot be the path instead: it tunnels only
+  raw CONNECT bytes, which cannot carry the `Authorization` header Envoy
+  injects per request (issue #329 — there is no gate-tunneled shape for
+  these upstreams). Gated renders therefore hard-fail external
+  (non-loopback, non-cluster-Service-FQDN) credentialed endpoints, and
+  doctor reports the same condition as
+  `k8s.egress_gate.credentialed_external_endpoint` (FAIL). Move such
+  endpoints to in-cluster Services (which keep their `EGR-06` rules) or
+  keep the deployment ungated; tokenless endpoints are unaffected.
 - [ ] **Re-render / redeploy every `AgenticRunnerDeployment`** so the new
   `NetworkPolicy`, proxy env, and allowlist land, then **verify with
   `agentrunner-doctor`** — pass the same `--egress-gate-address` /
@@ -529,7 +542,10 @@ Rollout order (each step must land before the next):
   spots a stale `AutoscalingRunnerSet` predating the `EGR-03` DNS lockdown or
   an external endpoint on a port the gate would not allow — an explicit
   non-443 port or the implicit `:80` of an `http://` URL
-  (`k8s.egress_gate.external_non443_endpoint`), WARN when the gate's own
+  (`k8s.egress_gate.external_non443_endpoint`), FAIL on an external
+  credentialed endpoint with no egress path under gating
+  (`k8s.egress_gate.credentialed_external_endpoint` — the render hard-fails
+  such deployments too), WARN when the gate's own
   `NetworkPolicy` is missing entirely (`k8s.egress_gate.netpol` — the gate
   itself would be unconfined), and WARN on the reverse drift (gate deployed
   while the flags are unset).

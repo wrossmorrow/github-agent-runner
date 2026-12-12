@@ -157,6 +157,15 @@ func egressGateSDSDocument() string {
 // the credential_injector hop. The gate is the credential-tunnel choke point,
 // not a choke point for every request.
 //
+// The EGR-14a :10001 credential proxy cannot ride this hop either (issue
+// #329): a CONNECT tunnel carries raw bytes and cannot carry the per-request
+// Authorization header its credential_injector adds, and Envoy has no
+// absolute-form/forward-proxy upstream shape to chain a headered HTTP hop
+// through a gate that would forward it (the gate 405s every non-CONNECT
+// request). So under gating external credentialed endpoints have no egress
+// path: the render guard in render.go rejects them and agentrunner-doctor
+// mirrors the condition as k8s.egress_gate.credentialed_external_endpoint.
+//
 // injectEgressGateDynamic mutates the rendered dynamic-mode Envoy bootstrap to
 // route SNI-validated CONNECT tunnels from sni_ext_proc through
 // egress_gate_hop_cluster -> egress_gate_hop (credential_injector) ->
