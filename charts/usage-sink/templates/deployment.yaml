@@ -27,6 +27,9 @@ addons/usage-sink/README.md:
 {{- if and .Values.motherduck.database (eq .Values.mode "stdout") -}}
 {{- fail "motherduck.database is set but mode is \"stdout\": MotherDuck flush requires mode \"duckdb\" or \"both\" (the database would be ignored)" -}}
 {{- end -}}
+{{- if and .Values.motherduck.existingSecret (not .Values.motherduck.database) -}}
+{{- fail "motherduck.existingSecret is set but motherduck.database is empty: MotherDuck flush requires both (the token would be silently ignored)" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

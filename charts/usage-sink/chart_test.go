@@ -535,6 +535,7 @@ func TestRenderMotherDuck(t *testing.T) {
 	// Custom secret key renders through.
 	docs = renderDocs(t,
 		"--set", "motherduck.existingSecret=other-secret",
+		"--set", "motherduck.database=usage",
 		"--set", "motherduck.existingSecretKey=motherduck_token",
 		"--set", "mode=duckdb")
 	env = envMap(containerOf(t, docs["Deployment/usage-sink"]))
@@ -614,6 +615,22 @@ func TestRenderInvalidInputs(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "motherduck.database") {
 		t.Errorf("render failure must name motherduck.database, got:\n%s", stderr.String())
+	}
+
+	// Half-configured MotherDuck: a token Secret without a database mounts
+	// MOTHERDUCK_TOKEN, but the binary leaves MotherDuck disabled without a
+	// database and logs nothing (mdDB=="" && mdTok!="" => mdEnabled=false).
+	// Fail fast on the pairing instead of silently ignoring the token.
+	cmd = exec.Command("helm", "template", "test-release", chartDir, "--namespace", "ai-gateway",
+		"--set", "motherduck.existingSecret=md-token",
+		"--set", "mode=duckdb")
+	cmd.Stderr = &stderr
+	stderr.Reset()
+	if err := cmd.Run(); err == nil {
+		t.Fatal("helm template must fail when motherduck.existingSecret is set without motherduck.database")
+	}
+	if !strings.Contains(stderr.String(), "motherduck.existingSecret") || !strings.Contains(stderr.String(), "motherduck.database") {
+		t.Errorf("render failure must name both motherduck.existingSecret and motherduck.database, got:\n%s", stderr.String())
 	}
 }
 

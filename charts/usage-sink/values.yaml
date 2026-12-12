@@ -79,6 +79,8 @@ motherduck:
   database: ""
   # Name of an existing Secret whose key holds the MotherDuck service token
   # (rendered into MOTHERDUCK_TOKEN via secretKeyRef). "" omits the env.
+  # database and existingSecret are paired: setting one without the other
+  # fails the render (the token would be silently ignored without a database).
   #   kubectl -n ai-gateway create secret generic md-token \
   #     --from-literal=token=<service-token>
   existingSecret: ""
