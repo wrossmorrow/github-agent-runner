@@ -58,8 +58,12 @@ func sampleInputs() (*v1alpha1.AgenticRunnerDeployment, *v1alpha1.AgenticRunnerT
 				Harness: "pi",
 				Model:   "claude-sonnet-4-5",
 				Gateway: v1alpha1.GatewaySpec{
-					Endpoint:      "https://agent-gateway.internal:8443/v1",
-					AuthSecretRef: &v1alpha1.SecretRef{Name: "gateway-secret", Key: "api-key"},
+					Endpoint: "https://agent-gateway.internal:8443/v1",
+					// EGR-14a: deliberately tokenless. Credentialed endpoints
+					// (authSecretRef) rewrite config.json URLs and the Envoy
+					// bootstrap; the tokenless path must stay byte-identical,
+					// so the shape/allowlist tests below use this fixture and
+					// dedicated credential tests cover the authSecretRef path.
 				},
 				Limits: v1alpha1.LimitsSpec{
 					MaxTurns:            25,
@@ -755,8 +759,10 @@ func TestRenderAllowedModels(t *testing.T) {
 func TestRenderSessionSink(t *testing.T) {
 	dep, tc := sampleInputs()
 	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
-		Endpoint:      "http://session-hub.session-system.svc.cluster.local:8090/v1/sessions",
-		AuthSecretRef: &v1alpha1.SecretRef{Name: "session-sink-secret", Key: "bearer"},
+		Endpoint: "http://session-hub.session-system.svc.cluster.local:8090/v1/sessions",
+		// EGR-14a: tokenless here — credentialed session sinks (and the
+		// SESSION_SINK_TOKEN env removal) are covered by the dedicated
+		// credential-proxy tests in envoy_credential_proxy_test.go.
 	}
 
 	bundle, err := Render(dep, tc, Options{})
@@ -817,13 +823,8 @@ func TestRenderSessionSink(t *testing.T) {
 	if env, ok := findAgentEnv(bundle, "NO_PROXY"); !ok || !strings.Contains(env["value"].(string), "session-hub.session-system.svc.cluster.local") {
 		t.Fatalf("NO_PROXY missing sessionSink host: %#v", env)
 	}
-	tokenEnv, ok := findAgentEnv(bundle, "SESSION_SINK_TOKEN")
-	if !ok {
-		t.Fatal("missing SESSION_SINK_TOKEN env var")
-	}
-	secRef := tokenEnv["valueFrom"].(K8sObject)["secretKeyRef"].(K8sObject)
-	if secRef["name"] != "session-sink-secret" || secRef["key"] != "bearer" {
-		t.Fatalf("unexpected SESSION_SINK_TOKEN secretKeyRef: %#v", secRef)
+	if _, ok := findAgentEnv(bundle, "SESSION_SINK_TOKEN"); ok {
+		t.Fatal("tokenless session sink must not render SESSION_SINK_TOKEN")
 	}
 }
 
@@ -957,8 +958,12 @@ func TestRenderMCPServers(t *testing.T) {
 	if len(rtCfg.MCPServers) != 2 {
 		t.Fatalf("expected 2 resolved MCPServers, got %+v", rtCfg.MCPServers)
 	}
-	if rtCfg.MCPServers[0].Name != "internal-docs" || rtCfg.MCPServers[0].URL != "http://docs-mcp-v2.platform.svc.cluster.local:8095/mcp" ||
-		rtCfg.MCPServers[0].AuthTokenEnv != "AGENTRUNNER_MCP_TOKEN_INTERNAL_DOCS" {
+	if rtCfg.MCPServers[0].Name != "internal-docs" ||
+		// EGR-14a: the credentialed MCP URL is rewritten to its loopback
+		// credential-proxy URL (base path preserved) and its
+		// AGENTRUNNER_MCP_TOKEN_INTERNAL_DOCS env handle is cleared.
+		rtCfg.MCPServers[0].URL != "http://127.0.0.1:10001/mcp/internal-docs/mcp" ||
+		rtCfg.MCPServers[0].AuthTokenEnv != "" {
 		t.Fatalf("unexpected inline-overridden MCPServer[0]: %+v", rtCfg.MCPServers[0])
 	}
 	if rtCfg.MCPServers[1].Name != "local-mcp" || rtCfg.MCPServers[1].Command != "/usr/local/bin/local-mcp" {
@@ -966,8 +971,13 @@ func TestRenderMCPServers(t *testing.T) {
 	}
 
 	bootstrapYAML := staticEgressBootstrap(t, bundle)
+	// EGR-14a: this MCP carries an authSecretRef, so the bootstrap carries the
+	// injected credential proxy and its YAML is re-marshaled (block-style
+	// domain lists) — match on the bare host, not the rendered domain list.
 	for _, want := range []string{"docs-mcp-v2.platform.svc.cluster.local", "mcp-helper.internal.example"} {
-		wantStaticEgressHost(t, bootstrapYAML, want)
+		if !strings.Contains(bootstrapYAML, want) {
+			t.Fatalf("static envoy bootstrap missing host %q:\n%s", want, bootstrapYAML)
+		}
 	}
 
 	// The MCP endpoint is an in-cluster endpoint (EGR-06): its port gets a
@@ -1000,13 +1010,10 @@ func TestRenderMCPServers(t *testing.T) {
 	if env, ok := findAgentEnv("NO_PROXY"); !ok || !strings.Contains(env["value"].(string), "docs-mcp-v2.platform.svc.cluster.local") {
 		t.Fatalf("NO_PROXY missing MCP host: %#v", env)
 	}
-	tokEnv, ok := findAgentEnv("AGENTRUNNER_MCP_TOKEN_INTERNAL_DOCS")
-	if !ok {
-		t.Fatal("missing AGENTRUNNER_MCP_TOKEN_INTERNAL_DOCS")
-	}
-	sec := tokEnv["valueFrom"].(K8sObject)["secretKeyRef"].(K8sObject)
-	if sec["name"] != "docs-mcp-v2-secret" || sec["key"] != "token" {
-		t.Fatalf("unexpected MCP token secretKeyRef: %#v", sec)
+	// EGR-14a: credentialed MCPs no longer render AGENTRUNNER_MCP_TOKEN_* env
+	// vars — the bearer token rides the envoy credential-injection proxy.
+	if _, ok := findAgentEnv("AGENTRUNNER_MCP_TOKEN_INTERNAL_DOCS"); ok {
+		t.Fatal("credentialed MCP must not render AGENTRUNNER_MCP_TOKEN_INTERNAL_DOCS")
 	}
 }
 
