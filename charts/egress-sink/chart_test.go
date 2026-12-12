@@ -26,6 +26,7 @@ package egresssink
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -528,6 +529,8 @@ func TestRenderPortOverrides(t *testing.T) {
 	}
 }
 
+// TestPackageShipsNoCRDs packages the chart and asserts the tarball carries
+// neither crds/ entries nor Go test sources (excluded via .helmignore).
 func TestPackageShipsNoCRDs(t *testing.T) {
 	if !helmPresent() {
 		t.Skip("helm not on PATH (run locally per chart README)")
@@ -546,15 +549,30 @@ func TestPackageShipsNoCRDs(t *testing.T) {
 		t.Fatalf("open package: %v", err)
 	}
 	defer f.Close()
-	tr := tar.NewReader(f)
+	// helm package writes a .tgz, so decompress before reading the tar body.
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+	seen := 0
 	for {
 		hdr, err := tr.Next()
 		if err != nil {
 			break
 		}
-		if strings.HasPrefix(filepath.ToSlash(hdr.Name), "egress-sink/crds") {
+		seen++
+		name := filepath.ToSlash(hdr.Name)
+		if strings.HasPrefix(name, "egress-sink/crds") {
 			t.Errorf("chart package must not contain crds/ entries, found %q", hdr.Name)
 		}
+		if strings.HasSuffix(name, "_test.go") {
+			t.Errorf("chart package must not contain test sources, found %q", hdr.Name)
+		}
+	}
+	if seen == 0 {
+		t.Fatal("chart package tarball contained no entries (gzip/tar decode broken)")
 	}
 }
 

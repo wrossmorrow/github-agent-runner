@@ -199,7 +199,7 @@ confirm both appear as sink records.
 ```bash
 # 1. Build + load the sink image, then install the chart in its own namespace
 just containerize-egress-sink latest
-kind load docker-image agentrunner-egress-sink:latest --name agentrunner-dev
+kind load docker-image ghcr.io/wrossmorrow/agentrunner-egress-sink:latest --name agentrunner-dev
 helm install egress-sink ./charts/egress-sink \
   --namespace egress-sink --create-namespace
 kubectl -n egress-sink rollout status deploy/egress-sink
