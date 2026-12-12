@@ -134,6 +134,16 @@ func redactEndpoint(endpoint string) string {
 	return u.Redacted()
 }
 
+// RedactEndpoint exports redactEndpoint for pkg/doctor so the
+// k8s.egress_gate.credentialed_external_endpoint FAIL message can never leak
+// a URL-embedded credential (userinfo password, ?subscription-key=... query):
+// doctor runs against live cluster state where such endpoints can exist even
+// though the render would reject them, and its output is often pasted into
+// issues (same sharing precedent as CredentialProxyGatedReachable).
+func RedactEndpoint(endpoint string) string {
+	return redactEndpoint(endpoint)
+}
+
 // resolveCredentialedEndpoints collects every endpoint carrying an
 // authSecretRef (gateway, session sink, resolved MCP servers) and parses its
 // URL into upstream dial targets. A credential-bearing endpoint with an

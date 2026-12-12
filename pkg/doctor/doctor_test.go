@@ -2024,6 +2024,80 @@ func TestRunEgressGateCredentialedExternalSkippedWhenGatingOff(t *testing.T) {
 	}
 }
 
+// TestRunEgressGateCredentialedSessionSinkExternalFailsRedacted: the
+// sessionSink branch (ss.AuthSecretRef != nil with an external endpoint) is
+// flagged like the gateway, and the FAIL message must interpolate the
+// endpoint REDACTED (render.RedactEndpoint): a URL query string or userinfo
+// password (the class pkg/render's resolveCredentialedEndpoints rejects and
+// redactEndpoint scrubs) must never leak into doctor output, which operators
+// paste into issues.
+func TestRunEgressGateCredentialedSessionSinkExternalFailsRedacted(t *testing.T) {
+	m := healthyMockRunner()
+	withHealthySessionSinkEndpoint(m, "https://user:s3cr3t@sink.example.com/v1?subscription-key=supersecret-value")
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	fails := checksWithID(report, "k8s.egress_gate.credentialed_external_endpoint")
+	if len(fails) != 1 {
+		t.Fatalf("expected 1 credentialed_external_endpoint FAIL (external sessionSink), got %+v", fails)
+	}
+	c := fails[0]
+	if c.Status != StatusFail {
+		t.Fatalf("expected FAIL, got %s (msg=%q)", c.Status, c.Message)
+	}
+	if !strings.Contains(c.Message, "spec.agent.sessionSink.endpoint") {
+		t.Fatalf("expected the finding to name spec.agent.sessionSink.endpoint, got %q", c.Message)
+	}
+	if !strings.Contains(c.Message, "sink.example.com") {
+		t.Fatalf("expected the redacted host in the message, got %q", c.Message)
+	}
+	for _, leak := range []string{"s3cr3t", "supersecret-value", "subscription-key"} {
+		if strings.Contains(c.Message, leak) {
+			t.Fatalf("FAIL message leaked URL-embedded credential (%q): %q", leak, c.Message)
+		}
+	}
+}
+
+// TestRunEgressGateCredentialedRefSkippedWhenUnqueryableOrShadowed pins the
+// two skip paths for referenced MCP servers:
+//   - an unqueryable/missing AgenticRunnerMCPServer ref (unmocked kubectl
+//     call, which the mock errors on) is silently skipped —
+//     checkDeploymentRefs already reports missing refs;
+//   - a ref shadowed by a same-named inline mcpServers entry is skipped for
+//     parity with render's last-write-wins upsert: render resolves refs
+//     first and upserts inline servers over same-named refs, so the ref's
+//     credentialed external URL never rides the render and flagging it would
+//     be a false positive (the inline entry is checked with its own
+//     authSecretRef — here tokenless, so the deployment must stay silent).
+func TestRunEgressGateCredentialedRefSkippedWhenUnqueryableOrShadowed(t *testing.T) {
+	m := healthyMockRunner()
+	key := "kubectl get agenticrunnerdeployments -A -o json"
+	m.responses[key] = mockResp{
+		stdout: strings.ReplaceAll(m.responses[key].stdout,
+			`"mcpServerRefs": [{"name": "session-history"}],`,
+			`"mcpServerRefs": [{"name": "session-history"}, {"name": "ghost-mcp"}, {"name": "shadow-mcp"}], "mcpServers": [{"name": "shadow-mcp", "url": "https://inline-shadow.example.com"}],`),
+	}
+	m.responses["kubectl get agenticrunnermcpserver shadow-mcp -n actions-runners -o json"] = mockResp{
+		stdout: `{"metadata":{"name":"shadow-mcp","namespace":"actions-runners"},"spec":{"url":"https://shadow.example.com","authSecretRef":{"name":"shadow-secret"}}}`,
+	}
+	// ghost-mcp is deliberately NOT mocked: its kubectl get errors, and the
+	// ref must be skipped rather than reported or crashing the check.
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if fails := checksWithID(report, "k8s.egress_gate.credentialed_external_endpoint"); len(fails) != 0 {
+		t.Fatalf("unqueryable and inline-shadowed refs must not be flagged, got %+v", fails)
+	}
+}
+
 func TestIsInClusterServiceFQDN(t *testing.T) {
 	cases := []struct {
 		host string
