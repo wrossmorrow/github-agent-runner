@@ -551,6 +551,39 @@ Rollout order (each step must land before the next):
 > issued. Verify artifact upload/download in dynamic mode during the kind
 > smoke test (issue #283 Verification) before rolling the flags out there.
 
+### Optional: ALS egress sink (`--egress-sink-address`)
+
+Beyond the container-stdout access log, renders can optionally stream every
+outbound CONNECT/HTTP event to an Envoy gRPC
+`AccessLogService` (ALS) receiver — the wire contract sketched in
+[future-addons.md §3.4](notes/future-addons.md) (ratified in issue #324). It
+is **default off**: with `--egress-sink-address` (Helm
+`controller.egressSinkAddress`) unset, renders are byte-identical to the
+pre-sink posture. The sink works in **every mode** (static, dynamic, and with
+the egress-gate flags on either) — it is not tied to gating.
+
+- Set `--egress-sink-address=egress-sink.<ns>.svc:50051` (an h2c gRPC ALS
+  receiver; `--egress-sink-namespace` / Helm `controller.egressSinkNamespace`
+  only matters when the address host is not a `<svc>.<ns>.svc...` cluster
+  name) — and pass the mirror flags to `agentrunner-doctor` so its option
+  surface matches the controller.
+- **Fail-open semantics:** Envoy drops ALS logs when the sink is unreachable —
+  egress is **never blocked by sink health**. Treat the sink as an audit
+  channel, not a control plane: if it is down you lose the queryable audit
+  trail, but runner egress keeps flowing (the stdout access log keeps working
+  regardless — the ALS entry is appended alongside it, never replacing it).
+- **Attribution limitation:** the ALS `StreamAccessLogs` requests carry
+  `node.id = "<ns>.<deployment-name>"` plus
+  `node.metadata = {namespace, deployment}` — **per-deployment** attribution,
+  because the bootstrap comes from a per-deployment ConfigMap. Tamper-proof
+  **per-pod** attribution is the egress-gate's job (per
+  [future-addons.md §3.4](notes/future-addons.md)).
+- The rendered `NetworkPolicy` gains a scoped rule for the sink port
+  (`namespaceSelector` sink namespace + `podSelector
+  app.kubernetes.io/name: egress-sink`) in every mode — required even under
+  gating and the default-on strict private block, because the sink ClusterIP
+  is RFC1918.
+
 ## 7. Verify with agentrunner-doctor
 
 Run after the Apps are wired and the CRDs are applied:

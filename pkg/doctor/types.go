@@ -196,6 +196,19 @@ type Options struct {
 	// these nameservers (in addition to requiring a non-empty list); when
 	// unset it only requires the list to be non-empty.
 	EgressGateDNSServers []string
+	// EgressSinkAddress mirrors the controller/render --egress-sink-address
+	// flag (docs/notes/future-addons.md §3.4): the host:port of the optional
+	// Envoy ALS (AccessLogService) egress sink. Empty disables the sink
+	// (default off, fail-open). Mirrored here so doctor invocations carry the
+	// same option surface as the controller/render; the sink is fail-open by
+	// design (Envoy drops ALS logs when unreachable), so doctor performs no
+	// reachability check on it.
+	EgressSinkAddress string
+	// EgressSinkNamespace mirrors the --egress-sink-namespace flag
+	// (defaults to render.DefaultEgressSinkNamespace): the fallback namespace
+	// hosting the egress-sink. A namespace embedded in a cluster-scoped
+	// EgressSinkAddress (<svc>.<ns>.svc...) wins over this value.
+	EgressSinkNamespace string
 }
 
 // CmdRunner executes external CLI commands (`gh`, `kubectl`) for inspection.
