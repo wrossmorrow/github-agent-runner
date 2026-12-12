@@ -754,18 +754,68 @@ func TestCredentialProxyRejectsEmptyHostname(t *testing.T) {
 func TestCredentialProxyRejectsUserinfo(t *testing.T) {
 	dep, tc := sampleInputs()
 	dep.Spec.Agent.Gateway.AuthSecretRef = &v1alpha1.SecretRef{Name: "gateway-secret"}
-	dep.Spec.Agent.Gateway.Endpoint = "https://user:pass@gw.example/v1"
+	dep.Spec.Agent.Gateway.Endpoint = "https://user:s3cr3t@gw.example/v1"
 	_, err := Render(dep, tc, Options{})
 	if err == nil || !strings.Contains(err.Error(), "userinfo in endpoint URLs is unsupported") {
 		t.Fatalf("credentialed endpoint with userinfo must fail loudly, got: %v", err)
+	}
+	// The error must not echo the configured password: it surfaces in CR
+	// status conditions (updateStatus "RenderFailed") and controller logs.
+	if strings.Contains(err.Error(), "s3cr3t") {
+		t.Fatalf("userinfo rejection error must not interpolate the raw password, got: %v", err)
 	}
 
 	// Same endpoint WITHOUT authSecretRef is a strict no-op: the URL is
 	// untouched, so the userinfo guard must not fire.
 	dep2, tc2 := sampleInputs()
-	dep2.Spec.Agent.Gateway.Endpoint = "https://user:pass@gw.example/v1"
+	dep2.Spec.Agent.Gateway.Endpoint = "https://user:s3cr3t@gw.example/v1"
 	if _, err := Render(dep2, tc2, Options{}); err != nil {
 		t.Fatalf("tokenless endpoint with userinfo must render (userinfo is only unsupported on credentialed endpoints): %v", err)
+	}
+}
+
+// TestCredentialProxyRenderErrorsRedactEndpoint pins that no branch of
+// resolveCredentialedEndpoints echoes the raw configured endpoint (userinfo
+// included) in its error message: render errors propagate to the
+// AgenticRunnerDeployment's RenderFailed status condition and controller
+// logs, so configured credentials must never appear verbatim. Every case
+// below carries a user:s3cr3t component and a secret sentinel ("s3cr3t") that
+// must be absent from the error text. Each endpoint passes API-level
+// validateURL (valid http(s) scheme, non-empty host) so it reaches
+// resolveCredentialedEndpoints.
+func TestCredentialProxyRenderErrorsRedactEndpoint(t *testing.T) {
+	for _, endpoint := range []string{
+		"https://user:s3cr3t@gw.example/v1?x=1",   // query string
+		"https://user:s3cr3t@gw.example/v1#frag",  // fragment
+		"https://user:s3cr3t@gw.example:99999/v1", // invalid port
+		"https://user:s3cr3t@gw.example/v1",       // userinfo rejection
+	} {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.Gateway.AuthSecretRef = &v1alpha1.SecretRef{Name: "gateway-secret"}
+		dep.Spec.Agent.Gateway.Endpoint = endpoint
+		_, err := Render(dep, tc, Options{})
+		if err == nil {
+			t.Fatalf("credentialed endpoint %q must fail loudly", endpoint)
+		}
+		if strings.Contains(err.Error(), "s3cr3t") {
+			t.Fatalf("render error for %q must not echo the configured password, got: %v", endpoint, err)
+		}
+	}
+}
+
+// TestRedactEndpoint pins the redaction helper directly: parseable URLs come
+// back with the password masked (u.Redacted()); unparseable input (where
+// userinfo cannot be reliably identified) is dropped entirely rather than
+// echoed verbatim.
+func TestRedactEndpoint(t *testing.T) {
+	if got := redactEndpoint("https://user:s3cr3t@gw.example/v1"); got != "https://user:xxxxx@gw.example/v1" {
+		t.Fatalf("redacted URL = %q", got)
+	}
+	if got := redactEndpoint("  https://user:s3cr3t@gw.example/v1  "); got != "https://user:xxxxx@gw.example/v1" {
+		t.Fatalf("trimmed URL = %q", got)
+	}
+	if got := redactEndpoint("https://user:pass@gw.exa mple/v1"); got != "<unparseable endpoint URL>" {
+		t.Fatalf("unparseable URL = %q, must not echo credentials", got)
 	}
 }
 
