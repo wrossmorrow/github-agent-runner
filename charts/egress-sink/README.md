@@ -37,11 +37,11 @@ Two wire-contract details make ALS work and are guarded in `chart_test.go`:
 
 ## Prerequisites
 
-1. **Image** — `ghcr.io/wrossmorrow/agentrunner-egress-sink`. Build it
-   locally with `just containerize-egress-sink tag=<tag>` (the
-   `images-addons.yml` CI image-build wiring is maintainer follow-up —
-   see the add-on README). Pin `image.tag` to a versioned tag or digest
-   before production use.
+1. **Image** — `ghcr.io/wrossmorrow/agentrunner-egress-sink`. Published
+   by the `images-addons.yml` CI image-build job (added in PR #341);
+   build locally with `just containerize-egress-sink tag=<tag>` for
+   development. Pin `image.tag` to a versioned tag or digest before
+   production use.
 
 2. **Runner wiring** — renders stream ALS records only when the controller
    is configured with `controller.egressSinkAddress` (`--egress-sink-address`);

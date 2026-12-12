@@ -7,11 +7,18 @@ This package is a verbatim copy of `pkg/egresswire` from
 copied on 2026-12-12. It is Apache-2.0 licensed; see `LICENSE` (the
 upstream Apache-2.0 license text, copied verbatim).
 
-The copy is inert: as of this commit nothing in the root module imports
-it. `pkg/render` keeps importing
-`github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire` until
-the follow-on switch issue rewires the imports and drops the external
-dependency.
+The switch has landed (as of 2026-12-13, PR #338): `pkg/render` and the
+rest of the root module import the in-repo module
+`github.com/wrossmorrow/github-agent-runner/pkg/egresswire`, wired via
+the root `go.mod` `replace` directive below:
+
+```
+replace github.com/wrossmorrow/github-agent-runner/pkg/egresswire => ./pkg/egresswire
+```
+
+No non-test Go file in the root module imports
+`github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire` anymore,
+and this copy is the live implementation used at runtime.
 
 Re-sync policy:
 
