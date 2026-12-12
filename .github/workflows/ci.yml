@@ -153,10 +153,14 @@ jobs:
 
       - name: Lint and template Helm charts
         run: |
-          helm lint charts/agentrunner-controller
-          helm template agentrunner-controller charts/agentrunner-controller > /dev/null
-          helm lint charts/egress-gate
-          helm template egress-gate charts/egress-gate > /dev/null
+          set -euo pipefail
+          for chart_yaml in charts/*/Chart.yaml; do
+            chart_dir="$(dirname "$chart_yaml")"
+            chart_name="$(basename "$chart_dir")"
+            echo "==> Linting & templating ${chart_dir}"
+            helm lint "$chart_dir"
+            helm template "$chart_name" "$chart_dir" > /dev/null
+          done
           diff -u config/crd/agenticrunnerdeployments.yaml charts/agentrunner-controller/crds/agenticrunnerdeployments.yaml
           diff -u config/crd/agenticrunnertoolchains.yaml charts/agentrunner-controller/crds/agenticrunnertoolchains.yaml
           diff -u config/crd/agenticrunnermcpservers.yaml charts/agentrunner-controller/crds/agenticrunnermcpservers.yaml

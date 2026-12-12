@@ -7,13 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       chart:
-        description: Chart to package/publish
-        type: choice
+        description: Chart directory name under charts/ to package/publish, or "all"
+        type: string
         default: all
-        options:
-          - all
-          - agentrunner-controller
-          - egress-gate
       version:
         description: Chart/app version override (defaults to 0.0.0-<short-sha>)
         type: string
@@ -39,15 +35,29 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Verify CRD parity & lint charts
+        env:
+          TARGET_CHART: ${{ inputs.chart || 'all' }}
         run: |
+          set -euo pipefail
           diff -u config/crd/agenticrunnerdeployments.yaml charts/agentrunner-controller/crds/agenticrunnerdeployments.yaml
           diff -u config/crd/agenticrunnertoolchains.yaml charts/agentrunner-controller/crds/agenticrunnertoolchains.yaml
           diff -u config/crd/agenticrunnermcpservers.yaml charts/agentrunner-controller/crds/agenticrunnermcpservers.yaml
           diff -u config/crd/agenticrunnerbuildcaches.yaml charts/agentrunner-controller/crds/agenticrunnerbuildcaches.yaml
-          helm lint charts/agentrunner-controller
-          helm template agentrunner-controller charts/agentrunner-controller > /dev/null
-          helm lint charts/egress-gate
-          helm template egress-gate charts/egress-gate > /dev/null
+          if [ "$TARGET_CHART" = "all" ]; then
+            for chart_yaml in charts/*/Chart.yaml; do
+              chart_dir="$(dirname "$chart_yaml")"
+              chart_name="$(basename "$chart_dir")"
+              echo "==> Linting & templating ${chart_dir}"
+              helm lint "$chart_dir"
+              helm template "$chart_name" "$chart_dir" > /dev/null
+            done
+          else
+            chart_dir="charts/${TARGET_CHART}"
+            test -f "${chart_dir}/Chart.yaml" || { echo "::error::chart not found: ${chart_dir}/Chart.yaml"; exit 1; }
+            echo "==> Linting & templating ${chart_dir}"
+            helm lint "$chart_dir"
+            helm template "$TARGET_CHART" "$chart_dir" > /dev/null
+          fi
 
       - name: Resolve chart version
         id: ver
@@ -73,16 +83,22 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/charts
-          charts=(agentrunner-controller egress-gate)
-          if [ "$TARGET_CHART" != "all" ]; then
-            charts=("$TARGET_CHART")
-          fi
-          for c in "${charts[@]}"; do
-            helm package "charts/${c}" \
+          if [ "$TARGET_CHART" = "all" ]; then
+            for chart_yaml in charts/*/Chart.yaml; do
+              chart_dir="$(dirname "$chart_yaml")"
+              helm package "$chart_dir" \
+                --version "$CHART_VERSION" \
+                --app-version "$CHART_VERSION" \
+                --destination /tmp/charts
+            done
+          else
+            chart_dir="charts/${TARGET_CHART}"
+            test -f "${chart_dir}/Chart.yaml" || { echo "::error::chart not found: ${chart_dir}/Chart.yaml"; exit 1; }
+            helm package "$chart_dir" \
               --version "$CHART_VERSION" \
               --app-version "$CHART_VERSION" \
               --destination /tmp/charts
-          done
+          fi
           ls -lh /tmp/charts
 
       - name: Push chart(s) to GHCR OCI
