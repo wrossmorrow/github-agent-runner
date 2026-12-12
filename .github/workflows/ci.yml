@@ -24,6 +24,7 @@ jobs:
       usage_sink: ${{ steps.filter.outputs.usage_sink }}
       egress_gate: ${{ steps.filter.outputs.egress_gate }}
       config_validator: ${{ steps.filter.outputs.config_validator }}
+      egresswire: ${{ steps.filter.outputs.egresswire }}
       workflow_helper: ${{ steps.filter.outputs.workflow_helper }}
     steps:
       - uses: actions/checkout@v7
@@ -43,6 +44,7 @@ jobs:
           usage_sink=false
           egress_gate=false
           config_validator=false
+          egresswire=false
           workflow_helper=false
 
           if [ "$EVENT_NAME" != "pull_request" ]; then
@@ -52,6 +54,7 @@ jobs:
             usage_sink=true
             egress_gate=true
             config_validator=true
+            egresswire=true
             workflow_helper=true
           else
             changed="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
@@ -73,6 +76,9 @@ jobs:
             if printf '%s\n' "$changed" | grep -Eq '^addons/config-validator-mcp/|^config/crd/|^justfile$|^\.github/workflows/ci\.yml$'; then
               config_validator=true
             fi
+            if printf '%s\n' "$changed" | grep -Eq '^pkg/egresswire/|^justfile$|^\.github/workflows/ci\.yml$'; then
+              egresswire=true
+            fi
             if printf '%s\n' "$changed" | grep -Eq '^actions/workflow-helper/|^\.github/workflows/ci\.yml$'; then
               workflow_helper=true
             fi
@@ -85,6 +91,7 @@ jobs:
             echo "usage_sink=${usage_sink}"
             echo "egress_gate=${egress_gate}"
             echo "config_validator=${config_validator}"
+            echo "egresswire=${egresswire}"
             echo "workflow_helper=${workflow_helper}"
           } >> "$GITHUB_OUTPUT"
 
@@ -295,6 +302,24 @@ jobs:
       - name: Run config-validator-mcp validation suite
         run: just check-config-validator
 
+  egresswire:
+    name: Egresswire checks
+    needs: changes
+    if: needs.changes.outputs.egresswire == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: pkg/egresswire/go.mod
+          cache-dependency-path: pkg/egresswire/go.sum
+
+      - uses: extractions/setup-just@v4
+
+      - name: Run egresswire validation suite
+        run: just check-egresswire
+
   workflow-helper:
     name: Workflow helper tests
     needs: changes
@@ -311,7 +336,7 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [changes, go, lint, action-smoke, usage-sink, egress-gate, config-validator-mcp, workflow-helper]
+    needs: [changes, go, lint, action-smoke, usage-sink, egress-gate, config-validator-mcp, egresswire, workflow-helper]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -324,6 +349,7 @@ jobs:
           USAGE_SINK_RESULT: ${{ needs.usage-sink.result }}
           EGRESS_GATE_RESULT: ${{ needs.egress-gate.result }}
           CONFIG_VALIDATOR_RESULT: ${{ needs.config-validator-mcp.result }}
+          EGRESSWIRE_RESULT: ${{ needs.egresswire.result }}
           WORKFLOW_HELPER_RESULT: ${{ needs.workflow-helper.result }}
         run: |
           set -euo pipefail
@@ -336,6 +362,7 @@ jobs:
             "usage-sink:${USAGE_SINK_RESULT}" \
             "egress-gate:${EGRESS_GATE_RESULT}" \
             "config-validator-mcp:${CONFIG_VALIDATOR_RESULT}" \
+            "egresswire:${EGRESSWIRE_RESULT}" \
             "workflow-helper:${WORKFLOW_HELPER_RESULT}"; do
             job="${pair%%:*}"
             res="${pair#*:}"

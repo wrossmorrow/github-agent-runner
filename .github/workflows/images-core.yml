@@ -11,6 +11,7 @@ on:
       - 'images/controller/**'
       - 'images/github-auth/**'
       - 'api/**'
+      - 'pkg/egresswire/**'
       - 'pkg/render/**'
       - 'pkg/controller/**'
       - 'cmd/agentrunner-controller/**'
@@ -112,7 +113,7 @@ jobs:
                 build_controller=true
                 build_github_auth=true
               else
-                if printf '%s\n' "$changed" | grep -Eq '^(images/controller|api|pkg/render|pkg/controller|cmd/agentrunner-controller)/|^go\.(mod|sum)$'; then
+                if printf '%s\n' "$changed" | grep -Eq '^(images/controller|api|pkg/egresswire|pkg/render|pkg/controller|cmd/agentrunner-controller)/|^go\.(mod|sum)$'; then
                   build_controller=true
                 fi
                 if printf '%s\n' "$changed" | grep -Eq '^images/github-auth/'; then
