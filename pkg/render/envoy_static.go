@@ -311,7 +311,11 @@ func buildStaticEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, t
 		data[egressGateSDSFile] = egressGateSDSDocument()
 	}
 	if len(creds) > 0 {
-		data[credentialSDSConfigMapKey] = credentialSDSDocument(creds)
+		sdsDoc, serr := credentialSDSDocument(creds)
+		if serr != nil {
+			return K8sObject{}, serr
+		}
+		data[credentialSDSConfigMapKey] = sdsDoc
 	}
 	return K8sObject{
 		"apiVersion": "v1",

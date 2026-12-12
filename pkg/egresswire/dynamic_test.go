@@ -62,7 +62,7 @@ func goldenVariants(t *testing.T) []struct {
 		// bootstrap after InjectCredentialProxy and the sds.yaml
 		// DiscoveryResponse document.
 		{"credential-injection-static", mustInjectCredentialProxy(t, mustRenderStatic(t, StaticOptions{Domains: []string{"github.com", "api.github.com"}}), testCredentialProxyOptions())},
-		{"credential-sds", CredentialSDSDocument(testCredentialProxyOptions())},
+		{"credential-sds", mustCredentialSDSDocument(t, testCredentialProxyOptions())},
 	}
 }
 

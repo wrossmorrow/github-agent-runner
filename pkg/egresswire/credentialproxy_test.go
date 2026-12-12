@@ -59,6 +59,15 @@ func mustInjectCredentialProxy(t *testing.T, payload string, o CredentialProxyOp
 	return out
 }
 
+func mustCredentialSDSDocument(t *testing.T, o CredentialProxyOptions) string {
+	t.Helper()
+	doc, err := CredentialSDSDocument(o)
+	if err != nil {
+		t.Fatalf("CredentialSDSDocument: %v", err)
+	}
+	return doc
+}
+
 func credentialBootstrapVariants(t *testing.T) []struct {
 	name string
 	yaml string
@@ -255,7 +264,7 @@ func TestInjectCredentialProxyNoOp(t *testing.T) {
 	if out != payload {
 		t.Fatal("no-endpoint injection must return the payload byte-identical")
 	}
-	if got := CredentialSDSDocument(CredentialProxyOptions{}); got != "resources:\n" {
+	if got := mustCredentialSDSDocument(t, CredentialProxyOptions{}); got != "resources:\n" {
 		t.Fatalf("no-endpoint SDS document = %q, want only the empty resources list", got)
 	}
 }
@@ -398,7 +407,7 @@ func TestCredentialSDSSecretNameDefaults(t *testing.T) {
 // Secret per endpoint referencing the projected token file inside the
 // (overridable) SDS directory.
 func TestCredentialSDSDocument(t *testing.T) {
-	doc := CredentialSDSDocument(testCredentialProxyOptions())
+	doc := mustCredentialSDSDocument(t, testCredentialProxyOptions())
 	for _, want := range []string{
 		"name: agentrunner-cred-gateway",
 		"name: agentrunner-cred-mcp-docs",
@@ -419,8 +428,60 @@ func TestCredentialSDSDocument(t *testing.T) {
 			{Slug: "gw", TokenFile: "gw-token"},
 		},
 	}
-	if got := CredentialSDSDocument(custom); !strings.Contains(got, "filename: /tmp/creds/gw-token") {
+	if got := mustCredentialSDSDocument(t, custom); !strings.Contains(got, "filename: /tmp/creds/gw-token") {
 		t.Fatalf("SDSDir override not honored:\n%s", got)
+	}
+}
+
+// TestCredentialSDSDocumentRejectsUnsafeFields pins the fail-closed guard on
+// the hand-composed YAML: interpolated values (SDS dir, Secret name, token
+// filename) must be plain YAML scalars — a newline, ': ', '#', quote, or
+// other metacharacter would corrupt the DiscoveryResponse instead of
+// rendering, so the builder must error rather than emit it.
+func TestCredentialSDSDocumentRejectsUnsafeFields(t *testing.T) {
+	valid := CredentialProxyEndpoint{Slug: "gw", TokenFile: "gw-token", Address: "gw.example.com", Port: 443}
+	for _, tc := range []struct {
+		name string
+		opts CredentialProxyOptions
+	}{
+		{
+			name: "token file with newline",
+			opts: CredentialProxyOptions{Endpoints: []CredentialProxyEndpoint{{Slug: "gw", TokenFile: "gw\n- name: evil", Address: "gw.example.com", Port: 443}}},
+		},
+		{
+			name: "secret name with colon-space",
+			opts: CredentialProxyOptions{Endpoints: []CredentialProxyEndpoint{func() CredentialProxyEndpoint {
+				ep := valid
+				ep.SecretName = "agentrunner-cred: override"
+				return ep
+			}()}},
+		},
+		{
+			name: "token file with hash comment",
+			opts: CredentialProxyOptions{Endpoints: []CredentialProxyEndpoint{func() CredentialProxyEndpoint {
+				ep := valid
+				ep.TokenFile = "gw-token # injected"
+				return ep
+			}()}},
+		},
+		{
+			name: "empty token file",
+			opts: CredentialProxyOptions{Endpoints: []CredentialProxyEndpoint{func() CredentialProxyEndpoint {
+				ep := valid
+				ep.TokenFile = ""
+				return ep
+			}()}},
+		},
+		{
+			name: "sds dir with quote",
+			opts: CredentialProxyOptions{SDSDir: "/tmp/\"quoted\"", Endpoints: []CredentialProxyEndpoint{valid}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := CredentialSDSDocument(tc.opts); err == nil {
+				t.Fatal("CredentialSDSDocument must reject unsafe interpolated values")
+			}
+		})
 	}
 }
 

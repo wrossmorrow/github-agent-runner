@@ -15,14 +15,34 @@ dependency.
 
 Re-sync policy:
 
-- All `*.go`, `templates/`, and `testdata/golden/` files are kept
-  byte-identical to upstream (including `validate_test.go`'s skip
-  behavior when envoy/Docker are absent) so the package stays
-  re-syncable with `diff -r` against a fresh upstream checkout.
-- The nested `go.mod`/`go.sum` in this directory are the only upstream
+- The upstream-owned `*.go`, `templates/`, and `testdata/golden/` files
+  (i.e. everything except the intentional in-repo divergence listed
+  below) are kept byte-identical to upstream (including
+  `validate_test.go`'s skip behavior when envoy/Docker are absent) so the
+  package stays re-syncable with `diff -r` against a fresh upstream
+  checkout.
+- The nested `go.mod`/`go.sum` in this directory are also an upstream
   delta (upstream's `go.mod` pulls the Envoy control-plane / ext-proc
   SDK dependency graph; this copy requires only
   `k8s.io/api`, `k8s.io/apimachinery`, and `sigs.k8s.io/yaml`).
+
+Intentional in-repo divergence (issue #335, EGR-14a) — NOT present
+upstream; do not clobber on re-sync:
+
+- `credentialproxy.go` and `credentialproxy_test.go`: the EGR-14a
+  credential-injection reverse-proxy bootstrap builder
+  (`CredentialProxyOptions` / `InjectCredentialProxy` /
+  `CredentialSDSDocument`), moved from `pkg/render` into this module.
+- `testdata/golden/credential-injection-static.yaml` and
+  `testdata/golden/credential-sds.yaml`: golden fixtures for the above.
+- `dynamic_test.go`: MODIFIED from upstream — `goldenVariants` gained
+  two repo-owned entries ("credential-injection-static",
+  "credential-sds") exercising the builders above. On re-sync, re-apply
+  that addition instead of taking the upstream file wholesale.
+
+These files are the candidate set to propose upstreaming; once upstream
+contains them, re-pin this NOTICE to the upstream commit/tag that
+introduced them and the in-repo divergence disappears.
 - `parity_test.go` drift-guards the embedded templates against the
   canonical deploy manifests; the two manifests it reads
   (`deploy/envoy/proctor-bootstrap.yaml`, `deploy/decision-point.yaml`)

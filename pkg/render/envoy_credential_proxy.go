@@ -58,11 +58,7 @@ import (
 // in pkg/egresswire/credentialproxy.go.
 const (
 	credentialProxyListenerName = egresswire.CredentialProxyListenerName
-	// credentialProxyPort is the loopback reverse-proxy listener port,
-	// deliberately distinct from the :10000 forward-proxy listener (EGR-00)
-	// whose port-stripping and CONNECT invariants stay untouched.
-	credentialProxyPort    = egresswire.CredentialProxyPort
-	credentialProxyBaseURL = egresswire.CredentialProxyBaseURL
+	credentialProxyBaseURL      = egresswire.CredentialProxyBaseURL
 
 	credentialVolumeName = "egress-creds"
 
@@ -288,7 +284,7 @@ func injectCredentialProxy(payload string, creds []credentialedEndpoint) (string
 // credentialSDSDocument renders the Envoy filesystem-SDS DiscoveryResponse
 // projected as credential-sds.yaml in the shared egress-creds ConfigMap via
 // the egresswire builder (issue #335).
-func credentialSDSDocument(creds []credentialedEndpoint) string {
+func credentialSDSDocument(creds []credentialedEndpoint) (string, error) {
 	return egresswire.CredentialSDSDocument(credentialProxyOptions(creds))
 }
 

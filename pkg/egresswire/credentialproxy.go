@@ -529,16 +529,55 @@ func (o CredentialProxyOptions) credentialProxyListener() map[string]any {
 // restart. Consumers project only when CredentialProxyOptions.Enabled();
 // an empty endpoint list yields a document with no resources (the no-op
 // shape — do not project it).
-func CredentialSDSDocument(o CredentialProxyOptions) string {
+//
+// The document is composed by hand (not YAML-marshalled) to keep the golden
+// fixtures byte-stable, so every interpolated value (SDS directory, Secret
+// name, token filename) must be a plain YAML scalar: values containing
+// metacharacters (newline, ': ', '#', quotes, commas, ...) or control
+// characters would corrupt the DiscoveryResponse rather than render, so
+// CredentialSDSDocument rejects anything outside [A-Za-z0-9._/-] instead of
+// emitting a broken document.
+func CredentialSDSDocument(o CredentialProxyOptions) (string, error) {
+	dir := o.sdsDir()
+	if err := checkPlainYAMLScalar("SDSDir", dir); err != nil {
+		return "", err
+	}
 	var b strings.Builder
 	b.WriteString("resources:\n")
 	for _, ep := range o.Endpoints {
+		if err := checkPlainYAMLScalar("CredentialProxyEndpoint.TokenFile", ep.TokenFile); err != nil {
+			return "", err
+		}
+		if err := checkPlainYAMLScalar("CredentialProxyEndpoint.SecretName", ep.sdsSecretName()); err != nil {
+			return "", err
+		}
 		fmt.Fprintf(&b, `  - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
     name: %s
     generic_secret:
       secret:
         filename: %s/%s
-`, ep.sdsSecretName(), o.sdsDir(), ep.TokenFile)
+`, ep.sdsSecretName(), dir, ep.TokenFile)
 	}
-	return b.String()
+	return b.String(), nil
+}
+
+// checkPlainYAMLScalar validates a value that CredentialSDSDocument
+// interpolates into the SDS DiscoveryResponse as a plain YAML scalar.
+// Only letters, digits, and the path/name-safe characters . _ / - + are
+// accepted: anything else (newlines, ': ', '#', quotes, control characters,
+// …) would silently corrupt the document or rewrite its entries.
+func checkPlainYAMLScalar(label, v string) error {
+	if v == "" {
+		return fmt.Errorf("credential SDS %s must be non-empty", label)
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '.' || c == '_' || c == '/' || c == '-' || c == '+':
+		default:
+			return fmt.Errorf("credential SDS %s %q: only plain YAML scalars are allowed ([A-Za-z0-9._/-]); a newline, ': ', '#', or quote would corrupt the SDS DiscoveryResponse", label, v)
+		}
+	}
+	return nil
 }

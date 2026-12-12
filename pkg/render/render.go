@@ -1372,7 +1372,11 @@ func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, nam
 			return nil, err
 		}
 		data["envoy.yaml"] = renderedBootstrap
-		data[credentialSDSConfigMapKey] = credentialSDSDocument(creds)
+		sdsDoc, serr := credentialSDSDocument(creds)
+		if serr != nil {
+			return nil, serr
+		}
+		data[credentialSDSConfigMapKey] = sdsDoc
 	}
 	if opts.egressSinkEnabled() {
 		// Optional ALS egress sink (future-addons.md §3.4): runs LAST so the
