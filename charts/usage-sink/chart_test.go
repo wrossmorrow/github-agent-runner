@@ -186,6 +186,7 @@ func TestNoRBACAnywhere(t *testing.T) {
 	for _, needle := range []string{
 		"automountServiceAccountToken: false",
 		"runAsNonRoot: true",
+		"fsGroup: 65532",
 		"readOnlyRootFilesystem: true",
 		"allowPrivilegeEscalation: false",
 		"RuntimeDefault",
@@ -373,6 +374,11 @@ func TestRenderDefaults(t *testing.T) {
 	}
 	if seccomp, _ := podSC["seccompProfile"].(map[string]any)["type"]; seccomp != "RuntimeDefault" {
 		t.Errorf("seccompProfile = %v, want RuntimeDefault", seccomp)
+	}
+	// fsGroup must be 65532 so the kubelet-created /tmp emptyDir is writable
+	// by the nonroot uid in mode=duckdb|both (MkdirAll(/tmp/duckdb_ext)).
+	if podSC["fsGroup"] != float64(65532) {
+		t.Errorf("pod securityContext fsGroup = %v, want 65532 (/tmp emptyDir writability)", podSC["fsGroup"])
 	}
 	c := containerOf(t, dep)
 	if c["image"] != "ghcr.io/wrossmorrow/agentrunner-usage-sink:latest" {
@@ -631,6 +637,21 @@ func TestRenderInvalidInputs(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "motherduck.existingSecret") || !strings.Contains(stderr.String(), "motherduck.database") {
 		t.Errorf("render failure must name both motherduck.existingSecret and motherduck.database, got:\n%s", stderr.String())
+	}
+
+	// Symmetric pairing: a database without a token Secret would render
+	// MOTHERDUCK_DATABASE alone and the binary keeps MotherDuck disabled
+	// (only a warn log). Fail fast the same way as the token-only case.
+	cmd = exec.Command("helm", "template", "test-release", chartDir, "--namespace", "ai-gateway",
+		"--set", "motherduck.database=usage",
+		"--set", "mode=duckdb")
+	cmd.Stderr = &stderr
+	stderr.Reset()
+	if err := cmd.Run(); err == nil {
+		t.Fatal("helm template must fail when motherduck.database is set without motherduck.existingSecret")
+	}
+	if !strings.Contains(stderr.String(), "motherduck.database") || !strings.Contains(stderr.String(), "motherduck.existingSecret") {
+		t.Errorf("render failure must name both motherduck.database and motherduck.existingSecret, got:\n%s", stderr.String())
 	}
 }
 

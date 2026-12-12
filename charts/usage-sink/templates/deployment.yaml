@@ -30,6 +30,9 @@ addons/usage-sink/README.md:
 {{- if and .Values.motherduck.existingSecret (not .Values.motherduck.database) -}}
 {{- fail "motherduck.existingSecret is set but motherduck.database is empty: MotherDuck flush requires both (the token would be silently ignored)" -}}
 {{- end -}}
+{{- if and .Values.motherduck.database (not .Values.motherduck.existingSecret) -}}
+{{- fail "motherduck.database is set but motherduck.existingSecret is empty: MotherDuck flush requires both (MOTHERDUCK_DATABASE would be silently ignored)" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -58,6 +61,12 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        # fsGroup makes the kubelet-created /tmp emptyDir group-writable by
+        # gid 65532: without it the volume is root:root 0755 and the duckdb
+        # sink's MkdirAll(/tmp/duckdb_ext, /tmp/duckdb_tmp) fails EACCES in
+        # mode=duckdb|both. (See charts/config-validator-mcp.)
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       {{- with .Values.nodeSelector }}
