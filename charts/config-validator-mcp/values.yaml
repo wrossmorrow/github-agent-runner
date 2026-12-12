@@ -1,0 +1,81 @@
+# Default values for config-validator-mcp.
+#
+# Defaults reproduce the settled reference manifests under
+# addons/config-validator-mcp/deploy/ (deployment.yaml, service.yaml,
+# networkpolicy.yaml). deploy/ stays the operational source of truth until
+# this chart has proven successful usage (same decision as
+# envoyegress-proctor #45 and egress-gate #301); this chart mirrors it.
+
+# Base resource name. Defaults to the reference-manifest name
+# "config-validator-mcp" so a default install into namespace
+# config-validator-mcp reproduces
+# config-validator-mcp.config-validator-mcp.svc:8080/mcp; override to
+# install side-by-side variants.
+nameOverride: ""
+
+image:
+  # Operator note: replace :latest with a versioned tag or digest before
+  # production use (matches deploy/deployment.yaml; build with
+  # `just containerize-config-validator tag=<tag>`). With IfNotPresent,
+  # nodes that already pulled agentrunner-config-validator-mcp:latest
+  # would never pick up a newer build.
+  repository: ghcr.io/wrossmorrow/agentrunner-config-validator-mcp
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+# Reference manifests ship replicas: 1.
+replicas: 1
+
+# Container resource bounds (mirrors deploy/deployment.yaml).
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+# Server tunables mirroring the addons/egress-gate sibling's flag table and
+# the add-on README flags section. Each defaults to the value the binary
+# uses; set to "" to omit the flag (binary default applies).
+#
+# --listen-addr: Streamable HTTP MCP listener (POST /mcp).
+listenAddr: ":8080"
+# --health-addr: unauthenticated /healthz + /metrics listener.
+healthAddr: ":9090"
+# --max-concurrent: subprocess semaphore.
+maxConcurrent: 8
+# --validate-timeout: per-invocation validator timeout.
+validateTimeout: 5s
+
+# Directory holding the baked versioned envoy binaries (envoy-<version>)
+# backing the optional `version` tool input (CONFIG_VALIDATOR_ENVOY_BIN_DIR).
+envoyBinDir: /usr/local/bin
+
+# Optional override forcing every envoy validation onto one binary
+# (ENVOY_BIN); "" leaves it unset (default envoy-<version> selection).
+envoyBin: ""
+
+# Peer-namespace selector for the NetworkPolicy ingress rule: only
+# agentrunner-managed runner pods (app.kubernetes.io/managed-by: agentrunner)
+# running in namespaces labeled with this key/value may reach :8080
+# (mirrors deploy/networkpolicy.yaml; label each runner namespace:
+#   kubectl label namespace <runner-namespace> \
+#     agentrunner.io/config-validator-peers=true
+# ). Both values are required; the render fails when either is empty.
+peerNamespaceLabelKey: agentrunner.io/config-validator-peers
+peerNamespaceLabelValue: "true"
+
+# Optional bearer-token auth for /mcp via an EXISTING Secret only (never
+# inline the token in values): the referenced Secret key is mounted at
+# /etc/config-validator-mcp/auth/token and wired to --auth-token-file.
+# Compatible with AgenticRunnerMCPServer.spec.authSecretRef semantics.
+# Empty existingSecret = no auth (default, matches deploy/).
+authToken:
+  existingSecret: ""
+  key: token
+
+# Pod template passthroughs.
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []

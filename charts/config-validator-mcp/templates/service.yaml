@@ -1,0 +1,27 @@
+{{/*
+ClusterIP Service, mirroring deploy/service.yaml: agent runners reference it
+via the AgenticRunnerMCPServer example in deploy/mcpserver.yaml
+(http://config-validator-mcp.config-validator-mcp.svc.cluster.local:8080/mcp).
+
+:9090 (/healthz, /metrics) is deliberately NOT advertised here: the
+NetworkPolicy denies all :9090 ingress, so the port would be unreachable
+through the Service. Kubelet probes hit the pod directly (node-local traffic
+is exempt on standard CNIs), matching the egress-gate Service precedent of
+exposing only the workload port.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "config-validator-mcp.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "config-validator-mcp.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "config-validator-mcp.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: mcp
+      port: 8080
+      targetPort: 8080
+      protocol: TCP

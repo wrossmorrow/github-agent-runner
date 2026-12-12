@@ -1,0 +1,618 @@
+// Structural tests for the config-validator-mcp Helm chart (issue #313).
+//
+// The chart mirrors the reference manifests under
+// addons/config-validator-mcp/deploy/ following the egress-gate chart
+// pattern (issue #301, itself the envoyegress-proctor pattern): plain
+// workload install (Deployment + Service + NetworkPolicy), zero RBAC,
+// zero egress, and the per-runner-namespace AgenticRunnerMCPServer CR
+// (deploy/mcpserver.yaml) deliberately left OUT of the chart. These tests
+// guard the invariants the chart must not regress:
+//
+//   - chart identity: name config-validator-mcp, and NO crds/ directory,
+//   - values.yaml defaults reproduce the deploy/ manifest behavior
+//     (image repo, replicas 1, server tunables at the binary defaults,
+//     peer-namespace label defaults),
+//   - template guards: the air-gap contract is hard-coded (no SA token,
+//     nonroot 65532, read-only rootfs, seccomp, 64Mi /tmp emptyDir),
+//     NetworkPolicy ships egress: [] and the pod+namespace selector PAIR
+//     for :8080 ingress with :9090 never admitted,
+//   - rendered output (when helm is on PATH; the render tests skip
+//     otherwise): the default render is ServiceAccount-free/zero-RBAC and
+//     renders only Deployment + Service + NetworkPolicy; minimal values
+//     omit empty flags; the bearer token is an existing-Secret reference
+//     only, and a wrong value shape fails the render.
+//
+// addons/config-validator-mcp/deploy/ stays the operational source of
+// truth and is intentionally untouched (issue #313, same decision as
+// envoyegress-proctor #45 and egress-gate #301).
+package configvalidatormcp
+
+import (
+	"archive/tar"
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"sigs.k8s.io/yaml"
+)
+
+const chartDir = "."
+
+func readFile(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(chartDir, name))
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	return string(b)
+}
+
+func TestChartMetadata(t *testing.T) {
+	var chart struct {
+		APIVersion string `json:"apiVersion"`
+		Name       string `json:"name"`
+		Version    string `json:"version"`
+	}
+	if err := yaml.Unmarshal([]byte(readFile(t, "Chart.yaml")), &chart); err != nil {
+		t.Fatalf("parse Chart.yaml: %v", err)
+	}
+	if chart.APIVersion != "v2" {
+		t.Errorf("apiVersion = %q, want v2", chart.APIVersion)
+	}
+	if chart.Name != "config-validator-mcp" {
+		t.Errorf("chart name = %q, want config-validator-mcp", chart.Name)
+	}
+	if chart.Version == "" {
+		t.Error("chart version must be set")
+	}
+
+	// No crds/ directory: config-validator-mcp watches zero CRDs; Helm crds/
+	// never upgrades anyway.
+	if _, err := os.Stat(filepath.Join(chartDir, "crds")); err == nil {
+		t.Error("chart must not ship a crds/ directory (config-validator-mcp watches zero CRDs)")
+	}
+}
+
+func TestValuesDefaults(t *testing.T) {
+	var v map[string]any
+	if err := yaml.Unmarshal([]byte(readFile(t, "values.yaml")), &v); err != nil {
+		t.Fatalf("parse values.yaml: %v", err)
+	}
+	image, _ := v["image"].(map[string]any)
+	if image == nil || image["repository"] != "ghcr.io/wrossmorrow/agentrunner-config-validator-mcp" {
+		t.Errorf("image.repository default = %v, want ghcr.io/wrossmorrow/agentrunner-config-validator-mcp", image)
+	}
+	if image == nil || toString(image["tag"]) == "" {
+		t.Errorf("image.tag default must be set (got %v)", image)
+	}
+	// Server tunables must equal the addons/config-validator-mcp binary
+	// defaults so the default render is semantically identical to deploy/.
+	for key, want := range map[string]string{
+		"replicas":                "1",
+		"listenAddr":              ":8080",
+		"healthAddr":              ":9090",
+		"maxConcurrent":           "8",
+		"validateTimeout":         "5s",
+		"envoyBinDir":             "/usr/local/bin",
+		"peerNamespaceLabelKey":   "agentrunner.io/config-validator-peers",
+		"peerNamespaceLabelValue": "true",
+	} {
+		got, ok := v[key]
+		if !ok {
+			t.Errorf("values.yaml missing key %q", key)
+			continue
+		}
+		if s := toString(got); s != want {
+			t.Errorf("values.yaml %s = %q, want %q", key, s, want)
+		}
+	}
+	// Resource bounds mirror deploy/deployment.yaml (limits 1 CPU / 512Mi).
+	res, _ := v["resources"].(map[string]any)
+	if res == nil {
+		t.Fatal("values.yaml missing resources")
+	}
+	limits, _ := res["limits"].(map[string]any)
+	if toString(limits["cpu"]) != "1" || toString(limits["memory"]) != "512Mi" {
+		t.Errorf("resources.limits = %v, want cpu 1 / memory 512Mi", limits)
+	}
+	requests, _ := res["requests"].(map[string]any)
+	if toString(requests["cpu"]) != "50m" || toString(requests["memory"]) != "64Mi" {
+		t.Errorf("resources.requests = %v, want cpu 50m / memory 64Mi", requests)
+	}
+	// Auth is an existing-Secret reference only, off by default; the token
+	// itself must never appear in values.
+	auth, _ := v["authToken"].(map[string]any)
+	if auth == nil {
+		t.Fatal("values.yaml missing authToken block")
+	}
+	if s := toString(auth["existingSecret"]); s != "" {
+		t.Errorf("authToken.existingSecret default = %q, want empty (auth off by default)", s)
+	}
+	// The token itself is never carried in values: only a Secret reference.
+	values := readFile(t, "values.yaml")
+	if strings.Contains(values, "tokenValue") || strings.Contains(values, "secretData") {
+		t.Error("values.yaml must carry only an existing-Secret reference, never inline token material")
+	}
+}
+
+func toString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case int:
+		return strconv.Itoa(x)
+	default:
+		b, _ := yaml.Marshal(v)
+		return strings.TrimSpace(string(b))
+	}
+}
+
+func TestTemplateGuards(t *testing.T) {
+	netpol := readFile(t, filepath.Join("templates", "networkpolicy.yaml"))
+	deployment := readFile(t, filepath.Join("templates", "deployment.yaml"))
+	service := readFile(t, filepath.Join("templates", "service.yaml"))
+
+	// NetworkPolicy: :8080 ingress from the pod+namespace selector PAIR
+	// (a bare podSelector only matches pods in this namespace — the runner
+	// namespaces must opt in with the peer label), strictly zero egress, and
+	// :9090 never admitted.
+	for _, needle := range []string{
+		"podSelector:",
+		"app.kubernetes.io/managed-by: agentrunner",
+		"namespaceSelector:",
+		".Values.peerNamespaceLabelKey",
+		".Values.peerNamespaceLabelValue",
+		"port: 8080",
+		"egress: []",
+	} {
+		if !strings.Contains(netpol, needle) {
+			t.Errorf("networkpolicy template missing %q", needle)
+		}
+	}
+	if strings.Contains(netpol, "port: 9090") {
+		t.Error("networkpolicy template must not admit :9090 ingress")
+	}
+
+	// Deployment: the air-gap contract is hard-coded, not parameterized.
+	for _, needle := range []string{
+		"automountServiceAccountToken: false",
+		"runAsNonRoot: true",
+		"runAsUser: 65532",
+		"runAsGroup: 65532",
+		"RuntimeDefault",
+		"readOnlyRootFilesystem: true",
+		"allowPrivilegeEscalation: false",
+		"sizeLimit: 64Mi",
+	} {
+		if !strings.Contains(deployment, needle) {
+			t.Errorf("deployment template missing %q", needle)
+		}
+	}
+	// capabilities.drop: [ALL] (exact YAML block, not a substring accident).
+	if !strings.Contains(deployment, "drop:\n                - ALL") {
+		t.Error("deployment template must drop ALL capabilities")
+	}
+	// No serviceAccountName and no ServiceAccount object anywhere: the chart
+	// must stay ServiceAccount-free (no RBAC).
+	if strings.Contains(deployment, "serviceAccountName") {
+		t.Error("deployment template must not set serviceAccountName (zero-RBAC posture)")
+	}
+
+	// Service: single mcp/8080 port; :9090 is deliberately not advertised.
+	if strings.Contains(service, "port: 9090") || strings.Contains(service, "targetPort: 9090") {
+		t.Error("service template must not advertise :9090 (deploy/service.yaml semantics)")
+	}
+}
+
+// helmPresent reports whether the helm binary is available.
+func helmPresent() bool {
+	_, err := exec.LookPath("helm")
+	return err == nil
+}
+
+func runHelm(t *testing.T, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("helm", args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("helm %s: %v\n%s", strings.Join(args, " "), err, stderr.String())
+	}
+	return stdout.String()
+}
+
+// renderDocs runs `helm template` with the given --set args and returns the
+// rendered documents keyed by "<kind>/<name>".
+func renderDocs(t *testing.T, setArgs ...string) map[string]map[string]any {
+	t.Helper()
+	args := append([]string{"template", "test-release", chartDir, "--namespace", "config-validator-mcp"}, setArgs...)
+	out := runHelm(t, args...)
+	docs := map[string]map[string]any{}
+	for _, chunk := range parseDocs(out) {
+		name, _ := chunk["metadata"].(map[string]any)["name"].(string)
+		docs[chunk["kind"].(string)+"/"+name] = chunk
+	}
+	if len(docs) == 0 {
+		t.Fatalf("helm template produced no documents:\n%s", out)
+	}
+	return docs
+}
+
+func TestHelmLint(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	runHelm(t, "lint", chartDir)
+}
+
+func TestRenderDefaults(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	docs := renderDocs(t)
+
+	// Default render is exactly the workload: Deployment + Service +
+	// NetworkPolicy. No RBAC objects, no cert-manager objects, no CRs (the
+	// AgenticRunnerMCPServer wiring stays in deploy/mcpserver.yaml).
+	wantDocs := map[string]bool{
+		"Deployment/config-validator-mcp":    true,
+		"Service/config-validator-mcp":       true,
+		"NetworkPolicy/config-validator-mcp": true,
+	}
+	for key := range docs {
+		if !wantDocs[key] {
+			t.Errorf("unexpected object in default render: %s", key)
+			continue
+		}
+		delete(wantDocs, key)
+	}
+	for key := range wantDocs {
+		t.Errorf("missing %s in default render", key)
+	}
+	for _, forbidden := range []string{"ServiceAccount", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "Certificate", "Issuer", "AgenticRunnerMCPServer", "Job", "ConfigMap"} {
+		for key := range docs {
+			if strings.HasPrefix(key, forbidden+"/") {
+				t.Errorf("default render must not produce %s (zero-RBAC, workload-only chart), found %s", forbidden, key)
+			}
+		}
+	}
+
+	// Service: ClusterIP, single mcp/8080 port, selector on
+	// app.kubernetes.io/name only (deploy/service.yaml semantics).
+	svc, ok := docs["Service/config-validator-mcp"]
+	if !ok {
+		t.Fatal("missing Service/config-validator-mcp")
+	}
+	ports := svc["spec"].(map[string]any)["ports"].([]any)
+	if len(ports) != 1 {
+		t.Fatalf("service must expose exactly one port, got %d", len(ports))
+	}
+	p := ports[0].(map[string]any)
+	if p["port"] != float64(8080) || p["name"] != "mcp" {
+		t.Errorf("service port = %v, want mcp/8080", p)
+	}
+	sel := svc["spec"].(map[string]any)["selector"].(map[string]any)
+	if sel["app.kubernetes.io/name"] != "config-validator-mcp" || len(sel) != 1 {
+		t.Errorf("service selector = %v, want app.kubernetes.io/name only (deploy/ semantics)", sel)
+	}
+
+	// NetworkPolicy: paired pod+namespace selectors on :8080, strictly zero
+	// egress.
+	np, ok := docs["NetworkPolicy/config-validator-mcp"]
+	if !ok {
+		t.Fatal("missing NetworkPolicy/config-validator-mcp")
+	}
+	spec := np["spec"].(map[string]any)
+	ingress, _ := spec["ingress"].([]any)
+	if len(ingress) != 1 {
+		t.Fatalf("networkpolicy must have exactly one ingress rule, got %d", len(ingress))
+	}
+	rule := ingress[0].(map[string]any)
+	if rulePorts := rule["ports"].([]any); len(rulePorts) != 1 ||
+		rulePorts[0].(map[string]any)["port"] != float64(8080) {
+		t.Errorf("ingress ports = %v, want [8080/TCP]", rule["ports"])
+	}
+	from := rule["from"].([]any)
+	peer := from[0].(map[string]any)
+	if _, ok := peer["podSelector"]; !ok {
+		t.Error("ingress from rule must carry a podSelector (app.kubernetes.io/managed-by: agentrunner)")
+	}
+	nsSel, ok := peer["namespaceSelector"].(map[string]any)
+	if !ok {
+		t.Fatal("ingress from rule must pair the podSelector with a namespaceSelector (peer-namespace label)")
+	}
+	if nsSel["matchLabels"].(map[string]any)["agentrunner.io/config-validator-peers"] != "true" {
+		t.Errorf("namespaceSelector = %v, want agentrunner.io/config-validator-peers: \"true\"", nsSel)
+	}
+	if egress, ok := spec["egress"].([]any); !ok || len(egress) != 0 {
+		t.Errorf("networkpolicy egress = %v, want [] (strictly zero egress)", spec["egress"])
+	}
+
+	// Deployment: reference-manifest semantics (deploy/deployment.yaml).
+	dep, ok := docs["Deployment/config-validator-mcp"]
+	if !ok {
+		t.Fatal("missing Deployment/config-validator-mcp")
+	}
+	podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if _, ok := podSpec["serviceAccountName"]; ok {
+		t.Error("pod spec must not set serviceAccountName (zero-RBAC posture)")
+	}
+	if podSpec["automountServiceAccountToken"] != false {
+		t.Error("automountServiceAccountToken must be false (air-gap contract)")
+	}
+	podSC := podSpec["securityContext"].(map[string]any)
+	if podSC["runAsNonRoot"] != true || podSC["runAsUser"] != float64(65532) || podSC["runAsGroup"] != float64(65532) {
+		t.Errorf("pod securityContext = %v, want runAsNonRoot 65532:65532", podSC)
+	}
+	if seccomp, _ := podSC["seccompProfile"].(map[string]any)["type"]; seccomp != "RuntimeDefault" {
+		t.Errorf("seccompProfile = %v, want RuntimeDefault", seccomp)
+	}
+	containers := podSpec["containers"].([]any)
+	if len(containers) != 1 {
+		t.Fatalf("exactly one container expected, got %d", len(containers))
+	}
+	c := containers[0].(map[string]any)
+	if c["image"] != "ghcr.io/wrossmorrow/agentrunner-config-validator-mcp:latest" {
+		t.Errorf("image = %v, want the default image", c["image"])
+	}
+	// Server tunables render with the binary defaults.
+	args := toStringSlice(c["args"])
+	for _, want := range []string{
+		"--listen-addr=:8080",
+		"--health-addr=:9090",
+		"--max-concurrent=8",
+		"--validate-timeout=5s",
+	} {
+		if !containsString(args, want) {
+			t.Errorf("deployment args missing %q (got %v)", want, args)
+		}
+	}
+	// No auth wiring and no ENVOY_BIN override by default.
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "--auth-token-file") {
+			t.Errorf("default render must not wire --auth-token-file (authToken.existingSecret empty), found %q", arg)
+		}
+	}
+	env := envMap(c["env"])
+	if env["CONFIG_VALIDATOR_ENVOY_BIN_DIR"] != "/usr/local/bin" {
+		t.Errorf("CONFIG_VALIDATOR_ENVOY_BIN_DIR = %q, want /usr/local/bin", env["CONFIG_VALIDATOR_ENVOY_BIN_DIR"])
+	}
+	if _, ok := env["ENVOY_BIN"]; ok {
+		t.Error("ENVOY_BIN must not be set by default (envoyBin empty)")
+	}
+	csc := c["securityContext"].(map[string]any)
+	if csc["readOnlyRootFilesystem"] != true || csc["allowPrivilegeEscalation"] != false {
+		t.Errorf("container securityContext = %v, want readOnlyRootFilesystem + no privilege escalation", csc)
+	}
+	caps, _ := csc["capabilities"].(map[string]any)
+	if !containsString(toStringSlice(caps["drop"]), "ALL") {
+		t.Errorf("container capabilities drop = %v, want [ALL]", caps)
+	}
+	// Probes on the :9090 health listener; size-limited /tmp emptyDir; no
+	// Secret-backed volumes by default.
+	for _, probe := range []string{"readinessProbe", "livenessProbe"} {
+		pr := c[probe].(map[string]any)["httpGet"].(map[string]any)
+		if pr["path"] != "/healthz" || pr["port"] != "health" {
+			t.Errorf("%s httpGet = %v, want /healthz on the health port", probe, pr)
+		}
+	}
+	volumes := podSpec["volumes"].([]any)
+	var tmpFound bool
+	for _, vol := range volumes {
+		v := vol.(map[string]any)
+		switch v["name"] {
+		case "tmp":
+			tmpFound = true
+			if v["emptyDir"].(map[string]any)["sizeLimit"] != "64Mi" {
+				t.Errorf("tmp emptyDir sizeLimit = %v, want 64Mi", v["emptyDir"])
+			}
+		case "auth-token":
+			t.Error("default render must not mount an auth-token Secret volume")
+		}
+	}
+	if !tmpFound {
+		t.Errorf("deployment volumes missing tmp emptyDir, got %v", volumes)
+	}
+}
+
+func TestRenderMinimalValues(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	docs := renderDocs(t,
+		"--set", "image.tag=test",
+		"--set", "listenAddr=", "--set", "healthAddr=",
+		"--set", "maxConcurrent=", "--set", "validateTimeout=",
+		"--set", "envoyBinDir=", "--set", "envoyBin=/usr/local/bin/envoy-1.38")
+
+	dep := docs["Deployment/config-validator-mcp"]
+	if dep == nil {
+		t.Fatal("missing Deployment/config-validator-mcp")
+	}
+	c := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+	if c["image"] != "ghcr.io/wrossmorrow/agentrunner-config-validator-mcp:test" {
+		t.Errorf("image = %v, want the --set tag override applied", c["image"])
+	}
+	// Empty tunables omit the flag entirely (binary default applies).
+	args := toStringSlice(c["args"])
+	for _, want := range []string{"--listen-addr=", "--health-addr=", "--max-concurrent=", "--validate-timeout="} {
+		if containsString(args, want) {
+			t.Errorf("empty server tunable must omit the flag, found %q in %v", want, args)
+		}
+	}
+	// envoyBin flips to the ENVOY_BIN env passthrough.
+	env := envMap(c["env"])
+	if env["ENVOY_BIN"] != "/usr/local/bin/envoy-1.38" {
+		t.Errorf("ENVOY_BIN = %q, want the envoyBin override", env["ENVOY_BIN"])
+	}
+	if _, ok := env["CONFIG_VALIDATOR_ENVOY_BIN_DIR"]; ok {
+		t.Error("empty envoyBinDir must omit CONFIG_VALIDATOR_ENVOY_BIN_DIR")
+	}
+}
+
+func TestRenderAuthToken(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	docs := renderDocs(t, "--set", "authToken.existingSecret=validator-token")
+	dep := docs["Deployment/config-validator-mcp"]
+	if dep == nil {
+		t.Fatal("missing Deployment/config-validator-mcp")
+	}
+	podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	c := podSpec["containers"].([]any)[0].(map[string]any)
+	args := toStringSlice(c["args"])
+	if !containsString(args, "--auth-token-file=/etc/config-validator-mcp/auth/token") {
+		t.Errorf("authToken.existingSecret set must wire --auth-token-file, got args %v", args)
+	}
+	var secretFound bool
+	for _, vol := range podSpec["volumes"].([]any) {
+		v := vol.(map[string]any)
+		if v["name"] != "auth-token" {
+			continue
+		}
+		secretFound = true
+		sec := v["secret"].(map[string]any)
+		if sec["secretName"] != "validator-token" {
+			t.Errorf("auth-token volume secretName = %v, want validator-token", sec["secretName"])
+		}
+		if sec["defaultMode"] != float64(256) { // 0400
+			t.Errorf("auth-token volume defaultMode = %v, want 0400 (256)", sec["defaultMode"])
+		}
+		items := sec["items"].([]any)
+		item := items[0].(map[string]any)
+		if item["key"] != "token" || item["path"] != "token" {
+			t.Errorf("auth-token volume item = %v, want key token -> path token", item)
+		}
+	}
+	if !secretFound {
+		t.Error("authToken.existingSecret set must mount the Secret at /etc/config-validator-mcp/auth")
+	}
+
+	// A wrong value shape must fail the render cleanly (authToken is a map,
+	// not a scalar), rather than silently dropping auth.
+	cmd := exec.Command("helm", "template", "test-release", chartDir, "--namespace", "config-validator-mcp",
+		"--set", "authToken=bogus")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatal("helm template must fail when authToken is not a map (wrong value shape)")
+	}
+}
+
+func TestRenderPeerLabelParameterized(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	docs := renderDocs(t,
+		"--set", "peerNamespaceLabelKey=example.io/peers",
+		"--set", "peerNamespaceLabelValue=yes")
+	np := docs["NetworkPolicy/config-validator-mcp"]
+	if np == nil {
+		t.Fatal("missing NetworkPolicy/config-validator-mcp")
+	}
+	ingress := np["spec"].(map[string]any)["ingress"].([]any)
+	from := ingress[0].(map[string]any)["from"].([]any)
+	nsSel := from[0].(map[string]any)["namespaceSelector"].(map[string]any)
+	if nsSel["matchLabels"].(map[string]any)["example.io/peers"] != "yes" {
+		t.Errorf("namespaceSelector = %v, want example.io/peers: \"yes\"", nsSel)
+	}
+
+	// The render must fail when the peer label key is empty (fail closed:
+	// an unfiltered namespaceSelector would admit the whole cluster).
+	cmd := exec.Command("helm", "template", "test-release", chartDir, "--namespace", "config-validator-mcp",
+		"--set", "peerNamespaceLabelKey=")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatal("helm template must fail when peerNamespaceLabelKey is empty")
+	}
+}
+
+func TestPackageShipsNoCRDs(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	dir := t.TempDir()
+	runHelm(t, "package", chartDir, "--destination", dir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read package dir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected one chart package, got %v", entries)
+	}
+	f, err := os.Open(filepath.Join(dir, entries[0].Name()))
+	if err != nil {
+		t.Fatalf("open package: %v", err)
+	}
+	defer f.Close()
+	tr := tar.NewReader(f)
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			break
+		}
+		if strings.HasPrefix(filepath.ToSlash(hdr.Name), "config-validator-mcp/crds") {
+			t.Errorf("chart package must not contain crds/ entries, found %q", hdr.Name)
+		}
+	}
+}
+
+// --- helpers ---
+
+// parseDocs splits raw `helm template` output into YAML documents.
+func parseDocs(out string) []map[string]any {
+	var docs []map[string]any
+	for _, chunk := range strings.Split(out, "\n---") {
+		if !strings.Contains(chunk, "apiVersion:") {
+			continue
+		}
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(chunk), &doc); err != nil || doc["kind"] == nil {
+			continue
+		}
+		docs = append(docs, doc)
+	}
+	return docs
+}
+
+func toStringSlice(v any) []string {
+	items, _ := v.([]any)
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		switch x := item.(type) {
+		case string:
+			out = append(out, x)
+		default:
+			out = append(out, toString(x))
+		}
+	}
+	return out
+}
+
+func containsString(haystack []string, needle string) bool {
+	for _, s := range haystack {
+		if s == needle {
+			return true
+		}
+	}
+	return false
+}
+
+// envMap flattens a container env list into a name -> value map.
+func envMap(v any) map[string]string {
+	out := map[string]string{}
+	items, _ := v.([]any)
+	for _, item := range items {
+		e, _ := item.(map[string]any)
+		name, _ := e["name"].(string)
+		out[name] = toString(e["value"])
+	}
+	return out
+}

@@ -1,0 +1,29 @@
+# Chart for the config-validator-mcp (addons/config-validator-mcp) install,
+# mirroring the settled reference manifests under
+# addons/config-validator-mcp/deploy/ (deployment.yaml, service.yaml,
+# networkpolicy.yaml). The chart reproduces the default render of those
+# manifests; deploy/ stays the operational source of truth until the chart
+# has proven successful usage (same decision as envoyegress-proctor #45 and
+# egress-gate #301).
+#
+# Scope: workload only. The per-runner-namespace AgenticRunnerMCPServer
+# wiring CR (deploy/mcpserver.yaml) is NOT part of this chart — apply it
+# separately in each runner namespace (see the chart README).
+apiVersion: v2
+name: config-validator-mcp
+description: >-
+  Stateless, air-gapped Streamable HTTP MCP server exposing config validators
+  (envoy --mode validate, kubeconform, helm lint/template, actionlint) to
+  agentrunner runner pods: mirrors addons/config-validator-mcp/deploy/
+  (hardened Deployment, ClusterIP Service, zero-egress NetworkPolicy). No
+  cert-manager PKI: /mcp is plain HTTP in-cluster today. No CRDs watched.
+type: application
+# Chart version. Bump on every chart change.
+version: 0.1.0
+keywords:
+  - mcp
+  - validation
+  - security
+  - air-gapped
+maintainers:
+  - name: wrossmorrow

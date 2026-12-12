@@ -1,0 +1,133 @@
+{{/*
+Hardened Deployment, mirroring deploy/deployment.yaml:
+
+- Fully air-gapped: no ServiceAccount token (automountServiceAccountToken:
+  false — the chart ships no ServiceAccount/Role/RoleBinding at all), no
+  Secrets by default, read-only root filesystem, /tmp backed by a
+  size-limited (64Mi) emptyDir (subprocess temp dirs + HOME).
+- Runs as nonroot (UID/GID 65532, debian:bookworm-slim base carrying glibc
+  + libstdc++6 for the baked envoy binary); logs and metrics go to
+  stdout/:9090 only.
+- Optional bearer-token auth mounts an EXISTING Secret at
+  /etc/config-validator-mcp/auth/token (authToken.existingSecret), wired to
+  --auth-token-file; the token is never in values.
+*/}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "config-validator-mcp.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "config-validator-mcp.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "config-validator-mcp.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "config-validator-mcp.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      # Air-gapped contract: no Kubernetes API access, no RBAC, no Secrets
+      # (except the optional operator-provided auth-token Secret).
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: config-validator-mcp
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            {{- with .Values.listenAddr }}
+            - --listen-addr={{ . }}
+            {{- end }}
+            {{- with .Values.healthAddr }}
+            - --health-addr={{ . }}
+            {{- end }}
+            {{- with .Values.maxConcurrent }}
+            - --max-concurrent={{ . }}
+            {{- end }}
+            {{- with .Values.validateTimeout }}
+            - --validate-timeout={{ . }}
+            {{- end }}
+            {{- if .Values.authToken.existingSecret }}
+            - --auth-token-file={{ include "config-validator-mcp.authTokenPath" . }}
+            {{- end }}
+          env:
+            {{- with .Values.envoyBinDir }}
+            - name: CONFIG_VALIDATOR_ENVOY_BIN_DIR
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.envoyBin }}
+            - name: ENVOY_BIN
+              value: {{ . | quote }}
+            {{- end }}
+          ports:
+            - name: mcp
+              containerPort: 8080
+              protocol: TCP
+            - name: health
+              containerPort: 9090
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            # Subprocess temp dirs and HOME land here; readOnlyRootFilesystem
+            # makes this the only writable path in the container.
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.authToken.existingSecret }}
+            - name: auth-token
+              mountPath: /etc/config-validator-mcp/auth
+              readOnly: true
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        {{- if .Values.authToken.existingSecret }}
+        # Operator-provided bearer token; defaultMode 0400 keeps the token
+        # owner-read-only (the single nonroot container runs as the owner).
+        - name: auth-token
+          secret:
+            secretName: {{ .Values.authToken.existingSecret }}
+            items:
+              - key: {{ .Values.authToken.key | default "token" }}
+                path: token
+            defaultMode: 0400
+        {{- end }}
