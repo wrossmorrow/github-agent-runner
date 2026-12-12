@@ -279,10 +279,19 @@ func sortedInts(set map[int]struct{}) []int {
 // buildStaticEnvoyBootstrapConfigMap renders the generated static-mode Envoy
 // bootstrap as the per-deployment envoy-bootstrap ConfigMap (key envoy.yaml,
 // remapped to /etc/envoy/bootstrap.yaml by the pod volume mount).
-func buildStaticEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, ns, name string, opts Options) (K8sObject, error) {
+func buildStaticEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, ns, name string, opts Options, creds []credentialedEndpoint) (K8sObject, error) {
 	bootstrapYAML, err := buildStaticEnvoyBootstrapYAML(dep, tc, mcps, opts)
 	if err != nil {
 		return K8sObject{}, err
+	}
+	if len(creds) > 0 {
+		// EGR-14a: credential-injection reverse proxy on 127.0.0.1:10001.
+		// Upstream egresswire.RenderStaticBootstrap stays untouched; the
+		// post-render injection happens here.
+		bootstrapYAML, err = injectCredentialProxy(bootstrapYAML, creds)
+		if err != nil {
+			return K8sObject{}, err
+		}
 	}
 	if opts.egressSinkEnabled() {
 		// Optional ALS egress sink (future-addons.md §3.4): post-render
@@ -299,6 +308,9 @@ func buildStaticEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, t
 	}
 	if opts.egressGateEnabled() {
 		data[egressGateSDSFile] = egressGateSDSDocument()
+	}
+	if len(creds) > 0 {
+		data[credentialSDSConfigMapKey] = credentialSDSDocument(creds)
 	}
 	return K8sObject{
 		"apiVersion": "v1",

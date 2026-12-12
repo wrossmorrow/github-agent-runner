@@ -785,7 +785,35 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 		}
 	}
 
-	agentCM, err := buildAgentConfigMap(dep, tc, mcps, ns, agentCMName)
+	// EGR-14a: endpoints carrying an authSecretRef (gateway, session sink,
+	// MCP servers) route their bearer tokens through the in-pod Envoy
+	// credential-injection reverse proxy on 127.0.0.1:10001 instead of
+	// living in the agent container's environment. The credential proxy
+	// dials its upstreams DIRECTLY from envoy (not through :10000 or
+	// egress-gate), so under gating a credentialed endpoint whose address
+	// has no NetworkPolicy path would blackhole. The guard admits exactly
+	// what the gated policy opens (credentialProxyGatedReachable): loopback
+	// IP literals and <svc>.<ns>.svc... cluster service names. Fail loudly
+	// instead of rendering a dead upstream dial (issue #310 precedent
+	// above).
+	creds, err := resolveCredentialedEndpoints(dep, mcps)
+	if err != nil {
+		return nil, err
+	}
+	if opts.egressGateEnabled() {
+		var unreachable []string
+		for _, ep := range creds {
+			if !credentialProxyGatedReachable(ep.address) {
+				unreachable = append(unreachable, fmt.Sprintf("%s (%s)", ep.slug, ep.endpoint))
+			}
+		}
+		if len(unreachable) > 0 {
+			return nil, fmt.Errorf("credential proxy: credentialed endpoint(s) %s are unreachable under egress gating: the credential-proxy upstream dials originate from envoy directly (bypassing 127.0.0.1:10000 and the egress-gate tunnel), and gating replaces the 0.0.0.0/0 NetworkPolicy rule with the gate-only rule, so only loopback addresses (unrestricted by NetworkPolicy) and cluster service DNS names (<svc>.<ns>.svc..., which get namespaceSelector-scoped NetworkPolicy rules and EGR-06 reachability) have an egress path; single-label names, private IP literals (e.g. 10.0.0.5), and external hosts blackhole; move the endpoint to a cluster service DNS name (or loopback), or disable egress gating",
+				strings.Join(unreachable, "; "))
+		}
+	}
+
+	agentCM, err := buildAgentConfigMap(dep, tc, mcps, ns, agentCMName, creds)
 	if err != nil {
 		return nil, err
 	}
@@ -797,7 +825,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	if dynamic {
 		// Dynamic mode: the vendored static bootstrap + decision-point
 		// server-options ConfigMaps (enforcement lives in the decision-point).
-		envoyBootstrapCM, err = buildEnvoyBootstrapConfigMap(dep, ns, envoyBootstrapCMName, extProcUDS, opts)
+		envoyBootstrapCM, err = buildEnvoyBootstrapConfigMap(dep, ns, envoyBootstrapCMName, extProcUDS, opts, creds)
 		if err != nil {
 			return nil, err
 		}
@@ -826,7 +854,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 		// Static mode (default): the generated Envoy bootstrap enforces the
 		// merged allowlist in its route config — no proctor port plumbed
 		// through the NetworkPolicy.
-		envoyBootstrapCM, err = buildStaticEnvoyBootstrapConfigMap(dep, tc, mcps, ns, envoyBootstrapCMName, opts)
+		envoyBootstrapCM, err = buildStaticEnvoyBootstrapConfigMap(dep, tc, mcps, ns, envoyBootstrapCMName, opts, creds)
 		if err != nil {
 			return nil, err
 		}
@@ -837,7 +865,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 		dpSA, dpRole, dpBinding = buildDecisionPointRBAC(dep, ns)
 	}
 	arcRole, arcRoleBinding := buildARCRBAC(dep, ns, opts)
-	runnerSet := buildAutoscalingRunnerSet(dep, tc, mcps, ns, agentCMName, opts)
+	runnerSet := buildAutoscalingRunnerSet(dep, tc, mcps, ns, agentCMName, opts, creds)
 	netPol := buildNetworkPolicy(dep, ns, endpointPorts, clusterEndpoints, opts)
 
 	mcpNames := make([]string, 0, len(mcps))
@@ -903,22 +931,43 @@ func BuildCachePVC(cache *v1alpha1.AgenticRunnerBuildCache, ns string) K8sObject
 	}
 }
 
-func buildAgentConfigMap(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, ns, name string) (K8sObject, error) {
+func buildAgentConfigMap(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, ns, name string, creds []credentialedEndpoint) (K8sObject, error) {
 	harness := dep.Spec.Agent.Harness
 	if harness == "" {
 		harness = "pi"
+	}
+	// EGR-14a: credentialed endpoints are rewritten to their loopback
+	// credential-proxy URLs (base path preserved exactly); tokenless
+	// endpoints keep their original URLs (strict no-op).
+	gatewayEndpoint := dep.Spec.Agent.Gateway.Endpoint
+	if ep, ok := credentialedEndpointBySlug(creds, "gateway"); ok {
+		gatewayEndpoint = credentialProxyRewriteURL(ep)
 	}
 	var sessionSinkEndpoint string
 	var sessionSinkAttachDirtyPatch bool
 	var sessionSinkMaxPatchBytes int
 	if dep.Spec.Agent.SessionSink != nil {
 		sessionSinkEndpoint = dep.Spec.Agent.SessionSink.Endpoint
+		if ep, ok := credentialedEndpointBySlug(creds, "session-sink"); ok {
+			sessionSinkEndpoint = credentialProxyRewriteURL(ep)
+		}
 		sessionSinkAttachDirtyPatch = dep.Spec.Agent.SessionSink.AttachDirtyPatch
 		sessionSinkMaxPatchBytes = dep.Spec.Agent.SessionSink.MaxPatchBytes
 	}
 	var runtimeMCPs []RuntimeMCPServer
 	for _, m := range mcps {
-		runtimeMCPs = append(runtimeMCPs, m.runtime)
+		rt := m.runtime
+		if m.authSecretRef != nil {
+			// EGR-14a: the MCP URL rides the credential proxy and the
+			// AGENTRUNNER_MCP_TOKEN_* env is gone, so clear the env handle
+			// (piconfig renders MCP servers without an Authorization
+			// header; envoy injects the bearer token upstream).
+			if ep, ok := credentialedEndpointBySlug(creds, "mcp-"+rt.Name); ok {
+				rt.URL = credentialProxyRewriteURL(ep)
+				rt.AuthTokenEnv = ""
+			}
+		}
+		runtimeMCPs = append(runtimeMCPs, rt)
 	}
 	cfg := AgentRuntimeConfig{
 		Harness:                     harness,
@@ -926,7 +975,7 @@ func buildAgentConfigMap(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.Age
 		Provider:                    dep.Spec.Agent.Provider,
 		Model:                       dep.Spec.Agent.Model,
 		AllowedModels:               dep.Spec.Agent.AllowedModels,
-		GatewayEndpoint:             dep.Spec.Agent.Gateway.Endpoint,
+		GatewayEndpoint:             gatewayEndpoint,
 		SessionSinkEndpoint:         sessionSinkEndpoint,
 		SessionSinkAttachDirtyPatch: sessionSinkAttachDirtyPatch,
 		SessionSinkMaxPatchBytes:    sessionSinkMaxPatchBytes,
@@ -1273,7 +1322,7 @@ func switchExtProcEndpointToSocket(payload string) (string, error) {
 // bootstrap; only the explicit extProcUnixSocket: false TCP opt-out swaps
 // the decision-point ext_proc cluster endpoint to the loopback TCP literal
 // (switchExtProcEndpointToSocket).
-func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, name string, extProcUDS bool, opts Options) (K8sObject, error) {
+func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, name string, extProcUDS bool, opts Options, creds []credentialedEndpoint) (K8sObject, error) {
 	bootpayload := envoyBootstrapYAML
 	if !extProcUDS {
 		var err error
@@ -1296,6 +1345,15 @@ func buildEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns, nam
 		}
 		data["envoy.yaml"] = renderedBootstrap
 		data[egressGateSDSFile] = egressGateSDSDocument()
+	}
+	if len(creds) > 0 {
+		// EGR-14a: credential-injection reverse proxy on 127.0.0.1:10001.
+		renderedBootstrap, err = injectCredentialProxy(renderedBootstrap, creds)
+		if err != nil {
+			return nil, err
+		}
+		data["envoy.yaml"] = renderedBootstrap
+		data[credentialSDSConfigMapKey] = credentialSDSDocument(creds)
 	}
 	if opts.egressSinkEnabled() {
 		// Optional ALS egress sink (future-addons.md §3.4): runs LAST so the
@@ -1723,6 +1781,7 @@ func buildAutoscalingRunnerSet(
 	mcps []resolvedMCPServer,
 	ns, agentCMName string,
 	opts Options,
+	creds []credentialedEndpoint,
 ) K8sObject {
 	runnerImage := dep.Spec.Runner.RunnerImage
 	if runnerImage == "" {
@@ -1746,6 +1805,18 @@ func buildAutoscalingRunnerSet(
 	// container sees it) — plus the gate credential volumes when gating; static
 	// mode keeps only the envoy-shaped subset (bootstrap + gate volumes).
 	volumes = append(volumes, sidecarVolumesForRender(envoyBootstrapCMName, decisionPointServerOptionsConfigMapName(dep), extProcUDS, opts, dynamic)...)
+
+	// EGR-14a: one projected volume carries every credentialed endpoint's
+	// bearer token (agent's token env vars are gone) plus the credential SDS
+	// DiscoveryResponse (sds.yaml). The token files and sds.yaml share one
+	// directory (/var/run/secrets/egress-creds) — the EGR-01 same-directory
+	// rotation invariant: kubelet swaps the projected Secret symlinks inside
+	// that directory and envoy's watched_directory SDS reload picks up the
+	// rotation without a pod restart. Tokenless renders (len(creds) == 0)
+	// render no volume at all (strict no-op, byte-identical).
+	if len(creds) > 0 {
+		volumes = append(volumes, credentialProxyVolume(envoyBootstrapCMName, creds))
+	}
 
 	// Every render points runner-side clients at the Envoy loopback listener
 	// (EgressProxyPort, pinned to the bootstrap's hard-coded 10000).
@@ -1799,58 +1870,17 @@ func buildAutoscalingRunnerSet(
 		},
 	)
 
-	if dep.Spec.Agent.Gateway.AuthSecretRef != nil {
-		key := dep.Spec.Agent.Gateway.AuthSecretRef.Key
-		if key == "" {
-			key = "token"
-		}
-		agentEnv = append(agentEnv, K8sObject{
-			"name": "AGENT_GATEWAY_TOKEN",
-			"valueFrom": K8sObject{
-				"secretKeyRef": K8sObject{
-					"name": dep.Spec.Agent.Gateway.AuthSecretRef.Name,
-					"key":  key,
-				},
-			},
-		})
-	}
+	// EGR-14a: AGENT_GATEWAY_TOKEN / SESSION_SINK_TOKEN /
+	// AGENTRUNNER_MCP_TOKEN_* env vars are no longer rendered: those tokens
+	// ride the envoy credential-injection proxy (see
+	// envoy_credential_proxy.go). The runtime consumers degrade gracefully
+	// to tokenless requests (piconfig omits the Authorization header;
+	// metrics.go skips the header when the token is empty) and envoy
+	// injects "Authorization: Bearer <token>" upstream.
 	if dep.Spec.Agent.SessionSink != nil && dep.Spec.Agent.SessionSink.FlushIntervalSeconds > 0 {
 		agentEnv = append(agentEnv, K8sObject{
 			"name":  "AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS",
 			"value": fmt.Sprintf("%d", dep.Spec.Agent.SessionSink.FlushIntervalSeconds),
-		})
-	}
-	if dep.Spec.Agent.SessionSink != nil && dep.Spec.Agent.SessionSink.AuthSecretRef != nil {
-		key := dep.Spec.Agent.SessionSink.AuthSecretRef.Key
-		if key == "" {
-			key = "token"
-		}
-		agentEnv = append(agentEnv, K8sObject{
-			"name": "SESSION_SINK_TOKEN",
-			"valueFrom": K8sObject{
-				"secretKeyRef": K8sObject{
-					"name": dep.Spec.Agent.SessionSink.AuthSecretRef.Name,
-					"key":  key,
-				},
-			},
-		})
-	}
-	for _, m := range mcps {
-		if m.authSecretRef == nil {
-			continue
-		}
-		key := m.authSecretRef.Key
-		if key == "" {
-			key = "token"
-		}
-		agentEnv = append(agentEnv, K8sObject{
-			"name": m.runtime.AuthTokenEnv,
-			"valueFrom": K8sObject{
-				"secretKeyRef": K8sObject{
-					"name": m.authSecretRef.Name,
-					"key":  key,
-				},
-			},
 		})
 	}
 
@@ -2003,6 +2033,21 @@ func buildAutoscalingRunnerSet(
 		// allowlist lives in its generated bootstrap route config.
 		enforcementSidecars = []K8sObject{
 			buildEnvoySidecar(opts, false),
+		}
+	}
+	if len(creds) > 0 {
+		// EGR-14a: the egress-creds volume (bearer tokens + sds.yaml) is
+		// mounted read-only into envoy ONLY — never into agent, runner,
+		// github-auth, or decision-point (that is the whole point of
+		// EGR-14a). buildEnvoySidecar delegates to egresswire.EnvoyContainer,
+		// so the mount is appended locally here (sidecarVolumesForRender
+		// style: consumer-local composition stays in this repo).
+		for i := range enforcementSidecars {
+			if enforcementSidecars[i]["name"] != "envoy" {
+				continue
+			}
+			mounts, _ := enforcementSidecars[i]["volumeMounts"].([]K8sObject)
+			enforcementSidecars[i]["volumeMounts"] = append(mounts, credentialProxyVolumeMount())
 		}
 	}
 
@@ -2230,6 +2275,28 @@ func gatewayHost(endpoint string) string {
 		return ""
 	}
 	return strings.ToLower(strings.TrimSpace(u.Hostname()))
+}
+
+// credentialProxyGatedReachable reports whether the credential-proxy
+// upstream dial to address has a NetworkPolicy path when egress gating is
+// enabled. The gated policy opens exactly two shapes relevant here:
+//   - loopback IP literals — traffic never leaves the pod netns, so the
+//     NetworkPolicy never applies to it;
+//   - cluster service DNS names (<svc>.<ns>.svc[.cluster.local]) —
+//     buildNetworkPolicy opens those with namespaceSelector-scoped rules
+//     (EGR-06), regardless of gating.
+//
+// Deliberately NOT the broader isInternalHost: single-label names,
+// "host.docker.internal", ".svc"/".internal" suffixes, and private/RFC1918
+// IP literals (e.g. a 10.0.0.5 private-VIP gateway) have no rule at all in
+// a gated render — the 0.0.0.0/0 internet rule is replaced by the gate-only
+// rule and the namespaceSelector rules never match — so the guard must
+// reject them fail-closed instead of rendering a dial that blackholes.
+func credentialProxyGatedReachable(address string) bool {
+	if addr, err := netip.ParseAddr(address); err == nil {
+		return addr.IsLoopback()
+	}
+	return clusterServiceNamespace(address) != ""
 }
 
 func isInternalHost(host string) bool {

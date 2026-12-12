@@ -326,8 +326,11 @@ func TestReconcileMCPServerRefsAndFanOut(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfgJSON, _, _ := unstructured.NestedString(cm.Object, "data", "config.json")
-		if !strings.Contains(cfgJSON, `"internal-docs"`) || !strings.Contains(cfgJSON, "AGENTRUNNER_MCP_TOKEN_INTERNAL_DOCS") {
-			t.Fatalf("expected resolved MCPServer in config.json, got:\n%s", cfgJSON)
+		// EGR-14a: the credentialed MCP URL is rewritten to the loopback
+		// credential-proxy URL and its AGENTRUNNER_MCP_TOKEN_* env handle is
+		// cleared (the bearer token rides the envoy credential proxy).
+		if !strings.Contains(cfgJSON, `"internal-docs"`) || !strings.Contains(cfgJSON, `"url": "http://127.0.0.1:10001/mcp/internal-docs/mcp"`) || strings.Contains(cfgJSON, "AGENTRUNNER_MCP_TOKEN_INTERNAL_DOCS") {
+			t.Fatalf("expected resolved, credential-proxied MCPServer in config.json, got:\n%s", cfgJSON)
 		}
 
 		reqs := r.deploymentsForMCPServer(context.Background(), client.Object(mcp))
