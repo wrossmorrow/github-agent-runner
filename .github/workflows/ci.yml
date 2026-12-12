@@ -55,7 +55,7 @@ jobs:
             workflow_helper=true
           else
             changed="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
-            if printf '%s\n' "$changed" | grep -Eq '^(api|cmd|pkg)/|^go\.(mod|sum)$|^justfile$|^\.github/workflows/ci\.yml$'; then
+            if printf '%s\n' "$changed" | grep -Eq '^(api|cmd|pkg|charts)/|^go\.(mod|sum)$|^justfile$|^\.github/workflows/ci\.yml$'; then
               go=true
             fi
             if printf '%s\n' "$changed" | grep -Eq '^(\.github|action|actions|addons|config|charts|examples)/'; then
@@ -151,10 +151,12 @@ jobs:
               print(f"ok: {p}")
           '
 
-      - name: Lint and template Helm chart
+      - name: Lint and template Helm charts
         run: |
           helm lint charts/agentrunner-controller
           helm template agentrunner-controller charts/agentrunner-controller > /dev/null
+          helm lint charts/egress-gate
+          helm template egress-gate charts/egress-gate > /dev/null
           diff -u config/crd/agenticrunnerdeployments.yaml charts/agentrunner-controller/crds/agenticrunnerdeployments.yaml
           diff -u config/crd/agenticrunnertoolchains.yaml charts/agentrunner-controller/crds/agenticrunnertoolchains.yaml
           diff -u config/crd/agenticrunnermcpservers.yaml charts/agentrunner-controller/crds/agenticrunnermcpservers.yaml
