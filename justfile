@@ -36,7 +36,7 @@ test-workflows:
 alias validate := check
 
 # run all formatting, static, build, and test validations
-check: fmt-check vet build test check-config-validator
+check: fmt-check vet build test
 
 # render the built-in Go reviewer example manifests as JSON
 render-example:

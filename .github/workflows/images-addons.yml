@@ -1,0 +1,396 @@
+name: Add-on Images
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    paths:
+      - 'addons/usage-sink/**'
+      - 'addons/egress-gate/**'
+      - 'addons/config-validator-mcp/**'
+      - 'config/crd/**'
+      - '.github/workflows/images-addons.yml'
+  workflow_dispatch:
+    inputs:
+      addon:
+        description: Add-on image to build
+        type: choice
+        default: all
+        options:
+          - all
+          - usage-sink
+          - egress-gate
+          - config-validator-mcp
+      push:
+        description: Push built image(s) to GHCR
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: images-addons-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  plan:
+    name: Plan add-on builds
+    runs-on: ubuntu-latest
+    outputs:
+      owner_lc: ${{ steps.set.outputs.owner_lc }}
+      push_images: ${{ steps.set.outputs.push_images }}
+      arch_matrix: ${{ steps.set.outputs.arch_matrix }}
+      build_usage_sink: ${{ steps.set.outputs.build_usage_sink }}
+      build_egress_gate: ${{ steps.set.outputs.build_egress_gate }}
+      build_config_validator_mcp: ${{ steps.set.outputs.build_config_validator_mcp }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type != 'tag')
+        with:
+          fetch-depth: 0
+
+      - id: set
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          PUSH_INPUT: ${{ inputs.push }}
+          ADDON_INPUT: ${{ inputs.addon }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          push_images=false
+          if [ "$EVENT_NAME" = "push" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$PUSH_INPUT" = "true" ]; }; then
+            push_images=true
+          fi
+          owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          arch_matrix='[{"arch":"amd64","platform":"linux/amd64","runner":"ubuntu-latest"}]'
+          if [ "$push_images" = "true" ]; then
+            arch_matrix='[{"arch":"amd64","platform":"linux/amd64","runner":"ubuntu-latest"},{"arch":"arm64","platform":"linux/arm64","runner":"ubuntu-24.04-arm"}]'
+          fi
+
+          build_usage_sink=false
+          build_egress_gate=false
+          build_config_validator_mcp=false
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            build_usage_sink=true
+            build_egress_gate=true
+            build_config_validator_mcp=true
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            case "${ADDON_INPUT:-all}" in
+              all)
+                build_usage_sink=true
+                build_egress_gate=true
+                build_config_validator_mcp=true
+                ;;
+              usage-sink) build_usage_sink=true ;;
+              egress-gate) build_egress_gate=true ;;
+              config-validator-mcp) build_config_validator_mcp=true ;;
+            esac
+          else
+            changed=""
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              changed="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
+            elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              changed="$(git diff --name-only "${BEFORE_SHA}..${HEAD_SHA}")"
+            else
+              build_usage_sink=true
+              build_egress_gate=true
+              build_config_validator_mcp=true
+            fi
+
+            if [ -n "$changed" ]; then
+              if printf '%s\n' "$changed" | grep -Eq '^\.github/workflows/images-addons\.yml$'; then
+                build_usage_sink=true
+                build_egress_gate=true
+                build_config_validator_mcp=true
+              else
+                if printf '%s\n' "$changed" | grep -Eq '^addons/usage-sink/'; then
+                  build_usage_sink=true
+                fi
+                if printf '%s\n' "$changed" | grep -Eq '^addons/egress-gate/'; then
+                  build_egress_gate=true
+                fi
+                if printf '%s\n' "$changed" | grep -Eq '^addons/config-validator-mcp/|^config/crd/'; then
+                  build_config_validator_mcp=true
+                fi
+              fi
+            fi
+          fi
+
+          {
+            echo "owner_lc=${owner_lc}"
+            echo "push_images=${push_images}"
+            echo "arch_matrix=${arch_matrix}"
+            echo "build_usage_sink=${build_usage_sink}"
+            echo "build_egress_gate=${build_egress_gate}"
+            echo "build_config_validator_mcp=${build_config_validator_mcp}"
+          } >> "$GITHUB_OUTPUT"
+
+  usage-sink-build:
+    name: Usage Sink (${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.build_usage_sink == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.arch_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: needs.plan.outputs.push_images == 'true'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        if: needs.plan.outputs.push_images == 'true'
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-usage-sink
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - id: build
+        name: Build Usage Sink (${{ matrix.arch }})
+        uses: docker/build-push-action@v7
+        with:
+          context: addons/usage-sink
+          file: addons/usage-sink/Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: ${{ needs.plan.outputs.push_images == 'true' && format('type=image,name={0}/{1}/agentrunner-usage-sink,push-by-digest=true,name-canonical=true,push=true', env.REGISTRY, needs.plan.outputs.owner_lc) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=usage-sink-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=usage-sink-${{ matrix.arch }}
+
+      - if: needs.plan.outputs.push_images == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p /tmp/digests
+          test -n "$DIGEST" || { echo "::error::digest output empty"; exit 1; }
+          printf '%s' "$DIGEST" > "/tmp/digests/usage-sink-${ARCH}.txt"
+
+      - if: needs.plan.outputs.push_images == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-usage-sink-${{ matrix.arch }}
+          path: /tmp/digests/usage-sink-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  usage-sink-merge:
+    name: Publish multi-arch Usage Sink
+    needs: [plan, usage-sink-build]
+    if: ${{ !cancelled() && needs.plan.outputs.build_usage_sink == 'true' && needs.plan.outputs.push_images == 'true' && needs.usage-sink-build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-usage-sink-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-usage-sink
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Create multi-arch manifest
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-usage-sink
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          amd64_digest="$(cat /tmp/digests/usage-sink-amd64.txt)"
+          arm64_digest="$(cat /tmp/digests/usage-sink-arm64.txt)"
+          tag_args=()
+          while IFS= read -r t; do
+            [ -n "$t" ] && tag_args+=(-t "$t")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${tag_args[@]}" \
+            "${IMAGE}@${amd64_digest}" \
+            "${IMAGE}@${arm64_digest}"
+
+  egress-gate:
+    name: Egress Gate image
+    needs: plan
+    if: needs.plan.outputs.build_egress_gate == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: needs.plan.outputs.push_images == 'true'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-egress-gate
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: addons/egress-gate
+          file: addons/egress-gate/Dockerfile
+          platforms: ${{ needs.plan.outputs.push_images == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          push: ${{ needs.plan.outputs.push_images == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=egress-gate
+          cache-to: type=gha,mode=max,scope=egress-gate
+
+  config-validator-mcp-build:
+    name: Config Validator MCP (${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.build_config_validator_mcp == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.arch_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: needs.plan.outputs.push_images == 'true'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        if: needs.plan.outputs.push_images == 'true'
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-config-validator-mcp
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - id: build
+        name: Build Config Validator MCP (${{ matrix.arch }})
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: addons/config-validator-mcp/Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: ${{ needs.plan.outputs.push_images == 'true' && format('type=image,name={0}/{1}/agentrunner-config-validator-mcp,push-by-digest=true,name-canonical=true,push=true', env.REGISTRY, needs.plan.outputs.owner_lc) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=config-validator-mcp-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=config-validator-mcp-${{ matrix.arch }}
+
+      - if: needs.plan.outputs.push_images == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p /tmp/digests
+          test -n "$DIGEST" || { echo "::error::digest output empty"; exit 1; }
+          printf '%s' "$DIGEST" > "/tmp/digests/config-validator-mcp-${ARCH}.txt"
+
+      - if: needs.plan.outputs.push_images == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-config-validator-mcp-${{ matrix.arch }}
+          path: /tmp/digests/config-validator-mcp-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  config-validator-mcp-merge:
+    name: Publish multi-arch Config Validator MCP
+    needs: [plan, config-validator-mcp-build]
+    if: ${{ !cancelled() && needs.plan.outputs.build_config_validator_mcp == 'true' && needs.plan.outputs.push_images == 'true' && needs.config-validator-mcp-build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-config-validator-mcp-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-config-validator-mcp
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Create multi-arch manifest
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-config-validator-mcp
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          amd64_digest="$(cat /tmp/digests/config-validator-mcp-amd64.txt)"
+          arm64_digest="$(cat /tmp/digests/config-validator-mcp-arm64.txt)"
+          tag_args=()
+          while IFS= read -r t; do
+            [ -n "$t" ] && tag_args+=(-t "$t")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${tag_args[@]}" \
+            "${IMAGE}@${amd64_digest}" \
+            "${IMAGE}@${arm64_digest}"
