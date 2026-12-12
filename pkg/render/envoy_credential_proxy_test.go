@@ -725,6 +725,50 @@ func TestCredentialProxyRejectsQueryStrings(t *testing.T) {
 	}
 }
 
+// TestCredentialProxyRejectsEmptyHostname pins the fail-loud guard for
+// endpoints whose hostname is empty even though u.Host is non-empty (e.g.
+// "https://:8080/v1" parses with Host=":8080"). Rendering such an endpoint
+// would produce an upstream cluster with an empty socket_address that Envoy
+// rejects at bootstrap load (pod crash-loop), so the render must fail instead.
+func TestCredentialProxyRejectsEmptyHostname(t *testing.T) {
+	for _, endpoint := range []string{
+		"https://:8080/v1",
+		"http://:8080/v1",
+		"http://:443",
+	} {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.Gateway.AuthSecretRef = &v1alpha1.SecretRef{Name: "gateway-secret"}
+		dep.Spec.Agent.Gateway.Endpoint = endpoint
+		_, err := Render(dep, tc, Options{})
+		if err == nil || !strings.Contains(err.Error(), "empty or unparseable") {
+			t.Fatalf("credentialed endpoint %q must fail loudly on empty hostname, got: %v", endpoint, err)
+		}
+	}
+}
+
+// TestCredentialProxyRejectsUserinfo pins the fail-loud guard for userinfo on
+// credentialed endpoints: u.Host/u.Hostname() exclude user:pass, so the
+// configured credentials would be silently dropped (only the authSecretRef
+// bearer is sent) with no render-time signal. Tokenless endpoints keep their
+// original URLs verbatim and are unaffected.
+func TestCredentialProxyRejectsUserinfo(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Gateway.AuthSecretRef = &v1alpha1.SecretRef{Name: "gateway-secret"}
+	dep.Spec.Agent.Gateway.Endpoint = "https://user:pass@gw.example/v1"
+	_, err := Render(dep, tc, Options{})
+	if err == nil || !strings.Contains(err.Error(), "userinfo in endpoint URLs is unsupported") {
+		t.Fatalf("credentialed endpoint with userinfo must fail loudly, got: %v", err)
+	}
+
+	// Same endpoint WITHOUT authSecretRef is a strict no-op: the URL is
+	// untouched, so the userinfo guard must not fire.
+	dep2, tc2 := sampleInputs()
+	dep2.Spec.Agent.Gateway.Endpoint = "https://user:pass@gw.example/v1"
+	if _, err := Render(dep2, tc2, Options{}); err != nil {
+		t.Fatalf("tokenless endpoint with userinfo must render (userinfo is only unsupported on credentialed endpoints): %v", err)
+	}
+}
+
 // TestCredentialProxyTokenlessGolden covers (e): with no authSecretRef
 // anywhere, the rendered bundle is byte-identical to the pre-change render
 // (golden captured from the pre-EGR-14a code).

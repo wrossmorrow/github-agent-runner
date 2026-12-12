@@ -133,7 +133,10 @@ func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []
 			return fmt.Errorf("credentialed endpoint %q is declared twice", slug)
 		}
 		u, err := url.Parse(strings.TrimSpace(endpoint))
-		if err != nil || u.Host == "" {
+		// Hostname() (not Host) so a host like ":8080" — Host set, hostname
+		// empty — also fails loudly instead of rendering an upstream cluster
+		// with an empty socket_address that Envoy rejects at bootstrap load.
+		if err != nil || u.Hostname() == "" {
 			return fmt.Errorf("credentialed endpoint %q (%s): endpoint URL %q is empty or unparseable; authSecretRef requires a usable http(s):// endpoint", slug, endpoint, strings.TrimSpace(endpoint))
 		}
 		if u.Scheme != "http" && u.Scheme != "https" {
@@ -141,6 +144,14 @@ func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []
 		}
 		if u.RawQuery != "" || u.Fragment != "" {
 			return fmt.Errorf("credentialed endpoint %q (%s): query strings and fragments are unsupported on credentialed endpoints (the credential-proxy rewrite preserves only scheme, host, port, and path; a configured query like ?api-version=... would be silently dropped and the upstream would fail): move the query into the path or drop it", slug, endpoint)
+		}
+		// Userinfo is rejected alongside query/fragment: u.Host/u.Hostname()
+		// exclude it, so a configured user:password would be silently dropped
+		// (the proxy sends only the authSecretRef bearer), and the raw endpoint
+		// (userinfo included) is interpolated into error messages — rejecting
+		// early keeps credentials out of controller logs.
+		if u.User != nil {
+			return fmt.Errorf("credentialed endpoint %q (%s): userinfo in endpoint URLs is unsupported (the credential proxy sends the authSecretRef bearer token; any user:password would be silently dropped)", slug, endpoint)
 		}
 		port := 80
 		if u.Scheme == "https" {
