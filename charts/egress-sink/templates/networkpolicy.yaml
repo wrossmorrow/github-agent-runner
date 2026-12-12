@@ -1,0 +1,48 @@
+{{/*
+NetworkPolicy, mirroring charts/usage-sink/templates/networkpolicy.yaml
+(decided posture, guarded in chart_test.go):
+
+- Ingress: TCP :50051 (the gRPC h2c ALS listener) ONLY, from agentrunner
+  runner pods — pods carrying app.kubernetes.io/managed-by: agentrunner
+  (the label pkg/render's commonLabels stamps on every runner pod) — in the
+  configured runner namespace (podSelector + namespaceSelector pair so the
+  rule also holds when the sink runs outside that namespace, which is the
+  normal posture: the add-on README samples install the sink in its own
+  `egress-sink` namespace). :9090 stays default-denied (node-local kubelet
+  probes are exempted by standard CNIs; Prometheus inside a non-runner
+  namespace needs its own rule if you scrape the advertised metrics port).
+- Egress: deliberately UNRESTRICTED — policyTypes is [Ingress] only, per
+  the usage-sink chart posture. The v1 receiver sends nothing outbound
+  (stdout JSONL only), so clusters that require default-deny egress can
+  add an `egress: []` override or their own rules alongside this policy
+  without diverging from the receiver's needs.
+
+NOTE: the podSelector below must keep app.kubernetes.io/name: egress-sink —
+the core render's runner-pod NetworkPolicy sink egress rule (pkg/render)
+selects the sink pods by that EXACT label; dropping it makes Envoy's h2c
+dials to the ClusterIP fail closed and the audit trail goes dark.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "egress-sink.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "egress-sink.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "egress-sink.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/managed-by: agentrunner
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.runner.namespace }}
+      ports:
+        - port: {{ .Values.alsPort }}
+          protocol: TCP

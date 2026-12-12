@@ -28,6 +28,7 @@ The reusable workflows and their published refs are pinned to the `@v0` floating
 - **`AgenticRunnerMCPServer`** (`armcp`) — scoped, namespaced MCP-server declarations referenced from a deployment (`mcpServerRefs`) or inlined (`mcpServers[]`); resolved into `config.json` + `mcp.json`.
 - **session-hub** — fail-open session transcript archival via `spec.agent.sessionSink` (`endpoint` + `authSecretRef`): `agentrunnerd` posts `metadata.json` and a gzipped `transcript.jsonl.gz` — an initial `status="active"` snapshot, incremental gzipped transcript flushes (default ~5s; tune per deployment with `spec.agent.sessionSink.flushIntervalSeconds`, rendered as `AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS`, clamped 1–60) as the pi JSONL session file grows, and a final `status="closed"` upload on success/failure/timeout.
 - **`usage-sink`** — `addons/usage-sink/` (Envoy ALS consumer, MotherDuck flush) is the optional telemetry/sink component.
+- **`egress-sink`** — `addons/egress-sink/` (optional ALS egress-log collector, installable as the `charts/egress-sink` Helm chart) receives the in-pod Envoy's `envoy.service.accesslog.v3.AccessLogService` stream over `HttpGrpcAccessLogConfig` (gRPC h2c on `:50051`) and lands one structured JSON audit record per outbound CONNECT/HTTP entry on stdout JSONL; enable it with `--egress-sink-address` / Helm `controller.egressSinkAddress`. **Maintainer follow-up (pending):** the `images-addons.yml` image-build job for `agentrunner-egress-sink` (paths filter + dispatch choice + build job mirroring `usage-sink-build`); until it lands, build locally with `just containerize-egress-sink tag=<tag>`.
 - **`agentrunner-doctor`** — operator check: GitHub settings (ruleset, allow-auto-merge, workflows, vars/secrets, automerge policy) and Kubernetes refs (toolchain, secrets, configmaps, MCP refs). `agentrunner-doctor --repo <org>/<repo> [--skip-k8s] [--json] [--strict]`.
 - **`just release vX.Y.Z [--push]`** — repeatable release: pins `action@main`/`workflow-helper@main` refs to `@vX.Y.Z` in a detached worktree, validates and (with `--push`) tags and pushes `vX.Y.Z`.
 
@@ -284,6 +285,7 @@ The deployments' `spec.agent.mcpServerRefs` (or inline `spec.agent.mcpServers`) 
 - `charts/agentrunner-controller/`, `config/crd/`, `config/controller/`, `examples/`, `action/`: Helm chart (with `values.schema.json`), CRDs, examples, and composite GitHub Action.
 - `docs/` (`ONBOARDING.md`, `ARCHITECTURE.md`, `KIND_TESTING.md`, `REUSABLE_WORKFLOWS.md`): onboarding checklist, security boundary + CRD schemas + migration, kind walkthrough, and reusable-workflow adoption docs.
 - `addons/usage-sink/`: optional Envoy ALS telemetry sink (MotherDuck flush).
+- `addons/egress-sink/`: optional Envoy ALS egress-log collector (stdout JSONL audit records; `charts/egress-sink` chart).
 - `scripts/release.sh`: repeatable release cutting (`just release`).
 - `cmd/agentrunner-doctor/`: operator diagnostics (`agentrunner-doctor`).
 

@@ -1,0 +1,63 @@
+# Default values for egress-sink.
+#
+# There is no addons/egress-sink/deploy/ directory: this chart is the first
+# real packaging of the add-on, so the defaults codify the wiring documented
+# in addons/egress-sink/README.md (Service contract + EGRESS_SINK_* env-var
+# table). The receiver is a stateless stdout JSONL v1: no credentials, no
+# writable volume, no Kubernetes API access.
+
+# Base resource name. Defaults to "egress-sink" (the name used by the
+# add-on README sample Service and the core render's NetworkPolicy sink
+# rule); override to install side-by-side variants — but note the core
+# render's podSelector matches app.kubernetes.io/name: egress-sink
+# EXACTLY, so a nameOverride also requires re-pointing that rule.
+nameOverride: ""
+
+image:
+  # Operator note: replace :latest with a versioned tag or digest before
+  # production use (same posture as the sibling charts). Build with
+  # `just containerize-egress-sink tag=<tag>`. With IfNotPresent, nodes
+  # that already pulled any agentrunner-egress-sink:latest would never
+  # pick up a newer build. NOTE: the images-addons.yml image-build
+  # wiring is maintainer follow-up (see addons/egress-sink/README.md).
+  repository: ghcr.io/wrossmorrow/agentrunner-egress-sink
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+replicas: 1
+
+# Container resource bounds. The v1 receiver is a lightweight stdout
+# JSONL parser; raise the limit for high-traffic gateway namespaces.
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+# --- Server tunables (add-on README env-var table) ---------------------------
+# Every default equals the value the binary uses; the templates render them
+# as EGRESS_SINK_* env so the deployment is self-describing.
+
+# gRPC h2c listen address port for Envoy ALS (EGRESS_SINK_GRPC_ADDR,
+# binary default :50051). Rendered as "port".
+alsPort: 50051
+
+# HTTP listen port serving /healthz and Prometheus /metrics
+# (EGRESS_SINK_HTTP_ADDR, binary default :9090). Rendered as "port".
+healthPort: 9090
+
+# --- Runner wiring -----------------------------------------------------------
+runner:
+  # Namespace running the agentrunner runner pods whose in-pod Envoy
+  # sidecars stream ALS records to this sink. The NetworkPolicy admits
+  # runner pods (podSelector app.kubernetes.io/managed-by: agentrunner,
+  # the label pkg/render stamps on every runner pod) from this namespace.
+  # Override to match your runner namespaces (e.g. actions-runners).
+  namespace: "actions-runners"
+
+# Pod template passthroughs.
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []

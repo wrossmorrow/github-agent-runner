@@ -189,7 +189,48 @@ kubectl -n actions-runners logs <pod> -c runner -f
 
 ---
 
-## 9. Cleanup
+## 9. Optional: egress-sink ALS Smoke Test
+
+Smoke-test the optional ALS egress-log collector (`addons/egress-sink`,
+`charts/egress-sink` chart) on the local cluster: render a deployment with
+the sink flag, run a job that hits one allowlisted + one denied host, and
+confirm both appear as sink records.
+
+```bash
+# 1. Build + load the sink image, then install the chart in its own namespace
+just containerize-egress-sink latest
+kind load docker-image agentrunner-egress-sink:latest --name agentrunner-dev
+helm install egress-sink ./charts/egress-sink \
+  --namespace egress-sink --create-namespace
+kubectl -n egress-sink rollout status deploy/egress-sink
+
+# 2. Render the runner deployment with the sink flag pointed at the chart's
+#    Service (the <ns>.<svc> component makes the render scope its netpol
+#    sink rule to the egress-sink namespace) — add to the section 7 command:
+#      -egress-sink-address egress-sink.egress-sink.svc:50051
+
+# 3. Run a job (section 8) whose instructions hit one allowlisted host and
+#    one host missing from the allowlist, e.g.:
+#      curl -sS -o /dev/null https://api.github.com/   # allowlisted
+#      curl -sS -o /dev/null https://example.com/     # denied (proxy refusal)
+
+# 4. Confirm BOTH appear as sink records (one JSON line per outbound
+#    CONNECT/HTTP entry, with authority, response code/flags, duration,
+#    and per-deployment node_id attribution — denied hosts surface via the
+#    proxy's refusal response, not a dropped log):
+kubectl -n egress-sink logs deploy/egress-sink | grep -E 'api\.github\.com|example\.com'
+```
+
+> kindnet does not enforce `NetworkPolicy` (see the note in the intro), so
+> the chart's NetworkPolicy is inert here — this recipe exercises the ALS
+> wire path (h2c dial + `HTTPAccessLogEntry` records), not policy
+> enforcement. Sink health is at `:9090/healthz` and Prometheus counters at
+> `:9090/metrics` (`kubectl -n egress-sink port-forward deploy/egress-sink
+> 9090:9090`).
+
+---
+
+## 10. Cleanup
 
 ```bash
 kind delete cluster --name agentrunner-dev
