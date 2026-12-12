@@ -92,8 +92,8 @@ jobs:
         "agent": {
           "mode": "read-only",
           "model": "claude-sonnet",
-          "gateway": {"endpoint": "http://router:8080", "authSecretRef": {"name": "gateway-auth"}},
-          "sessionSink": {"endpoint": "http://sink:8080", "authSecretRef": {"name": "sink-auth"}},
+          "gateway": {"endpoint": "http://router.actions-runners.svc.cluster.local:8080", "authSecretRef": {"name": "gateway-auth"}},
+          "sessionSink": {"endpoint": "http://sink.actions-runners.svc.cluster.local:8080", "authSecretRef": {"name": "sink-auth"}},
           "mcpServerRefs": [{"name": "session-history"}],
           "githubAppId": "111111",
           "githubAppSecretRef": {"name": "review-app-pem"}
@@ -112,7 +112,7 @@ jobs:
         "agent": {
           "mode": "write-branch",
           "model": "claude-sonnet",
-          "gateway": {"endpoint": "http://router:8080", "authSecretRef": {"name": "gateway-auth"}},
+          "gateway": {"endpoint": "http://router.actions-runners.svc.cluster.local:8080", "authSecretRef": {"name": "gateway-auth"}},
           "limits": {"maxTokens": 32768},
           "protectedBranches": ["main"],
           "githubAppId": "222222",
@@ -1754,6 +1754,184 @@ func TestRunEgressGateDriftWarnWhenGateDeployedButUnconfigured(t *testing.T) {
 	got := findCheck(t, report, "k8s.egress_gate.drift")
 	if got.Status != StatusWarn {
 		t.Fatalf("expected k8s.egress_gate.drift WARN, got %s (msg=%q)", got.Status, got.Message)
+	}
+}
+
+// ---- k8s.egress_gate.external_non443_endpoint (issue #300) ----
+
+// withHealthyGatewayEndpoint swaps both healthy-mock gateway endpoints for
+// the given URL, and withHealthySessionSinkEndpoint the session-sink one.
+func withHealthyGatewayEndpoint(m *mockRunner, endpoint string) {
+	key := "kubectl get agenticrunnerdeployments -A -o json"
+	m.responses[key] = mockResp{
+		stdout: strings.ReplaceAll(m.responses[key].stdout,
+			`"endpoint": "http://router.actions-runners.svc.cluster.local:8080"`,
+			`"endpoint": "`+endpoint+`"`),
+	}
+}
+
+func withHealthySessionSinkEndpoint(m *mockRunner, endpoint string) {
+	key := "kubectl get agenticrunnerdeployments -A -o json"
+	m.responses[key] = mockResp{
+		stdout: strings.ReplaceAll(m.responses[key].stdout,
+			`"endpoint": "http://sink.actions-runners.svc.cluster.local:8080"`,
+			`"endpoint": "`+endpoint+`"`),
+	}
+}
+
+func checksWithID(report *Report, id string) []Check {
+	var got []Check
+	for _, c := range report.Checks {
+		if c.ID == id {
+			got = append(got, c)
+		}
+	}
+	return got
+}
+
+// TestRunEgressGateExternalNon443EndpointWarns: with the gate flags set, an
+// external (non-Service-FQDN) endpoint on an explicit non-443 port must WARN
+// (k8s.egress_gate.external_non443_endpoint) naming the endpoint and
+// suggesting the three documented remedies.
+func TestRunEgressGateExternalNon443EndpointWarns(t *testing.T) {
+	m := healthyMockRunner()
+	withHealthyGatewayEndpoint(m, "https://gateway.example.com:8443")
+	// Also exercise the inline MCP server endpoint collection.
+	key := "kubectl get agenticrunnerdeployments -A -o json"
+	m.responses[key] = mockResp{
+		stdout: strings.ReplaceAll(m.responses[key].stdout,
+			`"mcpServerRefs": [{"name": "session-history"}],`,
+			`"mcpServerRefs": [{"name": "session-history"}], "mcpServers": [{"name": "docs", "url": "https://mcp.example.com:9443"}],`),
+	}
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	warns := checksWithID(report, "k8s.egress_gate.external_non443_endpoint")
+	if len(warns) < 1 {
+		t.Fatalf("expected at least one k8s.egress_gate.external_non443_endpoint WARN, got %+v", report.Checks)
+	}
+	var sawGateway, sawMCP bool
+	for _, c := range warns {
+		if c.Status != StatusWarn {
+			t.Fatalf("expected WARN, got %s (msg=%q)", c.Status, c.Message)
+		}
+		if !strings.Contains(c.Hint, "--allowed-ports") {
+			t.Fatalf("expected the remedies hint to mention --allowed-ports, got %q", c.Hint)
+		}
+		if strings.Contains(c.Message, "gateway.example.com:8443") {
+			sawGateway = true
+		}
+		if strings.Contains(c.Message, "mcp.example.com:9443") {
+			sawMCP = true
+		}
+	}
+	if !sawGateway {
+		t.Fatalf("expected a warning naming gateway.example.com:8443, got %+v", warns)
+	}
+	if !sawMCP {
+		t.Fatalf("expected a warning naming mcp.example.com:9443, got %+v", warns)
+	}
+}
+
+// TestRunEgressGateExternalNon443EndpointNoFinding pins the skip cases:
+// explicit :443, no explicit port, no host, and in-cluster Service FQDNs on
+// any port (in-cluster endpoints keep their namespaceSelector rules per
+// EGR-06).
+func TestRunEgressGateExternalNon443EndpointNoFinding(t *testing.T) {
+	cases := []struct {
+		name    string
+		gateway string
+		sink    string
+	}{
+		{"external explicit 443", "https://gateway.example.com:443", ""},
+		{"external no explicit port", "https://gateway.example.com", ""},
+		{"host-less URL", "https:///sink", ""},
+		{"in-cluster FQDN .svc on custom port", "http://router.actions-runners.svc:8443", "http://sink.actions-runners.svc.cluster.local:9443"},
+		{"in-cluster bare .svc suffix", "http://router.svc:8080", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := healthyMockRunner()
+			withHealthyGatewayEndpoint(m, tc.gateway)
+			if tc.sink != "" {
+				withHealthySessionSinkEndpoint(m, tc.sink)
+			}
+			report, err := Run(context.Background(), m, Options{
+				Repo:              "acme/demo",
+				EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+			})
+			if err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+			if warns := checksWithID(report, "k8s.egress_gate.external_non443_endpoint"); len(warns) != 0 {
+				t.Fatalf("expected no k8s.egress_gate.external_non443_endpoint findings for %s, got %+v", tc.name, warns)
+			}
+		})
+	}
+}
+
+// TestRunEgressGateExternalNon443EndpointSkippedWhenGatingOff: the check only
+// runs when --egress-gate-address is set.
+func TestRunEgressGateExternalNon443EndpointSkippedWhenGatingOff(t *testing.T) {
+	m := healthyMockRunner()
+	withHealthyGatewayEndpoint(m, "https://gateway.example.com:8443")
+	withHealthySessionSinkEndpoint(m, "https://sink.example.com:8443")
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if warns := checksWithID(report, "k8s.egress_gate.external_non443_endpoint"); len(warns) != 0 {
+		t.Fatalf("gating-off run must not report external_non443_endpoint, got %+v", warns)
+	}
+}
+
+func TestIsInClusterServiceFQDN(t *testing.T) {
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"router.actions-runners.svc", true},
+		{"router.actions-runners.svc.cluster.local", true},
+		{"router.svc", true},
+		{"ROUTER.ACTIONS-RUNNERS.SVC", true},
+		{"router.actions-runners.svc.", true},
+		{"router", false},
+		{"gateway.example.com", false},
+		{"svc.com", false},
+		{"foo.svc.example.com", false},
+		{"", false},
+	}
+	for _, c := range cases {
+		if got := isInClusterServiceFQDN(c.host); got != c.want {
+			t.Errorf("isInClusterServiceFQDN(%q) = %v, want %v", c.host, got, c.want)
+		}
+	}
+}
+
+func TestClassifyExternalNon443Endpoint(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantPort string
+		wantOK   bool
+	}{
+		{"https://gateway.example.com:8443", "8443", true},
+		{"http://router:80", "80", true},
+		{"https://gateway.example.com:443", "", false},
+		{"https://gateway.example.com", "", false},
+		{"http://router.actions-runners.svc.cluster.local:8080", "", false},
+		{"http://sink.actions-runners.svc:8080", "", false},
+		{"https:///sink", "", false},
+		{"", "", false},
+	}
+	for _, c := range cases {
+		port, ok := classifyExternalNon443Endpoint(c.raw)
+		if port != c.wantPort || ok != c.wantOK {
+			t.Errorf("classifyExternalNon443Endpoint(%q) = (%q, %v), want (%q, %v)", c.raw, port, ok, c.wantPort, c.wantOK)
+		}
 	}
 }
 

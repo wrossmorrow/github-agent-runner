@@ -285,6 +285,7 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 	}
 	checkEgressPolicyConfig(kc, opts, report)
 	checkEgressGate(kc, matching, opts, report)
+	checkEgressGateExternalEndpoints(matching, opts, report)
 	checkEgressGateDNSLockdown(kc, matching, opts, report)
 	checkEnvoyEgress(kc, matching, opts, report)
 }
@@ -827,6 +828,111 @@ func checkEgressGate(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, op
 				Status:   StatusFail,
 				Message:  fmt.Sprintf("egress NetworkPolicy %s/%s still contains a 0.0.0.0/0 egress rule while the egress-gate is configured: the unproxied internet escape hatch is open (stale render)", dep.Metadata.Namespace, name),
 				Hint:     "Re-render with the --egress-gate-* flags (pkg/render replaces the 0.0.0.0/0 rule with the scoped gate rule) and re-apply the NetworkPolicy.",
+			})
+		}
+	}
+}
+
+// egressGateExternalNon443CheckID is the check ID of the external non-443
+// endpoint warning (issue #300): external endpoints on explicit non-443
+// ports are blackholed once the gate flags flip, because pkg/render removes
+// 0.0.0.0/0 from the runner NetworkPolicy and the gate tunnel only allows
+// the gate's --allowed-ports (default 443, see
+// addons/egress-gate/cmd/egress-gate/main.go).
+const egressGateExternalNon443CheckID = "k8s.egress_gate.external_non443_endpoint"
+
+// egressGateDefaultAllowedPort is the only upstream port the reference
+// egress-gate deployment allows by default (--allowed-ports=443).
+const egressGateDefaultAllowedPort = "443"
+
+// isInClusterServiceFQDN reports whether host is shaped like a Kubernetes
+// Service FQDN (<svc>.<ns>.svc or <svc>.<ns>.svc.<cluster-dns-domain>): a
+// "svc" label with at least one label before it, either terminating the host
+// or followed by the cluster DNS domain (cluster.local by default). In-cluster
+// Services keep their own namespaceSelector NetworkPolicy rules under gating
+// (EGR-06), so they are safe on any port; external domains that merely
+// contain a "svc" label (e.g. svc.com, foo.svc.example.com) do not match.
+func isInClusterServiceFQDN(host string) bool {
+	labels := strings.Split(strings.ToLower(strings.TrimSuffix(host, ".")), ".")
+	for i := 1; i < len(labels); i++ {
+		if labels[i] == "svc" {
+			return i == len(labels)-1 || labels[i+1] == "cluster"
+		}
+	}
+	return false
+}
+
+// classifyExternalNon443Endpoint inspects an endpoint URL for the
+// k8s.egress_gate.external_non443_endpoint check and returns the explicit
+// non-443 port with ok=true when the URL carries an explicit host on an
+// explicit port other than 443 whose host is not an in-cluster Service FQDN.
+// URLs that fail to parse, carry no host, pin no explicit port (implicit
+// :443/:80), or point at an in-cluster Service FQDN are skipped. DNS
+// resolution is deliberately best-effort only: hostnames doctor cannot
+// resolve are treated as external (never as in-cluster), which is one
+// reason the finding is a WARN, never a FAIL.
+func classifyExternalNon443Endpoint(raw string) (port string, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", false
+	}
+	host := u.Hostname()
+	if host == "" {
+		return "", false
+	}
+	port = u.Port()
+	if port == "" || port == egressGateDefaultAllowedPort {
+		return "", false
+	}
+	if isInClusterServiceFQDN(host) {
+		return "", false
+	}
+	return port, true
+}
+
+// checkEgressGateExternalEndpoints warns when a configured deployment
+// endpoint is external (not an in-cluster Service FQDN) and pins an explicit
+// non-443 port while --egress-gate-address is set (issue #300): pkg/render
+// removes 0.0.0.0/0 from the runner pod NetworkPolicy and every upstream
+// tunnel rides the gate, which by default only allows port 443 — so the
+// endpoint is blackholed the moment the gate flags flip (the silent
+// breakage mode called out in docs/ONBOARDING.md §6b). In-cluster endpoints
+// are safe on any port (they keep their namespaceSelector rules per EGR-06).
+// The check is WARN, never FAIL: the in-cluster/external classification is
+// a Service-FQDN shape heuristic and DNS resolution from doctor's host is
+// best-effort/noisy.
+func checkEgressGateExternalEndpoints(deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
+	if strings.TrimSpace(opts.EgressGateAddress) == "" {
+		return
+	}
+	for _, dep := range deps {
+		type endpoint struct{ label, raw string }
+		endpoints := []endpoint{{label: "spec.agent.gateway.endpoint", raw: dep.Spec.Agent.Gateway.Endpoint}}
+		if dep.Spec.Agent.SessionSink != nil {
+			endpoints = append(endpoints, endpoint{label: "spec.agent.sessionSink.endpoint", raw: dep.Spec.Agent.SessionSink.Endpoint})
+		}
+		for i, mcp := range dep.Spec.Agent.MCPServers {
+			if strings.TrimSpace(mcp.URL) == "" {
+				continue
+			}
+			endpoints = append(endpoints, endpoint{label: fmt.Sprintf("spec.agent.mcpServers[%d].url", i), raw: mcp.URL})
+		}
+		for _, ep := range endpoints {
+			port, ok := classifyExternalNon443Endpoint(ep.raw)
+			if !ok {
+				continue
+			}
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       egressGateExternalNon443CheckID,
+				Status:   StatusWarn,
+				Message: fmt.Sprintf("deployment %s/%s endpoint %s=%q is external (not an in-cluster Service FQDN) on explicit port %s: with --egress-gate-address set, the runner NetworkPolicy no longer opens 0.0.0.0/0 and the gate tunnel allows only its --allowed-ports (default %s), so this endpoint would be unreachable under gating",
+					dep.Metadata.Namespace, dep.Metadata.Name, ep.label, ep.raw, port, egressGateDefaultAllowedPort),
+				Hint: fmt.Sprintf("Move the endpoint in-cluster (in-cluster Services keep their own NetworkPolicy rules), add port %s to the egress-gate's --allowed-ports, or keep the deployment in static, ungated mode until then.", port),
 			})
 		}
 	}

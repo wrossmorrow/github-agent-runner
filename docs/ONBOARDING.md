@@ -499,10 +499,13 @@ Rollout order (each step must land before the next):
   rides port 443 (`--allowed-ports=443` on the gate by default). In-cluster
   endpoints keep their own `namespaceSelector` `NetworkPolicy` rules, but an
   **external** (non-cluster) session-sink/gateway endpoint on a custom port
-  (e.g. `:8443`) becomes silently unreachable under gating, and doctor does
-  not flag it. Either move such endpoints in-cluster, add the port to the
-  gate's `--allowed-ports`, or keep the deployment in static, ungated mode
-  until then.
+  (e.g. `:8443`) becomes silently unreachable under gating — doctor now flags
+  it: with the gate flags set, any configured endpoint (gateway, session-sink,
+  inline MCP servers) whose host is not an in-cluster Service FQDN and that
+  carries an explicit non-443 port WARNs as
+  `k8s.egress_gate.external_non443_endpoint`. Either move such endpoints
+  in-cluster, add the port to the gate's `--allowed-ports`, or keep the
+  deployment in static, ungated mode until then.
 - [ ] **Re-render / redeploy every `AgenticRunnerDeployment`** so the new
   `NetworkPolicy`, proxy env, and allowlist land, then **verify with
   `agentrunner-doctor`** — pass the same `--egress-gate-address` /
@@ -510,8 +513,9 @@ Rollout order (each step must land before the next):
   when the gate `Service`/endpoints are missing, a runner namespace is
   unlabeled, or a rendered `NetworkPolicy` still contains `0.0.0.0/0`, WARN
   when `k8s.egress_gate.dns_lockdown.*` spots a stale `AutoscalingRunnerSet`
-  predating the `EGR-03` DNS lockdown, and WARN on the reverse drift (gate
-  deployed while the flags are unset).
+  predating the `EGR-03` DNS lockdown or an external endpoint on an explicit
+  non-443 port (`k8s.egress_gate.external_non443_endpoint`), and WARN on the
+  reverse drift (gate deployed while the flags are unset).
 
 > **CNI caveat:** default kind (kindnet) does not enforce `NetworkPolicy`, so
 > the replacement rule itself needs Calico/Cilium or a GKE Autopilot cluster
