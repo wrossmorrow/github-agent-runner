@@ -3,6 +3,9 @@ ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
+# The root go.mod replaces the in-repo pkg/egresswire module with
+# ./pkg/egresswire, so its go.mod/go.sum must exist before go mod download.
+COPY pkg/egresswire/ ./pkg/egresswire/
 RUN go mod download
 COPY api/ ./api/
 COPY pkg/ ./pkg/

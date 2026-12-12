@@ -19,8 +19,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire"
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
+	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
 	"sigs.k8s.io/yaml"
 )
 
@@ -138,11 +138,18 @@ var metadataBlockCIDRs = []string{
 	"169.254.170.23/32",  // AWS NodeLocal DNS/pod pattern
 }
 
-// Vendored configs from wrossmorrow/agentrunner-envoyegress: envoyBootstrapYAML
-// is kept verbatim in pkg/render/testdata with a parity test (it remains the
-// canonical dynamic-mode payload; its render-time access-log/endpoint-swap
-// mutations stay local). The static-mode bootstrap render and the gate/
-// static bootstrap surfaces live in the upstream pkg/egresswire Go package
+// The egresswire Go module is vendored in-repo as pkg/egresswire (issue
+// #333, vendored from wrossmorrow/agentrunner-envoyegress; pkg/render
+// switched its import from the external module in issue #334), which keeps
+// the upstream provenance of every render surface it owns.
+// envoyBootstrapYAML is kept verbatim in pkg/render/testdata with a parity
+// test (it remains the canonical dynamic-mode payload; its render-time
+// access-log/endpoint-swap mutations stay local; the standalone copy is
+// guarded against drift from the module's
+// pkg/egresswire/templates/envoy-bootstrap.yaml by
+// TestEnvoyBootstrapParityWithInRepoTemplate — the only difference is the
+// copy's missing trailing newline). The static-mode bootstrap render and
+// the gate/static bootstrap surfaces live in the pkg/egresswire Go module
 // (imported since issue #306), and since issue #307 the decision-point/envoy
 // sidecar, volume, server-options payload, and the internet/DNS NetworkPolicy
 // rule builders come from egresswire too (DecisionPointContainer,

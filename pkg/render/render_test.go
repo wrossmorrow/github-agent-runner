@@ -11,14 +11,15 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire"
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
+	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
 	"sigs.k8s.io/yaml"
 )
 
 // wantServerOptionsPayload is the expected server-options payload: the
-// upstream egresswire TCP-mode rendering (extproc_port pinned to the settled
-// 8443). Pre-swap this repo vendored the payload verbatim in
+// in-repo egresswire module's TCP-mode rendering (extproc_port pinned to the
+// settled 8443; vendored from wrossmorrow/agentrunner-envoyegress). Pre-swap
+// this repo vendored the payload verbatim in
 // testdata/decision-point-server-options.yaml; since issue #307 the render
 // source is egresswire, and the parity tests pin the payload against it.
 func wantServerOptionsPayload(t *testing.T) string {
@@ -1477,8 +1478,9 @@ func TestOptionsEgressDefaults(t *testing.T) {
 }
 
 // TestStaticBootstrapAuthorityRegexesArePortScoped covers EGR-10a against
-// the RENDERED static bootstrap (the regex builders live in
-// agentrunner-envoyegress pkg/egresswire since issue #306): because the
+// the RENDERED static bootstrap (the regex builders live in the in-repo
+// pkg/egresswire module, vendored from agentrunner-envoyegress, since issue
+// #306): because the
 // static bootstrap deliberately does NOT strip the host/authority port, the
 // per-host CONNECT route regex must accept only an explicit allowed port
 // (:443 plus any pinned external HTTPS endpoint port), and the plain-HTTP
@@ -1964,7 +1966,10 @@ func matchLabel(t *testing.T, v any, path, label string) string {
 
 // TestEnvoyBootstrapParity guards the load-bearing invariants of the vendored
 // Envoy bootstrap (pkg/render/testdata/envoy-bootstrap.yaml, verbatim copy of
-// upstream deploy/envoy/proctor-bootstrap.yaml's envoy.yaml payload). It
+// the in-repo pkg/egresswire module's templates/envoy-bootstrap.yaml — itself
+// a verbatim copy of upstream wrossmorrow/agentrunner-envoyegress
+// deploy/envoy/proctor-bootstrap.yaml's envoy.yaml payload; the render copy
+// differs only by its missing trailing newline). It
 // mirrors the sibling repo's deploy/manifests_test.go: if a vendoring refresh
 // drops one of these invariants, envoy either fails to load the config or
 // silently misbehaves (fail-closed on a healthy config). The pins include the
@@ -2448,7 +2453,28 @@ func TestDynamicEnvoyAccessLogInjection(t *testing.T) {
 		t.Fatalf("read vendored envoy-bootstrap.yaml: %v", err)
 	}
 	if string(onDisk) != envoyBootstrapYAML {
-		t.Fatal("vendored testdata/envoy-bootstrap.yaml on disk must stay verbatim (parity with upstream agentrunner-envoyegress)")
+		t.Fatal("vendored testdata/envoy-bootstrap.yaml on disk must stay verbatim (parity with the in-repo pkg/egresswire module, vendored from upstream agentrunner-envoyegress)")
+	}
+}
+
+// TestEnvoyBootstrapParityWithInRepoTemplate pins the render-side
+// pkg/render/testdata/envoy-bootstrap.yaml copy against the in-repo
+// pkg/egresswire module template it was vendored from (issue #334: the
+// egresswire module is now vendored in this repo, so the two payload copies
+// must not drift apart). The render copy carries no trailing newline (the
+// historical vendored shape; the render-time re-marshal in
+// injectEnvoyAccessLog makes that difference invisible in the rendered
+// manifests), so the comparison normalizes trailing newlines.
+func TestEnvoyBootstrapParityWithInRepoTemplate(t *testing.T) {
+	templateOnDisk, err := os.ReadFile("../egresswire/templates/envoy-bootstrap.yaml")
+	if err != nil {
+		t.Fatalf("read in-repo egresswire envoy-bootstrap template: %v", err)
+	}
+	if string(templateOnDisk) != egresswire.DynamicBootstrapTemplate() {
+		t.Fatal("in-repo pkg/egresswire/templates/envoy-bootstrap.yaml on disk differs from the module's egresswire.DynamicBootstrapTemplate() payload")
+	}
+	if strings.TrimRight(string(templateOnDisk), "\n") != strings.TrimRight(envoyBootstrapYAML, "\n") {
+		t.Fatal("pkg/render/testdata/envoy-bootstrap.yaml has drifted from the in-repo pkg/egresswire/templates/envoy-bootstrap.yaml (modulo trailing newline): re-sync the render copy from the module template")
 	}
 }
 

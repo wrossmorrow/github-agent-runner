@@ -52,7 +52,9 @@ Our own `session-hub` implementation is here: https://github.com/wrossmorrow/int
 Before triggering your first review/author or full autonomous run, run the read-only preflight doctor against your repository and Kubernetes context:
 
 ```bash
-go run github.com/wrossmorrow/github-agent-runner/cmd/agentrunner-doctor@main \
+git clone https://github.com/wrossmorrow/github-agent-runner.git
+cd github-agent-runner
+go run ./cmd/agentrunner-doctor \
   --repo owner/name
 ```
 

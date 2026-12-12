@@ -84,7 +84,8 @@ features:
   oci://ghcr.io/wrossmorrow/charts/agentrunner-controller \
   --namespace agentrunner-system \
   --create-namespace
-&#10;go run github.com/wrossmorrow/github-agent-runner/cmd/agentrunner-doctor@main \
+&#10;git clone https://github.com/wrossmorrow/github-agent-runner.git && cd github-agent-runner
+&#10;go run ./cmd/agentrunner-doctor \
   --repo owner/name</code></pre>
       </div>
       <div>

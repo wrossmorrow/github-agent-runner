@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire"
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
+	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
 )
 
 // Static Envoy egress mode (the default): the merged allowlist is enforced
@@ -171,9 +171,10 @@ func endpointPortsByHost(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedM
 // the merged allowlist (cluster defaults + toolchain + deployment + MCP
 // egressAllowlists) plus the gateway/session-sink/MCP endpoint hosts.
 //
-// The YAML itself is rendered by agentrunner-envoyegress
-// pkg/egresswire.RenderStaticBootstrap (the single source of truth shared
-// with the sibling consumer repos); this function only translates the
+// The YAML itself is rendered by the in-repo pkg/egresswire module's
+// RenderStaticBootstrap (vendored from wrossmorrow/agentrunner-envoyegress;
+// the single source of truth shared with the sibling consumer repos); this
+// function only translates the
 // deployment/toolchain/MCP inputs into egresswire.StaticOptions:
 //
 //   - Domains: the merged allowlist from egressDomainsAndPorts;
