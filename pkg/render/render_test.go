@@ -3,6 +3,7 @@ package render
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"reflect"
@@ -10,9 +11,24 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire"
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
 	"sigs.k8s.io/yaml"
 )
+
+// wantServerOptionsPayload is the expected server-options payload: the
+// upstream egresswire TCP-mode rendering (extproc_port pinned to the settled
+// 8443). Pre-swap this repo vendored the payload verbatim in
+// testdata/decision-point-server-options.yaml; since issue #307 the render
+// source is egresswire, and the parity tests pin the payload against it.
+func wantServerOptionsPayload(t *testing.T) string {
+	t.Helper()
+	payload, err := egresswire.DecisionPointServerOptionsForTCP(envoyExtProcPort)
+	if err != nil {
+		t.Fatalf("render expected server-options payload: %v", err)
+	}
+	return payload
+}
 
 func sampleInputs() (*v1alpha1.AgenticRunnerDeployment, *v1alpha1.AgenticRunnerToolchain) {
 	tc := &v1alpha1.AgenticRunnerToolchain{
@@ -1742,6 +1758,25 @@ func asMap(t *testing.T, v any, path string) map[string]any {
 	return m
 }
 
+// matchLabel reads one label out of a selector's matchLabels, accepting both
+// map[string]string (local rule literals) and map[string]any (objects that
+// round-tripped through pkg/egresswire) representations.
+func matchLabel(t *testing.T, v any, path, label string) string {
+	t.Helper()
+	switch labels := v.(type) {
+	case map[string]string:
+		return labels[label]
+	case map[string]any:
+		if got, ok := labels[label].(string); ok {
+			return got
+		}
+		return ""
+	default:
+		t.Fatalf("%s.matchLabels: expected labels map, got %T (%#v)", path, v, v)
+		return ""
+	}
+}
+
 // TestEnvoyBootstrapParity guards the load-bearing invariants of the vendored
 // Envoy bootstrap (pkg/render/testdata/envoy-bootstrap.yaml, verbatim copy of
 // upstream deploy/envoy/proctor-bootstrap.yaml's envoy.yaml payload). It
@@ -2359,8 +2394,8 @@ func TestStaticEnvoyAccessLog(t *testing.T) {
 
 func TestEnvoyServerOptionsParity(t *testing.T) {
 	var options map[string]any
-	if err := yaml.Unmarshal([]byte(decisionPointServerOptionsYAML), &options); err != nil {
-		t.Fatalf("vendored decision-point server options do not parse: %v", err)
+	if err := yaml.Unmarshal([]byte(wantServerOptionsPayload(t)), &options); err != nil {
+		t.Fatalf("decision-point server options do not parse: %v", err)
 	}
 	// ServerOptions replaces defaults wholesale, so every field must be
 	// spelled out. extproc_port stays pinned to the settled 8443 even though
@@ -2466,8 +2501,8 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 		t.Fatal("envoy-bootstrap ConfigMap carries no envoy.yaml payload")
 	}
 	optionsData := bundle.DecisionPointServerOptionsConfigMap["data"].(map[string]string)
-	if optionsData["options.yaml"] != decisionPointServerOptionsYAML {
-		t.Fatal("server-options ConfigMap does not carry the vendored options verbatim")
+	if optionsData["options.yaml"] != wantServerOptionsPayload(t) {
+		t.Fatal("server-options ConfigMap does not carry the egresswire TCP payload verbatim")
 	}
 
 	podSpec := envoyPodSpec(t, bundle)
@@ -2514,8 +2549,8 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 		"--proctor-address=" + DefaultEgressProctorAddress,
 		// v0.2.0 authenticated decision-point -> proctor dial (required pair):
 		// CA pin + audience-scoped projected token.
-		"--proctor-ca=" + decisionPointProctorCAMountPath + "/ca.crt",
-		"--proctor-token=" + decisionPointProctorTokenDir + "/token",
+		"--proctor-ca=" + egresswire.DecisionPointProctorCAMountPath + "/ca.crt",
+		"--proctor-token=" + egresswire.DecisionPointProctorTokenDir + "/token",
 		// Default transport: the pod-private Unix domain socket (EGR-07b).
 		"--extproc-unix-socket=" + decisionPointExtProcUDSPath,
 	}
@@ -2558,8 +2593,8 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 	if dpSec["runAsNonRoot"] != true || dpSec["readOnlyRootFilesystem"] != true || dpSec["allowPrivilegeEscalation"] != false {
 		t.Fatalf("decision-point securityContext not hardened: %#v", dpSec)
 	}
-	if dpSec["runAsUser"] != decisionPointUID || dpSec["runAsGroup"] != decisionPointUID {
-		t.Fatalf("decision-point securityContext uid/gid = %#v/%#v, want %d/%d", dpSec["runAsUser"], dpSec["runAsGroup"], decisionPointUID, decisionPointUID)
+	if dpSec["runAsUser"] != egresswire.DecisionPointSidecarUID || dpSec["runAsGroup"] != egresswire.DecisionPointSidecarUID {
+		t.Fatalf("decision-point securityContext uid/gid = %#v/%#v, want %d/%d", dpSec["runAsUser"], dpSec["runAsGroup"], egresswire.DecisionPointSidecarUID, egresswire.DecisionPointSidecarUID)
 	}
 	if dropped, _ := dpSec["capabilities"].(K8sObject)["drop"].([]string); len(dropped) != 1 || dropped[0] != "ALL" {
 		t.Fatalf("decision-point capabilities.drop = %#v, want [ALL]", dpSec["capabilities"])
@@ -2588,8 +2623,8 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 		}
 	}
 	envoySec := envoy["securityContext"].(K8sObject)
-	if envoySec["runAsUser"] != envoySidecarUID || envoySec["runAsGroup"] != envoySidecarUID {
-		t.Fatalf("envoy must pin uid/gid %d (GKE Autopilot rejects root containers), got %#v", envoySidecarUID, envoySec)
+	if envoySec["runAsUser"] != egresswire.EnvoySidecarUID || envoySec["runAsGroup"] != egresswire.EnvoySidecarUID {
+		t.Fatalf("envoy must pin uid/gid %d (GKE Autopilot rejects root containers), got %#v", egresswire.EnvoySidecarUID, envoySec)
 	}
 	if envoySec["runAsNonRoot"] != true || envoySec["readOnlyRootFilesystem"] != true || envoySec["allowPrivilegeEscalation"] != false {
 		t.Fatalf("envoy securityContext not hardened: %#v", envoySec)
@@ -2685,7 +2720,7 @@ func TestRenderEnvoyBackendShape(t *testing.T) {
 	// Same separation for the runner container.
 	runnerC := podSpec["containers"].([]K8sObject)[0]
 	for _, vm := range runnerC["volumeMounts"].([]K8sObject) {
-		if vm["name"] == "proctor-ca" || vm["name"] == "proctor-token" || vm["mountPath"] == decisionPointProctorTokenDir {
+		if vm["name"] == "proctor-ca" || vm["name"] == "proctor-token" || vm["mountPath"] == egresswire.DecisionPointProctorTokenDir {
 			t.Fatalf("runner container must not mount the proctor credentials, got %#v", runnerC["volumeMounts"])
 		}
 	}
@@ -2734,8 +2769,8 @@ func TestDecisionPointProctorTLSOptions(t *testing.T) {
 	// The CA path is fixed (mount path contract with the binary); the volume
 	// behind it honors the override.
 	wantArgs := []string{
-		"--proctor-ca=" + decisionPointProctorCAMountPath + "/ca.crt",
-		"--proctor-token=" + decisionPointProctorTokenDir + "/token",
+		"--proctor-ca=" + egresswire.DecisionPointProctorCAMountPath + "/ca.crt",
+		"--proctor-token=" + egresswire.DecisionPointProctorTokenDir + "/token",
 	}
 	for _, want := range wantArgs {
 		found := false
@@ -2770,11 +2805,11 @@ func TestDecisionPointProctorTLSOptions(t *testing.T) {
 	for _, vm := range dp["volumeMounts"].([]K8sObject) {
 		mounts[vm["name"].(string)] = vm
 	}
-	if m := mounts["proctor-ca"]; m["mountPath"] != decisionPointProctorCAMountPath || m["readOnly"] != true {
-		t.Fatalf("proctor-ca mount = %#v, want readOnly %s", m, decisionPointProctorCAMountPath)
+	if m := mounts["proctor-ca"]; m["mountPath"] != egresswire.DecisionPointProctorCAMountPath || m["readOnly"] != true {
+		t.Fatalf("proctor-ca mount = %#v, want readOnly %s", m, egresswire.DecisionPointProctorCAMountPath)
 	}
-	if m := mounts["proctor-token"]; m["mountPath"] != decisionPointProctorTokenDir || m["readOnly"] != true {
-		t.Fatalf("proctor-token mount = %#v, want readOnly %s", m, decisionPointProctorTokenDir)
+	if m := mounts["proctor-token"]; m["mountPath"] != egresswire.DecisionPointProctorTokenDir || m["readOnly"] != true {
+		t.Fatalf("proctor-token mount = %#v, want readOnly %s", m, egresswire.DecisionPointProctorTokenDir)
 	}
 }
 
@@ -4329,11 +4364,11 @@ func TestNetworkPolicyScopedDNSEgress(t *testing.T) {
 			t.Fatalf("DNS rule to = %#v, want exactly the kube-dns selector + NodeLocal CIDR", to)
 		}
 		sel := asMap(t, to[0]["namespaceSelector"], "namespaceSelector")
-		if got := sel["matchLabels"].(map[string]string)["kubernetes.io/metadata.name"]; got != "kube-system" {
+		if got := matchLabel(t, sel["matchLabels"], "DNS namespaceSelector", "kubernetes.io/metadata.name"); got != "kube-system" {
 			t.Fatalf("DNS namespaceSelector = %#v, want kube-system", sel)
 		}
 		sel = asMap(t, to[0]["podSelector"], "podSelector")
-		if got := sel["matchLabels"].(map[string]string)["k8s-app"]; got != "kube-dns" {
+		if got := matchLabel(t, sel["matchLabels"], "DNS podSelector", "k8s-app"); got != "kube-dns" {
 			t.Fatalf("DNS podSelector = %#v, want k8s-app=kube-dns", sel)
 		}
 		if got := to[1]["ipBlock"].(K8sObject)["cidr"]; got != "169.254.20.10/32" {
@@ -4367,6 +4402,62 @@ func TestNetworkPolicyScopedDNSEgress(t *testing.T) {
 	// Kubernetes-API CIDRs).
 	if _, err := Render(staticDep, staticTC, Options{EgressDNSAllowCIDRs: []string{"not-a-cidr"}}); err == nil {
 		t.Fatal("invalid egress-dns-allow-cidr must fail at render time")
+	}
+}
+
+// TestNetworkPolicyEgresswirePosture is the issue #307 posture review: the
+// render consumes egresswire's DNS/internet rules with the repo's opt-outs
+// (NoNodeLocalDNS, NoPort80), so the rendered NetworkPolicy must keep the
+// pre-swap posture — no implicit TCP 80 on any egress rule (the 0.0.0.0/0
+// internet rule is 443/endpoint-ports only) and no node-local-dns pod peer
+// in the DNS rule — while still carrying the load-bearing 443 and
+// 169.254.20.10/32 allowances.
+func TestNetworkPolicyEgresswirePosture(t *testing.T) {
+	for _, mode := range []string{"", v1alpha1.EgressModeStatic, v1alpha1.EgressModeDynamic} {
+		dep, tc := sampleInputs()
+		if mode != "" {
+			dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: mode}
+		}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render(mode=%q): %v", mode, err)
+		}
+		rules := bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
+		var sawInternet443, sawDNSNodeLocal bool
+		for i, rule := range rules {
+			for _, p := range rule["ports"].([]K8sObject) {
+				proto, _ := p["protocol"].(string)
+				if p["port"] == 80 && (proto == "TCP" || proto == "") {
+					t.Fatalf("mode %q rule %d allows TCP 80 (issue #307 NoPort80 opt-out regressed): %#v", mode, i, rule["ports"])
+				}
+				if p["port"] == 443 {
+					sawInternet443 = true
+				}
+				if p["port"] == 53 {
+					for _, entry := range rule["to"].([]K8sObject) {
+						ipBlock, _ := entry["ipBlock"].(K8sObject)
+						if ipBlock != nil && ipBlock["cidr"] == "169.254.20.10/32" {
+							sawDNSNodeLocal = true
+						}
+					}
+				}
+			}
+			for _, entry := range rule["to"].([]K8sObject) {
+				pod, ok := entry["podSelector"].(K8sObject)
+				if !ok {
+					continue
+				}
+				if matchLabel(t, pod["matchLabels"], fmt.Sprintf("mode %q rule %d", mode, i), "k8s-app") == "node-local-dns" {
+					t.Fatalf("mode %q rule %d has a node-local-dns pod peer (issue #307 NoNodeLocalDNS opt-out regressed): %#v", mode, i, rule["to"])
+				}
+			}
+		}
+		if !sawInternet443 {
+			t.Fatalf("mode %q NetworkPolicy lost the 443 internet allowance", mode)
+		}
+		if !sawDNSNodeLocal {
+			t.Fatalf("mode %q DNS rule lost the 169.254.20.10/32 NodeLocal DNSCache CIDR", mode)
+		}
 	}
 }
 
@@ -4457,11 +4548,10 @@ func TestEgressDocsDenialConvention(t *testing.T) {
 
 	// The vendored configs the doc references must exist (they are the
 	// go:embed render inputs), and the doc must name the parity tests that
-	// guard them.
-	for _, path := range []string{"testdata/envoy-bootstrap.yaml", "testdata/decision-point-server-options.yaml"} {
-		if _, err := os.Stat(path); err != nil {
-			t.Errorf("vendored config %s referenced by docs/ARCHITECTURE.md is missing: %v", path, err)
-		}
+	// guard them. The decision-point server-options payload is no longer
+	// vendored (issue #307: the render source is egresswire itself).
+	if _, err := os.Stat("testdata/envoy-bootstrap.yaml"); err != nil {
+		t.Errorf("vendored config %s referenced by docs/ARCHITECTURE.md is missing: %v", "testdata/envoy-bootstrap.yaml", err)
 	}
 	for _, test := range []string{"TestEnvoyBootstrapParity", "TestEnvoyServerOptionsParity"} {
 		if !strings.Contains(doc, test) {

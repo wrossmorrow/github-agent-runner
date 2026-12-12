@@ -509,42 +509,6 @@ func EgressGateDNSLockdown(namespace string, nameservers []string) (dnsPolicy st
 	}
 }
 
-// buildEgressGateVolumes returns the two pod volumes required when egress-gate
-// tunneling is enabled: the projected ServiceAccount token + SDS document
-// volume (mounted only into envoy) and the gate CA ConfigMap volume (mounted
-// only into envoy).
-func buildEgressGateVolumes(envoyBootstrapCMName string, opts Options) []K8sObject {
-	return []K8sObject{
-		{
-			"name": "egress-gate-token",
-			"projected": K8sObject{
-				"sources": []K8sObject{
-					{
-						"serviceAccountToken": K8sObject{
-							"audience":          opts.EgressGateAudience,
-							"expirationSeconds": 3600,
-							"path":              egressGateTokenFile,
-						},
-					},
-					{
-						"configMap": K8sObject{
-							"name": envoyBootstrapCMName,
-							"items": []K8sObject{
-								{"key": egressGateSDSFile, "path": egressGateSDSFile},
-							},
-						},
-					},
-				},
-			},
-		},
-		{
-			"name": "egress-gate-ca",
-			"configMap": K8sObject{
-				"name": opts.EgressGateCAConfigMap,
-				"items": []K8sObject{
-					{"key": egressGateCAFile, "path": egressGateCAFile},
-				},
-			},
-		},
-	}
-}
+// The egress-gate pod volumes (egress-gate-token / egress-gate-ca) are
+// rendered by egresswire.SidecarVolumes since issue #307; the local
+// buildEgressGateVolumes builder was removed with the sidecar swap.

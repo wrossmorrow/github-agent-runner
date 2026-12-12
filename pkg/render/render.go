@@ -4,6 +4,7 @@
 package render
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,10 @@ import (
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+
+	"github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire"
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
 	"sigs.k8s.io/yaml"
 )
@@ -72,38 +77,11 @@ const (
 	// decisionPointExtProcUDSPath is the pod-private Unix domain socket the
 	// decision-point binds (and envoy dials via a pipe endpoint) for the
 	// default dynamic-mode transport (upstream agentrunner-envoyegress
-	// --extproc-unix-socket, always passed since v0.1.0+).
+	// --extproc-unix-socket, always passed since v0.1.0+). Equal to
+	// egresswire.DecisionPointExtProcUDSPath; kept local because the
+	// dynamic-mode bootstrap endpoint swap (switchExtProcEndpointToSocket)
+	// verifies the pipe path is gone after the swap.
 	decisionPointExtProcUDSPath = "/var/run/decision-point/extproc.sock"
-	// decisionPointExtProcUDSDir is the shared emptyDir mount path for the
-	// UDS: decision-point mounts it writable (readOnlyRootFilesystem: true),
-	// envoy mounts it readOnly; no other container mounts it.
-	decisionPointExtProcUDSDir = "/var/run/decision-point"
-	// decisionPointProctorCAMountPath is where the proctor-ca ConfigMap
-	// (key ca.crt) is mounted in the decision-point container, pinned for the
-	// v0.2.0 authenticated decision-point -> proctor dial. It is deliberately
-	// nested inside the read-only /etc/envoyegress server-options mount (same
-	// pattern the upstream deploy/decision-point.yaml reference manifest
-	// ships); nested mounts are a supported kubelet volumeMount shape.
-	decisionPointProctorCAMountPath = "/etc/envoyegress/proctor-ca"
-	// decisionPointProctorTokenDir is where the projected
-	// serviceAccountToken volume (audience
-	// DefaultEgressProctorTokenAudience, path "token") is mounted in the
-	// decision-point container. Token separation: the projected proctor token
-	// and the kube-api-token API credentials are separate volumes, both
-	// mounted ONLY in decision-point — never envoy, agent, or runner — so a
-	// leaked proctor token cannot authenticate to the Kubernetes API and vice
-	// versa.
-	decisionPointProctorTokenDir = "/var/run/secrets/agentrunner/proctor-token"
-	// envoyHealthPort is the decision-point /healthz port (internal/healthz).
-	envoyHealthPort = 8080
-	// envoySidecarUID/GID is the envoy image's own non-root user; GKE
-	// Autopilot rejects root containers, so the envoy sidecar is pinned to it.
-	envoySidecarUID = 101
-	// decisionPointUID is the decision-point image's non-root user
-	// (USER 65532:65532, matching images/controller/Dockerfile and
-	// addons/usage-sink/Dockerfile); pinned numerically so runAsNonRoot
-	// compliance is self-contained in the pod spec.
-	decisionPointUID = 65532
 	// agentSidecarUID is the numeric uid/gid shared by the agent and
 	// github-auth sidecars: the toolchain images' own user (`USER node`,
 	// images/toolchains/Dockerfile) and the github-auth image's `minter`
@@ -125,18 +103,20 @@ const (
 	envoyBootstrapListenerPort = 10000
 )
 
+// strictPrivateBlockCIDRs and metadataBlockCIDRs are the posture oracle for
+// the internet egress rule: the rule itself is rendered by
+// egresswire.InternetEgressRule (single source of truth since issue #307),
+// and the tests pin the rendered except list against these local copies so
+// an upstream list edit is a visible render diff, not a silent posture
+// change. See egresswire.StrictPrivateBlockCIDRs / egresswire.MetadataBlockCIDRs.
+
 // strictPrivateBlockCIDRs are the ranges --egress-strict-private-block
 // (default-on, EGR-05b) denies by absence (deny-by-absence: the egress rules
 // simply exclude them, and Egress-only NetworkPolicy semantics deny anything
 // not allowed). RFC1918, the full link-local range 169.254.0.0/16 (cloud
 // metadata plus vCenter/ESXi hosts, router UIs, other metadata variants),
 // and CGNAT 100.64.0.0/10 (RFC 6598, common EKS/GKE/Cilium pod and service
-// CIDRs); the outer DNS-rebinding guardrail. Known friction: blanket blocking
-// breaks private-IP gateway/session-sink/MCP endpoints reached directly (they
-// are on NO_PROXY); --egress-private-allow-cidrs carves those ranges back out
-// of the deny list (EGR-05b escape hatch). Dynamic-mode exceptions must also
-// be covered by the configured Kubernetes-API CIDRs and the proctor
-// namespace rule.
+// CIDRs); the outer DNS-rebinding guardrail.
 var strictPrivateBlockCIDRs = []string{
 	"10.0.0.0/8",
 	"172.16.0.0/12",
@@ -150,9 +130,8 @@ var strictPrivateBlockCIDRs = []string{
 // every render (regardless of --egress-strict-private-block): the cloud
 // metadata service (IMDS) and the common EKS Pod Identity / AWS NodeLocal
 // link-local endpoints a compromised agent could reach directly, bypassing
-// the Envoy proxy (EGR-04). Keep the list easy to extend; unlike
-// strictPrivateBlockCIDRs this never conflicts with RFC1918 private
-// endpoints.
+// the Envoy proxy (EGR-04). Unlike strictPrivateBlockCIDRs this never
+// conflicts with RFC1918 private endpoints.
 var metadataBlockCIDRs = []string{
 	"169.254.169.254/32", // EC2/GCP/Azure IMDS
 	"169.254.170.2/32",   // EKS Pod Identity / AWS NodeLocal pattern
@@ -160,12 +139,18 @@ var metadataBlockCIDRs = []string{
 }
 
 // Vendored configs from wrossmorrow/agentrunner-envoyegress: envoyBootstrapYAML
-// and decisionPointServerOptionsYAML are kept verbatim in
-// pkg/render/testdata with parity tests (they remain the canonical dynamic-
-// mode payloads). The static-mode bootstrap render and the gate/static
-// bootstrap surfaces live in the upstream pkg/egresswire Go package
-// (imported since issue #306); only the netpol/sidecar/volume builders and
-// the dynamic-mode render-time mutations remain local until a later part.
+// is kept verbatim in pkg/render/testdata with a parity test (it remains the
+// canonical dynamic-mode payload; its render-time access-log/endpoint-swap
+// mutations stay local). The static-mode bootstrap render and the gate/
+// static bootstrap surfaces live in the upstream pkg/egresswire Go package
+// (imported since issue #306), and since issue #307 the decision-point/envoy
+// sidecar, volume, server-options payload, and the internet/DNS NetworkPolicy
+// rule builders come from egresswire too (DecisionPointContainer,
+// EnvoyContainer, SidecarVolumes, DecisionPointServerOptionsForTCP,
+// InternetEgressRule, ScopedDNSRuleWithOptions); only consumer-specific
+// composition (pod selectors, ingress posture, policy metadata, gate/cluster
+// -endpoint/proctor/Kubernetes-API rules) remains local, per egresswire's
+// package contract.
 //
 //   - envoyBootstrapYAML is the Envoy bootstrap payload of upstream
 //     deploy/envoy/proctor-bootstrap.yaml: a static, policy-free forward-proxy
@@ -173,16 +158,9 @@ var metadataBlockCIDRs = []string{
 //     the pod-private Unix socket pipe endpoint (the default topology since
 //     upstream v0.1.0+; the loopback TCP shape is a render-time swap for the
 //     explicit extProcUnixSocket: false opt-out).
-//   - decisionPointServerOptionsYAML is the options.yaml payload of upstream
-//     deploy/decision-point.yaml, keeping extproc_port pinned to the settled
-//     8443 contract with all SDK ServerOptions fields spelled out (the SDK
-//     replaces defaults wholesale).
 
 //go:embed testdata/envoy-bootstrap.yaml
 var envoyBootstrapYAML string
-
-//go:embed testdata/decision-point-server-options.yaml
-var decisionPointServerOptionsYAML string
 
 // envoyStdoutAccessLogEntry returns the stdout JSON access_log entry the
 // Envoy HttpConnectionManager emits in both egress modes (EGR-00 item 3:
@@ -779,7 +757,10 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 		if err != nil {
 			return nil, err
 		}
-		decisionPointOptionsCM = buildDecisionPointServerOptionsConfigMap(dep, ns)
+		decisionPointOptionsCM, err = buildDecisionPointServerOptionsConfigMap(dep, ns)
+		if err != nil {
+			return nil, err
+		}
 		_, endpointPorts, clusterEndpoints = egressDomainsAndPorts(dep, tc, mcps, opts)
 		// The decision-point sidecar reports to the central proctor from the
 		// agent pod, so its port must be allowed by the egress NetworkPolicy
@@ -1266,13 +1247,21 @@ func decisionPointRoleName(dep *v1alpha1.AgenticRunnerDeployment) string {
 }
 
 // buildDecisionPointServerOptionsConfigMap renders the decision-point
-// server-options ConfigMap (vendored upstream options.yaml payload) pinning
-// extproc_port to the settled 8443 contract with all SDK ServerOptions fields
-// spelled out (ServerOptions replaces defaults wholesale). The default UDS
-// transport ignores extproc_port; the pin remains for the explicit
-// extProcUnixSocket: false TCP opt-out, whose bootstrap endpoint targets
-// 127.0.0.1:8443.
-func buildDecisionPointServerOptionsConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns string) K8sObject {
+// server-options ConfigMap via egresswire.DecisionPointServerOptionsForTCP:
+// extproc_port pinned to the settled 8443 contract with all SDK ServerOptions
+// fields spelled out (ServerOptions replaces defaults wholesale). The payload
+// carries the same SDK ServerOptions field values as the pre-swap vendored
+// options.yaml; only the leading comment block and trailing newline differ
+// (TestEnvoyServerOptionsParity pins the five SDK ServerOptions fields,
+// not byte identity). This repo renders it in BOTH transports:
+// the default UDS transport ignores extproc_port; the pin remains for the
+// explicit extProcUnixSocket: false TCP opt-out, whose bootstrap endpoint
+// targets 127.0.0.1:8443.
+func buildDecisionPointServerOptionsConfigMap(dep *v1alpha1.AgenticRunnerDeployment, ns string) (K8sObject, error) {
+	payload, err := egresswire.DecisionPointServerOptionsForTCP(envoyExtProcPort)
+	if err != nil {
+		return nil, fmt.Errorf("render decision-point server options: %w", err)
+	}
 	return K8sObject{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
@@ -1282,108 +1271,267 @@ func buildDecisionPointServerOptionsConfigMap(dep *v1alpha1.AgenticRunnerDeploym
 			"labels":    commonLabels(dep),
 		},
 		"data": map[string]string{
-			"options.yaml": decisionPointServerOptionsYAML,
+			"options.yaml": payload,
+		},
+	}, nil
+}
+
+// sidecarOptionsForRender maps consumer Options onto the upstream
+// egresswire.SidecarOptions — the shared contract that drives
+// egresswire.SidecarVolumes, DecisionPointContainer, and EnvoyContainer
+// (issue #307). The ConfigMap-name fields (BootstrapConfigMapName /
+// ServerOptionsConfigMapName) and ExtProcTCP are transport/volume-specific
+// and are set by the callers; container builders never read the ConfigMap
+// names. Consumer-specific composition (pod selectors, ingress posture,
+// policy metadata) stays local: egresswire owns the sidecar containers,
+// volumes, and mounts, per its package contract.
+func sidecarOptionsForRender(opts Options) egresswire.SidecarOptions {
+	sopts := egresswire.SidecarOptions{
+		DecisionPointImage: opts.DefaultDecisionPointImage,
+		EnvoyImage:         opts.DefaultEnvoyImage,
+		ImagePullPolicy:    corev1.PullPolicy(opts.ImagePullPolicy),
+		ProctorAddress:     opts.EgressProctorAddress,
+		// This repo pins explicit sizing on every helper sidecar
+		// (smallContainerResources rationale): GKE Autopilot would otherwise
+		// default each container to 500m/2Gi/1Gi. The ephemeral-storage
+		// entries are consumer-specific; upstream defaults omit them.
+		DecisionPointResources: sidecarResourceRequirements(
+			"50m", "64Mi", "128Mi", "250m", "256Mi", "256Mi"),
+		EnvoyResources: sidecarResourceRequirements(
+			"100m", "128Mi", "128Mi", "500m", "512Mi", "256Mi"),
+		ProctorCAConfigMapName: opts.EgressProctorCAConfigMap,
+	}
+	if opts.egressGateEnabled() {
+		sopts.Gate = egresswire.GateOptions{
+			Address:     opts.EgressGateAddress,
+			Namespace:   opts.EgressGateNamespace,
+			CAConfigMap: opts.EgressGateCAConfigMap,
+			Audience:    opts.EgressGateAudience,
+		}
+	}
+	return sopts
+}
+
+// sidecarResourceRequirements builds the explicit resources block of an
+// enforcement sidecar (GKE Autopilot: sidecars need explicit sizing, see
+// smallContainerResources).
+func sidecarResourceRequirements(cpuReq, memReq, ephemeralReq, cpuLim, memLim, ephemeralLim string) *corev1.ResourceRequirements {
+	return &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:              resource.MustParse(cpuReq),
+			corev1.ResourceMemory:           resource.MustParse(memReq),
+			corev1.ResourceEphemeralStorage: resource.MustParse(ephemeralReq),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:              resource.MustParse(cpuLim),
+			corev1.ResourceMemory:           resource.MustParse(memLim),
+			corev1.ResourceEphemeralStorage: resource.MustParse(ephemeralLim),
 		},
 	}
 }
 
-// buildEnvoyBootstrapVolume returns the per-deployment Envoy bootstrap
-// volume (key remapped to the bootstrap.yaml path envoy loads).
-func buildEnvoyBootstrapVolume(bootstrapCMName string) K8sObject {
-	return K8sObject{
-		"name": "envoy-bootstrap",
-		"configMap": K8sObject{
-			"name": bootstrapCMName,
-			"items": []K8sObject{
-				{"key": "envoy.yaml", "path": "bootstrap.yaml"},
-			},
-		},
+// egresswireObject renders one typed upstream builder result (egresswire's
+// corev1 containers/volumes and networkingv1 rules) into the K8sObject map
+// representation the Bundle carries. Integral JSON numbers are normalized
+// back to int so rendered manifests and in-memory consumers see the same
+// concrete types the local literal builders always produced. A marshal or
+// decode failure is unreachable for the builders' fixed shapes and is
+// treated as a programming error.
+func egresswireObject(v any) K8sObject {
+	data, err := json.Marshal(v)
+	if err != nil {
+		panic(fmt.Sprintf("render: marshal upstream %T: %v", v, err))
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var obj K8sObject
+	if err := dec.Decode(&obj); err != nil {
+		panic(fmt.Sprintf("render: decode upstream %T: %v", v, err))
+	}
+	for k, val := range obj {
+		obj[k] = jsonNumbersToInt(val)
+	}
+	return obj
+}
+
+// egresswireObjects renders a typed upstream list into K8sObject maps.
+func egresswireObjects[V any](list []V) []K8sObject {
+	out := make([]K8sObject, 0, len(list))
+	for _, v := range list {
+		out = append(out, egresswireObject(v))
+	}
+	return out
+}
+
+// jsonNumbersToInt rewrites the json.Number values produced by a UseNumber
+// decode into Go ints (integral values) or float64s, so downstream
+// consumers see the same concrete types as the pre-swap local literals.
+// Homogeneous object lists are normalized to []K8sObject (the Bundle's
+// convention for nested list fields like volumeMounts/ports/items/sources)
+// and homogeneous string lists to []string (args/command), keeping
+// assertions and downstream tooling unchanged.
+func jsonNumbersToInt(v any) any {
+	switch t := v.(type) {
+	case json.Number:
+		if i, err := t.Int64(); err == nil {
+			return int(i)
+		}
+		f, err := t.Float64()
+		if err != nil {
+			panic(fmt.Sprintf("render: non-numeric JSON number %q", t.String()))
+		}
+		return f
+	case map[string]any:
+		for k, val := range t {
+			t[k] = jsonNumbersToInt(val)
+		}
+		return t
+	case []any:
+		converted := make([]any, len(t))
+		allObjects := len(t) > 0
+		allStrings := len(t) > 0
+		for i, val := range t {
+			converted[i] = jsonNumbersToInt(val)
+			if _, ok := converted[i].(map[string]any); !ok {
+				allObjects = false
+			}
+			if _, ok := converted[i].(string); !ok {
+				allStrings = false
+			}
+		}
+		if allObjects {
+			objs := make([]K8sObject, len(t))
+			for i := range converted {
+				objs[i] = converted[i].(K8sObject)
+			}
+			return objs
+		}
+		if allStrings {
+			// Homogeneous string lists (args/command/capability drops) render
+			// as []string, matching the pre-swap local literals.
+			strs := make([]string, len(t))
+			for i := range converted {
+				strs[i] = converted[i].(string)
+			}
+			return strs
+		}
+		return converted
+	default:
+		return v
 	}
 }
 
-// buildEnvoyEgressVolumes returns the pod volumes the dynamic-mode envoy
-// sidecar pair needs: the decision-point server-options ConfigMap, the
-// per-deployment Envoy bootstrap ConfigMap (key remapped to the bootstrap.yaml
-// path envoy loads), the projected kube-api-token volume carrying the full
-// client-go InClusterConfig trio, and the v0.2.0 authenticated proctor-dial
-// pair: the proctor-ca ConfigMap (ca.crt, CA pin for the decision-point ->
-// proctor TLS dial) and the proctor-token projected volume (audience-scoped
-// ServiceAccount token for proctor TokenReview auth). The projected
-// kube-api-token, proctor-ca, and proctor-token volumes are mounted ONLY in
-// the decision-point container.
+// legacySidecarVolumeOrder is the volume order the rendered manifests
+// carried before the pkg/egresswire swap (issue #307). egresswire.
+// SidecarVolumes emits its own stable order; the reorder preserves the
+// pre-swap volume order in the rendered manifests with no behavior impact —
+// Kubernetes does not care about volume order.
+var legacySidecarVolumeOrder = []string{
+	"server-options",
+	"envoy-bootstrap",
+	"proctor-ca",
+	"proctor-token",
+	"kube-api-token",
+	"decision-point-extproc",
+	"egress-gate-token",
+	"egress-gate-ca",
+}
+
+// reorderSidecarVolumes stably sorts upstream volumes into the legacy
+// rendered order (names outside the legacy list sort last, keeping their
+// relative order).
+func reorderSidecarVolumes(vols []K8sObject) []K8sObject {
+	rank := func(v K8sObject) int {
+		name, _ := v["name"].(string)
+		for i, n := range legacySidecarVolumeOrder {
+			if n == name {
+				return i
+			}
+		}
+		return len(legacySidecarVolumeOrder)
+	}
+	sort.SliceStable(vols, func(i, j int) bool { return rank(vols[i]) < rank(vols[j]) })
+	return vols
+}
+
+// reorderDecisionPointMounts restores the legacy decision-point container
+// mount order (server-options, kube-api-token, proctor-ca, proctor-token,
+// then the extproc UDS emptyDir last) for the same byte-identity
+// constraint as reorderSidecarVolumes: upstream mounts the extproc
+// directory second, the pre-swap render carried it last.
+func reorderDecisionPointMounts(mounts []corev1.VolumeMount) []corev1.VolumeMount {
+	legacy := []string{"server-options", "kube-api-token", "proctor-ca", "proctor-token", "decision-point-extproc"}
+	rank := func(m corev1.VolumeMount) int {
+		for i, n := range legacy {
+			if n == m.Name {
+				return i
+			}
+		}
+		return len(legacy)
+	}
+	sort.SliceStable(mounts, func(i, j int) bool { return rank(mounts[i]) < rank(mounts[j]) })
+	return mounts
+}
+
+// sidecarVolumesForRender returns the envoy sidecar-pair volumes via
+// egresswire.SidecarVolumes. Dynamic mode keeps the full set — server-options,
+// envoy bootstrap, the projected credential volumes (kube-api-token with the
+// full client-go InClusterConfig trio; the proctor-ca/proctor-token
+// authenticated-dial pair, mounted ONLY in decision-point), and in the UDS
+// transport the pod-private decision-point-extproc emptyDir (decision-point
+// mounts it writable, envoy read-only; no other container sees it) —
+// reordered into the legacy manifest order; static mode keeps only the
+// envoy-shaped subset (bootstrap ConfigMap + optional gate volumes),
+// matching the pre-swap local builders byte-for-byte. It also restores the
+// consumer-configurable proctor token audience: egresswire pins
+// DefaultProctorTokenAudience on the projected volume, while this repo lets
+// Options.EgressProctorTokenAudience override it (consumer-specific
+// composition stays local).
 //
 // No NetworkPolicy rule backs either proctor volume: the TLS dial rides the
 // existing namespace-scoped proctor :8443 rule, and the projected audience
-// token is issued by the kubelet (no Kubernetes API egress) — do not "helpfully"
-// widen any egress rule for these volumes (pinned by
+// token is issued by the kubelet (no Kubernetes API egress) — do not
+// "helpfully" widen any egress rule for these volumes (pinned by
 // TestDynamicProctorTLSChannelNetworkPolicyUnchanged).
-func buildEnvoyEgressVolumes(bootstrapCMName, serverOptionsCMName string, opts Options) []K8sObject {
-	return []K8sObject{
-		{
-			"name":      "server-options",
-			"configMap": K8sObject{"name": serverOptionsCMName},
-		},
-		buildEnvoyBootstrapVolume(bootstrapCMName),
-		{
-			"name": "proctor-ca",
-			"configMap": K8sObject{
-				"name": opts.EgressProctorCAConfigMap,
-				"items": []K8sObject{
-					{"key": "ca.crt", "path": "ca.crt"},
-				},
-			},
-		},
-		{
-			"name": "proctor-token",
-			"projected": K8sObject{
-				"sources": []K8sObject{
-					{
-						"serviceAccountToken": K8sObject{
-							"audience":          opts.EgressProctorTokenAudience,
-							"expirationSeconds": 3600,
-							"path":              "token",
-						},
-					},
-				},
-			},
-		},
-		{
-			"name": "kube-api-token",
-			"projected": K8sObject{
-				// All three files client-go's InClusterConfig() reads out of the
-				// mount directory — not just the token: a projected
-				// serviceAccountToken source alone yields only the token file,
-				// and InClusterConfig() fails before any request when ca.crt or
-				// namespace is missing.
-				"sources": []K8sObject{
-					{
-						"serviceAccountToken": K8sObject{
-							"expirationSeconds": 3600,
-							"path":              "token",
-						},
-					},
-					{
-						"configMap": K8sObject{
-							"name": "kube-root-ca.crt",
-							"items": []K8sObject{
-								{"key": "ca.crt", "path": "ca.crt"},
-							},
-						},
-					},
-					{
-						"downwardAPI": K8sObject{
-							"items": []K8sObject{
-								{
-									"path":     "namespace",
-									"fieldRef": K8sObject{"fieldPath": "metadata.namespace"},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
+func sidecarVolumesForRender(bootstrapCMName, serverOptionsCMName string, extProcUDS bool, opts Options, dynamic bool) []K8sObject {
+	sopts := sidecarOptionsForRender(opts)
+	sopts.ExtProcTCP = !extProcUDS
+	sopts.BootstrapConfigMapName = bootstrapCMName
+	sopts.ServerOptionsConfigMapName = serverOptionsCMName
+	vols := egresswireObjects(egresswire.SidecarVolumes(sopts))
+	if !dynamic {
+		// Static mode: the envoy sidecar only mounts its own bootstrap (plus
+		// the gate volumes when gating); no server-options, no projected
+		// decision-point credentials.
+		keep := map[string]bool{
+			egresswire.VolumeNameEnvoyBootstrap:  true,
+			egresswire.VolumeNameEgressGateToken: true,
+			egresswire.VolumeNameEgressGateCA:    true,
+		}
+		var out []K8sObject
+		for _, v := range vols {
+			if keep[v["name"].(string)] {
+				out = append(out, v)
+			}
+		}
+		return out
 	}
+	if opts.EgressProctorTokenAudience != egresswire.DefaultProctorTokenAudience {
+		for _, v := range vols {
+			if v["name"] != egresswire.VolumeNameProctorToken {
+				continue
+			}
+			projected, _ := v["projected"].(K8sObject)
+			sources, _ := projected["sources"].([]K8sObject)
+			if len(sources) != 1 {
+				continue
+			}
+			if sat, ok := sources[0]["serviceAccountToken"].(K8sObject); ok {
+				sat["audience"] = opts.EgressProctorTokenAudience
+			}
+		}
+	}
+	return reorderSidecarVolumes(vols)
 }
 
 // smallContainerResources builds an explicit resources block for a helper
@@ -1409,219 +1557,37 @@ func smallContainerResources(cpuReq, memReq, ephemeralReq, cpuLim, memLim, ephem
 }
 
 // buildDecisionPointSidecar renders the decision-point ext_proc native sidecar
-// (initContainer with restartPolicy: Always, first in the sidecar pair).
-// In the default UDS mode there is no TCP listener at all: the binary binds
-// the pod-private Unix socket *before* /healthz (upstream agentrunner-envoyegress
-// #80 contract), so the startupProbe is an httpGet /healthz check — a green
-// health check is a valid envoy cold-start gate. Only the explicit
-// extProcUnixSocket: false TCP opt-out restores the legacy shape: kubelet
-// still only waits on the previous sidecar's startupProbe, and the binary
-// binds /healthz before the gRPC listener there, so the startupProbe targets
-// the ext_proc port (8443, safe as tcpSocket: decision-point binds the pod
-// IP). Caller identity
-// (EGRESS_NAMESPACE / EGRESS_SERVICE_ACCOUNT / EGRESS_INSTANCE_ID) comes from
-// the downward API: empty identity denies every non-static host, so the render
-// must populate them.
+// (initContainer with restartPolicy: Always, first in the sidecar pair) via
+// the upstream egresswire.DecisionPointContainer builder (issue #307):
+// args, ports, probes, security context, identity env, and mounts all come
+// from egresswire, with the consumer-settled image, resources, allowlist, and
+// transport supplied here. The byte-identity reorder keeps the extproc UDS
+// mount last (upstream mounts it second); see reorderDecisionPointMounts.
+// Caller identity (EGRESS_NAMESPACE / EGRESS_SERVICE_ACCOUNT / EGRESS_
+// INSTANCE_ID) comes from the downward API inside egresswire: empty identity
+// denies every non-static host, so the render must populate them.
 func buildDecisionPointSidecar(allowlist []string, opts Options, extProcUDS bool) K8sObject {
-	args := make([]string, 0, len(allowlist)+4)
-	for _, h := range allowlist {
-		args = append(args, "--allow="+h)
-	}
-	args = append(args,
-		"--health-addr=:8080",
-		"--server-options=/etc/envoyegress/options.yaml",
-		"--proctor-address="+opts.EgressProctorAddress,
-		// v0.2.0 authenticated decision-point -> proctor dial: the CA pin and
-		// the audience-scoped projected token are REQUIRED (upstream removed
-		// the plaintext fallback and the binary fails at startup without the
-		// pair) — no toggle.
-		"--proctor-ca="+decisionPointProctorCAMountPath+"/ca.crt",
-		"--proctor-token="+decisionPointProctorTokenDir+"/token",
-	)
-	if extProcUDS {
-		// The UDS flag flips the binary to the socket transport; the socket
-		// stays at the binary's 0666 default so envoy (uid 101) reaches it
-		// without a pod fsGroup. options.yaml's extproc_port is ignored in
-		// socket mode (it only configures the SDK TCP path).
-		args = append(args, "--extproc-unix-socket="+decisionPointExtProcUDSPath)
-	}
-	ports := []K8sObject{
-		{"name": "health", "containerPort": envoyHealthPort, "protocol": "TCP"},
-	}
-	if !extProcUDS {
-		ports = append([]K8sObject{
-			{"name": "grpc-extproc", "containerPort": envoyExtProcPort, "protocol": "TCP"},
-		}, ports...)
-	}
-	// Cold-start ordering gate for the native-sidecar pair: kubelet waits on
-	// this startupProbe before starting envoy (readiness probes do not gate
-	// sidecar ordering). In the default UDS mode the socket binds before
-	// /healthz, so the httpGet /healthz probe is the valid gate; in the TCP
-	// opt-out the ext_proc gRPC listener binds after /healthz, so the probe
-	// must target the ext_proc port there.
-	startupProbe := K8sObject{
-		"periodSeconds":    2,
-		"failureThreshold": 15,
-	}
-	if extProcUDS {
-		startupProbe["httpGet"] = K8sObject{"path": "/healthz", "port": "health"}
-	} else {
-		startupProbe["tcpSocket"] = K8sObject{"port": "grpc-extproc"}
-	}
-	volumeMounts := []K8sObject{
-		{"name": "server-options", "mountPath": "/etc/envoyegress", "readOnly": true},
-		// The projected API credentials are mounted ONLY in decision-point
-		// (the sole container that talks to the Kubernetes API).
-		{"name": "kube-api-token", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount", "readOnly": true},
-		// v0.2.0 proctor-dial credentials, mounted ONLY in decision-point
-		// (token separation: envoy/agent/runner never see the CA pin or the
-		// audience-scoped proctor token). The CA mount nests inside the
-		// read-only /etc/envoyegress server-options mount — the same shape
-		// upstream deploy/decision-point.yaml ships.
-		{"name": "proctor-ca", "mountPath": decisionPointProctorCAMountPath, "readOnly": true},
-		{"name": "proctor-token", "mountPath": decisionPointProctorTokenDir, "readOnly": true},
-	}
-	if extProcUDS {
-		// Writable mount: the decision-point creates the socket in this
-		// directory (readOnlyRootFilesystem: true would otherwise block it).
-		volumeMounts = append(volumeMounts, K8sObject{
-			"name":      "decision-point-extproc",
-			"mountPath": decisionPointExtProcUDSDir,
-		})
-	}
-	return K8sObject{
-		"name":            "decision-point",
-		"image":           opts.DefaultDecisionPointImage,
-		"imagePullPolicy": opts.ImagePullPolicy,
-		"restartPolicy":   "Always",
-		"args":            args,
-		"resources":       smallContainerResources("50m", "64Mi", "128Mi", "250m", "256Mi", "256Mi"),
-		"ports":           ports,
-		"securityContext": K8sObject{
-			"allowPrivilegeEscalation": false,
-			"readOnlyRootFilesystem":   true,
-			"runAsNonRoot":             true,
-			"runAsUser":                decisionPointUID,
-			"runAsGroup":               decisionPointUID,
-			"capabilities":             K8sObject{"drop": []string{"ALL"}},
-		},
-		"env": []K8sObject{
-			{
-				"name": "EGRESS_NAMESPACE",
-				"valueFrom": K8sObject{
-					"fieldRef": K8sObject{"fieldPath": "metadata.namespace"},
-				},
-			},
-			{
-				"name": "EGRESS_SERVICE_ACCOUNT",
-				"valueFrom": K8sObject{
-					"fieldRef": K8sObject{"fieldPath": "spec.serviceAccountName"},
-				},
-			},
-			{
-				"name": "EGRESS_INSTANCE_ID",
-				"valueFrom": K8sObject{
-					"fieldRef": K8sObject{"fieldPath": "metadata.name"},
-				},
-			},
-		},
-		"startupProbe": startupProbe,
-		"readinessProbe": K8sObject{
-			"httpGet":             K8sObject{"path": "/healthz", "port": "health"},
-			"initialDelaySeconds": 2,
-			"periodSeconds":       10,
-		},
-		"livenessProbe": K8sObject{
-			"httpGet":             K8sObject{"path": "/healthz", "port": "health"},
-			"initialDelaySeconds": 10,
-			"periodSeconds":       20,
-		},
-		"volumeMounts": volumeMounts,
-	}
+	sopts := sidecarOptionsForRender(opts)
+	sopts.AllowHosts = allowlist
+	sopts.ExtProcTCP = !extProcUDS
+	c := egresswire.DecisionPointContainer(sopts)
+	c.VolumeMounts = reorderDecisionPointMounts(c.VolumeMounts)
+	return egresswireObject(c)
 }
 
 // buildEnvoySidecar renders the Envoy forward-proxy native sidecar (init
 // Container with restartPolicy: Always, second in the sidecar pair, after
-// decision-point). Envoy binds loopback only (127.0.0.1:<port>), so its
-// startup/readiness checks must be exec probes dialing the loopback listener —
-// a tcpSocket probe dials the pod IP and fails on GKE. Envoy is pinned to the
-// image's own non-root uid/gid (GKE Autopilot rejects root containers). In
-// the default UDS mode envoy additionally mounts the decision-point's
-// pod-private ext_proc socket directory read-only (the TCP opt-out has no
-// socket volume).
+// decision-point) via the upstream egresswire.EnvoyContainer builder (issue
+// #307). Envoy binds loopback only (127.0.0.1:10000), so its startup/
+// readiness checks are exec probes dialing the loopback listener. In static
+// mode the render passes extProcUDS=false, which selects the no-socket
+// mount shape (the TCP transport flag is the only UDS/opt-out axis the
+// mount/volume builders know about; a static-mode envoy simply has no
+// decision-point to talk to).
 func buildEnvoySidecar(opts Options, extProcUDS bool) K8sObject {
-	execProbe := K8sObject{
-		"exec": K8sObject{
-			"command": []string{
-				"/usr/bin/bash",
-				"-c",
-				fmt.Sprintf("exec 3<>/dev/tcp/127.0.0.1/%d", opts.EgressProxyPort),
-			},
-		},
-	}
-	startupProbe := K8sObject{
-		"exec":             execProbe["exec"],
-		"periodSeconds":    2,
-		"failureThreshold": 30,
-	}
-	readinessProbe := K8sObject{
-		"exec":          execProbe["exec"],
-		"periodSeconds": 10,
-	}
-	return K8sObject{
-		"name":            "envoy",
-		"image":           opts.DefaultEnvoyImage,
-		"imagePullPolicy": opts.ImagePullPolicy,
-		"restartPolicy":   "Always",
-		"resources":       smallContainerResources("100m", "128Mi", "128Mi", "500m", "512Mi", "256Mi"),
-		// Explicit command: do not rely on the image's default entrypoint.
-		"command": []string{"envoy"},
-		"args":    []string{"-c", "/etc/envoy/bootstrap.yaml"},
-		"securityContext": K8sObject{
-			"runAsUser":                envoySidecarUID,
-			"runAsGroup":               envoySidecarUID,
-			"runAsNonRoot":             true,
-			"allowPrivilegeEscalation": false,
-			"readOnlyRootFilesystem":   true,
-			"capabilities":             K8sObject{"drop": []string{"ALL"}},
-		},
-		"startupProbe":   startupProbe,
-		"readinessProbe": readinessProbe,
-		"volumeMounts":   envoyVolumeMounts(opts, extProcUDS),
-	}
-}
-
-// envoyVolumeMounts returns the envoy sidecar's volumeMounts: its bootstrap
-// ConfigMap, plus — in the default UDS mode — the decision-point's ext_proc socket
-// directory mounted read-only, plus — when egress-gate tunneling (EGR-01) is
-// enabled — the projected ServiceAccount token + SDS document directory and
-// the gate CA ConfigMap (both read-only, mounted ONLY into envoy).
-func envoyVolumeMounts(opts Options, extProcUDS bool) []K8sObject {
-	mounts := []K8sObject{
-		{"name": "envoy-bootstrap", "mountPath": "/etc/envoy", "readOnly": true},
-	}
-	if extProcUDS {
-		mounts = append(mounts, K8sObject{
-			"name":      "decision-point-extproc",
-			"mountPath": decisionPointExtProcUDSDir,
-			"readOnly":  true,
-		})
-	}
-	if opts.egressGateEnabled() {
-		mounts = append(mounts,
-			K8sObject{
-				"name":      "egress-gate-token",
-				"mountPath": egressGateTokenDir,
-				"readOnly":  true,
-			},
-			K8sObject{
-				"name":      "egress-gate-ca",
-				"mountPath": egressGateCADir,
-				"readOnly":  true,
-			},
-		)
-	}
-	return mounts
+	sopts := sidecarOptionsForRender(opts)
+	sopts.ExtProcTCP = !extProcUDS
+	return egresswireObject(egresswire.EnvoyContainer(sopts))
 }
 
 // agentrunnerContainerSecurityContext renders the EGR-09 container
@@ -1666,26 +1632,14 @@ func buildAutoscalingRunnerSet(
 		{"name": "gh-token", "emptyDir": K8sObject{"medium": "Memory"}},
 		{"name": "agent-config", "configMap": K8sObject{"name": agentCMName}},
 	}
-	if dynamic {
-		volumes = append(volumes, buildEnvoyEgressVolumes(envoyBootstrapCMName, decisionPointServerOptionsConfigMapName(dep), opts)...)
-		if extProcUDS {
-			// Pod-private ext_proc socket: decision-point mounts it writable
-			// (it creates the socket there), envoy mounts it read-only. No
-			// other container mounts this volume (the runner/agent/github-auth
-			// containers never see the ext_proc transport).
-			volumes = append(volumes, K8sObject{
-				"name":     "decision-point-extproc",
-				"emptyDir": K8sObject{},
-			})
-		}
-	} else {
-		// Static mode: the envoy sidecar only mounts its own bootstrap; no
-		// server-options and no kube-api-token volume.
-		volumes = append(volumes, buildEnvoyBootstrapVolume(envoyBootstrapCMName))
-	}
-	if opts.egressGateEnabled() {
-		volumes = append(volumes, buildEgressGateVolumes(envoyBootstrapCMName, opts)...)
-	}
+	// Envoy sidecar-pair volumes via egresswire.SidecarVolumes (issue #307):
+	// dynamic mode renders the full set — server-options, the bootstrap
+	// ConfigMap (envoy.yaml -> bootstrap.yaml remap), the projected credential
+	// volumes, and in the UDS transport the pod-private ext_proc socket
+	// emptyDir (decision-point mounts it writable, envoy read-only; no other
+	// container sees it) — plus the gate credential volumes when gating; static
+	// mode keeps only the envoy-shaped subset (bootstrap + gate volumes).
+	volumes = append(volumes, sidecarVolumesForRender(envoyBootstrapCMName, decisionPointServerOptionsConfigMapName(dep), extProcUDS, opts, dynamic)...)
 
 	// Every render points runner-side clients at the Envoy loopback listener
 	// (EgressProxyPort, pinned to the bootstrap's hard-coded 10000).
@@ -2396,107 +2350,11 @@ func strictPrivateBlockEnabled(opts Options) bool {
 	return opts.EgressStrictPrivateBlock == nil || *opts.EgressStrictPrivateBlock
 }
 
-// carveAllowedCIDRs removes the IP ranges covered by allow from each CIDR in
-// block, splitting block entries via CIDR math when an allow only overlaps
-// them partially (allowing 10.1.0.0/16 replaces 10.0.0.0/8 with the /8-minus-
-// /16 sibling CIDRs; an allow covering a whole block CIDR drops it entirely).
-// Invalid allow entries — and entries whose mask is not pure IPv4 (IPv4-mapped
-// IPv6 forms like ::ffff:10.0.0.0/104 carry a 16-byte mask that breaks the
-// bisection math) — are ignored; when no allow parses, block is returned
-// unchanged (caller-visible CIDR strings are preserved verbatim).
-func carveAllowedCIDRs(block, allow []string) []string {
-	allows := make([]*net.IPNet, 0, len(allow))
-	for _, a := range allow {
-		// Skip non-IPv4 masks: IPv4-mapped forms such as ::ffff:10.0.0.0/104
-		// parse fine and pass the To4() family check but carry a 16-byte mask
-		// with Ones()>32, which breaks the bisection in subtractOne.
-		_, ipNet, err := net.ParseCIDR(strings.TrimSpace(a))
-		if err != nil || len(ipNet.Mask) != net.IPv4len {
-			continue
-		}
-		allows = append(allows, ipNet)
-	}
-	if len(allows) == 0 {
-		return block
-	}
-	var out []string
-	for _, b := range block {
-		_, ipNet, err := net.ParseCIDR(strings.TrimSpace(b))
-		if err != nil {
-			out = append(out, b)
-			continue
-		}
-		out = append(out, subtractCIDRs(ipNet, allows)...)
-	}
-	return out
-}
-
-// subtractCIDRs returns the CIDR strings of base minus every range in allows.
-func subtractCIDRs(base *net.IPNet, allows []*net.IPNet) []string {
-	pieces := []*net.IPNet{base}
-	for _, a := range allows {
-		var next []*net.IPNet
-		for _, p := range pieces {
-			next = append(next, subtractOne(p, a)...)
-		}
-		pieces = next
-	}
-	out := make([]string, 0, len(pieces))
-	for _, p := range pieces {
-		out = append(out, p.String())
-	}
-	return out
-}
-
-// subtractOne returns p minus a: p unchanged when they are disjoint, nothing
-// when a covers p, otherwise p bisected recursively (prefixes are either
-// nested or disjoint, so an intersecting pair where a does not cover p means
-// p strictly contains a).
-func subtractOne(p, a *net.IPNet) []*net.IPNet {
-	if !ipNetsIntersect(p, a) {
-		return []*net.IPNet{p}
-	}
-	if ipNetContains(a, p) {
-		return nil
-	}
-	low, high := splitCIDRInHalf(p)
-	return append(subtractOne(low, a), subtractOne(high, a)...)
-}
-
-// splitCIDRInHalf bisects a CIDR into its two sibling /+1 subnets.
-func splitCIDRInHalf(p *net.IPNet) (*net.IPNet, *net.IPNet) {
-	low := p.IP.Mask(p.Mask)
-	ones, bits := p.Mask.Size()
-	high := make(net.IP, len(low))
-	copy(high, low)
-	high[ones/8] |= 1 << (7 - uint(ones%8))
-	mask := net.CIDRMask(ones+1, bits)
-	return &net.IPNet{IP: low, Mask: mask}, &net.IPNet{IP: high, Mask: mask}
-}
-
-// ipNetContains reports whether outer fully covers inner (same family only).
-// The base-address check alone is insufficient: an allow CIDR with a longer
-// prefix (e.g. 10.0.0.0/16) contains the base address of a larger block
-// (10.0.0.0/8) without covering it, so outer's prefix must be at least as
-// long as inner's for full containment.
-func ipNetContains(outer, inner *net.IPNet) bool {
-	if (outer.IP.To4() == nil) != (inner.IP.To4() == nil) {
-		return false
-	}
-	outerOnes, _ := outer.Mask.Size()
-	innerOnes, _ := inner.Mask.Size()
-	if outerOnes > innerOnes {
-		return false
-	}
-	return outer.Contains(inner.IP)
-}
-
-// ipNetsIntersect reports whether two CIDRs overlap (same family only).
-// Prefixes are either nested or disjoint, so a mutual base-address check
-// suffices.
-func ipNetsIntersect(a, b *net.IPNet) bool {
-	return ipNetContains(a, b) || ipNetContains(b, a)
-}
+// The CIDR subtraction helpers (carveAllowedCIDRs and friends) were removed
+// with the issue #307 egresswire swap: InternetEgressRule performs the
+// PrivateAllowCIDRs carve via upstream egresswire.CarveAllowedCIDRs, which
+// carries its own unit tests. The local strictPrivateBlockCIDRs /
+// metadataBlockCIDRs lists above stay as the render-posture test oracle.
 
 // buildNetworkPolicy renders the runner egress NetworkPolicy with
 // policyTypes [Ingress, Egress] and no ingress rules: all pod-to-pod ingress
@@ -2534,56 +2392,19 @@ func ipNetsIntersect(a, b *net.IPNet) bool {
 func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpointPorts []int, clusterEndpoints []clusterEgressEndpoint, opts Options) K8sObject {
 	dynamic := dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic
 
-	ports := []K8sObject{
-		{"protocol": "TCP", "port": 443},
-	}
-	seen := map[int]struct{}{443: {}}
-	for _, p := range endpointPorts {
-		if _, dup := seen[p]; dup {
-			continue
-		}
-		seen[p] = struct{}{}
-		if p > 0 {
-			ports = append(ports, K8sObject{"protocol": "TCP", "port": p})
-		}
-	}
-
-	portsRule := K8sObject{"ports": ports}
-
 	// DNS egress (EGR-02): scoped to cluster DNS so port 53 never reaches
-	// 0.0.0.0/0. The kube-dns selector is generic (CNI-agnostic: kube-system
-	// namespace + k8s-app=kube-dns pods, no vendor CRDs); NodeLocal DNSCache
-	// uses the 169.254.20.10/32 link-local address; custom upstream resolvers
-	// are added via EgressDNSAllowCIDRs (--egress-dns-allow-cidrs).
-	dnsTo := []K8sObject{
-		{
-			"namespaceSelector": K8sObject{
-				"matchLabels": map[string]string{
-					"kubernetes.io/metadata.name": "kube-system",
-				},
-			},
-			"podSelector": K8sObject{
-				"matchLabels": map[string]string{
-					"k8s-app": "kube-dns",
-				},
-			},
-		},
-		{"ipBlock": K8sObject{"cidr": gkeNodeLocalDNSCacheCIDR}},
-	}
-	for _, c := range opts.EgressDNSAllowCIDRs {
-		if trimmed := strings.TrimSpace(c); trimmed != "" {
-			dnsTo = append(dnsTo, K8sObject{"ipBlock": K8sObject{"cidr": trimmed}})
-		}
-	}
-	egress := []K8sObject{
-		{
-			"ports": []K8sObject{
-				{"protocol": "UDP", "port": 53},
-				{"protocol": "TCP", "port": 53},
-			},
-			"to": dnsTo,
-		},
-	}
+	// 0.0.0.0/0. The rule is rendered by egresswire.ScopedDNSRuleWithOptions
+	// (issue #307) with NoNodeLocalDNS: this repo never renders the
+	// node-local-dns pod peer (clusters using NodeLocal DNSCache go through
+	// the GKE link-local address below instead). The kube-dns selector is
+	// generic (CNI-agnostic: kube-system namespace + k8s-app=kube-dns pods,
+	// no vendor CRDs); custom upstream resolvers arrive via
+	// EgressDNSAllowCIDRs (--egress-dns-allow-cidrs).
+	dnsRule := egresswire.ScopedDNSRuleWithOptions(egresswire.ScopedDNSOptions{
+		NoNodeLocalDNS: true,
+		ExtraCIDRs:     append([]string{gkeNodeLocalDNSCacheCIDR}, opts.EgressDNSAllowCIDRs...),
+	})
+	egress := []K8sObject{egresswireObject(dnsRule)}
 
 	// EGR-01 (1B-Gate): when egress-gate is enabled, the internet-wide
 	// portsRule is dropped entirely — the scoped gate rule rendered below is
@@ -2592,43 +2413,28 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 	// remains anywhere in the rendered policy. Gating off keeps today's
 	// render byte-identical.
 	if !opts.egressGateEnabled() {
-		// Deny-by-absence: scope the internet 443/endpoint-port rule to exclude
-		// the cloud-metadata CIDRs in every render (EGR-04), so a compromised
-		// agent cannot reach IMDS or the IPv6 IMDS directly, bypassing Envoy.
-		// The rule stays IPv4-scoped (0.0.0.0/0, no ::/0) to match Envoy's
-		// V4_ONLY resolver. Strict mode (default-on, EGR-05b) additionally
-		// excludes RFC1918/link-local/CGNAT; private endpoints reached directly
-		// (NO_PROXY) are re-allowed by carving EgressPrivateAllowCIDRs out of the
-		// strict deny list below — the metadata /32s are never carved out, so
-		// IMDS stays blocked even under an over-broad allow.
-		except := append([]string{}, metadataBlockCIDRs...)
-		if strictPrivateBlockEnabled(opts) {
-			strict := strictPrivateBlockCIDRs
-			if len(opts.EgressPrivateAllowCIDRs) > 0 {
-				strict = carveAllowedCIDRs(strictPrivateBlockCIDRs, opts.EgressPrivateAllowCIDRs)
-			}
-			for _, c := range strict {
-				dup := false
-				for _, e := range except {
-					if e == c {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					except = append(except, c)
-				}
-			}
+		// The rule is rendered by egresswire.InternetEgressRule (issue #307):
+		// 443 + endpoint ports to 0.0.0.0/0 (IPv4-scoped, no ::/0, matching
+		// Envoy's V4_ONLY resolver), the metadata /32s excepted in every render
+		// (EGR-04) so a compromised agent cannot reach IMDS or the IPv6 IMDS
+		// directly, bypassing Envoy; strict mode (default-on, EGR-05b)
+		// additionally excepts RFC1918/link-local/CGNAT, with
+		// EgressPrivateAllowCIDRs carved back out (the metadata /32s are never
+		// carved, so IMDS stays blocked even under an over-broad allow).
+		// NoPort80 keeps this repo's settled 443-only posture: the implicit TCP
+		// 80 entry stays suppressed (the opt-out also refuses a stray 80 via
+		// the extras path) — do not drop it without an explicit posture
+		// decision.
+		extraPorts := make([]int32, 0, len(endpointPorts))
+		for _, p := range endpointPorts {
+			extraPorts = append(extraPorts, int32(p))
 		}
-		portsRule["to"] = []K8sObject{
-			{
-				"ipBlock": K8sObject{
-					"cidr":   "0.0.0.0/0",
-					"except": except,
-				},
-			},
-		}
-		egress = append(egress, portsRule)
+		egress = append(egress, egresswireObject(egresswire.InternetEgressRule(egresswire.InternetEgressOptions{
+			NoPort80:           true,
+			ExtraPorts:         extraPorts,
+			StrictPrivateBlock: opts.EgressStrictPrivateBlock,
+			PrivateAllowCIDRs:  opts.EgressPrivateAllowCIDRs,
+		})))
 	}
 
 	// In-cluster endpoint egress (EGR-06): gateway/session-sink/MCP endpoints

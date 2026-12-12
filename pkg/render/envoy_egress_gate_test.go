@@ -616,13 +616,19 @@ func TestRenderEgressGateNetpolReplacesInternetRule(t *testing.T) {
 			for _, rule := range envoyNetPolicyRules(t, bundle) {
 				for _, entry := range rule["to"].([]K8sObject) {
 					sel, _ := entry["namespaceSelector"].(K8sObject)
-					nsLabels, _ := sel["matchLabels"].(map[string]string)
-					if nsLabels["kubernetes.io/metadata.name"] == "kube-system" {
+					nsName := ""
+					if sel != nil {
+						nsName = matchLabel(t, sel["matchLabels"], "DNS namespaceSelector", "kubernetes.io/metadata.name")
+					}
+					if nsName == "kube-system" {
 						hasDNSRule = true
 					}
 					pod, _ := entry["podSelector"].(K8sObject)
-					podLabels, _ := pod["matchLabels"].(map[string]string)
-					if nsLabels["kubernetes.io/metadata.name"] == "egress-gate" &&
+					var podLabels map[string]string
+					if pod != nil {
+						podLabels, _ = pod["matchLabels"].(map[string]string)
+					}
+					if nsName == "egress-gate" && podLabels != nil &&
 						podLabels["app.kubernetes.io/name"] == "egress-gate" {
 						hasGateRule = true
 					}

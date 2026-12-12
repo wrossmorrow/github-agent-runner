@@ -362,7 +362,13 @@ offending character(s) from the endpoint/allowlist spelling.
 | Vendored file | Upstream source | Guarded by |
 |---|---|---|
 | `envoy-bootstrap.yaml` | `deploy/envoy/proctor-bootstrap.yaml` (`envoy.yaml` payload) | `TestEnvoyBootstrapParity` |
-| `decision-point-server-options.yaml` | `deploy/decision-point.yaml` (`options.yaml` payload) | `TestEnvoyServerOptionsParity` |
+
+Since issue #307 the `decision-point` server-options payload is no longer
+vendored: the render source is `egresswire.DecisionPointServerOptionsForTCP`
+(pinned with the `agentrunner-envoyegress` module version; it mirrors the
+upstream `deploy/decision-point.yaml` `options.yaml` payload), and
+`TestEnvoyServerOptionsParity` pins its invariants (`extproc_port: 8443`,
+all SDK `ServerOptions` fields spelled out).
 
 The parity tests pin the load-bearing invariants (loopback listener at
 `127.0.0.1:10000`, ext_proc against the local decision-point over the
