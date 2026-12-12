@@ -1,0 +1,37 @@
+egresswire — vendored copy (copy only)
+======================================
+
+This package is a verbatim copy of `pkg/egresswire` from
+`wrossmorrow/agentrunner-envoyegress` at commit `00e5e97` (git tag
+`v0.2.2` — the exact version pinned in the root `go.mod` of this repo),
+copied on 2026-12-12. It is Apache-2.0 licensed; see `LICENSE` (the
+upstream Apache-2.0 license text, copied verbatim).
+
+The copy is inert: as of this commit nothing in the root module imports
+it. `pkg/render` keeps importing
+`github.com/wrossmorrow/agentrunner-envoyegress/pkg/egresswire` until
+the follow-on switch issue rewires the imports and drops the external
+dependency.
+
+Re-sync policy:
+
+- All `*.go`, `templates/`, and `testdata/golden/` files are kept
+  byte-identical to upstream (including `validate_test.go`'s skip
+  behavior when envoy/Docker are absent) so the package stays
+  re-syncable with `diff -r` against a fresh upstream checkout.
+- The nested `go.mod`/`go.sum` in this directory are the only upstream
+  delta (upstream's `go.mod` pulls the Envoy control-plane / ext-proc
+  SDK dependency graph; this copy requires only
+  `k8s.io/api`, `k8s.io/apimachinery`, and `sigs.k8s.io/yaml`).
+- `parity_test.go` drift-guards the embedded templates against the
+  canonical deploy manifests; the two manifests it reads
+  (`deploy/envoy/proctor-bootstrap.yaml`, `deploy/decision-point.yaml`)
+  were copied from the same upstream commit into this repo's
+  `deploy/` directory so the parity tests run here.
+- Upstream `pkg/egresswire` changes after `00e5e97` must be re-synced
+  manually into this copy until the switch issue lands (the upstream
+  package is unchanged at HEAD upstream — `v0.2.3`/#126 touches charts
+  only — but future commits must be checked).
+
+Validation: `just check-egresswire` from the repo root runs gofmt,
+`go vet`, `go build`, and `go test -race` for this nested module.
