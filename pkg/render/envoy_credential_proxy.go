@@ -118,15 +118,19 @@ func credentialedEndpointTokenFile(ep credentialedEndpoint) string {
 
 // redactEndpoint returns endpoint in a form safe to interpolate into render
 // error messages (which surface in AgenticRunnerDeployment status conditions
-// and controller logs): when the URL parses, userinfo is masked via
-// u.Redacted() (password replaced with "xxxxx"). When the URL is
-// unparseable, userinfo cannot be reliably identified, so the raw value is
-// dropped entirely rather than risk echoing configured credentials.
+// and controller logs): when the URL parses, query strings and fragments are
+// stripped (they frequently carry API keys such as ?subscription-key=...) and
+// userinfo is masked via u.Redacted() (password replaced with "xxxxx"). When
+// the URL is unparseable, the raw value is dropped entirely rather than risk
+// echoing configured credentials.
 func redactEndpoint(endpoint string) string {
 	u, err := url.Parse(strings.TrimSpace(endpoint))
 	if err != nil || u == nil {
 		return "<unparseable endpoint URL>"
 	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.RawFragment = ""
 	return u.Redacted()
 }
 
@@ -154,18 +158,18 @@ func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []
 			return fmt.Errorf("credentialed endpoint %q (%s): endpoint URL is empty or unparseable; authSecretRef requires a usable http(s):// endpoint", slug, redactEndpoint(endpoint))
 		}
 		if u.Scheme != "http" && u.Scheme != "https" {
-			return fmt.Errorf("credentialed endpoint %q (%s): unsupported scheme %q (want http or https)", slug, u.Redacted(), u.Scheme)
+			return fmt.Errorf("credentialed endpoint %q (%s): unsupported scheme %q (want http or https)", slug, redactEndpoint(endpoint), u.Scheme)
 		}
 		if u.RawQuery != "" || u.Fragment != "" {
-			return fmt.Errorf("credentialed endpoint %q (%s): query strings and fragments are unsupported on credentialed endpoints (the credential-proxy rewrite preserves only scheme, host, port, and path; a configured query like ?api-version=... would be silently dropped and the upstream would fail): move the query into the path or drop it", slug, u.Redacted())
+			return fmt.Errorf("credentialed endpoint %q (%s): query strings and fragments are unsupported on credentialed endpoints (the credential-proxy rewrite preserves only scheme, host, port, and path; a configured query like ?api-version=... would be silently dropped and the upstream would fail): move the query into the path or drop it", slug, redactEndpoint(endpoint))
 		}
 		// Userinfo is rejected alongside query/fragment: u.Host/u.Hostname()
 		// exclude it, so a configured user:password would be silently dropped
 		// (the proxy sends only the authSecretRef bearer). Rejecting early —
-		// with the endpoint interpolated redacted (u.Redacted(), never raw) —
+		// with the endpoint interpolated redacted (redactEndpoint, never raw) —
 		// keeps credentials out of controller logs and CR status messages.
 		if u.User != nil {
-			return fmt.Errorf("credentialed endpoint %q (%s): userinfo in endpoint URLs is unsupported (the credential proxy sends the authSecretRef bearer token; any user:password would be silently dropped)", slug, u.Redacted())
+			return fmt.Errorf("credentialed endpoint %q (%s): userinfo in endpoint URLs is unsupported (the credential proxy sends the authSecretRef bearer token; any user:password would be silently dropped)", slug, redactEndpoint(endpoint))
 		}
 		port := 80
 		if u.Scheme == "https" {
@@ -174,7 +178,7 @@ func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []
 		if p := u.Port(); p != "" {
 			n, cerr := strconv.Atoi(p)
 			if cerr != nil || n <= 0 || n > 65535 {
-				return fmt.Errorf("credentialed endpoint %q (%s): invalid port %q", slug, u.Redacted(), p)
+				return fmt.Errorf("credentialed endpoint %q (%s): invalid port %q", slug, redactEndpoint(endpoint), p)
 			}
 			port = n
 		}

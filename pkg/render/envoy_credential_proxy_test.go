@@ -785,10 +785,12 @@ func TestCredentialProxyRejectsUserinfo(t *testing.T) {
 // resolveCredentialedEndpoints.
 func TestCredentialProxyRenderErrorsRedactEndpoint(t *testing.T) {
 	for _, endpoint := range []string{
-		"https://user:s3cr3t@gw.example/v1?x=1",   // query string
-		"https://user:s3cr3t@gw.example/v1#frag",  // fragment
-		"https://user:s3cr3t@gw.example:99999/v1", // invalid port
-		"https://user:s3cr3t@gw.example/v1",       // userinfo rejection
+		"https://user:s3cr3t@gw.example/v1?subscription-key=s3cr3t", // query string + userinfo
+		"https://gw.example/v1?subscription-key=s3cr3t",             // query string secret only
+		"https://user:s3cr3t@gw.example/v1#s3cr3t",                  // fragment + userinfo
+		"https://gw.example/v1#s3cr3t",                              // fragment secret only
+		"https://user:s3cr3t@gw.example:99999/v1?key=s3cr3t",        // invalid port + query
+		"https://user:s3cr3t@gw.example/v1",                         // userinfo rejection
 	} {
 		dep, tc := sampleInputs()
 		dep.Spec.Agent.Gateway.AuthSecretRef = &v1alpha1.SecretRef{Name: "gateway-secret"}
@@ -813,6 +815,9 @@ func TestRedactEndpoint(t *testing.T) {
 	}
 	if got := redactEndpoint("  https://user:s3cr3t@gw.example/v1  "); got != "https://user:xxxxx@gw.example/v1" {
 		t.Fatalf("trimmed URL = %q", got)
+	}
+	if got := redactEndpoint("https://gw.example/v1?subscription-key=s3cr3t#frag-secret"); got != "https://gw.example/v1" {
+		t.Fatalf("query/fragment not stripped = %q", got)
 	}
 	if got := redactEndpoint("https://user:pass@gw.exa mple/v1"); got != "<unparseable endpoint URL>" {
 		t.Fatalf("unparseable URL = %q, must not echo credentials", got)
