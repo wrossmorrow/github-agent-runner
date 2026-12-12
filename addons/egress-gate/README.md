@@ -73,7 +73,7 @@ kubectl apply -f deploy/networkpolicy.yaml
 
 Build the image with `just containerize-egress-gate tag=<tag>` (CI/operator side; mirrors `containerize-usage-sink`).
 
-> ⚠️ `deploy/networkpolicy.yaml` contains a **placeholder control-plane CIDR** (`192.0.2.1/32`) for the Kubernetes API egress rule. Fill it in with your cluster's kube-apiserver endpoint(s) (`kubectl get endpoints kubernetes -o wide`) — the `TokenReview` client dials the API over the Service CIDR, which the private-CIDR `except` list otherwise blocks.
+> ⚠️ `deploy/networkpolicy.yaml` contains a **placeholder control-plane CIDR** (`192.0.2.1/32`) for the Kubernetes API egress rule. Fill it in with your cluster's kube-apiserver endpoint(s) (`kubectl get endpoints kubernetes -o wide`) — the `TokenReview` client dials the API over the Service CIDR, which the private-CIDR `except` list otherwise blocks. Leaving the placeholder in place blackholes every gated CONNECT tunnel (cluster-wide egress outage); `agentrunner-doctor` catches it before cutover with the `k8s.egress_gate.netpol.api_cidr` FAIL when the gate flags are set.
 >
 > ⚠️ The NetworkPolicy ingress rule matches pods labeled `app.kubernetes.io/managed-by: agentrunner` **only in namespaces labeled** `agentrunner.io/egress-gate-peers: "true"` (a `podSelector` + `namespaceSelector` pair, since a bare `podSelector` would only match pods in the `egress-gate` namespace itself). Label every namespace that runs AgenticRunnerDeployment runners:
 >
