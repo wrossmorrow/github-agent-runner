@@ -37,8 +37,6 @@ jobs:
   doctor:
     name: Build agentrunner-doctor binaries
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -66,10 +64,32 @@ jobs:
           mv agentrunner-doctor_SHA256SUMS.txt dist/agentrunner-doctor_SHA256SUMS.txt
           cat dist/agentrunner-doctor_SHA256SUMS.txt
 
-      - name: Upload binaries to GitHub Release
+      - name: Upload built binaries artifact
         if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.upload)
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentrunner-doctor-binaries
+          path: dist/agentrunner-doctor_*
+          if-no-files-found: error
+          retention-days: 1
+
+  upload:
+    name: Upload agentrunner-doctor binaries to release
+    needs: doctor
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.upload)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: agentrunner-doctor-binaries
+          path: dist
+
+      - name: Upload binaries to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
@@ -78,6 +98,6 @@ jobs:
             exit 1
           fi
           if ! gh release view "$TAG" > /dev/null 2>&1; then
-            gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes ""
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
           fi
           gh release upload "$TAG" --clobber dist/agentrunner-doctor_*
