@@ -1738,12 +1738,13 @@ func TestStaticEnvoyPlainHTTPImplicitPort(t *testing.T) {
 }
 
 // TestRenderRejectsExternalPlainHTTP80Endpoint is the issue #310 render-time
-// guard: external (non-cluster) http:// endpoints whose effective port is 80
-// — implicit (no port in the URL) or an explicit :80 — hard-fail in both
+// guard: external (non-cluster) endpoints whose effective port is 80 —
+// implicit :80 (http:// with no port) or an explicit :80 for any scheme
+// (including https://host:80) — hard-fail in both
 // egress modes because the ungated internet NetworkPolicy rule (443 +
 // explicit non-80 endpoint ports only) would blackhole them. In-cluster
 // endpoints (namespaceSelector-scoped rules, EGR-06), external endpoints on
-// other explicit http ports, and gated renders all keep working.
+// other explicit ports, and gated renders all keep working.
 func TestRenderRejectsExternalPlainHTTP80Endpoint(t *testing.T) {
 	gateOpts := Options{
 		EgressGateAddress:     "egress-gate.egress-gate.svc:8443",
@@ -1786,6 +1787,24 @@ func TestRenderRejectsExternalPlainHTTP80Endpoint(t *testing.T) {
 					dep.Spec.Agent.MCPServers = []v1alpha1.InlineMCPServerSpec{{
 						Name:                       "docs",
 						AgenticRunnerMCPServerSpec: v1alpha1.AgenticRunnerMCPServerSpec{URL: "http://mcp.example.com/mcp"},
+					}}
+				},
+				wantSub: "mcpServers[0].url",
+			},
+			{
+				name: "gateway explicit :80 https, static",
+				mutate: func(dep *v1alpha1.AgenticRunnerDeployment) {
+					dep.Spec.Agent.Gateway.Endpoint = "https://gw.example.com:80/v1"
+				},
+				wantSub: "gw.example.com:80",
+			},
+			{
+				name: "mcp explicit :80 https, dynamic",
+				mode: v1alpha1.EgressModeDynamic,
+				mutate: func(dep *v1alpha1.AgenticRunnerDeployment) {
+					dep.Spec.Agent.MCPServers = []v1alpha1.InlineMCPServerSpec{{
+						Name:                       "docs",
+						AgenticRunnerMCPServerSpec: v1alpha1.AgenticRunnerMCPServerSpec{URL: "https://mcp.example.com:80/mcp"},
 					}}
 				},
 				wantSub: "mcpServers[0].url",

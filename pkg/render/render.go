@@ -701,16 +701,17 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	// Issue #310: the ratified 443-only internet posture must fail loudly,
 	// not silently: the internet-wide NetworkPolicy rule renders through
 	// egresswire.InternetEgressRule(NoPort80: true) and never carries TCP 80,
-	// so an external http:// endpoint on the implicit :80 (or an explicit :80)
-	// would be routed by the static bootstrap and then blackholed by the pod
-	// policy with no render- or apply-time signal. Fail here instead.
+	// so an external endpoint on the implicit :80 (http:// with no port) or an
+	// explicit :80 (any scheme, e.g. https://host:80) would be routed by the
+	// static bootstrap and then blackholed by the pod policy with no render- or
+	// apply-time signal. Fail here instead.
 	// Gated renders skip this: reachability there is settled by the gate's
 	// --allowed-ports (runtime config render cannot see), and doctor's
 	// k8s.egress_gate.external_non443_endpoint check WARNs on the gated
 	// equivalents (implicit :80 included).
 	if !opts.egressGateEnabled() {
-		if eps := externalPlainHTTP80Endpoints(dep, mcps); len(eps) > 0 {
-			return nil, fmt.Errorf("egress: external http:// endpoint(s) %s ride port 80 (implicit or explicit), which is unreachable under this repo's ratified 443-only egress posture: the internet NetworkPolicy rule (egresswire.InternetEgressRule NoPort80) allows port 443 plus explicit non-80 endpoint ports only, so Envoy would route the request and the pod policy would blackhole the upstream dial (issue #310); move the endpoint to https:// (or an explicit non-80 http:// port), move it in-cluster (in-cluster endpoints keep namespaceSelector-scoped NetworkPolicy rules), or enable the egress-gate and add port 80 to its --allowed-ports", strings.Join(eps, "; "))
+		if eps := externalPort80Endpoints(dep, mcps); len(eps) > 0 {
+			return nil, fmt.Errorf("egress: external endpoint(s) %s ride port 80 (implicit :80 http:// or an explicit :80, any scheme), which is unreachable under this repo's ratified 443-only egress posture: the internet NetworkPolicy rule (egresswire.InternetEgressRule NoPort80) allows port 443 plus explicit non-80 endpoint ports only, so Envoy would route the request and the pod policy would blackhole the upstream dial (issue #310); move the endpoint to https:// on port 443 (or an explicit non-80 port), move it in-cluster (in-cluster endpoints keep namespaceSelector-scoped NetworkPolicy rules), or enable the egress-gate and add port 80 to its --allowed-ports", strings.Join(eps, "; "))
 		}
 	}
 	ns := dep.Metadata.Namespace
@@ -1076,16 +1077,17 @@ func egressDomainsAndPorts(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 	return domains, ports, clusterEndpoints
 }
 
-// externalPlainHTTP80Endpoints lists the labeled gateway/session-sink/MCP
-// endpoint URLs that are external (non-cluster) http:// endpoints whose
-// effective port is 80 — implicit (no port in the URL) or an explicit :80.
-// These are the blackhole shape the ratified 443-only internet posture
+// externalPort80Endpoints lists the labeled gateway/session-sink/MCP endpoint
+// URLs that are external (non-cluster) and whose effective port is 80 —
+// implicit :80 (an http:// URL with no port) or an explicit :80 for any
+// scheme (https://host:80 is blackholed just the same). These are the
+// blackhole shape the ratified 443-only internet posture
 // (egresswire.InternetEgressRule NoPort80) must reject at render time
 // instead of rendering silently-unreachable routes (issue #310); external
-// http:// endpoints on other explicit ports (e.g. :8080) stay allowed via
-// the endpoint-ports extras path, and in-cluster (<svc>.<ns>.svc...) hosts
-// keep namespaceSelector-scoped rules (EGR-06) on any port, :80 included.
-func externalPlainHTTP80Endpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedMCPServer) []string {
+// endpoints on other explicit ports (e.g. :8080) stay allowed via the
+// endpoint-ports extras path, and in-cluster (<svc>.<ns>.svc...) hosts keep
+// namespaceSelector-scoped rules (EGR-06) on any port, :80 included.
+func externalPort80Endpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedMCPServer) []string {
 	var out []string
 	add := func(label, raw string) {
 		raw = strings.TrimSpace(raw)
@@ -1093,10 +1095,16 @@ func externalPlainHTTP80Endpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []
 			return
 		}
 		u, err := url.Parse(raw)
-		if err != nil || u.Host == "" || u.Scheme != "http" {
+		if err != nil || u.Host == "" {
 			return
 		}
-		port := 80
+		// Effective port: the implicit port is 80 for http:// and 443
+		// otherwise; an explicit port overrides it, so an explicit :80
+		// is rejected regardless of scheme.
+		port := 443
+		if u.Scheme == "http" {
+			port = 80
+		}
 		if p := u.Port(); p != "" {
 			n, err := strconv.Atoi(p)
 			if err != nil || n <= 0 {
@@ -1107,7 +1115,8 @@ func externalPlainHTTP80Endpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []
 		if port != 80 || clusterServiceNamespace(u.Hostname()) != "" {
 			return
 		}
-		out = append(out, fmt.Sprintf("%s=%q", label, raw))
+		// u.Redacted() keeps userinfo passwords out of reconciler logs.
+		out = append(out, fmt.Sprintf("%s=%q", label, u.Redacted()))
 	}
 	add("spec.agent.gateway.endpoint", dep.Spec.Agent.Gateway.Endpoint)
 	if dep.Spec.Agent.SessionSink != nil {
@@ -2483,8 +2492,8 @@ func buildNetworkPolicy(dep *v1alpha1.AgenticRunnerDeployment, ns string, endpoi
 		// 80 entry stays suppressed (the opt-out also refuses a stray 80 via
 		// the extras path) — do not drop it without an explicit posture
 		// decision. The posture is ratified end-to-end (issue #310): ungated
-		// renders hard-fail external http:// endpoints on implicit/explicit :80
-		// in Render before this rule is built, and doctor's
+		// renders hard-fail external endpoints on implicit/explicit :80 (any
+		// scheme) in Render before this rule is built, and doctor's
 		// k8s.egress_gate.external_non443_endpoint check WARNs on the gated
 		// equivalents, so a stray 80 can never render an Envoy route without a
 		// NetworkPolicy path behind it.
