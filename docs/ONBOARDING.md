@@ -634,10 +634,11 @@ the egress-gate flags on either) — it is not tied to gating.
    kubectl -n egress-sink logs deploy/egress-sink | tail -5
    ```
 
-> **Note:** the CI image-build wiring for `agentrunner-egress-sink`
-> (`images-addons.yml`) is maintainer follow-up — until it lands, build the
-> image locally with `just containerize-egress-sink tag=<tag>` and pin
-> `image.tag` (see `charts/egress-sink/README.md`).
+> **Note:** the `agentrunner-egress-sink` image is published by the
+> `images-addons.yml` CI image-build job (added in PR #341; multi-arch,
+> GHCR). For development, build locally with
+> `just containerize-egress-sink tag=<tag>` and pin `image.tag` (see
+> `charts/egress-sink/README.md`).
 
 ## 7. Verify with agentrunner-doctor
 
