@@ -93,6 +93,16 @@ containerize-config-validator tag="latest":
         -t {{ image_repository }}/{{ image_name_prefix }}-config-validator-mcp:{{ tag }} \
         .
 
+# run formatting, static, build, and test checks for the optional egress-sink add-on
+check-egress-sink:
+    cd addons/egress-sink && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
+
+# build the optional egress-sink add-on image
+containerize-egress-sink tag="latest":
+    docker build -f addons/egress-sink/Dockerfile \
+        -t {{ image_repository }}/{{ image_name_prefix }}-egress-sink:{{ tag }} \
+        addons/egress-sink
+
 # run formatting, static, build, and test checks for the optional egress-gate add-on
 check-egress-gate:
     cd addons/egress-gate && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
