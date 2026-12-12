@@ -87,7 +87,7 @@ distribute the CA by hand.
 | `allowedNamespaces` | `""` | `--allowed-namespaces`: comma-separated namespaces whose tokens the gate admits for TokenReview auth. `""` = any namespace (binary default); omits the flag. |
 | `peerNamespaceLabelKey` | `agentrunner.io/egress-gate-peers` | Namespace label key admitting :8443 peers. Required — the render fails when empty. |
 | `peerNamespaceLabelValue` | `"true"` | Namespace label value paired with `peerNamespaceLabelKey`. Required. |
-| `extraIngressPeers` | `[]` | Additional `from:` peers on the same :8443 rule for shared non-ARC consumers (see "Sharing the gate" below). Each entry needs `podSelector` + `namespaceSelector` label maps. |
+| `extraIngressPeers` | `[]` | Additional `from:` peers on the same :8443 rule for shared non-ARC consumers (see "Sharing the gate" below). Each entry needs `podSelector` + `namespaceSelector` label maps, both non-empty (the render fails closed otherwise). |
 | `dnsAllowCidrs` | `[169.254.20.10/32]` | Cluster DNS CIDRs allowed on UDP+TCP 53 alongside the kube-system namespaceSelector. Default covers GKE NodeLocal DNSCache (matches `gkeNodeLocalDNSCacheCIDR` in `pkg/render`); empty = kube-system pods only. |
 | `apiServerCidr` | `192.0.2.1/32` | **Set this** — fail-closed placeholder until edited (see prerequisites). |
 | `apiServerPorts` | `[6443, 443]` | kube-apiserver ports for the egress rule (the gate's TokenReview client may hit either). |
@@ -135,7 +135,8 @@ allowedNamespaces: interactive-sessions,arc-runners
 
 - `extraIngressPeers` entries render as additional `from:` peers on the
   same single `:8443` ingress rule (each needs both a `podSelector` and a
-  `namespaceSelector` label map).
+  `namespaceSelector` label map, both non-empty — an empty map would match
+  all pods/all namespaces, so the render fails closed).
 - `allowedNamespaces` wires the binary's `--allowed-namespaces` /
   `EGRESS_GATE_ALLOWED_NAMESPACES` flag: app-level TokenReview namespace
   gating, independent of the NetworkPolicy. `""` (default) admits any

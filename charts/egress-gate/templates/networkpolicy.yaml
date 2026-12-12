@@ -53,14 +53,16 @@ spec:
               app.kubernetes.io/managed-by: agentrunner
           namespaceSelector:
             matchLabels:
-              {{ $peerKey }}: {{ $peerValue | quote }}
+              {{ $peerKey | quote }}: {{ $peerValue | quote }}
         {{- range .Values.extraIngressPeers }}
         - podSelector:
             matchLabels:
-              {{- required "extraIngressPeers entries need podSelector labels" .podSelector | toYaml | nindent 14 }}
+              {{- if empty .podSelector }}{{ fail "extraIngressPeers entries need non-empty podSelector labels" }}{{ end }}
+              {{- .podSelector | toYaml | nindent 14 }}
           namespaceSelector:
             matchLabels:
-              {{- required "extraIngressPeers entries need namespaceSelector labels" .namespaceSelector | toYaml | nindent 14 }}
+              {{- if empty .namespaceSelector }}{{ fail "extraIngressPeers entries need non-empty namespaceSelector labels" }}{{ end }}
+              {{- .namespaceSelector | toYaml | nindent 14 }}
         {{- end }}
       ports:
         - port: 8443
@@ -97,7 +99,7 @@ spec:
               kubernetes.io/metadata.name: kube-system
         {{- range .Values.dnsAllowCidrs }}
         - ipBlock:
-            cidr: {{ . }}
+            cidr: {{ . | quote }}
         {{- end }}
       ports:
         - port: 53

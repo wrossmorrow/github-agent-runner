@@ -629,6 +629,58 @@ func TestRenderExtraIngressPeers(t *testing.T) {
 	}
 }
 
+// TestRenderExtraIngressPeersEmptySelectorsFailClosed guards against the
+// fail-open gap fixed per review on PR #323: helm's `required` accepts an
+// EMPTY map, which would render `matchLabels: {}` — matching ALL pods in
+// the target namespaces (podSelector) or ALL namespaces (namespaceSelector).
+// The template must reject empty maps via sprig `empty` + `fail`.
+func TestRenderExtraIngressPeersEmptySelectorsFailClosed(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	cases := []struct {
+		name    string
+		value   string
+		wantErr string
+	}{
+		{
+			name:    "empty podSelector",
+			value:   `[{"podSelector":{},"namespaceSelector":{"a":"b"}}]`,
+			wantErr: "non-empty podSelector",
+		},
+		{
+			name:    "missing podSelector",
+			value:   `[{"namespaceSelector":{"a":"b"}}]`,
+			wantErr: "non-empty podSelector",
+		},
+		{
+			name:    "empty namespaceSelector",
+			value:   `[{"podSelector":{"a":"b"},"namespaceSelector":{}}]`,
+			wantErr: "non-empty namespaceSelector",
+		},
+		{
+			name:    "missing namespaceSelector",
+			value:   `[{"podSelector":{"a":"b"}}]`,
+			wantErr: "non-empty namespaceSelector",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("helm", "template", "test-release", chartDir,
+				"--namespace", "egress-gate",
+				"--set-json", "extraIngressPeers="+tc.value)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err == nil {
+				t.Fatal("helm template must fail when an extraIngressPeers selector map is empty (fail closed)")
+			}
+			if !strings.Contains(stderr.String(), tc.wantErr) {
+				t.Errorf("render failure must name the empty selector (%q), got:\n%s", tc.wantErr, stderr.String())
+			}
+		})
+	}
+}
+
 // TestRenderAllowedNamespaces guards the --allowed-namespaces wiring:
 // the value feeds the container arg (empty = omitted, binary default).
 func TestRenderAllowedNamespaces(t *testing.T) {

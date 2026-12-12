@@ -64,7 +64,9 @@ peerNamespaceLabelValue: "true"
 # Additional ingress peers for shared non-ARC consumers (e.g. sandbox pods),
 # admitted on the same :8443 rule without out-of-band NetworkPolicy
 # patches. Each entry is a podSelector label map + namespaceSelector label
-# map (both required); e.g. for interactive-sessions sandboxes:
+# map (both required and must be non-empty — the render fails otherwise,
+# fail closed: an empty map would match all pods/all namespaces); e.g. for
+# interactive-sessions sandboxes:
 #   extraIngressPeers:
 #     - podSelector:
 #         app.kubernetes.io/component: sandbox
