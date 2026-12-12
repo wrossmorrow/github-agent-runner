@@ -116,6 +116,38 @@ func TestParseHTTPEntryMissingEgressMetadata(t *testing.T) {
 	}
 }
 
+func TestParseHTTPEntryUnauthorizedDetails(t *testing.T) {
+	// The message-typed unauthorized_details flag (set by ext_authz on
+	// denial) must be surfaced, not silently dropped by the bool-only
+	// reflection filter: EXTERNAL_SERVICE is the dynamic-mode egress denial
+	// path this collector exists to audit.
+	newEntry := func(reason accesslogv3.ResponseFlags_Unauthorized_Reason) *accesslogv3.HTTPAccessLogEntry {
+		entry := sampleConnectEntry("api.github.com:443", true)
+		entry.GetCommonProperties().ResponseFlags.UnauthorizedDetails = &accesslogv3.ResponseFlags_Unauthorized{
+			Reason: reason,
+		}
+		return entry
+	}
+
+	rec, ok := ParseHTTPEntry(newEntry(accesslogv3.ResponseFlags_Unauthorized_EXTERNAL_SERVICE))
+	if !ok {
+		t.Fatal("expected entry to parse")
+	}
+	want := []string{"upstream_request_timeout", "unauthorized_external_service"}
+	if len(rec.ResponseFlags) != len(want) || rec.ResponseFlags[0] != want[0] || rec.ResponseFlags[1] != want[1] {
+		t.Fatalf("expected response flags %v, got %+v", want, rec.ResponseFlags)
+	}
+
+	rec, ok = ParseHTTPEntry(newEntry(accesslogv3.ResponseFlags_Unauthorized_REASON_UNSPECIFIED))
+	if !ok {
+		t.Fatal("expected entry to parse")
+	}
+	want = []string{"upstream_request_timeout", "unauthorized_details"}
+	if len(rec.ResponseFlags) != len(want) || rec.ResponseFlags[0] != want[0] || rec.ResponseFlags[1] != want[1] {
+		t.Fatalf("expected response flags %v, got %+v", want, rec.ResponseFlags)
+	}
+}
+
 func TestParseHTTPEntryMalformed(t *testing.T) {
 	if _, ok := ParseHTTPEntry(nil); ok {
 		t.Fatal("expected nil entry to be malformed")

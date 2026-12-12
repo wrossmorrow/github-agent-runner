@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 
@@ -158,6 +159,127 @@ func TestStreamAccessLogsEndToEnd(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(metrics.StreamsClosed); got != 1 {
 		t.Fatalf("expected 1 stream closed, got %v", got)
+	}
+}
+
+func nodeIdentifierFor(id, cluster string) *alsv3.StreamAccessLogsMessage_Identifier {
+	return &alsv3.StreamAccessLogsMessage_Identifier{
+		Node: &corev3.Node{
+			Id:      id,
+			Cluster: cluster,
+			Metadata: &structpb.Struct{
+				Fields: map[string]*structpb.Value{
+					"namespace": structpb.NewStringValue(strings.SplitN(id, ".", 2)[0]),
+				},
+			},
+		},
+		LogName: "agentrunner-egress-sink",
+	}
+}
+
+// TestStreamAccessLogsConcurrentStreamsKeepAttribution drives two concurrent
+// streams (one per sidecar worker thread / deployment) with different node
+// attribution interleaved with each other's batches: each record must carry
+// its own stream's node, never another deployment's (regression test for the
+// Server-wide node cache corrupting per-tenant attribution).
+func TestStreamAccessLogsConcurrentStreamsKeepAttribution(t *testing.T) {
+	lis := bufconn.Listen(1024 * 1024)
+	cw := &captureWriter{}
+	reg := prometheus.NewRegistry()
+	alsSrv := NewServer(cw, nil, NewMetrics(reg))
+
+	grpcSrv := grpc.NewServer()
+	alsv3.RegisterAccessLogServiceServer(grpcSrv, alsSrv)
+	go func() {
+		_ = grpcSrv.Serve(lis)
+	}()
+	defer grpcSrv.Stop()
+
+	conn, err := grpc.NewClient(
+		"passthrough://bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return lis.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	streams := []struct {
+		nodeID    string
+		cluster   string
+		authority string
+	}{
+		{"ns-a.deploy-a", "agentrunner-egress", "api.github.com:443"},
+		{"ns-b.deploy-b", "agentrunner-egress", "pypi.org:443"},
+	}
+
+	var wg sync.WaitGroup
+	for i := range streams {
+		s := streams[i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := alsv3.NewAccessLogServiceClient(conn)
+			stream, err := client.StreamAccessLogs(context.Background())
+			if err != nil {
+				t.Errorf("StreamAccessLogs: %v", err)
+				return
+			}
+			if err := stream.Send(&alsv3.StreamAccessLogsMessage{
+				Identifier: nodeIdentifierFor(s.nodeID, s.cluster),
+				LogEntries: &alsv3.StreamAccessLogsMessage_HttpLogs{
+					HttpLogs: &alsv3.StreamAccessLogsMessage_HTTPAccessLogEntries{
+						LogEntry: []*accesslogv3.HTTPAccessLogEntry{sampleConnectEntry(s.authority, false)},
+					},
+				},
+			}); err != nil {
+				t.Errorf("stream.Send(identifier): %v", err)
+				return
+			}
+			// Second batch without a new identifier: the cached node must still
+			// be this stream's own, not the other stream's.
+			if err := stream.Send(&alsv3.StreamAccessLogsMessage{
+				LogEntries: &alsv3.StreamAccessLogsMessage_HttpLogs{
+					HttpLogs: &alsv3.StreamAccessLogsMessage_HTTPAccessLogEntries{
+						LogEntry: []*accesslogv3.HTTPAccessLogEntry{sampleConnectEntry(s.authority, false)},
+					},
+				},
+			}); err != nil {
+				t.Errorf("stream.Send(batch): %v", err)
+				return
+			}
+			if _, err := stream.CloseAndRecv(); err != nil {
+				t.Errorf("CloseAndRecv: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
+	if len(cw.records) != 4 {
+		t.Fatalf("expected 4 records (2 streams x 2 batches), got %d: %+v", len(cw.records), cw.records)
+	}
+	byNode := map[string][]EgressRecord{}
+	for _, rec := range cw.records {
+		byNode[rec.NodeID] = append(byNode[rec.NodeID], rec)
+		if rec.NodeMetadata["namespace"] == "" {
+			t.Fatalf("record missing node metadata namespace: %+v", rec)
+		}
+	}
+	for _, s := range streams {
+		recs := byNode[s.nodeID]
+		if len(recs) != 2 {
+			t.Fatalf("expected 2 records for %s, got %d (byNode: %d nodes: %+v)", s.nodeID, len(recs), len(byNode), byNode)
+		}
+		for _, rec := range recs {
+			if rec.Authority != s.authority || rec.NodeCluster != s.cluster {
+				t.Fatalf("cross-stream attribution corruption: %+v", rec)
+			}
+		}
 	}
 }
 

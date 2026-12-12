@@ -50,7 +50,10 @@ func main() {
 		logger.Error("failed to listen on gRPC address", slog.String("addr", *grpcAddr), slog.Any("error", err))
 		os.Exit(1)
 	}
-	grpcSrv := grpc.NewServer()
+	// A busy sidecar can flush larger ALS batches; keep the default 4 MiB
+	// recv cap from rejecting them (RESOURCE_EXHAUSTED would make Envoy drop
+	// access logs fail-open, punching holes in the audit trail under load).
+	grpcSrv := grpc.NewServer(grpc.MaxRecvMsgSize(64 << 20))
 	alsv3.RegisterAccessLogServiceServer(grpcSrv, alsSrv)
 	hs := health.NewServer()
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)

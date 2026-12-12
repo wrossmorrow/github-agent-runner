@@ -2,7 +2,7 @@ FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS build
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 # Cross-compile for the target platform (module is CGO_ENABLED=0/pure-Go, so cross builds are free —

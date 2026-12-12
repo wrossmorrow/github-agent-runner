@@ -2,6 +2,8 @@
 
 Optional reference **Envoy ALS egress audit collector** for the in-pod egress Envoy sidecars wired by [`pkg/render`](../../pkg/render) (issue #324, `docs/notes/future-addons.md` §3.4). Receives Envoy gRPC `envoy.service.accesslog.v3.AccessLogService` (`StreamAccessLogs`) batches on `:50051` (h2c) and lands one structured JSON record per outbound CONNECT/HTTP log entry on stdout JSONL — authority, response code/flags, byte counts, duration, upstream host, the decision-point `egress` metadata namespace, and per-deployment attribution from the stream's `node.id`/`node.metadata` — for security auditing and allowlist tuning. Prometheus counters (per record type, stream open/close, skipped/malformed entries) on `:9090/metrics`.
 
+**Deploy manifests:** unlike `egress-gate`, this add-on ships no `deploy/` manifest set yet (same status as `usage-sink`): the `Service` example above — with `appProtocol: kubernetes.io/h2c` — is the whole operator-facing contract for now; a hardened Deployment/NetworkPolicy set is future work.
+
 It lives in its own Go module (`addons/egress-sink/go.mod`) so Envoy protobuf dependencies never touch the core pure-Go `agentrunner` module — and, unlike [`addons/usage-sink`](../usage-sink/README.md), it is **CGO-free** (`CGO_ENABLED=0`/pure-Go, modeled on `addons/egress-gate`): the v1 sink is stdout JSONL only, so it builds into a trivial `gcr.io/distroless/static-debian12:nonroot` image.
 
 ---
@@ -56,9 +58,11 @@ The controller renders the Envoy side when `Options.EgressSinkAddress` (`--egres
 
 3. **`egress` decision metadata.** In dynamic mode the decision point's caller-identity metadata arrives in `common_properties.metadata.filter_metadata["egress"]` (the ALS-path carrier for `%DYNAMIC_METADATA(egress)%`) and is surfaced verbatim on the record's `egress` field. The namespace is optional (static mode never runs the decision point): entries missing it parse cleanly with `egress` absent.
 
-4. **Per-deployment attribution.** The rendered bootstrap node carries `node.id = "<ns>.<deployment-name>"`, `node.cluster = "agentrunner-egress"`, and `node.metadata = {namespace, deployment}`; Envoy sends it on the first `StreamAccessLogs` message and this receiver stamps it (`node_id`, `node_cluster`, `node_metadata`) on **every** record. **Limitation:** because the bootstrap comes from a per-deployment ConfigMap, this is *per-deployment* attribution, not per-pod — tamper-proof per-pod attribution is the [`egress-gate`](../egress-gate/README.md)'s job.
+4. **Message-typed flags.** The bool-only response-flag reflection also surfaces the message-typed `unauthorized_details` flag explicitly: reason `EXTERNAL_SERVICE` (set by ext_authz on the dynamic-mode egress denial path) serializes as `unauthorized_external_service`, any other reason as `unauthorized_details`.
 
-5. **Fail-open.** Envoy drops ALS logs when the sink is unreachable — egress is never blocked by sink health. Restrict ingress to Envoy pods and keep the receiver stateless (`readOnlyRootFilesystem: true` needs no exception: the v1 sink writes only to stdout).
+5. **Per-deployment attribution.** The rendered bootstrap node carries `node.id = "<ns>.<deployment-name>"`, `node.cluster = "agentrunner-egress"`, and `node.metadata = {namespace, deployment}`; Envoy sends it on the first `StreamAccessLogs` message and this receiver stamps it (`node_id`, `node_cluster`, `node_metadata`) on **every** record. **Limitation:** because the bootstrap comes from a per-deployment ConfigMap, this is *per-deployment* attribution, not per-pod — tamper-proof per-pod attribution is the [`egress-gate`](../egress-gate/README.md)'s job.
+
+6. **Fail-open.** Envoy drops ALS logs when the sink is unreachable — egress is never blocked by sink health. Restrict ingress to Envoy pods and keep the receiver stateless (`readOnlyRootFilesystem: true` needs no exception: the v1 sink writes only to stdout).
 
 ---
 

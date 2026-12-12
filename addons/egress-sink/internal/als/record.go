@@ -109,7 +109,10 @@ func NodeAttribution(node *corev3.Node) (id, cluster string, metadata map[string
 // responseFlagNames serializes the Envoy ResponseFlags bitset to the proto
 // field names (lower_snake_case) of every flag set on the entry (e.g.
 // ["upstream_request_timeout"]) via protobuf reflection, so newly added flags
-// need no receiver change.
+// need no receiver change. The one message-typed flag, unauthorized_details
+// (set by ext_authz on denial, notably reason EXTERNAL_SERVICE on the
+// dynamic-mode egress denial path), is surfaced explicitly since reflection
+// over bool fields alone would silently drop it.
 func responseFlagNames(flags *accesslogv3.ResponseFlags) []string {
 	if flags == nil {
 		return nil
@@ -121,6 +124,13 @@ func responseFlagNames(flags *accesslogv3.ResponseFlags) []string {
 		}
 		return true
 	})
+	if details := flags.GetUnauthorizedDetails(); details != nil {
+		if details.GetReason() == accesslogv3.ResponseFlags_Unauthorized_EXTERNAL_SERVICE {
+			names = append(names, "unauthorized_external_service")
+		} else {
+			names = append(names, "unauthorized_details")
+		}
+	}
 	return names
 }
 

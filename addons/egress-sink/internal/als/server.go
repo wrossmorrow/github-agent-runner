@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"sync/atomic"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	alsv3 "github.com/envoyproxy/go-control-plane/envoy/service/accesslog/v3"
@@ -69,10 +68,6 @@ type Server struct {
 	writer  Writer
 	logger  *slog.Logger
 	metrics *Metrics
-
-	// lastNode caches the stream's Identifier node attribution (Envoy sends
-	// it on the first message of the stream) so every record carries it.
-	lastNode atomic.Pointer[corev3.Node]
 }
 
 // NewServer constructs the egress-sink ALS gRPC handler.
@@ -91,6 +86,11 @@ func (s *Server) StreamAccessLogs(stream alsv3.AccessLogService_StreamAccessLogs
 		s.metrics.StreamsOpened.Inc()
 		defer s.metrics.StreamsClosed.Inc()
 	}
+	// streamNode caches this stream's Identifier node attribution (Envoy
+	// sends it on the first message of the stream). It is function-local:
+	// Envoy opens at least one stream per sidecar worker thread, so a
+	// Server-wide cache would stamp records with another deployment's node.
+	var streamNode *corev3.Node
 	for {
 		msg, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
@@ -100,7 +100,7 @@ func (s *Server) StreamAccessLogs(stream alsv3.AccessLogService_StreamAccessLogs
 			return err
 		}
 		if node := msg.GetIdentifier().GetNode(); node != nil {
-			s.lastNode.Store(node)
+			streamNode = node
 		}
 		for _, entry := range msg.GetHttpLogs().GetLogEntry() {
 			rec, ok := ParseHTTPEntry(entry)
@@ -111,7 +111,7 @@ func (s *Server) StreamAccessLogs(stream alsv3.AccessLogService_StreamAccessLogs
 				s.logger.Warn("skipping malformed egress ALS entry")
 				continue
 			}
-			id, cluster, metadata := NodeAttribution(s.lastNode.Load())
+			id, cluster, metadata := NodeAttribution(streamNode)
 			rec.NodeID = id
 			rec.NodeCluster = cluster
 			rec.NodeMetadata = metadata
