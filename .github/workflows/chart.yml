@@ -1,4 +1,4 @@
-name: Helm Chart
+name: Helm Charts
 
 on:
   push:
@@ -6,12 +6,20 @@ on:
       - 'v*.*.*'
   workflow_dispatch:
     inputs:
+      chart:
+        description: Chart to package/publish
+        type: choice
+        default: all
+        options:
+          - all
+          - agentrunner-controller
+          - egress-gate
       version:
         description: Chart/app version override (defaults to 0.0.0-<short-sha>)
         type: string
         default: ''
       push:
-        description: Push packaged chart to GHCR OCI registry
+        description: Push packaged chart(s) to GHCR OCI registry
         type: boolean
         default: false
 
@@ -30,11 +38,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Verify CRD parity & lint chart
+      - name: Verify CRD parity & lint charts
         run: |
           diff -u config/crd/agenticrunnerdeployments.yaml charts/agentrunner-controller/crds/agenticrunnerdeployments.yaml
           diff -u config/crd/agenticrunnertoolchains.yaml charts/agentrunner-controller/crds/agenticrunnertoolchains.yaml
+          diff -u config/crd/agenticrunnermcpservers.yaml charts/agentrunner-controller/crds/agenticrunnermcpservers.yaml
+          diff -u config/crd/agenticrunnerbuildcaches.yaml charts/agentrunner-controller/crds/agenticrunnerbuildcaches.yaml
           helm lint charts/agentrunner-controller
+          helm template agentrunner-controller charts/agentrunner-controller > /dev/null
+          helm lint charts/egress-gate
+          helm template egress-gate charts/egress-gate > /dev/null
 
       - name: Resolve chart version
         id: ver
@@ -53,24 +66,35 @@ jobs:
           fi
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
 
-      - name: Package chart
+      - name: Package chart(s)
         env:
           CHART_VERSION: ${{ steps.ver.outputs.version }}
+          TARGET_CHART: ${{ inputs.chart || 'all' }}
         run: |
+          set -euo pipefail
           mkdir -p /tmp/charts
-          helm package charts/agentrunner-controller \
-            --version "$CHART_VERSION" \
-            --app-version "$CHART_VERSION" \
-            --destination /tmp/charts
+          charts=(agentrunner-controller egress-gate)
+          if [ "$TARGET_CHART" != "all" ]; then
+            charts=("$TARGET_CHART")
+          fi
+          for c in "${charts[@]}"; do
+            helm package "charts/${c}" \
+              --version "$CHART_VERSION" \
+              --app-version "$CHART_VERSION" \
+              --destination /tmp/charts
+          done
           ls -lh /tmp/charts
 
-      - name: Push chart to GHCR OCI
+      - name: Push chart(s) to GHCR OCI
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_ACTOR: ${{ github.actor }}
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
+          set -euo pipefail
           owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
           printf '%s' "$GITHUB_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          helm push /tmp/charts/agentrunner-controller-*.tgz "oci://ghcr.io/${owner_lc}/charts"
+          for tgz in /tmp/charts/*.tgz; do
+            helm push "$tgz" "oci://ghcr.io/${owner_lc}/charts"
+          done
