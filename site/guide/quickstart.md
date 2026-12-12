@@ -49,7 +49,17 @@ Our own `session-hub` implementation is here: https://github.com/wrossmorrow/int
 
 ## 4. Verify with `agentrunner-doctor`
 
-Before triggering your first review/author or full autonomous run, run the read-only preflight doctor against your repository and Kubernetes context:
+Before triggering your first review/author or full autonomous run, run the read-only preflight doctor against your repository and Kubernetes context. Download a prebuilt binary from [GitHub Releases](https://github.com/wrossmorrow/github-agent-runner/releases) (`darwin`/`linux` × `amd64`/`arm64`) or run from a checkout:
+
+```bash
+# Prebuilt binary (swap darwin_arm64 for darwin_amd64, linux_amd64, or linux_arm64):
+curl -fsSL -o agentrunner-doctor \
+  https://github.com/wrossmorrow/github-agent-runner/releases/latest/download/agentrunner-doctor_darwin_arm64
+chmod +x agentrunner-doctor
+./agentrunner-doctor --repo owner/name
+```
+
+Or from a checkout:
 
 ```bash
 git clone https://github.com/wrossmorrow/github-agent-runner.git

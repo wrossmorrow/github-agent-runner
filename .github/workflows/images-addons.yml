@@ -10,6 +10,7 @@ on:
     paths:
       - 'addons/usage-sink/**'
       - 'addons/egress-gate/**'
+      - 'addons/egress-sink/**'
       - 'addons/config-validator-mcp/**'
       - 'config/crd/**'
       - '.github/workflows/images-addons.yml'
@@ -23,6 +24,7 @@ on:
           - all
           - usage-sink
           - egress-gate
+          - egress-sink
           - config-validator-mcp
       push:
         description: Push built image(s) to GHCR
@@ -50,6 +52,7 @@ jobs:
       arch_matrix: ${{ steps.set.outputs.arch_matrix }}
       build_usage_sink: ${{ steps.set.outputs.build_usage_sink }}
       build_egress_gate: ${{ steps.set.outputs.build_egress_gate }}
+      build_egress_sink: ${{ steps.set.outputs.build_egress_sink }}
       build_config_validator_mcp: ${{ steps.set.outputs.build_config_validator_mcp }}
     steps:
       - uses: actions/checkout@v7
@@ -81,21 +84,25 @@ jobs:
 
           build_usage_sink=false
           build_egress_gate=false
+          build_egress_sink=false
           build_config_validator_mcp=false
 
           if [ "$REF_TYPE" = "tag" ]; then
             build_usage_sink=true
             build_egress_gate=true
+            build_egress_sink=true
             build_config_validator_mcp=true
           elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             case "${ADDON_INPUT:-all}" in
               all)
                 build_usage_sink=true
                 build_egress_gate=true
+                build_egress_sink=true
                 build_config_validator_mcp=true
                 ;;
               usage-sink) build_usage_sink=true ;;
               egress-gate) build_egress_gate=true ;;
+              egress-sink) build_egress_sink=true ;;
               config-validator-mcp) build_config_validator_mcp=true ;;
             esac
           else
@@ -107,6 +114,7 @@ jobs:
             else
               build_usage_sink=true
               build_egress_gate=true
+              build_egress_sink=true
               build_config_validator_mcp=true
             fi
 
@@ -114,6 +122,7 @@ jobs:
               if printf '%s\n' "$changed" | grep -Eq '^\.github/workflows/images-addons\.yml$'; then
                 build_usage_sink=true
                 build_egress_gate=true
+                build_egress_sink=true
                 build_config_validator_mcp=true
               else
                 if printf '%s\n' "$changed" | grep -Eq '^addons/usage-sink/'; then
@@ -121,6 +130,9 @@ jobs:
                 fi
                 if printf '%s\n' "$changed" | grep -Eq '^addons/egress-gate/'; then
                   build_egress_gate=true
+                fi
+                if printf '%s\n' "$changed" | grep -Eq '^addons/egress-sink/'; then
+                  build_egress_sink=true
                 fi
                 if printf '%s\n' "$changed" | grep -Eq '^addons/config-validator-mcp/|^config/crd/'; then
                   build_config_validator_mcp=true
@@ -135,6 +147,7 @@ jobs:
             echo "arch_matrix=${arch_matrix}"
             echo "build_usage_sink=${build_usage_sink}"
             echo "build_egress_gate=${build_egress_gate}"
+            echo "build_egress_sink=${build_egress_sink}"
             echo "build_config_validator_mcp=${build_config_validator_mcp}"
           } >> "$GITHUB_OUTPUT"
 
@@ -285,6 +298,45 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=egress-gate
           cache-to: type=gha,mode=max,scope=egress-gate
+
+  egress-sink:
+    name: Egress Sink image
+    needs: plan
+    if: needs.plan.outputs.build_egress_sink == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: needs.plan.outputs.push_images == 'true'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ needs.plan.outputs.owner_lc }}/agentrunner-egress-sink
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: addons/egress-sink
+          file: addons/egress-sink/Dockerfile
+          platforms: ${{ needs.plan.outputs.push_images == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          push: ${{ needs.plan.outputs.push_images == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=egress-sink
+          cache-to: type=gha,mode=max,scope=egress-sink
 
   config-validator-mcp-build:
     name: Config Validator MCP (${{ matrix.arch }})
