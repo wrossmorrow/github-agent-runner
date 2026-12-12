@@ -45,6 +45,15 @@ func TestRenderedBootstrapEnvoyValidate(t *testing.T) {
 	gate := testGateOptions()
 	gate.CAFilePath = caPath
 
+	// The credential-proxy variant (issue #347) pins the per-credential
+	// one-resource SDS layout: each endpoint's sds-<slug>.yaml document and
+	// token file materialized under one shared directory, and the upstream
+	// trusted_ca retargeted at the ephemeral CA so --mode validate's
+	// referenced-path checks resolve.
+	credDir := writeCredentialSDSDir(t, work)
+	credOpts := testCredentialProxyOptions()
+	credOpts.UpstreamCAFile = caPath
+
 	staticOpts := StaticOptions{
 		Domains: []string{"github.com", "api.github.com", "*.example.com"},
 		EndpointPins: EndpointPins{
@@ -63,6 +72,7 @@ func TestRenderedBootstrapEnvoyValidate(t *testing.T) {
 		{"dynamic-access-log", mustRender(t, DynamicOptions{InjectAccessLog: true})},
 		{"dynamic-access-log-gate", retargetGateSDSPaths(t, mustRender(t, DynamicOptions{InjectAccessLog: true, Gate: gate}), tokenDir)},
 		{"dynamic-extproc-tcp", mustRender(t, DynamicOptions{ExtProcLoopbackTCP: true})},
+		{"credential-injection", retargetCredentialSDSPaths(t, mustInjectCredentialProxy(t, mustRender(t, DynamicOptions{}), credOpts), credDir)},
 		{"static", mustRenderStatic(t, staticOpts)},
 		{"static-gate", retargetGateSDSPaths(t, mustRenderStatic(t, staticGateOpts), tokenDir)},
 	} {
@@ -153,6 +163,48 @@ func retargetGateSDSPaths(t *testing.T, configYAML, tokenDir string) string {
 		t.Fatalf("rendered gate bootstrap does not reference %s; retargeting is stale", EgressGateTokenDir)
 	}
 	return strings.ReplaceAll(configYAML, EgressGateTokenDir, tokenDir)
+}
+
+// writeCredentialSDSDir materializes the EGR-14a credential-proxy SDS
+// layout for testCredentialProxyOptions (issue #347): one per-credential
+// sds-<slug>.yaml one-resource DiscoveryResponse document plus its token
+// file, all under one shared directory mirroring
+// DefaultCredentialSDSDir. It returns the directory the rendered
+// bootstrap must be retargeted at.
+func writeCredentialSDSDir(t *testing.T, parent string) string {
+	t.Helper()
+	credDir := filepath.Join(parent, "egress-creds")
+	if err := os.MkdirAll(credDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	o := testCredentialProxyOptions()
+	docs, err := CredentialSDSDocuments(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for filename, doc := range docs {
+		if err := os.WriteFile(filepath.Join(credDir, filename), []byte(strings.ReplaceAll(doc, DefaultCredentialSDSDir, credDir)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ep := range o.Endpoints {
+		if err := os.WriteFile(filepath.Join(credDir, ep.TokenFile), []byte("test-token"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return credDir
+}
+
+// retargetCredentialSDSPaths rewrites the production credential SDS
+// directory (DefaultCredentialSDSDir — referenced by every hop's
+// sds-<slug>.yaml path and watched_directory) to the test-materialized
+// credDir, like retargetGateSDSPaths does for the gate.
+func retargetCredentialSDSPaths(t *testing.T, configYAML, credDir string) string {
+	t.Helper()
+	if !strings.Contains(configYAML, DefaultCredentialSDSDir) {
+		t.Fatalf("rendered credential-proxy bootstrap does not reference %s; retargeting is stale", DefaultCredentialSDSDir)
+	}
+	return strings.ReplaceAll(configYAML, DefaultCredentialSDSDir, credDir)
 }
 
 // writeConfigIn writes the rendered config into the shared validation

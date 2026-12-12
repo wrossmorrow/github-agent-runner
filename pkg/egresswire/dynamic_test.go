@@ -59,10 +59,12 @@ func goldenVariants(t *testing.T) []struct {
 			Gate: testGateOptions(),
 		})},
 		// EGR-14a credential-injection variants (issue #335): the static
-		// bootstrap after InjectCredentialProxy and the sds.yaml
-		// DiscoveryResponse document.
+		// bootstrap after InjectCredentialProxy, plus one golden per
+		// per-credential one-resource SDS DiscoveryResponse (issue #347 —
+		// each file holds exactly one tls.v3.Secret resource).
 		{"credential-injection-static", mustInjectCredentialProxy(t, mustRenderStatic(t, StaticOptions{Domains: []string{"github.com", "api.github.com"}}), testCredentialProxyOptions())},
-		{"credential-sds", mustCredentialSDSDocument(t, testCredentialProxyOptions())},
+		{"credential-sds-gateway", mustCredentialSDSGoldenFile(t, testCredentialProxyOptions(), "sds-gateway.yaml")},
+		{"credential-sds-mcp-docs", mustCredentialSDSGoldenFile(t, testCredentialProxyOptions(), "sds-mcp-docs.yaml")},
 	}
 }
 

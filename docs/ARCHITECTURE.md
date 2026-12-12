@@ -352,7 +352,9 @@ The vendored module is **not** wholly upstream-owned: since issue #335 it
 carries an intentional, documented in-repo divergence — the EGR-14a
 credential-injection bootstrap builder (`credentialproxy.go` +
 `credentialproxy_test.go`, the `credential-injection-static.yaml` /
-`credential-sds.yaml` goldens, and a two-entry addition to
+`credential-sds-gateway.yaml` / `credential-sds-mcp-docs.yaml` goldens —
+one per-credential one-resource SDS document per fixture since issue
+#347 — and a three-entry addition to
 `dynamic_test.go`'s `goldenVariants`), moved from `pkg/render` before any
 upstream counterpart existed. The authoritative divergence list and the
 re-sync rule (preserve/re-apply these files rather than taking the

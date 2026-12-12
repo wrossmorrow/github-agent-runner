@@ -13,8 +13,9 @@ import (
 // reusable, egresswire-shaped half of that contract: the bootstrap
 // injection that adds the credential-injection reverse proxy (loopback
 // 127.0.0.1:10001 listener + per-endpoint credential_injector hops over
-// filesystem SDS) and the sds.yaml DiscoveryResponse builder, shaped as a
-// typed options builder consistent with GateOptions/SidecarOptions.
+// filesystem SDS) and the per-credential one-resource SDS DiscoveryResponse
+// builder, shaped as a typed options builder consistent with
+// GateOptions/SidecarOptions.
 //
 // Consumer-specific composition stays with the caller (render policy per
 // this package's contract): CRD/API endpoint resolution, config.json URL
@@ -45,17 +46,18 @@ const (
 	CredentialProxyBaseURL = "http://127.0.0.1:10001"
 
 	// DefaultCredentialSDSDir is the directory consumers project both the
-	// per-endpoint token files and the CredentialSDSDocument DiscoveryResponse
-	// into (same-directory rotation invariant, EGR-01): kubelet rotates both
-	// symlinks in the same directory, and Envoy's watched_directory SDS
-	// reload picks up the swap without a pod restart.
+	// per-endpoint token files and the per-credential CredentialSDSDocuments
+	// DiscoveryResponses into (same-directory rotation invariant, EGR-01):
+	// kubelet rotates every symlink in the same directory, and Envoy's
+	// watched_directory SDS reload picks up the swap without a pod restart.
 	DefaultCredentialSDSDir = "/var/run/secrets/egress-creds"
-	// CredentialSDSFile is the filename the SDS DiscoveryResponse is
-	// projected as inside CredentialProxyOptions.SDSDir.
-	CredentialSDSFile = "sds.yaml"
-	// DefaultCredentialSDSConfigMapKey is the suggested bootstrap
-	// ConfigMap key consumers store the CredentialSDSDocument under.
-	DefaultCredentialSDSConfigMapKey = "credential-sds.yaml"
+	// CredentialSDSFilePrefix is the prefix of every per-credential SDS
+	// DiscoveryResponse filename (CredentialSDSFileForSlug): each credential
+	// gets its OWN file (sds-<slug>.yaml) holding exactly one resource, and
+	// each hop's credential_injector watches only its own file. Issue #347:
+	// the pre-v0.5.0 single shared multi-resource sds.yaml made per-hop
+	// secret lookup unreliable in the live pod (401s on later endpoints).
+	CredentialSDSFilePrefix = "sds-"
 	// DefaultCredentialSDSSecretPrefix is the default per-endpoint SDS
 	// Secret name prefix (DefaultCredentialSDSSecretPrefix + endpoint slug)
 	// used when CredentialProxyEndpoint.SecretName is empty.
@@ -136,6 +138,21 @@ func (e CredentialProxyEndpoint) sdsSecretName() string {
 	return DefaultCredentialSDSSecretPrefix + e.Slug
 }
 
+// CredentialSDSFileForSlug returns the per-credential SDS DiscoveryResponse
+// filename derived from the endpoint slug: "sds-<slug>.yaml" (e.g.
+// "sds-gateway.yaml", "sds-session-sink.yaml", "sds-mcp-<name>.yaml").
+// Consumers store each document under this filename in the bootstrap
+// ConfigMap and project it into SDSDir under the same name; slug
+// characters are validated by CredentialSDSDocuments before any document
+// is composed.
+func CredentialSDSFileForSlug(slug string) string {
+	return CredentialSDSFilePrefix + slug + ".yaml"
+}
+
+// sdsFile returns the endpoint's per-credential SDS DiscoveryResponse
+// filename (CredentialSDSFileForSlug).
+func (e CredentialProxyEndpoint) sdsFile() string { return CredentialSDSFileForSlug(e.Slug) }
+
 // sni returns the UpstreamTlsContext SNI: the explicit SNI when set,
 // otherwise the bare Address for hostname endpoints and "" for IP literals
 // (RFC 6066 forbids IP SNIs and Envoy rejects them).
@@ -158,16 +175,13 @@ func (e CredentialProxyEndpoint) sni() string {
 type CredentialProxyOptions struct {
 	// Endpoints lists every credentialed endpoint. An empty list is a
 	// strict no-op: InjectCredentialProxy returns the payload
-	// byte-identical and CredentialSDSDocument returns an empty document
+	// byte-identical and CredentialSDSDocuments returns an empty map
 	// consumers should not project.
 	Endpoints []CredentialProxyEndpoint
 	// SDSDir is the directory holding both the projected per-endpoint token
-	// files and the CredentialSDSDocument DiscoveryResponse (same-directory
+	// files and the per-credential SDS DiscoveryResponses (same-directory
 	// rotation invariant, EGR-01). Defaults to DefaultCredentialSDSDir.
 	SDSDir string
-	// SDSFile is the filename the SDS DiscoveryResponse is projected as
-	// inside SDSDir. Defaults to CredentialSDSFile ("sds.yaml").
-	SDSFile string
 	// UpstreamCAFile pins the trusted_ca filename every https:// upstream
 	// transport_socket verifies against. Defaults to
 	// DefaultCredentialUpstreamCAFile (the pinned envoy image's system CA
@@ -184,13 +198,6 @@ func (o CredentialProxyOptions) sdsDir() string {
 		return d
 	}
 	return DefaultCredentialSDSDir
-}
-
-func (o CredentialProxyOptions) sdsFile() string {
-	if f := strings.TrimSpace(o.SDSFile); f != "" {
-		return f
-	}
-	return CredentialSDSFile
 }
 
 func (o CredentialProxyOptions) upstreamCAFile() string {
@@ -346,8 +353,11 @@ func (o CredentialProxyOptions) credentialHopCluster(ep CredentialProxyEndpoint)
 // credentialInjectorFilter returns the per-endpoint credential_injector HTTP
 // filter: overwrite: true so an endpoint's own Authorization header (if any)
 // is replaced, Bearer-prefixed value sourced from the endpoint's Secret via
-// filesystem SDS (path + watched_directory both under the shared SDS
-// directory, EGR-01 rotation invariant).
+// filesystem SDS. The path points at the endpoint's OWN one-resource SDS
+// file (sds-<slug>.yaml, issue #347) — never a shared multi-resource file —
+// while watched_directory stays on the shared SDS directory so kubelet's
+// same-directory symlink swap still triggers the reload (EGR-01 rotation
+// invariant).
 func (o CredentialProxyOptions) credentialInjectorFilter(ep CredentialProxyEndpoint) map[string]any {
 	return map[string]any{
 		"name": "envoy.filters.http.credential_injector",
@@ -364,7 +374,7 @@ func (o CredentialProxyOptions) credentialInjectorFilter(ep CredentialProxyEndpo
 						"name": ep.sdsSecretName(),
 						"sds_config": map[string]any{
 							"path_config_source": map[string]any{
-								"path": o.sdsDir() + "/" + o.sdsFile(),
+								"path": o.sdsDir() + "/" + ep.sdsFile(),
 								"watched_directory": map[string]any{
 									"path": o.sdsDir(),
 								},
@@ -519,50 +529,70 @@ func (o CredentialProxyOptions) credentialProxyListener() map[string]any {
 	}
 }
 
-// CredentialSDSDocument returns the composed Envoy filesystem-SDS
-// DiscoveryResponse consumers project as the SDS document (suggested key
-// DefaultCredentialSDSConfigMapKey) in the bootstrap ConfigMap. Every
-// entry's token filename lives in the same directory as the document itself
-// (same-directory rotation invariant, EGR-01): the projected Secret file and
-// this DiscoveryResponse are rotated together by kubelet, and Envoy's
+// CredentialSDSDocuments returns one filesystem-SDS DiscoveryResponse per
+// credentialed endpoint, keyed by the per-credential filename
+// CredentialSDSFileForSlug ("sds-<slug>.yaml"): EVERY document holds
+// exactly one tls.v3.Secret resource for its own endpoint (issue #347 —
+// the pre-fix layout composed a single shared multi-resource file whose
+// per-hop secret lookup was unreliable in the live pod, 401ing later
+// endpoints). Consumers store each document in the bootstrap ConfigMap
+// under its filename and project it into SDSDir; every document's token
+// filename lives in the same directory as the document itself
+// (same-directory rotation invariant, EGR-01): the projected Secret file
+// and the DiscoveryResponse are rotated together by kubelet, and Envoy's
 // watched_directory on the shared directory picks up the swap without a pod
 // restart. Consumers project only when CredentialProxyOptions.Enabled();
-// an empty endpoint list yields a document with no resources (the no-op
-// shape — do not project it).
+// an empty endpoint list yields an empty map (the no-op shape — do not
+// project anything).
 //
-// The document is composed by hand (not YAML-marshalled) to keep the golden
-// fixtures byte-stable, so every interpolated value (SDS directory, Secret
-// name, token filename) must be a plain YAML scalar: values containing
-// metacharacters (newline, ': ', '#', quotes, commas, ...) or control
-// characters would corrupt the DiscoveryResponse rather than render, so
-// CredentialSDSDocument rejects anything outside [A-Za-z0-9._/-] instead of
-// emitting a broken document.
-func CredentialSDSDocument(o CredentialProxyOptions) (string, error) {
+// The documents are composed by hand (not YAML-marshalled) to keep the
+// golden fixtures byte-stable, so every interpolated value (SDS directory,
+// slug-derived filename, Secret name, token filename) must be a plain YAML
+// scalar: values containing metacharacters (newline, ': ', '#', quotes,
+// commas, ...) or control characters would corrupt the DiscoveryResponse
+// rather than render, so CredentialSDSDocuments rejects anything outside
+// [A-Za-z0-9._/-] instead of emitting a broken document.
+func CredentialSDSDocuments(o CredentialProxyOptions) (map[string]string, error) {
 	dir := o.sdsDir()
 	if err := checkPlainYAMLScalar("SDSDir", dir); err != nil {
-		return "", err
+		return nil, err
 	}
-	var b strings.Builder
-	b.WriteString("resources:\n")
+	docs := make(map[string]string, len(o.Endpoints))
+	seenSlug := map[string]struct{}{}
 	for _, ep := range o.Endpoints {
+		if err := checkPlainYAMLScalar("CredentialProxyEndpoint.Slug", ep.Slug); err != nil {
+			return nil, err
+		}
+		if _, dup := seenSlug[ep.Slug]; dup {
+			return nil, fmt.Errorf("credential SDS endpoint slug %q is declared twice", ep.Slug)
+		}
+		seenSlug[ep.Slug] = struct{}{}
 		if err := checkPlainYAMLScalar("CredentialProxyEndpoint.TokenFile", ep.TokenFile); err != nil {
-			return "", err
+			return nil, err
 		}
 		if err := checkPlainYAMLScalar("CredentialProxyEndpoint.SecretName", ep.sdsSecretName()); err != nil {
-			return "", err
+			return nil, err
 		}
+		filename := ep.sdsFile()
+		if err := checkPlainYAMLScalar("credential SDS filename", filename); err != nil {
+			return nil, err
+		}
+		var b strings.Builder
+		b.WriteString("resources:\n")
 		fmt.Fprintf(&b, `  - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
     name: %s
     generic_secret:
       secret:
         filename: %s/%s
 `, ep.sdsSecretName(), dir, ep.TokenFile)
+		docs[filename] = b.String()
 	}
-	return b.String(), nil
+	return docs, nil
 }
 
-// checkPlainYAMLScalar validates a value that CredentialSDSDocument
-// interpolates into the SDS DiscoveryResponse as a plain YAML scalar.
+// checkPlainYAMLScalar validates a value that CredentialSDSDocuments
+// interpolates into an SDS DiscoveryResponse (or its slug-derived filename)
+// as a plain YAML scalar.
 // Only letters, digits, and the path/name-safe characters . _ / - + are
 // accepted: anything else (newlines, ': ', '#', quotes, control characters,
 // …) would silently corrupt the document or rewrite its entries.

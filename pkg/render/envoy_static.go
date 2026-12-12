@@ -311,11 +311,15 @@ func buildStaticEnvoyBootstrapConfigMap(dep *v1alpha1.AgenticRunnerDeployment, t
 		data[egressGateSDSFile] = egressGateSDSDocument()
 	}
 	if len(creds) > 0 {
-		sdsDoc, serr := credentialSDSDocument(creds)
+		// EGR-14a / issue #347: one ConfigMap key per credentialed endpoint
+		// (sds-<slug>.yaml), each a one-resource DiscoveryResponse.
+		sdsDocs, serr := credentialSDSDocuments(creds)
 		if serr != nil {
 			return K8sObject{}, serr
 		}
-		data[credentialSDSConfigMapKey] = sdsDoc
+		for filename, doc := range sdsDocs {
+			data[filename] = doc
+		}
 	}
 	return K8sObject{
 		"apiVersion": "v1",
