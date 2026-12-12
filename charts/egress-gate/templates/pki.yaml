@@ -18,7 +18,6 @@ Chain (all namespace-scoped in the release namespace):
 */}}
 {{- if .Values.pki.enabled }}
 {{- $namespace := .Release.Namespace }}
-{{- $svc := include "egress-gate.name" . }}
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
@@ -81,11 +80,13 @@ metadata:
 spec:
   secretName: egress-gate-tls
   dnsNames:
-    # Service DNS names of the gate Service (in-pod Envoy verifies the leaf
-    # against exactly these — pkg/render's egressGateSNI dials
-    # <svc>.<ns>.svc, so both short and FQDN forms must be on the cert).
-    - {{ $svc }}.{{ $namespace }}.svc
-    - {{ $svc }}.{{ $namespace }}.svc.cluster.local
+    # pkg/render's egressGateSNI always sends SNI egress-gate.<ns>.svc
+    # (the service-name component is a hardcoded literal in the controller),
+    # so the leaf SANs must use the literal "egress-gate" prefix regardless
+    # of nameOverride — otherwise a renamed install's cert never matches the
+    # client SNI. Both short and FQDN forms are needed.
+    - egress-gate.{{ $namespace }}.svc
+    - egress-gate.{{ $namespace }}.svc.cluster.local
   duration: 2160h # 90d leaf
   renewBefore: 360h # renew at 75d
   privateKey:

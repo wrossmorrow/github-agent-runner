@@ -487,6 +487,35 @@ func TestRenderPkiDisabled(t *testing.T) {
 	}
 }
 
+// TestRenderPkiSanPinnedToControllerSni guards the fix from review on PR
+// #302: pkg/render's egressGateSNI (pkg/render/envoy_egress_gate.go) hardcodes
+// the service-name component of the SNI to "egress-gate" (only the namespace
+// derives from config), so the leaf cert SANs must not follow nameOverride —
+// a renamed install would otherwise mint a cert whose SANs never match the
+// client SNI, dead on arrival.
+func TestRenderPkiSanPinnedToControllerSni(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	docs := renderDocs(t, "--set", "nameOverride=foo", "--namespace", "gates")
+	cert := docs["Certificate/egress-gate-tls"]
+	if cert == nil {
+		t.Fatal("missing Certificate/egress-gate-tls")
+	}
+	dnsNames := toStringSlice(cert["spec"].(map[string]any)["dnsNames"])
+	wantSANs := []string{"egress-gate.gates.svc", "egress-gate.gates.svc.cluster.local"}
+	for _, want := range wantSANs {
+		if !containsString(dnsNames, want) {
+			t.Errorf("leaf dnsNames missing %q with nameOverride set (got %v)", want, dnsNames)
+		}
+	}
+	for _, got := range dnsNames {
+		if strings.HasPrefix(got, "foo.") {
+			t.Errorf("leaf dnsNames %q follows nameOverride; SANs must be pinned to the controller's hardcoded egress-gate SNI", got)
+		}
+	}
+}
+
 // TestRenderCaDistribution guards the CA-distribution hook RBAC and job
 // posture: the caller-namespace Role is name-scoped to the CA ConfigMap
 // (except create), the Job has backoffLimit 0 (the in-container loop owns
