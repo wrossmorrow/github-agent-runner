@@ -1,0 +1,20 @@
+{{/*
+ClusterIP Service, mirroring deploy/service.yaml: in-pod Envoy sidecars
+dial `egress-gate.egress-gate.svc:8443` over TLS HTTP/2 CONNECT.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "egress-gate.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "egress-gate.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "egress-gate.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: connect
+      port: 8443
+      targetPort: 8443
+      protocol: TCP

@@ -1,0 +1,110 @@
+# Default values for egress-gate.
+#
+# Defaults reproduce the settled reference manifests under
+# addons/egress-gate/deploy/ (deployment.yaml, service.yaml,
+# serviceaccount.yaml, clusterrolebinding.yaml, networkpolicy.yaml).
+# deploy/ stays the operational source of truth until this chart has proven
+# successful usage (same decision as envoyegress-proctor #45); this chart
+# mirrors it.
+
+# Base resource name. Defaults to the reference-manifest name "egress-gate"
+# so a default install into namespace `egress-gate` reproduces
+# egress-gate.egress-gate.svc; override to install side-by-side variants.
+nameOverride: ""
+
+image:
+  # Operator note: replace :latest with a versioned tag or digest before
+  # production use (matches deploy/deployment.yaml; build with
+  # `just containerize-egress-gate tag=<tag>`). With IfNotPresent, nodes
+  # that already pulled any agentrunner-egress-gate:latest would never pick
+  # up a newer build.
+  repository: ghcr.io/wrossmorrow/agentrunner-egress-gate
+  tag: "latest"
+  pullPolicy: IfNotPresent
+
+# Reference manifests ship replicas: 2.
+replicas: 2
+
+# Container resource bounds (mirrors deploy/deployment.yaml).
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 128Mi
+
+# Server tunables mirroring the addons/egress-gate README flag table.
+# Each defaults to the value the binary uses; set to "" to omit the flag
+# (binary default applies).
+#
+# --audience: expected projected-token audience for TokenReview auth.
+audience: agentrunner-egress-gate
+# --allowed-ports: comma-separated allowed target ports (default 443).
+allowedPorts: "443"
+# --listen-addr: TLS CONNECT listen address (default :8443).
+listenAddr: ":8443"
+# --health-addr: health/metrics address (default :9090).
+healthAddr: ":9090"
+
+# Kubernetes API server reachability for the egress NetworkPolicy (the
+# TokenReview client dials the API over the Service CIDR, which the
+# private-CIDR except list blocks, so the actual kube-apiserver endpoints
+# must be allowed explicitly). MIRRORS deploy/networkpolicy.yaml: the
+# default is an UNROUTABLE documentation placeholder (192.0.2.1/32,
+# RFC 5737 TEST-NET-1) that FAILS CLOSED — applied unedited the gate cannot
+# reach the API at all. Set this to your cluster's control-plane/API
+# load-balancer CIDR:
+#   kubectl get endpoints kubernetes -o wide   # e.g. 10.0.0.4/32, 10.0.0.5/32
+#   kubectl get svc kubernetes -o jsonpath='{.spec.clusterIP}'
+# Unlike the proctor chart's single port, egress-gate's TokenReview client
+# may reach the API on either 6443 or 443 (per deploy/networkpolicy.yaml).
+apiServerCidr: "192.0.2.1/32"
+apiServerPorts:
+  - 6443
+  - 443
+
+# Namespaces that receive the gate CA as a ConfigMap (key ca.crt). The
+# controller's --egress-gate-ca-configmap / egressGateCAConfigMap consumes
+# that ConfigMap; the default name matches the docs/ONBOARDING.md §6b
+# rollout (egress-gate-ca). Requires pki.enabled (the post-install hook job
+# reads Secret/egress-gate-ca). Empty list = no distribution (distribute
+# manually, see charts/egress-gate/README.md and docs/ONBOARDING.md §6b).
+tlsDistributionNamespaces: []
+caConfigMapName: egress-gate-ca
+
+# Pod template passthroughs.
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+
+# cert-manager PKI (bootstrap Issuer -> egress-gate-ca CA ->
+# Certificate/egress-gate-tls): mirror of the envoyegress-proctor chart's
+# pki.yaml. Requires cert-manager installed in the cluster. Set to false
+# only if you provide Secret/egress-gate-tls out of band (the README
+# `gen-cert` bootstrap path) — CA distribution must then be manual.
+pki:
+  enabled: true
+
+# Post-install/post-upgrade hook job that copies Secret/egress-gate-ca (the
+# CA cert) into ConfigMap/egress-gate-ca in each tlsDistributionNamespaces
+# namespace (idempotent). Only runs when tlsDistributionNamespaces is
+# non-empty. Copied from the envoyegress-proctor chart.
+caDistribution:
+  # Needs kubectl + /bin/sh (the hook script waits for Secret/egress-gate-ca
+  # and copies it). The job runs with a token that can read the CA secret and
+  # write the CA ConfigMap in every distribution namespace, so the image is
+  # pinned BY DIGEST: the digest is the content pin, the tag is
+  # human-readable only and never trusted at pull time.
+  # Bump tag+digest together (`crane digest dtzar/helm-kubectl:<tag>`), or
+  # swap for an in-house kubectl image if you do not want a third-party
+  # helper image.
+  image:
+    repository: dtzar/helm-kubectl
+    tag: "3.17"
+    # Multi-arch manifest-list digest; required — the template fails the
+    # render without it so a mutable-tag fallback cannot regress.
+    digest: "sha256:709f76a4b44bdbf7433f0e357e25d170a60f1230958c8da988bff1c045a06fba"
+  # How many times (5s apart) the job waits for Secret/egress-gate-ca to
+  # exist before failing (cert-manager issues it asynchronously).
+  readyRetries: 60

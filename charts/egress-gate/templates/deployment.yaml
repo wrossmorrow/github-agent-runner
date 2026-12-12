@@ -1,0 +1,121 @@
+{{/*
+Hardened Deployment, mirroring deploy/deployment.yaml:
+
+- Runs as nonroot (UID/GID 65532, distroless/static image) with a
+  read-only root filesystem; logs and metrics go to stdout/:9090 only.
+- TLS cert material is expected at /etc/egress-gate/certs via the
+  `egress-gate-tls` Secret (pki.yaml issues it via cert-manager; with
+  pki.enabled=false the operator creates it via `egress-gate gen-cert` —
+  see README.md); an emptyDir backs /tmp.
+- Cert rotation needs no rollout here: egress-gate serves TLS via
+  tls.Config.GetCertificate and re-reads the Secret-mounted
+  tls.crt/tls.key when kubelet syncs new material, so a cert-manager
+  Certificate writing to this Secret name rotates in place.
+- automountServiceAccountToken: true is required: the in-cluster
+  TokenReview client authenticates with the projected ServiceAccount
+  token and its CA bundle. (Deliberate difference from the proctor chart,
+  which projects the token instead: the gate's client is the plain Go
+  client-go in-cluster config.)
+*/}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "egress-gate.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "egress-gate.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "egress-gate.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "egress-gate.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "egress-gate.name" . }}
+      # Required so the in-cluster TokenReview client can read its
+      # projected ServiceAccount token and CA bundle.
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: egress-gate
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --tls-cert=/etc/egress-gate/certs/tls.crt
+            - --tls-key=/etc/egress-gate/certs/tls.key
+            {{- with .Values.audience }}
+            - --audience={{ . }}
+            {{- end }}
+            {{- with .Values.allowedPorts }}
+            - --allowed-ports={{ . }}
+            {{- end }}
+            {{- with .Values.listenAddr }}
+            - --listen-addr={{ . }}
+            {{- end }}
+            {{- with .Values.healthAddr }}
+            - --health-addr={{ . }}
+            {{- end }}
+          ports:
+            - name: connect
+              containerPort: 8443
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tls-certs
+              mountPath: /etc/egress-gate/certs
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        # Cert material (ca.crt, tls.crt, tls.key) minted via the pki.yaml
+        # cert-manager chain or `egress-gate gen-cert` (pki.enabled=false).
+        # defaultMode 0400: tls.key stays owner-read-only; the single
+        # nonroot container runs as the owner (UID 65532).
+        - name: tls-certs
+          secret:
+            secretName: egress-gate-tls
+            defaultMode: 0400
+        - name: tmp
+          emptyDir: {}
