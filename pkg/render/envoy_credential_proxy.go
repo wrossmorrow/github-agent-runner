@@ -2,6 +2,7 @@ package render
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -70,6 +71,14 @@ const (
 	// long LLM turns and SSE streams.
 	credentialRouteTimeout     = "0s"
 	credentialRouteIdleTimeout = "300s"
+
+	// credentialUpstreamCAFile is the system CA bundle inside the pinned
+	// envoy image (DefaultEnvoyImage = envoyproxy/envoy, which ships
+	// ca-certificates at this path). Envoy has NO default trust for
+	// upstream verification — every credentialed https:// transport_socket
+	// must point at a CA file explicitly or the injected bearer token
+	// rides an unverified channel.
+	credentialUpstreamCAFile = "/etc/ssl/certs/ca-certificates.crt"
 )
 
 // credentialedEndpoint is one gateway/session-sink/MCP endpoint whose
@@ -295,13 +304,39 @@ func credentialUpstreamCluster(ep credentialedEndpoint) map[string]any {
 		},
 	}
 	if ep.useTLS {
-		// Originate TLS from envoy (EGR-14a). SNI defaults to the cluster's
-		// DNS name; trust is the envoy image's system CA bundle.
-		cluster["transport_socket"] = map[string]any{
-			"name": "envoy.transport_sockets.tls",
-			"typed_config": map[string]any{
-				"@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+		// Originate TLS from envoy (EGR-14a). Envoy's UpstreamTlsContext
+		// verifies NOTHING and sends NO SNI by default (per the vendored
+		// extensions/transport_sockets/tls/v3 proto: "Server certificate
+		// verification is not enabled by default. To enable verification,
+		// configure trusted_ca"), so both must be set explicitly or the
+		// injected bearer token rides an unauthenticated channel to SNI-less
+		// handshakes (SNI-routed frontends fail or serve the wrong cert):
+		//
+		//   - sni is the endpoint's bare hostname (u.Hostname(), port
+		//     stripped; NOT hostHeader, which may carry the port, and NOT
+		//     the rewritten :authority). IP-literal endpoints omit sni
+		//     (RFC 6066 forbids IP SNIs and Envoy rejects them); their
+		//     verification still applies via trusted_ca, requiring the
+		//     server cert to carry an IP SAN — fail-closed otherwise.
+		//   - trusted_ca pins the pinned envoy image's system CA bundle
+		//     (envoyproxy/envoy ships ca-certificates at this path), the
+		//     same posture the agent's own HTTP client had pre-EGR-14a.
+		tlsCtx := map[string]any{
+			"@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+			"common_tls_context": map[string]any{
+				"validation_context": map[string]any{
+					"trusted_ca": map[string]any{
+						"filename": credentialUpstreamCAFile,
+					},
+				},
 			},
+		}
+		if net.ParseIP(ep.address) == nil {
+			tlsCtx["sni"] = ep.address
+		}
+		cluster["transport_socket"] = map[string]any{
+			"name":         "envoy.transport_sockets.tls",
+			"typed_config": tlsCtx,
 		}
 	}
 	return cluster
@@ -439,21 +474,32 @@ func credentialHopListener(ep credentialedEndpoint) map[string]any {
 }
 
 // credentialProxyListener renders the loopback 127.0.0.1:10001 reverse-proxy
-// listener: one route per credentialed endpoint prefix, each dispatched to
-// the endpoint's credential_injector hop over an envoy_internal_address
-// cluster (no per-route filter config needed — Gotcha 1). Routes carry
+// listener: two routes per credentialed endpoint (exact prefix +
+// prefix+"/", mirroring the hop listener's dual-route shape) each dispatched
+// to the endpoint's credential_injector hop over an envoy_internal_address
+// cluster (no per-route filter config needed — Gotcha 1). The dual routes
+// make route order irrelevant: a bare `prefix: /mcp/docs` would otherwise
+// swallow `/mcp/docs-internal/...` requests and 404 them at the wrong hop
+// (whose own /mcp/docs and /mcp/docs/ routes do not match). Routes carry
 // timeout: 0s / idle_timeout: 300s like the hop routes (Gotcha 2).
 func credentialProxyListener(creds []credentialedEndpoint) map[string]any {
-	routes := make([]any, 0, len(creds))
+	routes := make([]any, 0, 2*len(creds))
 	for _, ep := range creds {
-		routes = append(routes, map[string]any{
-			"match": map[string]any{"prefix": ep.prefix},
-			"route": map[string]any{
-				"cluster":      credentialHopClusterName(ep),
-				"timeout":      credentialRouteTimeout,
-				"idle_timeout": credentialRouteIdleTimeout,
+		route := map[string]any{
+			"cluster":      credentialHopClusterName(ep),
+			"timeout":      credentialRouteTimeout,
+			"idle_timeout": credentialRouteIdleTimeout,
+		}
+		routes = append(routes,
+			map[string]any{
+				"match": map[string]any{"path": ep.prefix},
+				"route": route,
 			},
-		})
+			map[string]any{
+				"match": map[string]any{"prefix": ep.prefix + "/"},
+				"route": route,
+			},
+		)
 	}
 	return map[string]any{
 		"name": credentialProxyListenerName,

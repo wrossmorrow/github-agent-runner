@@ -457,6 +457,14 @@ func TestCredentialProxyBootstrapInjection(t *testing.T) {
 			if up["transport_socket"] == nil {
 				t.Fatal("https upstream must originate TLS from envoy")
 			}
+			tlsCtx := up["transport_socket"].(map[string]any)["typed_config"].(map[string]any)
+			if got := tlsCtx["sni"]; got != "agent-gateway.actions-runners.svc.cluster.local" {
+				t.Fatalf("upstream TLS must send sni = the endpoint's bare hostname, got %#v", got)
+			}
+			trustedCA := tlsCtx["common_tls_context"].(map[string]any)["validation_context"].(map[string]any)["trusted_ca"].(map[string]any)
+			if trustedCA["filename"] != credentialUpstreamCAFile {
+				t.Fatalf("upstream TLS must pin trusted_ca to the system CA bundle %s, got %#v", credentialUpstreamCAFile, trustedCA)
+			}
 			// :10000 forward-proxy listener must remain intact and untouched
 			// (EGR-00 / no-strip-port invariants).
 			var forward bool
@@ -472,6 +480,102 @@ func TestCredentialProxyBootstrapInjection(t *testing.T) {
 				t.Fatal("the :10000 forward-proxy listener must survive the credential-proxy injection")
 			}
 		})
+	}
+}
+
+// TestCredentialUpstreamClusterTLSShape pins the https upstream
+// transport_socket directly: sni + trusted_ca for hostname endpoints (Envoy
+// sets neither by default, so both must be explicit or the injected bearer
+// token rides an unverified, SNI-less channel), and no sni for IP-literal
+// endpoints (RFC 6066 forbids IP SNIs and Envoy rejects them); http
+// endpoints get no transport_socket at all.
+func TestCredentialUpstreamClusterTLSShape(t *testing.T) {
+	cases := []struct {
+		name       string
+		address    string
+		useTLS     bool
+		wantSNI    string
+		wantCAFile string
+	}{
+		{name: "https hostname sets sni and trusted_ca", address: "agent-gateway.internal", useTLS: true, wantSNI: "agent-gateway.internal", wantCAFile: credentialUpstreamCAFile},
+		{name: "https IP literal omits sni but keeps trusted_ca", address: "10.0.0.5", useTLS: true, wantSNI: "", wantCAFile: credentialUpstreamCAFile},
+		{name: "http endpoint has no transport_socket", address: "hub.session-system.svc", useTLS: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := credentialUpstreamCluster(credentialedEndpoint{
+				slug:    "gateway",
+				address: tc.address,
+				port:    443,
+				useTLS:  tc.useTLS,
+			})
+			ts, has := cluster["transport_socket"].(map[string]any)
+			if !tc.useTLS {
+				if has {
+					t.Fatal("http endpoint must not carry a transport_socket")
+				}
+				return
+			}
+			if !has {
+				t.Fatal("https endpoint must carry a transport_socket")
+			}
+			tlsCtx := ts["typed_config"].(map[string]any)
+			if got, has := tlsCtx["sni"]; tc.wantSNI == "" {
+				if has {
+					t.Fatalf("IP-literal sni is invalid (RFC 6066); got %#v", got)
+				}
+			} else if tlsCtx["sni"] != tc.wantSNI {
+				t.Fatalf("sni = %q, got %#v", tc.wantSNI, tlsCtx["sni"])
+			}
+			trustedCA := tlsCtx["common_tls_context"].(map[string]any)["validation_context"].(map[string]any)["trusted_ca"].(map[string]any)
+			if trustedCA["filename"] != tc.wantCAFile {
+				t.Fatalf("trusted_ca.filename = %q, got %#v", tc.wantCAFile, trustedCA)
+			}
+		})
+	}
+}
+
+// TestCredentialProxyListenerDualRoutes pins the outer 127.0.0.1:10001
+// listener's route shape: every credentialed endpoint gets BOTH an exact
+// path route and a prefix+"/" route, so prefix-colliding endpoint names
+// (e.g. mcp/docs vs mcp/docs-internal) cannot shadow each other and route
+// order is irrelevant.
+func TestCredentialProxyListenerDualRoutes(t *testing.T) {
+	creds := []credentialedEndpoint{
+		{slug: "mcp-docs", prefix: "/mcp/docs"},
+		{slug: "mcp-docs-internal", prefix: "/mcp/docs-internal"},
+	}
+	listener := credentialProxyListener(creds)
+	hcm := listener["filter_chains"].([]any)[0].(map[string]any)["filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)
+	routes := hcm["route_config"].(map[string]any)["virtual_hosts"].([]any)[0].(map[string]any)["routes"].([]any)
+	if len(routes) != 2*len(creds) {
+		t.Fatalf("expected 2 routes per endpoint, got %d: %#v", len(routes), routes)
+	}
+	byMatch := map[string]string{}
+	for _, raw := range routes {
+		r := raw.(map[string]any)
+		match := r["match"].(map[string]any)
+		route := r["route"].(map[string]any)
+		if p, ok := match["path"].(string); ok {
+			byMatch["path:"+p] = route["cluster"].(string)
+		}
+		if p, ok := match["prefix"].(string); ok {
+			byMatch["prefix:"+p] = route["cluster"].(string)
+		}
+		if route["timeout"] != credentialRouteTimeout || route["idle_timeout"] != credentialRouteIdleTimeout {
+			t.Fatalf("outer route must carry timeout 0s / idle_timeout 300s, got %#v", route)
+		}
+	}
+	want := map[string]string{
+		"path:/mcp/docs":             credentialHopClusterName(creds[0]),
+		"prefix:/mcp/docs/":          credentialHopClusterName(creds[0]),
+		"path:/mcp/docs-internal":    credentialHopClusterName(creds[1]),
+		"prefix:/mcp/docs-internal/": credentialHopClusterName(creds[1]),
+	}
+	for k, v := range want {
+		if got := byMatch[k]; got != v {
+			t.Fatalf("route %q must dispatch to %q, got %q (all: %#v)", k, v, got, byMatch)
+		}
 	}
 }
 
