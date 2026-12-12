@@ -790,25 +790,26 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	// credential-injection reverse proxy on 127.0.0.1:10001 instead of
 	// living in the agent container's environment. The credential proxy
 	// dials its upstreams DIRECTLY from envoy (not through :10000 or
-	// egress-gate), so under gating an EXTERNAL credentialed endpoint would
-	// have no NetworkPolicy path at all (0.0.0.0/0 is replaced by the
-	// gate rule; only in-cluster namespaceSelector rules remain). Fail
-	// loudly instead of rendering a dead upstream dial (issue #310
-	// precedent above).
+	// egress-gate), so under gating a credentialed endpoint whose address
+	// has no NetworkPolicy path would blackhole. The guard admits exactly
+	// what the gated policy opens (credentialProxyGatedReachable): loopback
+	// IP literals and <svc>.<ns>.svc... cluster service names. Fail loudly
+	// instead of rendering a dead upstream dial (issue #310 precedent
+	// above).
 	creds, err := resolveCredentialedEndpoints(dep, mcps)
 	if err != nil {
 		return nil, err
 	}
 	if opts.egressGateEnabled() {
-		var external []string
+		var unreachable []string
 		for _, ep := range creds {
-			if !isInternalHost(ep.address) {
-				external = append(external, fmt.Sprintf("%s (%s)", ep.slug, ep.endpoint))
+			if !credentialProxyGatedReachable(ep.address) {
+				unreachable = append(unreachable, fmt.Sprintf("%s (%s)", ep.slug, ep.endpoint))
 			}
 		}
-		if len(external) > 0 {
-			return nil, fmt.Errorf("credential proxy: credentialed endpoint(s) %s are external (not in-cluster) while egress gating is enabled: the credential-proxy upstream dials originate from envoy directly (bypassing 127.0.0.1:10000 and the egress-gate tunnel), and gating replaces the 0.0.0.0/0 NetworkPolicy rule with the gate-only rule, leaving these dials with no egress path; move the endpoint in-cluster (<svc>.<ns>.svc gets namespaceSelector-scoped NetworkPolicy rules and EGR-06 reachability), or disable egress gating",
-				strings.Join(external, "; "))
+		if len(unreachable) > 0 {
+			return nil, fmt.Errorf("credential proxy: credentialed endpoint(s) %s are unreachable under egress gating: the credential-proxy upstream dials originate from envoy directly (bypassing 127.0.0.1:10000 and the egress-gate tunnel), and gating replaces the 0.0.0.0/0 NetworkPolicy rule with the gate-only rule, so only loopback addresses (unrestricted by NetworkPolicy) and cluster service DNS names (<svc>.<ns>.svc..., which get namespaceSelector-scoped NetworkPolicy rules and EGR-06 reachability) have an egress path; single-label names, private IP literals (e.g. 10.0.0.5), and external hosts blackhole; move the endpoint to a cluster service DNS name (or loopback), or disable egress gating",
+				strings.Join(unreachable, "; "))
 		}
 	}
 
@@ -2274,6 +2275,28 @@ func gatewayHost(endpoint string) string {
 		return ""
 	}
 	return strings.ToLower(strings.TrimSpace(u.Hostname()))
+}
+
+// credentialProxyGatedReachable reports whether the credential-proxy
+// upstream dial to address has a NetworkPolicy path when egress gating is
+// enabled. The gated policy opens exactly two shapes relevant here:
+//   - loopback IP literals — traffic never leaves the pod netns, so the
+//     NetworkPolicy never applies to it;
+//   - cluster service DNS names (<svc>.<ns>.svc[.cluster.local]) —
+//     buildNetworkPolicy opens those with namespaceSelector-scoped rules
+//     (EGR-06), regardless of gating.
+//
+// Deliberately NOT the broader isInternalHost: single-label names,
+// "host.docker.internal", ".svc"/".internal" suffixes, and private/RFC1918
+// IP literals (e.g. a 10.0.0.5 private-VIP gateway) have no rule at all in
+// a gated render — the 0.0.0.0/0 internet rule is replaced by the gate-only
+// rule and the namespaceSelector rules never match — so the guard must
+// reject them fail-closed instead of rendering a dial that blackholes.
+func credentialProxyGatedReachable(address string) bool {
+	if addr, err := netip.ParseAddr(address); err == nil {
+		return addr.IsLoopback()
+	}
+	return clusterServiceNamespace(address) != ""
 }
 
 func isInternalHost(host string) bool {

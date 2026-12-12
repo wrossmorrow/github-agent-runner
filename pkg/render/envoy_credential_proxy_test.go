@@ -25,7 +25,10 @@ import (
 //     dynamic, and gated modes,
 //   - (e) zero-regression byte-identical output when no endpoint carries an
 //     authSecretRef (golden rendered pre-change),
-//   - the fail-loud gating guard for external credentialed endpoints.
+//   - the fail-loud gating guard for credentialed endpoints with no
+//     NetworkPolicy path under egress gating, and
+//   - the fail-loud query-string/fragment rejection on credentialed
+//     endpoints (the proxy rewrite would silently drop them).
 
 // credContainer looks up a container (init or regular) in the rendered pod.
 func credContainer(t *testing.T, rs K8sObject, name string) K8sObject {
@@ -637,6 +640,88 @@ func TestCredentialProxyGatingGuard(t *testing.T) {
 	}
 	if _, err := Render(dep, tc, gatedOpts()); err != nil {
 		t.Fatalf("gated in-cluster credentialed endpoints must render: %v", err)
+	}
+
+	// The guard admits exactly what the gated NetworkPolicy opens: loopback
+	// IP literals render (loopback is unrestricted by NetworkPolicy), while
+	// private IP literals (e.g. a 10.0.0.5 private-VIP gateway), single-label
+	// names, and host.docker.internal have NO rule under gating (the
+	// 0.0.0.0/0 internet rule is replaced by the gate-only rule and the
+	// namespaceSelector rules never match) and must fail loud — the broader
+	// isInternalHost predicate would pass them and blackhole the dial.
+	dep.Spec.Agent.SessionSink = nil
+	for _, endpoint := range []string{
+		"https://10.0.0.5:8443/v1", // private/RFC1918 IP literal
+		"http://gwhost/v1",         // single-label name
+		"http://host.docker.internal:80/v1",
+		"https://gw.ns.svc.local/v1", // non-cluster service-domain spelling (no namespaceSelector rule)
+	} {
+		dep.Spec.Agent.Gateway.Endpoint = endpoint
+		if _, err := Render(dep, tc, gatedOpts()); err == nil || !strings.Contains(err.Error(), "credential proxy") {
+			t.Fatalf("gated + %q credentialed gateway must fail loudly (no NetworkPolicy path), got: %v", endpoint, err)
+		}
+	}
+	dep.Spec.Agent.Gateway.Endpoint = "http://127.0.0.1:9000/v1"
+	if _, err := Render(dep, tc, gatedOpts()); err != nil {
+		t.Fatalf("gated loopback credentialed gateway must render (loopback is unrestricted): %v", err)
+	}
+}
+
+// TestCredentialProxyGatedReachableTable pins the predicate the gating guard
+// uses: exactly loopback IP literals and <svc>.<ns>.svc[.cluster.local] cluster
+// service DNS names — nothing the broader isInternalHost would accept (see
+// TestCredentialProxyGatingGuard for the Render-level behavior).
+func TestCredentialProxyGatedReachableTable(t *testing.T) {
+	cases := []struct {
+		address string
+		want    bool
+	}{
+		{"agent-gateway.actions-runners.svc.cluster.local", true},
+		{"hub.session-system.svc", true},
+		{"gw.ns.svc.cluster.local.", true},
+		{"127.0.0.1", true},
+		{"::1", true},
+		{"10.0.0.5", false},
+		{"192.168.1.10", false},
+		{"gwhost", false},
+		{"gw.ns.svc", true},
+		{"gw.ns.svc.local", false},
+		{"host.docker.internal", false},
+		{"external.example", false},
+	}
+	for _, tc := range cases {
+		if got := credentialProxyGatedReachable(tc.address); got != tc.want {
+			t.Errorf("credentialProxyGatedReachable(%q) = %v, want %v", tc.address, got, tc.want)
+		}
+	}
+}
+
+// TestCredentialProxyRejectsQueryStrings pins the fail-loud guard for
+// query strings and fragments on credentialed endpoints: the credential-proxy
+// rewrite preserves only scheme, host, port, and path, so a configured query
+// (Azure-style ?api-version=...) or fragment would be silently dropped and
+// the upstream would 400 with no render-time signal. Tokenless endpoints
+// keep their original URLs verbatim and are unaffected.
+func TestCredentialProxyRejectsQueryStrings(t *testing.T) {
+	for _, endpoint := range []string{
+		"https://gw.example/openai?api-version=2024-12-01-preview",
+		"https://gw.example/openai#fragment",
+	} {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.Gateway.AuthSecretRef = &v1alpha1.SecretRef{Name: "gateway-secret"}
+		dep.Spec.Agent.Gateway.Endpoint = endpoint
+		_, err := Render(dep, tc, Options{})
+		if err == nil || !strings.Contains(err.Error(), "query strings and fragments are unsupported") {
+			t.Fatalf("credentialed endpoint %q must fail loudly on query/fragment, got: %v", endpoint, err)
+		}
+
+		// Same endpoint WITHOUT authSecretRef is a strict no-op: the URL is
+		// untouched, so the query/fragment guard must not fire.
+		dep2, tc2 := sampleInputs()
+		dep2.Spec.Agent.Gateway.Endpoint = endpoint
+		if _, err := Render(dep2, tc2, Options{}); err != nil {
+			t.Fatalf("tokenless endpoint %q must render (query strings are only unsupported on credentialed endpoints): %v", endpoint, err)
+		}
 	}
 }
 

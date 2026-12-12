@@ -120,7 +120,11 @@ func credentialedEndpointTokenFile(ep credentialedEndpoint) string {
 // authSecretRef (gateway, session sink, resolved MCP servers) and parses its
 // URL into upstream dial targets. A credential-bearing endpoint with an
 // empty or unparseable endpoint URL fails loudly: the token would otherwise
-// be silently dropped from the render (neither env nor proxy).
+// be silently dropped from the render (neither env nor proxy). Query strings
+// and fragments are likewise rejected: the credential-proxy rewrite
+// reconstructs the endpoint from scheme-agnostic prefix + path only, so a
+// configured query (e.g. Azure-style ?api-version=...) would be silently
+// dropped and the upstream would 400 with no render-time signal.
 func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedMCPServer) ([]credentialedEndpoint, error) {
 	var out []credentialedEndpoint
 	seenSlug := map[string]struct{}{}
@@ -134,6 +138,9 @@ func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []
 		}
 		if u.Scheme != "http" && u.Scheme != "https" {
 			return fmt.Errorf("credentialed endpoint %q (%s): unsupported scheme %q (want http or https)", slug, endpoint, u.Scheme)
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("credentialed endpoint %q (%s): query strings and fragments are unsupported on credentialed endpoints (the credential-proxy rewrite preserves only scheme, host, port, and path; a configured query like ?api-version=... would be silently dropped and the upstream would fail): move the query into the path or drop it", slug, endpoint)
 		}
 		port := 80
 		if u.Scheme == "https" {
@@ -212,6 +219,9 @@ func credentialedEndpointBySlug(creds []credentialedEndpoint, slug string) (cred
 // http://agent-router.ai-gateway.svc:8080/v1 ->
 // http://127.0.0.1:10001/gateway/v1, so client-suffixed paths like
 // /chat/completions keep the /v1 segment and never double-slash.
+// Query strings/fragments never reach here: resolveCredentialedEndpoints
+// rejects them at render time, since this rewrite would otherwise drop them
+// (scheme-agnostic prefix + path only).
 func credentialProxyRewriteURL(ep credentialedEndpoint) string {
 	return credentialProxyBaseURL + ep.prefix + ep.basePath
 }
