@@ -58,6 +58,11 @@ func goldenVariants(t *testing.T) []struct {
 			},
 			Gate: testGateOptions(),
 		})},
+		// EGR-14a credential-injection variants (issue #335): the static
+		// bootstrap after InjectCredentialProxy and the sds.yaml
+		// DiscoveryResponse document.
+		{"credential-injection-static", mustInjectCredentialProxy(t, mustRenderStatic(t, StaticOptions{Domains: []string{"github.com", "api.github.com"}}), testCredentialProxyOptions())},
+		{"credential-sds", mustCredentialSDSDocument(t, testCredentialProxyOptions())},
 	}
 }
 

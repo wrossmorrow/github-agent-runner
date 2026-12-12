@@ -346,7 +346,19 @@ The egresswire Go module is vendored in-repo as
 [`wrossmorrow/agentrunner-envoyegress`](https://github.com/wrossmorrow/agentrunner-envoyegress));
 `pkg/render` imports it from there (issue #334). The dynamic-mode render
 input stays a verbatim copy from the same upstream repo in
-[`pkg/render/testdata/`](../pkg/render/testdata/) (go:embed):
+[`pkg/render/testdata/`](../pkg/render/testdata/) (go:embed).
+
+The vendored module is **not** wholly upstream-owned: since issue #335 it
+carries an intentional, documented in-repo divergence — the EGR-14a
+credential-injection bootstrap builder (`credentialproxy.go` +
+`credentialproxy_test.go`, the `credential-injection-static.yaml` /
+`credential-sds.yaml` goldens, and a two-entry addition to
+`dynamic_test.go`'s `goldenVariants`), moved from `pkg/render` before any
+upstream counterpart existed. The authoritative divergence list and the
+re-sync rule (preserve/re-apply these files rather than taking the
+upstream version wholesale) live in [`pkg/egresswire/NOTICE`](../pkg/egresswire/NOTICE);
+the same files are the candidate set for upstreaming and re-pinning the
+NOTICE once upstream contains them.
 
 The static-mode Envoy bootstrap is **not** vendored: since
 agentrunner-envoyegress v0.2.2 it is rendered by the `pkg/egresswire` Go

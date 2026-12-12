@@ -2,13 +2,12 @@ package render
 
 import (
 	"fmt"
-	"net"
 	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
-	"sigs.k8s.io/yaml"
+	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
 )
 
 // EGR-14a: Gateway, SessionSink, and MCP bearer tokens (authSecretRef on
@@ -41,44 +40,31 @@ import (
 // injection is a strict no-op (byte-identical bootstrap and config) whenever
 // no endpoint carries a token.
 //
+// Since issue #335 the reusable bootstrap-construction half of this contract
+// (the :10001 listener + per-endpoint credential_injector hops and the
+// sds.yaml DiscoveryResponse) lives in pkg/egresswire as a typed options
+// builder (egresswire.CredentialProxyOptions / InjectCredentialProxy /
+// CredentialSDSDocument), mirroring the GateOptions egress-gate pattern.
+// What stays here is render policy per egresswire's package contract (cf.
+// the local gate/cluster-endpoint/proctor rule composition in render.go):
+// CRD/API endpoint resolution (resolveCredentialedEndpoints), the
+// config.json URL rewrites (credentialProxyRewriteURL), the
+// gating-reachability fail-fast guard (credentialProxyGatedReachable), and
+// the Secret-volume mounting.
+//
 // Design choice (issue #328 Gotcha 1): per-endpoint envoy_internal_address
 // hop listeners instead of one shared :10001 listener whose routes carry
-// typed_per_filter_config credential_injector configs. Envoy applies
-// per-route filter config only when the filter is on the listener HCM and
-// route-level typed_per_filter_config is honored per filter — the hop
-// pattern gives every endpoint its own credential_injector (and SDS
-// credential name) without depending on per-route HCM filter semantics, and
-// it mirrors the ratified egress_gate_hop pattern from EGR-01.
+// typed_per_filter_config credential_injector configs — see the design note
+// in pkg/egresswire/credentialproxy.go.
 const (
-	credentialProxyListenerName = "credential_proxy"
-	// credentialProxyPort is the loopback reverse-proxy listener port,
-	// deliberately distinct from the :10000 forward-proxy listener (EGR-00)
-	// whose port-stripping and CONNECT invariants stay untouched.
-	credentialProxyPort = 10001
-	// credentialProxyBaseURL is what config.json endpoints are rewritten to.
-	// 127.0.0.1 already sits in the agent NO_PROXY set, so clients dial the
-	// proxy directly instead of riding :10000.
-	credentialProxyBaseURL = "http://127.0.0.1:10001"
+	credentialProxyListenerName = egresswire.CredentialProxyListenerName
+	credentialProxyBaseURL      = egresswire.CredentialProxyBaseURL
 
-	credentialVolumeName      = "egress-creds"
-	credentialSDSDir          = "/var/run/secrets/egress-creds"
-	credentialSDSFile         = "sds.yaml"
-	credentialSDSConfigMapKey = "credential-sds.yaml"
-	credentialSDSSecretPrefix = "agentrunner-cred-"
+	credentialVolumeName = "egress-creds"
 
-	// Gotcha 2 (issue #328): every :10001 route must carry timeout: 0s and a
-	// generous idle_timeout — Envoy's default 15s route timeout would abort
-	// long LLM turns and SSE streams.
-	credentialRouteTimeout     = "0s"
-	credentialRouteIdleTimeout = "300s"
-
-	// credentialUpstreamCAFile is the system CA bundle inside the pinned
-	// envoy image (DefaultEnvoyImage = envoyproxy/envoy, which ships
-	// ca-certificates at this path). Envoy has NO default trust for
-	// upstream verification — every credentialed https:// transport_socket
-	// must point at a CA file explicitly or the injected bearer token
-	// rides an unverified channel.
-	credentialUpstreamCAFile = "/etc/ssl/certs/ca-certificates.crt"
+	credentialSDSDir          = egresswire.DefaultCredentialSDSDir
+	credentialSDSFile         = egresswire.CredentialSDSFile
+	credentialSDSConfigMapKey = egresswire.DefaultCredentialSDSConfigMapKey
 )
 
 // credentialedEndpoint is one gateway/session-sink/MCP endpoint whose
@@ -265,353 +251,41 @@ func credentialProxyRewriteURL(ep credentialedEndpoint) string {
 	return credentialProxyBaseURL + ep.prefix + ep.basePath
 }
 
-func credentialUpstreamClusterName(ep credentialedEndpoint) string { return "cred_up_" + ep.slug }
-func credentialHopClusterName(ep credentialedEndpoint) string      { return "cred_hop_" + ep.slug }
-func credentialHopListenerName(ep credentialedEndpoint) string     { return "cred_hop_" + ep.slug }
-
-func credentialSDSSecretName(ep credentialedEndpoint) string {
-	return credentialSDSSecretPrefix + ep.slug
+// credentialProxyOptions adapts the render-resolved credentialed endpoints
+// into the egresswire typed builder inputs. This is the consumer-side
+// composition seam: everything CRD/API-specific (endpoint resolution,
+// Secret names, token filenames) stops here and the egresswire builder
+// receives plain values only (issue #335).
+func credentialProxyOptions(creds []credentialedEndpoint) egresswire.CredentialProxyOptions {
+	endpoints := make([]egresswire.CredentialProxyEndpoint, 0, len(creds))
+	for _, ep := range creds {
+		endpoints = append(endpoints, egresswire.CredentialProxyEndpoint{
+			Slug:        ep.slug,
+			Prefix:      ep.prefix,
+			BasePath:    ep.basePath,
+			HostRewrite: ep.hostHeader,
+			TokenFile:   credentialedEndpointTokenFile(ep),
+			Address:     ep.address,
+			Port:        ep.port,
+			UseTLS:      ep.useTLS,
+		})
+	}
+	return egresswire.CredentialProxyOptions{Endpoints: endpoints}
 }
 
 // injectCredentialProxy mutates a rendered Envoy bootstrap (dynamic or
-// static) to add the EGR-14a credential-injection reverse proxy: one
-// upstream cluster + one internal-listener hop (credential_injector over
-// filesystem SDS) per credentialed endpoint, plus the loopback
-// 127.0.0.1:10001 credential_proxy listener routing each prefix into its
-// hop. With no credentialed endpoints the payload is returned byte-identical
-// (strict no-op guarantee). The top-level node block (required by Envoy's
-// GenericSecretSdsApi) is added idempotently and never clobbers what
-// injectEgressGateDynamic or egresswire.RenderStaticBootstrap emitted
-// (Gotcha 5).
+// static) via the egresswire credential-proxy builder (issue #335). With no
+// credentialed endpoints the payload is returned byte-identical (strict
+// no-op guarantee).
 func injectCredentialProxy(payload string, creds []credentialedEndpoint) (string, error) {
-	if len(creds) == 0 {
-		return payload, nil
-	}
-	var bootstrap map[string]any
-	if err := yaml.Unmarshal([]byte(payload), &bootstrap); err != nil {
-		return "", fmt.Errorf("unmarshal envoy bootstrap for credential-proxy injection: %w", err)
-	}
-	// Envoy's GenericSecretSdsApi (used by credential_injector's filesystem
-	// SDS) requires node.id and node.cluster in the bootstrap. Same values as
-	// injectEgressGateDynamic so the two injections can never disagree.
-	if _, hasNode := bootstrap["node"]; !hasNode {
-		bootstrap["node"] = map[string]any{
-			"id":      "agentrunner-envoy",
-			"cluster": "agentrunner-egress",
-		}
-	}
-	statics, ok := bootstrap["static_resources"].(map[string]any)
-	if !ok {
-		return "", fmt.Errorf("envoy bootstrap: static_resources missing or not a mapping")
-	}
-	clusters, ok := statics["clusters"].([]any)
-	if !ok {
-		return "", fmt.Errorf("envoy bootstrap: clusters missing or not a list")
-	}
-	listeners, ok := statics["listeners"].([]any)
-	if !ok {
-		return "", fmt.Errorf("envoy bootstrap: listeners missing or not a list")
-	}
-	for _, ep := range creds {
-		clusters = append(clusters, credentialUpstreamCluster(ep), credentialHopCluster(ep))
-		listeners = append(listeners, credentialHopListener(ep))
-	}
-	listeners = append(listeners, credentialProxyListener(creds))
-	statics["clusters"] = clusters
-	statics["listeners"] = listeners
-	out, err := yaml.Marshal(bootstrap)
-	if err != nil {
-		return "", fmt.Errorf("marshal envoy bootstrap for credential-proxy injection: %w", err)
-	}
-	return string(out), nil
+	return egresswire.InjectCredentialProxy(payload, credentialProxyOptions(creds))
 }
 
-func credentialUpstreamCluster(ep credentialedEndpoint) map[string]any {
-	cluster := map[string]any{
-		"name":              credentialUpstreamClusterName(ep),
-		"type":              "STRICT_DNS",
-		"dns_lookup_family": "V4_ONLY",
-		"connect_timeout":   "5s",
-		"load_assignment": map[string]any{
-			"cluster_name": credentialUpstreamClusterName(ep),
-			"endpoints": []any{
-				map[string]any{
-					"lb_endpoints": []any{
-						map[string]any{
-							"endpoint": map[string]any{
-								"address": map[string]any{
-									"socket_address": map[string]any{
-										"address":    ep.address,
-										"port_value": ep.port,
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-	if ep.useTLS {
-		// Originate TLS from envoy (EGR-14a). Envoy's UpstreamTlsContext
-		// verifies NOTHING and sends NO SNI by default (per the vendored
-		// extensions/transport_sockets/tls/v3 proto: "Server certificate
-		// verification is not enabled by default. To enable verification,
-		// configure trusted_ca"), so both must be set explicitly or the
-		// injected bearer token rides an unauthenticated channel to SNI-less
-		// handshakes (SNI-routed frontends fail or serve the wrong cert):
-		//
-		//   - sni is the endpoint's bare hostname (u.Hostname(), port
-		//     stripped; NOT hostHeader, which may carry the port, and NOT
-		//     the rewritten :authority). IP-literal endpoints omit sni
-		//     (RFC 6066 forbids IP SNIs and Envoy rejects them); their
-		//     verification still applies via trusted_ca, requiring the
-		//     server cert to carry an IP SAN — fail-closed otherwise.
-		//   - trusted_ca pins the pinned envoy image's system CA bundle
-		//     (envoyproxy/envoy ships ca-certificates at this path), the
-		//     same posture the agent's own HTTP client had pre-EGR-14a.
-		tlsCtx := map[string]any{
-			"@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
-			"common_tls_context": map[string]any{
-				"validation_context": map[string]any{
-					"trusted_ca": map[string]any{
-						"filename": credentialUpstreamCAFile,
-					},
-				},
-			},
-		}
-		if net.ParseIP(ep.address) == nil {
-			tlsCtx["sni"] = ep.address
-		}
-		cluster["transport_socket"] = map[string]any{
-			"name":         "envoy.transport_sockets.tls",
-			"typed_config": tlsCtx,
-		}
-	}
-	return cluster
-}
-
-func credentialHopCluster(ep credentialedEndpoint) map[string]any {
-	name := credentialHopClusterName(ep)
-	return map[string]any{
-		"name":            name,
-		"type":            "STATIC",
-		"connect_timeout": "1s",
-		"load_assignment": map[string]any{
-			"cluster_name": name,
-			"endpoints": []any{
-				map[string]any{
-					"lb_endpoints": []any{
-						map[string]any{
-							"endpoint": map[string]any{
-								"address": map[string]any{
-									"envoy_internal_address": map[string]any{
-										"server_listener_name": credentialHopListenerName(ep),
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-}
-
-// credentialInjectorFilter returns the per-endpoint credential_injector HTTP
-// filter: overwrite: true so an endpoint's own Authorization header (if any)
-// is replaced, Bearer-prefixed value sourced from the endpoint's Secret via
-// filesystem SDS (path + watched_directory both under the shared
-// /var/run/secrets/egress-creds directory, EGR-01 rotation invariant).
-func credentialInjectorFilter(ep credentialedEndpoint) map[string]any {
-	return map[string]any{
-		"name": "envoy.filters.http.credential_injector",
-		"typed_config": map[string]any{
-			"@type":     "type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector",
-			"overwrite": true,
-			"credential": map[string]any{
-				"name": "envoy.http.injected_credentials.generic",
-				"typed_config": map[string]any{
-					"@type":               "type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic",
-					"header":              "Authorization",
-					"header_value_prefix": "Bearer ",
-					"credential": map[string]any{
-						"name": credentialSDSSecretName(ep),
-						"sds_config": map[string]any{
-							"path_config_source": map[string]any{
-								"path": credentialSDSDir + "/" + credentialSDSFile,
-								"watched_directory": map[string]any{
-									"path": credentialSDSDir,
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-}
-
-// credentialRoute builds one inner-hop route. Both the exact-prefix and the
-// prefix+"/" routes carry timeout: 0s and idle_timeout: 300s (Gotcha 2) and
-// host_rewrite_literal of the endpoint's original Host (Gotcha 3).
-func credentialRoute(ep credentialedEndpoint, match map[string]any, prefixRewrite string) map[string]any {
-	return map[string]any{
-		"match": match,
-		"route": map[string]any{
-			"cluster":              credentialUpstreamClusterName(ep),
-			"timeout":              credentialRouteTimeout,
-			"idle_timeout":         credentialRouteIdleTimeout,
-			"host_rewrite_literal": ep.hostHeader,
-			"prefix_rewrite":       prefixRewrite,
-		},
-	}
-}
-
-// credentialHopListener renders the tiny per-endpoint internal listener:
-// credential_injector -> router, two routes so the endpoint's full URL space
-// is covered — the exact prefix ("/gateway", matching a client that hits the
-// rewritten base URL with no suffix, rewritten to the endpoint's own base
-// path) and the prefix+"/" ("/gateway/", stripping the proxy prefix so the
-// original base path and suffix arrive byte-identical, Gotcha 3).
-func credentialHopListener(ep credentialedEndpoint) map[string]any {
-	name := credentialHopListenerName(ep)
-	baseRewrite := ep.basePath
-	if baseRewrite == "" {
-		baseRewrite = "/"
-	}
-	return map[string]any{
-		"name":              name,
-		"internal_listener": map[string]any{},
-		"filter_chains": []any{
-			map[string]any{
-				"filters": []any{
-					map[string]any{
-						"name": "envoy.filters.network.http_connection_manager",
-						"typed_config": map[string]any{
-							"@type":       "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
-							"stat_prefix": name,
-							"access_log":  []any{envoyStdoutAccessLogEntry(false)},
-							"http_filters": []any{
-								credentialInjectorFilter(ep),
-								map[string]any{
-									"name": "envoy.filters.http.router",
-									"typed_config": map[string]any{
-										"@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router",
-									},
-								},
-							},
-							"route_config": map[string]any{
-								"name": name,
-								"virtual_hosts": []any{
-									map[string]any{
-										"name":    name,
-										"domains": []any{"*"},
-										"routes": []any{
-											credentialRoute(ep, map[string]any{"path": ep.prefix}, baseRewrite),
-											credentialRoute(ep, map[string]any{"prefix": ep.prefix + "/"}, "/"),
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-}
-
-// credentialProxyListener renders the loopback 127.0.0.1:10001 reverse-proxy
-// listener: two routes per credentialed endpoint (exact prefix +
-// prefix+"/", mirroring the hop listener's dual-route shape) each dispatched
-// to the endpoint's credential_injector hop over an envoy_internal_address
-// cluster (no per-route filter config needed — Gotcha 1). The dual routes
-// make route order irrelevant: a bare `prefix: /mcp/docs` would otherwise
-// swallow `/mcp/docs-internal/...` requests and 404 them at the wrong hop
-// (whose own /mcp/docs and /mcp/docs/ routes do not match). Routes carry
-// timeout: 0s / idle_timeout: 300s like the hop routes (Gotcha 2).
-func credentialProxyListener(creds []credentialedEndpoint) map[string]any {
-	routes := make([]any, 0, 2*len(creds))
-	for _, ep := range creds {
-		route := map[string]any{
-			"cluster":      credentialHopClusterName(ep),
-			"timeout":      credentialRouteTimeout,
-			"idle_timeout": credentialRouteIdleTimeout,
-		}
-		routes = append(routes,
-			map[string]any{
-				"match": map[string]any{"path": ep.prefix},
-				"route": route,
-			},
-			map[string]any{
-				"match": map[string]any{"prefix": ep.prefix + "/"},
-				"route": route,
-			},
-		)
-	}
-	return map[string]any{
-		"name": credentialProxyListenerName,
-		"address": map[string]any{
-			"socket_address": map[string]any{
-				"address":    "127.0.0.1",
-				"port_value": credentialProxyPort,
-			},
-		},
-		"filter_chains": []any{
-			map[string]any{
-				"filters": []any{
-					map[string]any{
-						"name": "envoy.filters.network.http_connection_manager",
-						"typed_config": map[string]any{
-							"@type":       "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
-							"stat_prefix": credentialProxyListenerName,
-							"access_log":  []any{envoyStdoutAccessLogEntry(false)},
-							"http_filters": []any{
-								map[string]any{
-									"name": "envoy.filters.http.router",
-									"typed_config": map[string]any{
-										"@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router",
-									},
-								},
-							},
-							"route_config": map[string]any{
-								"name": credentialProxyListenerName,
-								"virtual_hosts": []any{
-									map[string]any{
-										"name":    credentialProxyListenerName,
-										"domains": []any{"*"},
-										"routes":  routes,
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-}
-
-// credentialSDSDocument renders the composed Envoy filesystem-SDS
-// DiscoveryResponse projected as credential-sds.yaml in the shared
-// egress-creds ConfigMap. Every entry's token filename lives in the same
-// directory as this sds.yaml (same-directory rotation invariant, EGR-01):
-// the projected Secret file and this DiscoveryResponse are rotated together
-// by kubelet, and Envoy's watched_directory on the shared directory picks up
-// the swap without a pod restart.
-func credentialSDSDocument(creds []credentialedEndpoint) string {
-	var b strings.Builder
-	b.WriteString("resources:\n")
-	for _, ep := range creds {
-		fmt.Fprintf(&b, `  - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
-    name: %s
-    generic_secret:
-      secret:
-        filename: %s/%s
-`, credentialSDSSecretName(ep), credentialSDSDir, credentialedEndpointTokenFile(ep))
-	}
-	return b.String()
+// credentialSDSDocument renders the Envoy filesystem-SDS DiscoveryResponse
+// projected as credential-sds.yaml in the shared egress-creds ConfigMap via
+// the egresswire builder (issue #335).
+func credentialSDSDocument(creds []credentialedEndpoint) (string, error) {
+	return egresswire.CredentialSDSDocument(credentialProxyOptions(creds))
 }
 
 // credentialProxyVolume renders the one projected volume every credentialed

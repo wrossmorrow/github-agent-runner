@@ -2,14 +2,12 @@ package render
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
-	"sigs.k8s.io/yaml"
 )
 
 // EGR-14a (issue #328): Gateway, SessionSink, and MCP bearer tokens move out
@@ -20,15 +18,17 @@ import (
 //   - (b) the credential volume mounts read-only on `envoy` ONLY, with the
 //     same-directory token/sds.yaml rotation invariant,
 //   - (c) config.json rewrites ONLY credentialed endpoints (base-path table),
-//   - (d) the injected bootstrap properties (timeout 0s, idle timeout, host
-//     rewrite, overwrite true, watched_directory, node block) in static,
-//     dynamic, and gated modes,
-//   - (e) zero-regression byte-identical output when no endpoint carries an
+//   - (d) zero-regression byte-identical output when no endpoint carries an
 //     authSecretRef (golden rendered pre-change),
 //   - the fail-loud gating guard for credentialed endpoints with no
 //     NetworkPolicy path under egress gating, and
 //   - the fail-loud query-string/fragment rejection on credentialed
 //     endpoints (the proxy rewrite would silently drop them).
+//
+// The bootstrap-construction assertions (d in the pre-#335 layout: hop
+// listeners, credential_injector filter config, SDS documents, pinned
+// upstream TLS) live in pkg/egresswire since issue #335 moved that code
+// into the egresswire module (credentialproxy_test.go).
 
 // credContainer looks up a container (init or regular) in the rendered pod.
 func credContainer(t *testing.T, rs K8sObject, name string) K8sObject {
@@ -305,306 +305,6 @@ func TestCredentialProxyConfigRewriteTable(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestCredentialProxyBootstrapInjection covers (d): in static, dynamic, and
-// gated renders, the injected bootstrap carries the credential_proxy listener
-// (127.0.0.1:10001) routing to per-endpoint credential_injector hops with
-// timeout 0s / idle_timeout 300s / host_rewrite_literal / overwrite true /
-// watched_directory, and the idempotent node block.
-func TestCredentialProxyBootstrapInjection(t *testing.T) {
-	modes := []struct {
-		name   string
-		egress *v1alpha1.EgressSpec
-		gated  bool
-	}{
-		{name: "static"},
-		{name: "dynamic", egress: &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}},
-		{name: "static gated", gated: true},
-		{name: "dynamic gated", egress: &v1alpha1.EgressSpec{Mode: v1alpha1.EgressModeDynamic}, gated: true},
-	}
-	for _, mode := range modes {
-		t.Run(mode.name, func(t *testing.T) {
-			dep, tc := sampleInputs()
-			dep.Spec.Agent.Egress = mode.egress
-			dep.Spec.Agent.Gateway.AuthSecretRef = &v1alpha1.SecretRef{Name: "gateway-secret", Key: "api-key"}
-			dep.Spec.Agent.Gateway.Endpoint = "https://agent-gateway.actions-runners.svc.cluster.local:8443/v1"
-			opts := Options{}
-			if mode.gated {
-				opts.EgressGateAddress = "egress-gate.egress-gate.svc:8443"
-				opts.EgressGateCAConfigMap = "egress-gate-ca"
-				opts.EgressGateDNSServers = []string{"10.96.0.10"}
-			}
-			bundle, err := Render(dep, tc, opts)
-			if err != nil {
-				t.Fatalf("Render failed: %v", err)
-			}
-			bootstrap := staticEgressBootstrap(t, bundle)
-			var parsed map[string]any
-			if err := yaml.Unmarshal([]byte(bootstrap), &parsed); err != nil {
-				t.Fatalf("unmarshal bootstrap: %v", err)
-			}
-			// node block exists (idempotent; gate renders already had it).
-			node, ok := parsed["node"].(map[string]any)
-			if !ok || node["id"] != "agentrunner-envoy" || node["cluster"] != "agentrunner-egress" {
-				t.Fatalf("bootstrap node block missing or wrong: %#v", parsed["node"])
-			}
-			// credential_proxy listener on 127.0.0.1:10001.
-			statics := parsed["static_resources"].(map[string]any)
-			listeners := statics["listeners"].([]any)
-			var proxyListener map[string]any
-			var hopListener map[string]any
-			for _, raw := range listeners {
-				l := raw.(map[string]any)
-				switch l["name"] {
-				case credentialProxyListenerName:
-					proxyListener = l
-				case credentialHopListenerName(mustCred(t, dep, "gateway")):
-					hopListener = l
-				}
-			}
-			if proxyListener == nil || hopListener == nil {
-				t.Fatalf("missing credential_proxy/cred_hop listeners: %v", listenerNames(listeners))
-			}
-			addr := proxyListener["address"].(map[string]any)["socket_address"].(map[string]any)
-			if addr["address"] != "127.0.0.1" || fmt.Sprint(addr["port_value"]) != fmt.Sprint(credentialProxyPort) {
-				t.Fatalf("credential_proxy must bind 127.0.0.1:%d, got %#v", credentialProxyPort, addr)
-			}
-			// Route properties: outer routes (all of them, on both listeners).
-			for _, l := range []map[string]any{proxyListener, hopListener} {
-				chains := l["filter_chains"].([]any)
-				hcm := chains[0].(map[string]any)["filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)
-				vhosts := hcm["route_config"].(map[string]any)["virtual_hosts"].([]any)
-				routes := vhosts[0].(map[string]any)["routes"].([]any)
-				if len(routes) == 0 {
-					t.Fatal("listener has no routes")
-				}
-				for _, r := range routes {
-					route := r.(map[string]any)["route"].(map[string]any)
-					if route["timeout"] != credentialRouteTimeout {
-						t.Fatalf("route must carry timeout 0s (Gotcha 2), got %#v", route["timeout"])
-					}
-					if route["idle_timeout"] != credentialRouteIdleTimeout {
-						t.Fatalf("route must carry idle_timeout %s, got %#v", credentialRouteIdleTimeout, route["idle_timeout"])
-					}
-				}
-			}
-			// Hop listener runs credential_injector before the router with
-			// the pinned overwrite/prefix/SDS shape.
-			hcm := hopListener["filter_chains"].([]any)[0].(map[string]any)["filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)
-			filters := hcm["http_filters"].([]any)
-			injector := filters[0].(map[string]any)
-			if injector["name"] != "envoy.filters.http.credential_injector" {
-				t.Fatalf("hop filter[0] must be credential_injector, got %v", injector["name"])
-			}
-			tc0 := injector["typed_config"].(map[string]any)
-			if tc0["overwrite"] != true {
-				t.Fatal("credential_injector must overwrite any caller Authorization header")
-			}
-			generic := tc0["credential"].(map[string]any)["typed_config"].(map[string]any)
-			if generic["header"] != "Authorization" || generic["header_value_prefix"] != "Bearer " {
-				t.Fatalf("unexpected injection header: %#v", generic)
-			}
-			sdsConfig := generic["credential"].(map[string]any)["sds_config"].(map[string]any)["path_config_source"].(map[string]any)
-			if sdsConfig["path"] != credentialSDSDir+"/"+credentialSDSFile {
-				t.Fatalf("unexpected sds path: %v", sdsConfig["path"])
-			}
-			if wd := sdsConfig["watched_directory"].(map[string]any)["path"]; wd != credentialSDSDir {
-				t.Fatalf("watched_directory must be %s, got %v", credentialSDSDir, wd)
-			}
-			// Inner routes rewrite :authority and preserve the base path.
-			var routes []any
-			routes = hcm["route_config"].(map[string]any)["virtual_hosts"].([]any)[0].(map[string]any)["routes"].([]any)
-			if len(routes) != 2 {
-				t.Fatalf("hop must carry exact+prefix routes, got %d", len(routes))
-			}
-			var sawExact, sawPrefix bool
-			for _, raw := range routes {
-				r := raw.(map[string]any)
-				route := r["route"].(map[string]any)
-				if route["host_rewrite_literal"] != "agent-gateway.actions-runners.svc.cluster.local:8443" {
-					t.Fatalf("hop route must rewrite :authority to the endpoint host (Gotcha 3), got %#v", route["host_rewrite_literal"])
-				}
-				if m, ok := r["match"].(map[string]any)["path"]; ok && m == "/gateway" {
-					sawExact = true
-					if route["prefix_rewrite"] != "/v1" {
-						t.Fatalf("exact-prefix route must rewrite to the endpoint base path, got %#v", route["prefix_rewrite"])
-					}
-				}
-				if m, ok := r["match"].(map[string]any)["prefix"]; ok && m == "/gateway/" {
-					sawPrefix = true
-					if route["prefix_rewrite"] != "/" {
-						t.Fatalf("prefix route must strip only the proxy prefix, got %#v", route["prefix_rewrite"])
-					}
-				}
-			}
-			if !sawExact || !sawPrefix {
-				t.Fatal("hop routes must cover the exact prefix and prefix+slash")
-			}
-			// Upstream cluster dials the original endpoint host/port, TLS for
-			// https.
-			clusters := statics["clusters"].([]any)
-			var up map[string]any
-			for _, raw := range clusters {
-				if c := raw.(map[string]any); c["name"] == credentialUpstreamClusterName(mustCred(t, dep, "gateway")) {
-					up = c
-				}
-			}
-			if up == nil {
-				t.Fatalf("missing upstream cluster: %v", listenerNames(listeners))
-			}
-			sock := up["load_assignment"].(map[string]any)["endpoints"].([]any)[0].(map[string]any)["lb_endpoints"].([]any)[0].(map[string]any)["endpoint"].(map[string]any)["address"].(map[string]any)["socket_address"].(map[string]any)
-			if sock["address"] != "agent-gateway.actions-runners.svc.cluster.local" || fmt.Sprint(sock["port_value"]) != "8443" {
-				t.Fatalf("upstream cluster must dial the original endpoint, got %#v", sock)
-			}
-			if up["transport_socket"] == nil {
-				t.Fatal("https upstream must originate TLS from envoy")
-			}
-			tlsCtx := up["transport_socket"].(map[string]any)["typed_config"].(map[string]any)
-			if got := tlsCtx["sni"]; got != "agent-gateway.actions-runners.svc.cluster.local" {
-				t.Fatalf("upstream TLS must send sni = the endpoint's bare hostname, got %#v", got)
-			}
-			trustedCA := tlsCtx["common_tls_context"].(map[string]any)["validation_context"].(map[string]any)["trusted_ca"].(map[string]any)
-			if trustedCA["filename"] != credentialUpstreamCAFile {
-				t.Fatalf("upstream TLS must pin trusted_ca to the system CA bundle %s, got %#v", credentialUpstreamCAFile, trustedCA)
-			}
-			// :10000 forward-proxy listener must remain intact and untouched
-			// (EGR-00 / no-strip-port invariants).
-			var forward bool
-			for _, raw := range listeners {
-				if l := raw.(map[string]any); l["name"] != credentialProxyListenerName && l["address"] != nil {
-					sa, _ := l["address"].(map[string]any)["socket_address"].(map[string]any)
-					if sa != nil && fmt.Sprint(sa["port_value"]) == fmt.Sprint(envoyBootstrapListenerPort) {
-						forward = true
-					}
-				}
-			}
-			if !forward {
-				t.Fatal("the :10000 forward-proxy listener must survive the credential-proxy injection")
-			}
-		})
-	}
-}
-
-// TestCredentialUpstreamClusterTLSShape pins the https upstream
-// transport_socket directly: sni + trusted_ca for hostname endpoints (Envoy
-// sets neither by default, so both must be explicit or the injected bearer
-// token rides an unverified, SNI-less channel), and no sni for IP-literal
-// endpoints (RFC 6066 forbids IP SNIs and Envoy rejects them); http
-// endpoints get no transport_socket at all.
-func TestCredentialUpstreamClusterTLSShape(t *testing.T) {
-	cases := []struct {
-		name       string
-		address    string
-		useTLS     bool
-		wantSNI    string
-		wantCAFile string
-	}{
-		{name: "https hostname sets sni and trusted_ca", address: "agent-gateway.internal", useTLS: true, wantSNI: "agent-gateway.internal", wantCAFile: credentialUpstreamCAFile},
-		{name: "https IP literal omits sni but keeps trusted_ca", address: "10.0.0.5", useTLS: true, wantSNI: "", wantCAFile: credentialUpstreamCAFile},
-		{name: "http endpoint has no transport_socket", address: "hub.session-system.svc", useTLS: false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cluster := credentialUpstreamCluster(credentialedEndpoint{
-				slug:    "gateway",
-				address: tc.address,
-				port:    443,
-				useTLS:  tc.useTLS,
-			})
-			ts, has := cluster["transport_socket"].(map[string]any)
-			if !tc.useTLS {
-				if has {
-					t.Fatal("http endpoint must not carry a transport_socket")
-				}
-				return
-			}
-			if !has {
-				t.Fatal("https endpoint must carry a transport_socket")
-			}
-			tlsCtx := ts["typed_config"].(map[string]any)
-			if got, has := tlsCtx["sni"]; tc.wantSNI == "" {
-				if has {
-					t.Fatalf("IP-literal sni is invalid (RFC 6066); got %#v", got)
-				}
-			} else if tlsCtx["sni"] != tc.wantSNI {
-				t.Fatalf("sni = %q, got %#v", tc.wantSNI, tlsCtx["sni"])
-			}
-			trustedCA := tlsCtx["common_tls_context"].(map[string]any)["validation_context"].(map[string]any)["trusted_ca"].(map[string]any)
-			if trustedCA["filename"] != tc.wantCAFile {
-				t.Fatalf("trusted_ca.filename = %q, got %#v", tc.wantCAFile, trustedCA)
-			}
-		})
-	}
-}
-
-// TestCredentialProxyListenerDualRoutes pins the outer 127.0.0.1:10001
-// listener's route shape: every credentialed endpoint gets BOTH an exact
-// path route and a prefix+"/" route, so prefix-colliding endpoint names
-// (e.g. mcp/docs vs mcp/docs-internal) cannot shadow each other and route
-// order is irrelevant.
-func TestCredentialProxyListenerDualRoutes(t *testing.T) {
-	creds := []credentialedEndpoint{
-		{slug: "mcp-docs", prefix: "/mcp/docs"},
-		{slug: "mcp-docs-internal", prefix: "/mcp/docs-internal"},
-	}
-	listener := credentialProxyListener(creds)
-	hcm := listener["filter_chains"].([]any)[0].(map[string]any)["filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)
-	routes := hcm["route_config"].(map[string]any)["virtual_hosts"].([]any)[0].(map[string]any)["routes"].([]any)
-	if len(routes) != 2*len(creds) {
-		t.Fatalf("expected 2 routes per endpoint, got %d: %#v", len(routes), routes)
-	}
-	byMatch := map[string]string{}
-	for _, raw := range routes {
-		r := raw.(map[string]any)
-		match := r["match"].(map[string]any)
-		route := r["route"].(map[string]any)
-		if p, ok := match["path"].(string); ok {
-			byMatch["path:"+p] = route["cluster"].(string)
-		}
-		if p, ok := match["prefix"].(string); ok {
-			byMatch["prefix:"+p] = route["cluster"].(string)
-		}
-		if route["timeout"] != credentialRouteTimeout || route["idle_timeout"] != credentialRouteIdleTimeout {
-			t.Fatalf("outer route must carry timeout 0s / idle_timeout 300s, got %#v", route)
-		}
-	}
-	want := map[string]string{
-		"path:/mcp/docs":             credentialHopClusterName(creds[0]),
-		"prefix:/mcp/docs/":          credentialHopClusterName(creds[0]),
-		"path:/mcp/docs-internal":    credentialHopClusterName(creds[1]),
-		"prefix:/mcp/docs-internal/": credentialHopClusterName(creds[1]),
-	}
-	for k, v := range want {
-		if got := byMatch[k]; got != v {
-			t.Fatalf("route %q must dispatch to %q, got %q (all: %#v)", k, v, got, byMatch)
-		}
-	}
-}
-
-func listenerNames(listeners []any) []string {
-	var out []string
-	for _, raw := range listeners {
-		out = append(out, raw.(map[string]any)["name"].(string))
-	}
-	return out
-}
-
-func mustCred(t *testing.T, dep *v1alpha1.AgenticRunnerDeployment, slug string) credentialedEndpoint {
-	t.Helper()
-	mcps, err := resolveMCPServers(dep, nil)
-	if err != nil {
-		t.Fatalf("resolveMCPServers: %v", err)
-	}
-	creds, err := resolveCredentialedEndpoints(dep, mcps)
-	if err != nil {
-		t.Fatalf("resolveCredentialedEndpoints: %v", err)
-	}
-	ep, ok := credentialedEndpointBySlug(creds, slug)
-	if !ok {
-		t.Fatalf("credentialed endpoint %q not resolved", slug)
-	}
-	return ep
 }
 
 // TestCredentialProxyGatingGuard covers the fail-loud guard: gating plus an
