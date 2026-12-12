@@ -626,6 +626,14 @@ func TestCredentialProxyGatingGuard(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "credential proxy") || !strings.Contains(err.Error(), "egress gating") {
 		t.Fatalf("gated + external credentialed gateway must fail loudly, got: %v", err)
 	}
+	// Issue #329: the failure message must explain why the egress-gate cannot
+	// be the path (CONNECT tunnels carry raw bytes, no header-carrying shape)
+	// and point at the doctor mirror check.
+	for _, want := range []string{"CONNECT", "k8s.egress_gate.credentialed_external_endpoint", "issue #329"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("gating guard message must mention %q, got: %v", want, err)
+		}
+	}
 
 	// The same external endpoint is fine with gating off.
 	if _, err := Render(dep, tc, Options{}); err != nil {

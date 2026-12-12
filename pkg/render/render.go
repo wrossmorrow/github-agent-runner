@@ -803,6 +803,18 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	// IP literals and <svc>.<ns>.svc... cluster service names. Fail loudly
 	// instead of rendering a dead upstream dial (issue #310 precedent
 	// above).
+	//
+	// Issue #329 investigated routing these upstreams through the egress-gate
+	// instead and found no clean shape: the gate accepts only CONNECT (any
+	// other method is a 405, addons/egress-gate/internal/proxy/proxy.go), a
+	// CONNECT tunnel carries raw bytes and cannot carry the per-request
+	// Authorization header the credential_injector adds, and Envoy has no
+	// absolute-form/forward-proxy upstream mode to chain a headered HTTP hop
+	// through a gate that would forward it. External credentialed endpoints
+	// therefore provably blackhole under gating and this guard keeps failing
+	// them; agentrunner-doctor mirrors the condition as
+	// k8s.egress_gate.credentialed_external_endpoint so operators get the
+	// same documented signal from the doctor side.
 	creds, err := resolveCredentialedEndpoints(dep, mcps)
 	if err != nil {
 		return nil, err
@@ -815,7 +827,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 			}
 		}
 		if len(unreachable) > 0 {
-			return nil, fmt.Errorf("credential proxy: credentialed endpoint(s) %s are unreachable under egress gating: the credential-proxy upstream dials originate from envoy directly (bypassing 127.0.0.1:10000 and the egress-gate tunnel), and gating replaces the 0.0.0.0/0 NetworkPolicy rule with the gate-only rule, so only loopback addresses (unrestricted by NetworkPolicy) and cluster service DNS names (<svc>.<ns>.svc..., which get namespaceSelector-scoped NetworkPolicy rules and EGR-06 reachability) have an egress path; single-label names, private IP literals (e.g. 10.0.0.5), and external hosts blackhole; move the endpoint to a cluster service DNS name (or loopback), or disable egress gating",
+			return nil, fmt.Errorf("credential proxy: credentialed endpoint(s) %s are unreachable under egress gating: the credential-proxy upstream dials originate from envoy directly (bypassing 127.0.0.1:10000 and the egress-gate tunnel), and gating replaces the 0.0.0.0/0 NetworkPolicy rule with the gate-only rule, so only loopback addresses (unrestricted by NetworkPolicy) and cluster service DNS names (<svc>.<ns>.svc..., which get namespaceSelector-scoped NetworkPolicy rules and EGR-06 reachability) have an egress path; the egress-gate cannot be the path either — it carries only raw CONNECT tunnels, which cannot carry the per-request Authorization header the credential_injector adds, and Envoy has no absolute-form/forward-proxy upstream shape to tunnel the :10001 hop through the gate (issue #329) — so single-label names, private IP literals (e.g. 10.0.0.5), and external hosts blackhole with no signal; move the endpoint to a cluster service DNS name (or loopback), or disable egress gating (agentrunner-doctor mirrors this condition as k8s.egress_gate.credentialed_external_endpoint)",
 				strings.Join(unreachable, "; "))
 		}
 	}
@@ -2304,6 +2316,16 @@ func credentialProxyGatedReachable(address string) bool {
 		return addr.IsLoopback()
 	}
 	return clusterServiceNamespace(address) != ""
+}
+
+// CredentialProxyGatedReachable exports credentialProxyGatedReachable for
+// pkg/doctor so the doctor check (k8s.egress_gate.credentialed_external_endpoint,
+// issue #329) and the render-time EGR-14a gating guard can never drift about
+// which credentialed endpoint addresses have an egress path under gating
+// (same precedent as EgressGateDNSLockdown: render and doctor share one
+// predicate).
+func CredentialProxyGatedReachable(address string) bool {
+	return credentialProxyGatedReachable(address)
 }
 
 func isInternalHost(host string) bool {
