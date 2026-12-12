@@ -113,6 +113,10 @@ containerize-egress-gate tag="latest":
         -t {{ image_repository }}/{{ image_name_prefix }}-egress-gate:{{ tag }} \
         addons/egress-gate
 
+# run formatting, static, build, and test checks for the vendored egresswire module (copied from agentrunner-envoyegress v0.2.2)
+check-egresswire:
+    cd pkg/egresswire && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
+
 # copy canonical CRDs into the Helm chart crds/ directory
 sync-chart-crds:
     cp config/crd/agenticrunnerdeployments.yaml charts/agentrunner-controller/crds/agenticrunnerdeployments.yaml

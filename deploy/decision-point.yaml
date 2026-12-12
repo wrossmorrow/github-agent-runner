@@ -1,0 +1,419 @@
+# Decision-point reference manifest — the sidecar shape agentrunner's
+# envoyEgress render emits per runner pod (session C contract, see
+# docs/ARCHITECTURE.md "What the agentrunner render must emit"). This file
+# is NOT part of the agentrunner-egress install order; it exists so the
+# settled contract is reviewable and greppable: the native-sidecar pod shape
+# (decision-point + envoy as initContainers with restartPolicy: Always,
+# decision-point first), the decision-point image, --allow entries,
+# --health-addr, ext_proc on the pod-private Unix domain socket
+# /var/run/decision-point/extproc.sock (the same pipe path the Envoy
+# bootstrap cluster targets, issue #78), the envoy loopback exec probe, the
+# runner container's proxy env,
+# and no sidecar-audience flag. The decision point is the pod's own sidecar:
+# caller identity ({namespace, ServiceAccount} grant-scope key) comes from
+# the pod's own ServiceAccount (downward-API env EGRESS_NAMESPACE /
+# EGRESS_SERVICE_ACCOUNT below), not from a sidecar-audience TokenReview.
+#
+# Settled contract details:
+#   - Native sidecars (required shape): decision-point and envoy are
+#     initContainers with restartPolicy: Always, decision-point first. Kubelet
+#     orders init containers by startup, and for a sidecar it waits only on
+#     the previous sidecar's startupProbe (readiness probes don't gate
+#     ordering). In Unix-socket mode (EGR-07b, issue #78) the binary binds
+#     the ext_proc UDS listener BEFORE /healthz, so decision-point's
+#     startupProbe is an httpGet /healthz check on :8080 — a green /healthz
+#     implies the socket is already bound, which keeps it a valid cold-start
+#     ordering gate for envoy without any TCP ext_proc port.
+#   - Envoy probe: envoy's readiness/startup check must be an exec probe
+#     against the loopback listener (exec 3<>/dev/tcp/127.0.0.1/10000) —
+#     not a tcpSocket: port probe — because Envoy binds 127.0.0.1:10000
+#     only and a port probe dials the pod IP, which fails on GKE.
+#   - ext_proc serves on a pod-private Unix domain socket, configured via
+#     --extproc-unix-socket below; the Envoy bootstrap cluster targets the
+#     same path via a pipe: address. The socket lives on the pod-private
+#     decision-point-extproc emptyDir, mounted only into decision-point
+#     (writable — readOnlyRootFilesystem: true blocks a filesystem path) and
+#     envoy (read is enough: connecting to a UDS needs write permission on
+#     the socket file, not on the directory), never into the runner
+#     container. Socket mode stays at the binary's 0666 default (EGR-07b.1)
+#     so envoy (uid 101) can reach it without a pod fsGroup; 0660 would
+#     require securityContext.fsGroup: 101. TCP fallback note: the binary
+#     still serves ext_proc on TCP when --extproc-unix-socket is unset
+#     (fallback covered by the EGR-07b.1 cmd/decision-point tests) — but
+#     both manifests always pass the flag, so the deployed topology has no
+#     TCP ext_proc listener; loopback scraping of the remaining loopback
+#     listeners (metrics :9090, proxy :10000) is mitigated by their loopback
+#     binds, not eliminated.
+#   - --namespace / --service-account: the grant-scope identity flags, fed
+#     from the downward-API env vars EGRESS_NAMESPACE / EGRESS_SERVICE_ACCOUNT
+#     (session B wired the grant scope key; the render populates them).
+#     Empty identity keeps caller resolution deny-safe: every non-static
+#     host denies with EGRESS_REQUEST_INVALID.
+#   - Escalation hold targets the central proctor Service via
+#     --proctor-address (agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443).
+#   - Mandatorily authenticated proctor dial (issue #89, enforced by
+#     issue #93 closing #33; docs/PROCTOR-AUTH.md §2): --proctor-ca
+#     points at the ca.crt of ConfigMap/proctor-ca (the pinned trust anchor
+#     distributed per caller namespace — deploy/cert-manager.yaml +
+#     deploy/install-proctor.sh TLS_DISTRIBUTION_NAMESPACES) and
+#     --proctor-token at a projected serviceAccountToken scoped to audience
+#     agentrunner-egress-proctor (expirationSeconds 3600), kept separate from
+#     kube-api-token so a leaked proctor token cannot authenticate to the
+#     Kubernetes API and vice versa. Both files are mounted ONLY into the
+#     decision-point container — never into envoy or the runner container.
+#     Both flags are REQUIRED alongside --proctor-address (the plaintext
+#     dial fallback is removed — startup fails without the pair): the
+#     proctor serves TLS with --auth-mode=required, and proctor-ca must
+#     exist in the pod's namespace before this pod rolls (docs/PROCTOR-
+#     AUTH.md §5 rollout order). Verdict semantics do not change: a proctor
+#     allow answer is still a hint re-validated against the decision-point's
+#     own grant cache.
+#   - /healthz on :8080 is served by the binary (internal/healthz).
+#   - ServiceAccount token: projected (not automounted) and kept at the
+#     cluster's default API audience, mirroring proctor-deployment.yaml —
+#     the pod's SA holds namespaced get/list/watch on egressgrants (rbac.yaml)
+#     and its local decision cache is fed by watching grants, so the sidecar
+#     needs real API credentials. The projection (mounted only in the
+#     decision-point container) carries the full client-go InClusterConfig
+#     trio — token, ca.crt (from the auto-provisioned kube-root-ca.crt
+#     ConfigMap) and namespace (downwardAPI): a projected
+#     serviceAccountToken source alone yields only the token file, and
+#     InClusterConfig() fails before any request when ca.crt or namespace is
+#     missing. An unsynced cache denies (fail closed), expiry is re-checked
+#     at decision time, and revocation lags only until the watch observes it.
+#   - The render also emits a per-runner-pod NetworkPolicy (DNS incl.
+#     169.254.20.10/32, Kubernetes API, proctor :8443 in agentrunner-egress,
+#     internet 80/443; blocking RFC1918 + 169.254.169.254/32) — see
+#     docs/ARCHITECTURE.md render contract item 6.
+#   - Numeric uid/gid pins: every sidecar sets runAsUser/runAsGroup
+#     numerically alongside runAsNonRoot: true. The kubelet rejects a pod
+#     with runAsNonRoot: true and no runAsUser when the image's USER is a
+#     non-numeric string ("container has runAsNonRoot and image has
+#     non-numeric user"), so the render must pin uid/gid (65532 for the
+#     distroless nonroot image, 101 for envoy) rather than rely on the
+#     image's user — mirroring deploy/smoke-test/gke-smoke-test.yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: decision-point-server-options
+  namespace: runner-example
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: decision-point
+data:
+  options.yaml: |
+    # ext_proc serves on the pod-private Unix domain socket
+    # (--extproc-unix-socket below, issue #78): there is no TCP listen port
+    # to pin, so no extproc_port is set (the field only configures the SDK
+    # TCP path, which UDS mode disables — the binary ignores it). The
+    # remaining values mirror the SDK defaults; ServerOptions replaces
+    # defaults wholesale, so every field must be spelled out. The metrics
+    # listener binds loopback only (--metrics-bind-address default).
+    metrics_http_port: 9090
+    max_concurrent_streams: 1000
+    unready_propagation_delay_seconds: 5
+    termination_grace_period_seconds: 10
+---
+# Reference runner pod: envoy + decision-point native sidecars (initContainers
+# with restartPolicy: Always, decision-point first) plus the runner container
+# carrying the proxy env. The namespace (runner-example) is a placeholder —
+# the render substitutes each runner namespace, and RBAC for SA
+# "decision-point" (namespaced get/list/watch on egressgrants, see rbac.yaml)
+# is replicated per runner namespace by the render.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: agentrunner-runner-example
+  namespace: runner-example
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: decision-point
+    agentrunner.dev/role: envoy-sidecar
+  annotations:
+    agentrunner.dev/egress-backend: envoy
+spec:
+  serviceAccountName: decision-point
+  automountServiceAccountToken: false
+  # Native sidecar shape (required, see docs/ARCHITECTURE.md render contract
+  # item 2): both enforcement containers are initContainers with
+  # restartPolicy: Always, decision-point first. Ordering alone does not wait
+  # for the ext_proc listener (only a startupProbe does); in UDS mode the
+  # binary binds the socket before /healthz, so decision-point's startupProbe
+  # sits on /healthz (:8080) and still gates envoy's start on the ext_proc
+  # listener being up.
+  initContainers:
+    - name: decision-point
+      image: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.0.0
+      imagePullPolicy: IfNotPresent
+      restartPolicy: Always
+      args:
+        - --allow=pypi.org
+        - --allow=registry.npmjs.org
+        - --health-addr=:8080
+        - --server-options=/etc/envoyegress/options.yaml
+        - --proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
+        # Mandatorily authenticated TLS to the proctor (issue #89, enforced
+        # by issue #93 closing #33): the CA bundle from ConfigMap/proctor-
+        # ca verifies the proctor's serving leaf (Service DNS SANs), and the
+        # projected proctor-token (audience agentrunner-egress-proctor)
+        # rides as a per-RPC bearer, re-read for kubelet rotation. Both are
+        # REQUIRED with --proctor-address (the plaintext dial fallback is
+        # removed — startup fails without the pair), and proctor-ca must be
+        # distributed into this namespace before the pod rolls.
+        - --proctor-ca=/etc/envoyegress/proctor-ca/ca.crt
+        - --proctor-token=/var/run/secrets/agentrunner/proctor-token/token
+        # ext_proc on the pod-private Unix domain socket (issue #78): the
+        # same path the Envoy bootstrap pipe: cluster targets. The socket
+        # dir is the decision-point-extproc emptyDir (writable here,
+        # read-only in envoy); mode stays at the binary's 0666 default so
+        # envoy (uid 101) can reach it without a pod fsGroup. Rendered LAST
+        # in the canonical arg order (issue #118): flag parsing is
+        # order-insensitive, but manifests render verbatim and consumer
+        # goldens pin this position.
+        - --extproc-unix-socket=/var/run/decision-point/extproc.sock
+        # --namespace / --service-account: the {namespace, serviceAccount}
+        # grant-scope identity flags — the render populates them (directly
+        # or via the EGRESS_NAMESPACE / EGRESS_SERVICE_ACCOUNT downward-API
+        # env vars below). Empty identity denies every non-static host
+        # (EGRESS_REQUEST_INVALID) and disables the grant watch.
+      ports:
+        - name: health
+          containerPort: 8080
+          protocol: TCP
+      # Numeric uid/gid pin (the distroless nonroot uid/gid), mirroring the
+      # GKE-smoke-tested posture in deploy/smoke-test/gke-smoke-test.yaml:
+      # runAsNonRoot: true without runAsUser is rejected by the kubelet when
+      # the image user is non-numeric ("image has non-numeric user").
+      securityContext:
+        runAsUser: 65532
+        runAsGroup: 65532
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        capabilities:
+          drop: ["ALL"]
+      env:
+        # Grant-scope identity + escalation provenance, from the downward
+        # API. The binary reads these as fallbacks for --namespace /
+        # --service-account / --instance-id (flag wins when set), so the
+        # render must populate them: empty namespace/serviceAccount deny
+        # every non-static host with EGRESS_REQUEST_INVALID.
+        - name: EGRESS_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: EGRESS_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
+        # Decision-point instance identifier for escalation provenance
+        # (ResolveRequest.decision_point_id).
+        - name: EGRESS_INSTANCE_ID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 500m
+          memory: 128Mi
+      # Cold-start ordering gate for the native-sidecar pair: kubelet waits
+      # on this startupProbe before starting envoy (readiness probes do not
+      # gate sidecar ordering). In UDS mode the binary binds the ext_proc
+      # socket BEFORE /healthz, so a green httpGet /healthz implies the
+      # socket is up — a valid gate with no TCP ext_proc port to dial. (The
+      # pre-UDS shape probed the ext_proc port instead; that port no longer
+      # exists.)
+      startupProbe:
+        httpGet:
+          path: /healthz
+          port: health
+        periodSeconds: 2
+        failureThreshold: 15
+      readinessProbe:
+        httpGet:
+          path: /healthz
+          port: health
+        initialDelaySeconds: 2
+        periodSeconds: 10
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: health
+        initialDelaySeconds: 10
+        periodSeconds: 20
+      volumeMounts:
+        - name: server-options
+          mountPath: /etc/envoyegress
+          readOnly: true
+        # Pod-private ext_proc socket dir (issue #78): decision-point writes
+        # the socket here (writable — required because
+        # readOnlyRootFilesystem: true blocks a filesystem path); envoy
+        # mounts the same volume read-only to reach it. Never mounted into
+        # the runner container.
+        - name: decision-point-extproc
+          mountPath: /var/run/decision-point
+        # The projected API credentials are mounted ONLY in decision-point
+        # (the sole container that talks to the Kubernetes API); envoy and
+        # the runner container get no ServiceAccount token at all
+        # (automountServiceAccountToken: false).
+        - name: kube-api-token
+          mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          readOnly: true
+        # Proctor dial credentials (issue #89), mounted ONLY in
+        # decision-point: the CA bundle pinning the proctor's leaf and the
+        # audience-scoped projected bearer token. Never mounted into envoy
+        # or the runner container.
+        - name: proctor-ca
+          mountPath: /etc/envoyegress/proctor-ca
+          readOnly: true
+        - name: proctor-token
+          mountPath: /var/run/secrets/agentrunner/proctor-token
+          readOnly: true
+    - name: envoy
+      # Same envoy line as the GKE-Autopilot-validated smoke test
+      # (deploy/smoke-test/gke-smoke-test.yaml, pinned by
+      # TestGKESmokeTestManifest): the reference render must not ship an
+      # older, never-smoke-tested envoy line.
+      image: envoyproxy/envoy:v1.40-latest
+      imagePullPolicy: IfNotPresent
+      restartPolicy: Always
+      # Explicit command, mirroring the smoke test: do not rely on the
+      # image's default entrypoint being envoy.
+      command: ["envoy"]
+      # Envoy needs no capabilities and binds only 127.0.0.1:10000 (>1024).
+      # Mirror the GKE-Autopilot-validated envoy container from the smoke
+      # test (deploy/smoke-test/gke-smoke-test.yaml): fixed non-root
+      # uid/gid 101 (the envoy image's own non-root user) and a read-only
+      # rootfs — Autopilot rejects root containers, so the render must not
+      # copy a default-user envoy verbatim.
+      securityContext:
+        runAsUser: 101
+        runAsGroup: 101
+        runAsNonRoot: true
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      args:
+        - -c
+        - /etc/envoy/bootstrap.yaml
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: "1"
+          memory: 512Mi
+      # Startup/readiness must be an exec probe against the loopback
+      # listener: Envoy binds 127.0.0.1:10000 only, so a tcpSocket: port
+      # probe (which dials the pod IP) fails on GKE.
+      startupProbe:
+        exec:
+          command:
+            - /usr/bin/bash
+            - -c
+            - exec 3<>/dev/tcp/127.0.0.1/10000
+        periodSeconds: 2
+        failureThreshold: 30
+      readinessProbe:
+        exec:
+          command:
+            - /usr/bin/bash
+            - -c
+            - exec 3<>/dev/tcp/127.0.0.1/10000
+        periodSeconds: 10
+      volumeMounts:
+        - name: envoy-bootstrap
+          mountPath: /etc/envoy
+          readOnly: true
+        # Reach the decision-point ext_proc Unix socket (issue #78). Read is
+        # enough: connecting to a UDS requires write permission on the
+        # socket file (mode 0666), not on the directory.
+        - name: decision-point-extproc
+          mountPath: /var/run/decision-point
+          readOnly: true
+  # The runner container itself is agentrunner's (image omitted here); what
+  # the render pins is its proxy env: loopback Envoy listener, both casings,
+  # plus NO_PROXY/no_proxy (values cluster-specific, placeholder here).
+  containers:
+    - name: agentrunner-runner
+      image: registry.example.com/agentrunner-runner:placeholder
+      command: ["sleep", "infinity"]
+      env:
+        - name: HTTP_PROXY
+          value: http://127.0.0.1:10000
+        - name: HTTPS_PROXY
+          value: http://127.0.0.1:10000
+        - name: http_proxy
+          value: http://127.0.0.1:10000
+        - name: https_proxy
+          value: http://127.0.0.1:10000
+        - name: NO_PROXY
+          value: 127.0.0.1,localhost,.svc,.cluster.local
+        - name: no_proxy
+          value: 127.0.0.1,localhost,.svc,.cluster.local
+  volumes:
+    - name: server-options
+      configMap:
+        name: decision-point-server-options
+    # Pod-private ext_proc socket dir (issue #78): shared by decision-point
+    # (writable, creates the socket) and envoy (read-only client). Never
+    # mounted into the runner/agent container, so the same-pod agent has no
+    # filesystem path to the unauthenticated ext_proc surface. Residual
+    # limitation: loopback scraping of the remaining loopback listeners
+    # (metrics :9090, proxy :10000) is mitigated by their loopback binds,
+    # not eliminated.
+    - name: decision-point-extproc
+      emptyDir: {}
+    # The render materializes the deploy/envoy/proctor-bootstrap.yaml
+    # template (explicit forward proxy: HTTP_PROXY/HTTPS_PROXY at
+    # 127.0.0.1:10000, CONNECT + dynamic_forward_proxy, ext_proc against the
+    # local decision-point on its pod-private Unix socket — no host policy,
+    # no baked SNI fallback
+    # list) per runner pod under this ConfigMap.
+    - name: envoy-bootstrap
+      configMap:
+        name: agentrunner-envoy-bootstrap
+        items:
+          - key: envoy.yaml
+            path: bootstrap.yaml
+    - name: kube-api-token
+      projected:
+        sources:
+          # All three files client-go's InClusterConfig() reads out of the
+          # mount directory — not just the token (see header comment).
+          - serviceAccountToken:
+              expirationSeconds: 3600
+              path: token
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+                - key: ca.crt
+                  path: ca.crt
+          - downwardAPI:
+              items:
+                - path: namespace
+                  fieldRef:
+                    fieldPath: metadata.namespace
+    # Proctor dial credentials (issue #89): the pinned proctor CA
+    # (ConfigMap/proctor-ca, distributed per caller namespace by
+    # deploy/install-proctor.sh / deploy/cert-manager.yaml) and a projected
+    # ServiceAccount token scoped to the proctor's TokenReview audience —
+    # deliberately separate from kube-api-token (token separation,
+    # docs/PROCTOR-AUTH.md §2). Mounted only into decision-point.
+    - name: proctor-ca
+      configMap:
+        name: proctor-ca
+        items:
+          - key: ca.crt
+            path: ca.crt
+    - name: proctor-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: agentrunner-egress-proctor
+              expirationSeconds: 3600
+              path: token
