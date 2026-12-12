@@ -286,6 +286,7 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 	checkEgressPolicyConfig(kc, opts, report)
 	checkEgressGate(kc, matching, opts, report)
 	checkEgressGateExternalEndpoints(matching, opts, report)
+	checkEgressGateNetpol(kc, opts, report)
 	checkEgressGateDNSLockdown(kc, matching, opts, report)
 	checkEnvoyEgress(kc, matching, opts, report)
 }
@@ -862,6 +863,186 @@ func isInClusterServiceFQDN(host string) bool {
 	return false
 }
 
+// egressGateNetpolName is the name of the gate's own NetworkPolicy as
+// shipped by addons/egress-gate/deploy/networkpolicy.yaml.
+const egressGateNetpolName = "egress-gate"
+
+// egressGateAPIPlaceholderNet is the TEST-NET-1 (RFC 5737) block that
+// addons/egress-gate/deploy/networkpolicy.yaml ships as the kube-apiserver
+// egress placeholder (cidr 192.0.2.1/32) until the operator replaces it with
+// the cluster's real control-plane endpoints. Any egress ipBlock overlapping
+// this block is the unfilled placeholder: TokenReview dials to it are
+// blackholed and every gated CONNECT tunnel fails authentication.
+var egressGateAPIPlaceholderNet = mustParseCIDRNet("192.0.2.0/24")
+
+func mustParseCIDRNet(s string) *net.IPNet {
+	_, n, err := net.ParseCIDR(s)
+	if err != nil {
+		panic(err)
+	}
+	return n
+}
+
+type gateNetpolPort struct {
+	Port     any    `json:"port"` // number or "All"
+	Protocol string `json:"protocol"`
+}
+
+type gateNetpolIPBlock struct {
+	CIDR   string   `json:"cidr"`
+	Except []string `json:"except"`
+}
+
+type gateNetpolEgressRule struct {
+	Ports []gateNetpolPort `json:"ports"`
+	To    []struct {
+		IPBlock *gateNetpolIPBlock `json:"ipBlock"`
+	} `json:"to"`
+}
+
+// gateNetpol is the minimal view of the gate's own NetworkPolicy that
+// checkEgressGateNetpol inspects (placeholder kube-apiserver CIDR + a rule
+// that could reach the API server at all).
+type gateNetpol struct {
+	Spec struct {
+		PolicyTypes []string               `json:"policyTypes"`
+		Egress      []gateNetpolEgressRule `json:"egress"`
+	} `json:"spec"`
+}
+
+// checkEgressGateNetpol inspects the gate's OWN NetworkPolicy
+// (addons/egress-gate/deploy/networkpolicy.yaml) as applied in the gate
+// namespace while --egress-gate-address is set. The addon ships a
+// placeholder kube-apiserver egress rule (192.0.2.1/32, TEST-NET-1) with a
+// TODO(operator) to fill in the real control-plane endpoints: unfilled, the
+// gate's TokenReview client is blackholed and every gated CONNECT tunnel
+// fails authentication — a cluster-wide egress outage rather than a doctor
+// FAIL. So doctor reports:
+//   - FAIL (k8s.egress_gate.netpol.api_cidr) when any egress ipBlock matches
+//     the TEST-NET-1 placeholder range;
+//   - FAIL (k8s.egress_gate.netpol.api_rule) when no egress rule could permit
+//     TCP 443/6443 to the kube-apiserver endpoints (best-effort, see
+//     gateNetpolReachesKubeAPI);
+//   - WARN (k8s.egress_gate.netpol) when the policy is missing entirely (the
+//     gate itself would be unconfined).
+//
+// Anything else (unqueryable cluster/namespace, unparseable policy) skips
+// silently, mirroring checkEgressGate's tolerance of unqueryable clusters.
+func checkEgressGateNetpol(kc *k8sChecker, opts Options, report *Report) {
+	if strings.TrimSpace(opts.EgressGateAddress) == "" {
+		return
+	}
+	gateNS := egressGateSelectorNamespace(opts.EgressGateAddress, opts.EgressGateNamespace)
+	out, stderr, err := kc.kubectl("get", "networkpolicy", egressGateNetpolName, "-n", gateNS, "-o", "json")
+	if err != nil {
+		if strings.Contains(string(stderr), "NotFound") {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       "k8s.egress_gate.netpol",
+				Status:   StatusWarn,
+				Message:  fmt.Sprintf("egress-gate NetworkPolicy %s/%s is not deployed while --egress-gate-address=%s is set: the gate itself is unconfined (nothing polices its egress)", gateNS, egressGateNetpolName, strings.TrimSpace(opts.EgressGateAddress)),
+				Hint:     "Apply addons/egress-gate/deploy/networkpolicy.yaml (after filling in its TODO(operator) placeholders), or confine the gate pods by another means.",
+			})
+		}
+		// Other kubectl failures (unreachable cluster, RBAC): skip, like the
+		// rest of checkEgressGate tolerates unqueryable clusters.
+		return
+	}
+	var np gateNetpol
+	if err := json.Unmarshal(out, &np); err != nil {
+		return
+	}
+	placeholder, hasPlaceholder := gateNetpolPlaceholderCIDR(np)
+	reachesAPI := gateNetpolReachesKubeAPI(np)
+	if hasPlaceholder {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.egress_gate.netpol.api_cidr",
+			Status:   StatusFail,
+			Message:  fmt.Sprintf("egress-gate NetworkPolicy %s/%s still carries the documentation placeholder kube-apiserver egress rule (cidr %s, TEST-NET-1 range): the gate's TokenReview client is blackholed, so every gated CONNECT tunnel fails authentication and runner egress goes dark cluster-wide", gateNS, egressGateNetpolName, placeholder),
+			Hint:     "Replace the placeholder with the cluster's kube-apiserver endpoint(s) per the TODO(operator) in addons/egress-gate/deploy/networkpolicy.yaml: kubectl get endpoints kubernetes -o wide (e.g. 10.0.0.4/32), then re-apply the NetworkPolicy.",
+		})
+	}
+	if !reachesAPI && !hasPlaceholder {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.egress_gate.netpol.api_rule",
+			Status:   StatusFail,
+			Message:  fmt.Sprintf("egress-gate NetworkPolicy %s/%s has no egress rule permitting TCP 443/6443 to the kube-apiserver endpoints: the gate's TokenReview client cannot authenticate CONNECT tunnels, so every gated runner tunnel fails", gateNS, egressGateNetpolName),
+			Hint:     "Add the cluster's kube-apiserver endpoint(s) to the gate's egress policy per the TODO(operator) in addons/egress-gate/deploy/networkpolicy.yaml: kubectl get endpoints kubernetes -o wide, then re-apply the NetworkPolicy.",
+		})
+	}
+	if !hasPlaceholder && reachesAPI {
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       "k8s.egress_gate.netpol",
+			Status:   StatusPass,
+			Message:  fmt.Sprintf("egress-gate NetworkPolicy %s/%s confines the gate and permits egress to the kube-apiserver endpoints (no placeholder CIDR)", gateNS, egressGateNetpolName),
+		})
+	}
+}
+
+// gateNetpolPlaceholderCIDR returns the first egress ipBlock CIDR that falls
+// in the TEST-NET-1 documentation placeholder range (192.0.2.0/24).
+func gateNetpolPlaceholderCIDR(np gateNetpol) (string, bool) {
+	for _, rule := range np.Spec.Egress {
+		for _, to := range rule.To {
+			if to.IPBlock == nil {
+				continue
+			}
+			if gateCIDRFallsIn(to.IPBlock.CIDR, egressGateAPIPlaceholderNet) {
+				return to.IPBlock.CIDR, true
+			}
+		}
+	}
+	return "", false
+}
+
+// gateNetpolReachesKubeAPI is a best-effort check for any egress rule that
+// could reach kube-apiserver: a rule covering TCP 443/6443 (or all ports)
+// with an ipBlock target that sits outside the rule's own private-CIDR
+// except list and outside the TEST-NET-1 placeholder block. ipBlocks with an
+// except list are the "public internet minus private ranges" rule (kube-dns
+// excluded) — kube-apiserver endpoints live in the private space those lists
+// exclude, so they never reach the API. A policy without "Egress" in
+// policyTypes leaves egress unconfined (all egress allowed), which is not a
+// missing-rule failure. Rules targeting the API by other means (external LB
+// endpoints, non-ipBlock selectors) count via their ipBlock/ports as best as
+// this heuristic allows.
+func gateNetpolReachesKubeAPI(np gateNetpol) bool {
+	egressScoped := false
+	for _, pt := range np.Spec.PolicyTypes {
+		if strings.EqualFold(strings.TrimSpace(pt), "Egress") {
+			egressScoped = true
+			break
+		}
+	}
+	if !egressScoped {
+		return true
+	}
+	for _, rule := range np.Spec.Egress {
+		if !gatePortsCoverKubeAPI(rule.Ports) {
+			continue
+		}
+		for _, to := range rule.To {
+			if to.IPBlock == nil {
+				continue
+			}
+			if len(to.IPBlock.Except) > 0 {
+				continue
+			}
+			if _, _, err := net.ParseCIDR(strings.TrimSpace(to.IPBlock.CIDR)); err != nil {
+				continue
+			}
+			if gateCIDRFallsIn(to.IPBlock.CIDR, egressGateAPIPlaceholderNet) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
 // classifyExternalNon443Endpoint inspects an endpoint URL for the
 // k8s.egress_gate.external_non443_endpoint check and returns the explicit
 // non-443 port with ok=true when the URL carries an explicit host on an
@@ -936,6 +1117,58 @@ func checkEgressGateExternalEndpoints(deps []v1alpha1.AgenticRunnerDeployment, o
 			})
 		}
 	}
+}
+
+// gatePortsCoverKubeAPI reports whether an egress rule's port list permits
+// TCP 443 or 6443 (an absent port list or the "All" port permits every port).
+func gatePortsCoverKubeAPI(ports []gateNetpolPort) bool {
+	if len(ports) == 0 {
+		return true
+	}
+	for _, p := range ports {
+		if s, ok := p.Port.(string); ok {
+			if s == "All" {
+				return true
+			}
+			continue
+		}
+		n, ok := gatePortNumber(p.Port)
+		if !ok {
+			continue
+		}
+		if proto := strings.ToLower(strings.TrimSpace(p.Protocol)); proto != "" && proto != "tcp" {
+			continue
+		}
+		if n == 443 || n == 6443 {
+			return true
+		}
+	}
+	return false
+}
+
+func gatePortNumber(v any) (int, bool) {
+	switch t := v.(type) {
+	case float64:
+		if t != float64(int(t)) {
+			return 0, false
+		}
+		return int(t), true
+	case int:
+		return t, true
+	}
+	return 0, false
+}
+
+// gateCIDRFallsIn reports whether cidr falls within outer — i.e. the parsed
+// cidr's network address is inside outer. Used to spot the TEST-NET-1
+// placeholder: 192.0.2.1/32 falls in 192.0.2.0/24, while broad blocks like
+// 0.0.0.0/0 (which merely contain outer) do not.
+func gateCIDRFallsIn(cidr string, outer *net.IPNet) bool {
+	_, n, err := net.ParseCIDR(strings.TrimSpace(cidr))
+	if err != nil {
+		return false
+	}
+	return outer.Contains(n.IP)
 }
 
 // checkEgressGateDNSLockdown verifies the EGR-03 pod DNS lockdown on gated

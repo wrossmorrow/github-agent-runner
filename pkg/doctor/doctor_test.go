@@ -1517,15 +1517,23 @@ func TestRunReadOnlyDeploymentUninspectableBuildCacheWarns(t *testing.T) {
 
 // ---- Egress-gate checks (EGR-01 1B-Gate) ----
 
+// healthyGateNetpolJSON is a filled-in addons/egress-gate/deploy/networkpolicy.yaml
+// shape for the gate's OWN policy: the public-443 rule with the private
+// except list, kube-dns, and a real kube-apiserver endpoint rule — no
+// TEST-NET-1 placeholder.
+const healthyGateNetpolJSON = `{"spec":{"policyTypes":["Ingress","Egress"],"egress":[{"to":[{"ipBlock":{"cidr":"0.0.0.0/0","except":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","100.64.0.0/10","169.254.0.0/16","127.0.0.0/8","0.0.0.0/8","224.0.0.0/4","240.0.0.0/4"]}}],"ports":[{"port":443,"protocol":"TCP"}]},{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}}}],"ports":[{"port":53,"protocol":"UDP"},{"port":53,"protocol":"TCP"}]},{"to":[{"ipBlock":{"cidr":"10.0.0.4/32"}}],"ports":[{"port":6443,"protocol":"TCP"},{"port":443,"protocol":"TCP"}]}]}}`
+
 // addEgressGateMocks registers the kubectl responses for a healthy gate
 // rollout: the gate Service + ready endpoints in namespace egress-gate, the
-// runner namespace with the given gate-peer label value ("" = label absent),
-// and the rendered runner NetworkPolicies carrying netpolJSON.
+// gate's own filled-in NetworkPolicy, the runner namespace with the given
+// gate-peer label value ("" = label absent), and the rendered runner
+// NetworkPolicies carrying netpolJSON.
 func addEgressGateMocks(m *mockRunner, peerLabel string, netpolJSON string) {
 	m.responses["kubectl get service egress-gate -n egress-gate -o name"] = mockResp{stdout: "service/egress-gate\n"}
 	m.responses["kubectl get endpoints egress-gate -n egress-gate -o json"] = mockResp{
 		stdout: `{"subsets":[{"addresses":[{"ip":"10.0.0.5"}],"notReadyAddresses":[]}]}`,
 	}
+	m.responses["kubectl get networkpolicy egress-gate -n egress-gate -o json"] = mockResp{stdout: healthyGateNetpolJSON}
 	nsJSON := `{"metadata":{"name":"actions-runners"`
 	if peerLabel != "" {
 		nsJSON += `,"labels":{"agentrunner.io/egress-gate-peers":"` + peerLabel + `"}}}`
@@ -1955,6 +1963,140 @@ func TestEgressGateServiceNameAndSelectorNamespace(t *testing.T) {
 		}
 		if got := egressGateSelectorNamespace(c.address, c.flagNS); got != c.wantNS {
 			t.Errorf("egressGateSelectorNamespace(%q, %q) = %q, want %q", c.address, c.flagNS, got, c.wantNS)
+		}
+	}
+}
+
+// ---- Gate's own NetworkPolicy checks (placeholder kube-apiserver CIDR) ----
+
+// placeholderGateNetpolJSON mirrors addons/egress-gate/deploy/networkpolicy.yaml
+// shipped unmodified: the public-443 rule, kube-dns, and the unfilled
+// TEST-NET-1 kube-apiserver placeholder rule.
+const placeholderGateNetpolJSON = `{"spec":{"policyTypes":["Ingress","Egress"],"egress":[{"to":[{"ipBlock":{"cidr":"0.0.0.0/0","except":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"]}}],"ports":[{"port":443,"protocol":"TCP"}]},{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}}}],"ports":[{"port":53,"protocol":"UDP"}]},{"to":[{"ipBlock":{"cidr":"192.0.2.1/32"}}],"ports":[{"port":6443,"protocol":"TCP"},{"port":443,"protocol":"TCP"}]}]}}`
+
+func TestRunEgressGateNetpolPlaceholderAPICIDRFails(t *testing.T) {
+	m := healthyMockRunner()
+	addEgressGateMocks(m, "true", gatedNetpolJSON)
+	m.responses["kubectl get networkpolicy egress-gate -n egress-gate -o json"] = mockResp{stdout: placeholderGateNetpolJSON}
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.egress_gate.netpol.api_cidr")
+	if got.Status != StatusFail {
+		t.Fatalf("expected k8s.egress_gate.netpol.api_cidr FAIL, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "192.0.2.1/32") {
+		t.Fatalf("expected the placeholder CIDR in the message, got %q", got.Message)
+	}
+	if !strings.Contains(got.Hint, "kubectl get endpoints kubernetes -o wide") {
+		t.Fatalf("expected a hint pointing at kubectl get endpoints kubernetes -o wide, got %q", got.Hint)
+	}
+	// The placeholder rule does not count as an API rule: the missing-rule
+	// FAIL is suppressed in favor of the more specific placeholder FAIL.
+	if hasCheck(report, "k8s.egress_gate.netpol.api_rule") {
+		t.Fatalf("expected no duplicate api_rule FAIL alongside api_cidr, got %+v", report.Checks)
+	}
+}
+
+func TestRunEgressGateNetpolFilledAPICIDRPasses(t *testing.T) {
+	m := healthyMockRunner()
+	addEgressGateMocks(m, "true", gatedNetpolJSON)
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.egress_gate.netpol")
+	if got.Status != StatusPass {
+		t.Fatalf("expected k8s.egress_gate.netpol PASS with a filled API CIDR, got %s (msg=%q)", got.Status, got.Message)
+	}
+}
+
+func TestRunEgressGateNetpolMissingAPIRuleFails(t *testing.T) {
+	m := healthyMockRunner()
+	addEgressGateMocks(m, "true", gatedNetpolJSON)
+	// The apiserver rule block was deleted entirely: only the public-443
+	// except rule (which excludes the private space the API lives in) and
+	// kube-dns remain — no rule can reach the kube-apiserver endpoints.
+	noAPIRule := `{"spec":{"policyTypes":["Ingress","Egress"],"egress":[{"to":[{"ipBlock":{"cidr":"0.0.0.0/0","except":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"]}}],"ports":[{"port":443,"protocol":"TCP"}]},{"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}}}],"ports":[{"port":53,"protocol":"UDP"}]}]}}`
+	m.responses["kubectl get networkpolicy egress-gate -n egress-gate -o json"] = mockResp{stdout: noAPIRule}
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.egress_gate.netpol.api_rule")
+	if got.Status != StatusFail {
+		t.Fatalf("expected k8s.egress_gate.netpol.api_rule FAIL, got %s (msg=%q)", got.Status, got.Message)
+	}
+}
+
+func TestRunEgressGateNetpolMissingPolicyWarns(t *testing.T) {
+	m := healthyMockRunner()
+	addEgressGateMocks(m, "true", gatedNetpolJSON)
+	m.responses["kubectl get networkpolicy egress-gate -n egress-gate -o json"] = mockResp{
+		stderr: `Error from server (NotFound): networkpolicies.networking.k8s.io "egress-gate" not found`,
+		err:    errors.New("exit status 1"),
+	}
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	got := findCheck(t, report, "k8s.egress_gate.netpol")
+	if got.Status != StatusWarn {
+		t.Fatalf("expected k8s.egress_gate.netpol WARN for a missing policy, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "unconfined") {
+		t.Fatalf("expected the unconfined-gate warning message, got %q", got.Message)
+	}
+}
+
+func TestRunEgressGateNetpolSkippedWhenGatingOff(t *testing.T) {
+	m := healthyMockRunner()
+	// Even with a placeholder policy applied, gating-off runs must not
+	// report any gate-netpol check.
+	m.responses["kubectl get networkpolicy egress-gate -n egress-gate -o json"] = mockResp{stdout: placeholderGateNetpolJSON}
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	for _, c := range report.Checks {
+		if strings.HasPrefix(c.ID, "k8s.egress_gate.netpol") {
+			t.Fatalf("gating-off run unexpectedly reported %s (%s)", c.ID, c.Status)
+		}
+	}
+}
+
+func TestRunEgressGateNetpolUnqueryableClusterSkips(t *testing.T) {
+	m := healthyMockRunner()
+	addEgressGateMocks(m, "true", gatedNetpolJSON)
+	// A non-NotFound kubectl failure (unreachable cluster) must skip
+	// silently, mirroring checkEgressGate's tolerance.
+	m.responses["kubectl get networkpolicy egress-gate -n egress-gate -o json"] = mockResp{
+		stderr: `Error: Unable to connect to the server: dial tcp 127.0.0.1:6443: connect: connection refused`,
+		err:    errors.New("exit status 1"),
+	}
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	for _, c := range report.Checks {
+		if strings.HasPrefix(c.ID, "k8s.egress_gate.netpol") {
+			t.Fatalf("unqueryable-cluster run unexpectedly reported %s (%s)", c.ID, c.Status)
 		}
 	}
 }

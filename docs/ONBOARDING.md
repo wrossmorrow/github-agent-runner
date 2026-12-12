@@ -439,7 +439,11 @@ Rollout order (each step must land before the next):
   `go run ./cmd/egress-gate gen-cert` for local TLS material), apply the
   `addons/egress-gate/deploy/` manifests, and fill in the gate's own
   `NetworkPolicy` TODOs (runner-namespace peer label + kube-apiserver
-  endpoint CIDRs for `TokenReview`).
+  endpoint CIDRs for `TokenReview`). Do **not** roll out with the shipped
+  `192.0.2.1/32` TEST-NET-1 placeholder CIDR in the gate policy: it
+  blackholes the gate's `TokenReview` dials and every gated CONNECT tunnel
+  fails authentication (doctor catches this with the
+  `k8s.egress_gate.netpol.api_cidr` FAIL before you flip the flags).
 - [ ] **Publish the gate CA** as a ConfigMap with a `ca.crt` key in each
   runner namespace (the name you pass via `--egress-gate-ca-configmap`).
 - [ ] **Label every runner namespace** as a gate peer — the gate's ingress
@@ -511,11 +515,17 @@ Rollout order (each step must land before the next):
   `agentrunner-doctor`** — pass the same `--egress-gate-address` /
   `--egress-gate-namespace` flags. Doctor's `k8s.egress_gate*` checks FAIL
   when the gate `Service`/endpoints are missing, a runner namespace is
-  unlabeled, or a rendered `NetworkPolicy` still contains `0.0.0.0/0`, WARN
-  when `k8s.egress_gate.dns_lockdown.*` spots a stale `AutoscalingRunnerSet`
-  predating the `EGR-03` DNS lockdown or an external endpoint on an explicit
-  non-443 port (`k8s.egress_gate.external_non443_endpoint`), and WARN on the
-  reverse drift (gate deployed while the flags are unset).
+  unlabeled, a rendered `NetworkPolicy` still contains `0.0.0.0/0`, or the
+  gate's own `NetworkPolicy` still carries the `192.0.2.0/24` TEST-NET-1
+  kube-apiserver placeholder CIDR (`k8s.egress_gate.netpol.api_cidr`) or no
+  rule at all permitting TCP 443/6443 to the kube-apiserver endpoints
+  (`k8s.egress_gate.netpol.api_rule`), WARN when `k8s.egress_gate.dns_lockdown.*`
+  spots a stale `AutoscalingRunnerSet` predating the `EGR-03` DNS lockdown or
+  an external endpoint on an explicit non-443 port
+  (`k8s.egress_gate.external_non443_endpoint`), WARN when the gate's own
+  `NetworkPolicy` is missing entirely (`k8s.egress_gate.netpol` — the gate
+  itself would be unconfined), and WARN on the reverse drift (gate deployed
+  while the flags are unset).
 
 > **CNI caveat:** default kind (kindnet) does not enforce `NetworkPolicy`, so
 > the replacement rule itself needs Calico/Cilium or a GKE Autopilot cluster
