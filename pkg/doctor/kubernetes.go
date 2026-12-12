@@ -835,10 +835,11 @@ func checkEgressGate(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, op
 }
 
 // egressGateExternalNon443CheckID is the check ID of the external non-443
-// endpoint warning (issue #300): external endpoints on explicit non-443
-// ports are blackholed once the gate flags flip, because pkg/render removes
-// 0.0.0.0/0 from the runner NetworkPolicy and the gate tunnel only allows
-// the gate's --allowed-ports (default 443, see
+// endpoint warning (issue #300, extended for implicit :80 by issue #310):
+// external endpoints on explicit non-443 ports — or on the implicit :80 of
+// an http:// URL — are blackholed once the gate flags flip, because
+// pkg/render removes 0.0.0.0/0 from the runner NetworkPolicy and the gate
+// tunnel only allows the gate's --allowed-ports (default 443, see
 // addons/egress-gate/cmd/egress-gate/main.go).
 const egressGateExternalNon443CheckID = "k8s.egress_gate.external_non443_endpoint"
 
@@ -1056,48 +1057,64 @@ func gateNetpolReachesKubeAPI(np gateNetpol) bool {
 }
 
 // classifyExternalNon443Endpoint inspects an endpoint URL for the
-// k8s.egress_gate.external_non443_endpoint check and returns the explicit
-// non-443 port with ok=true when the URL carries an explicit host on an
-// explicit port other than 443 whose host is not an in-cluster Service FQDN.
-// URLs that fail to parse, carry no host, pin no explicit port (implicit
-// :443/:80), or point at an in-cluster Service FQDN are skipped. DNS
-// resolution is deliberately best-effort only: hostnames doctor cannot
-// resolve are treated as external (never as in-cluster), which is one
-// reason the finding is a WARN, never a FAIL.
-func classifyExternalNon443Endpoint(raw string) (port string, ok bool) {
+// k8s.egress_gate.external_non443_endpoint check and returns the effective
+// port with ok=true when the URL carries an external host on a port the
+// gate's default --allowed-ports (443) does not cover: an explicit non-443
+// port, or the implicit :80 of an http:// URL with no explicit port
+// (issue #310 — implicit-80 endpoints are blackholed under gating exactly
+// like explicit non-443 ones). The implicit bool reports the implicit-:80
+// spelling so the WARN message can call it out. URLs that fail to parse,
+// carry no host, ride the implicit :443 (https:// with no explicit port),
+// or point at an in-cluster Service FQDN are skipped. DNS resolution is
+// deliberately best-effort only: hostnames doctor cannot resolve are
+// treated as external (never as in-cluster), which is one reason the
+// finding is a WARN, never a FAIL.
+func classifyExternalNon443Endpoint(raw string) (port string, implicit bool, ok bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return "", false
+		return "", false, false
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", false
+		return "", false, false
 	}
 	host := u.Hostname()
 	if host == "" {
-		return "", false
+		return "", false, false
 	}
 	port = u.Port()
-	if port == "" || port == egressGateDefaultAllowedPort {
-		return "", false
+	if port == "" {
+		// An http:// URL with no explicit port rides the implicit :80; an
+		// implicit https port is :443, which the gate allows by default.
+		if u.Scheme != "http" {
+			return "", false, false
+		}
+		port = "80"
+		implicit = true
+	}
+	if port == egressGateDefaultAllowedPort {
+		return "", false, false
 	}
 	if isInClusterServiceFQDN(host) {
-		return "", false
+		return "", false, false
 	}
-	return port, true
+	return port, implicit, true
 }
 
 // checkEgressGateExternalEndpoints warns when a configured deployment
-// endpoint is external (not an in-cluster Service FQDN) and pins an explicit
-// non-443 port while --egress-gate-address is set (issue #300): pkg/render
-// removes 0.0.0.0/0 from the runner pod NetworkPolicy and every upstream
-// tunnel rides the gate, which by default only allows port 443 — so the
-// endpoint is blackholed the moment the gate flags flip (the silent
-// breakage mode called out in docs/ONBOARDING.md §6b). In-cluster endpoints
-// are safe on any port (they keep their namespaceSelector rules per EGR-06).
-// The check is WARN, never FAIL: the in-cluster/external classification is
-// a Service-FQDN shape heuristic and DNS resolution from doctor's host is
-// best-effort/noisy.
+// endpoint is external (not an in-cluster Service FQDN) and rides a port the
+// gate's default --allowed-ports does not cover — an explicit non-443 port,
+// or the implicit :80 of an http:// URL (issue #310) — while
+// --egress-gate-address is set (issue #300): pkg/render removes 0.0.0.0/0
+// from the runner pod NetworkPolicy and every upstream tunnel rides the
+// gate, which by default only allows port 443 — so the endpoint is
+// blackholed the moment the gate flags flip (the silent breakage mode called
+// out in docs/ONBOARDING.md §6b; the ungated equivalent already hard-fails
+// at render time per issue #310). In-cluster endpoints are safe on any port
+// (they keep their namespaceSelector rules per EGR-06). The check is WARN,
+// never FAIL: the in-cluster/external classification is a Service-FQDN shape
+// heuristic, DNS resolution from doctor's host is best-effort/noisy, and an
+// operator can legitimately widen the gate's --allowed-ports.
 func checkEgressGateExternalEndpoints(deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
 	if strings.TrimSpace(opts.EgressGateAddress) == "" {
 		return
@@ -1115,17 +1132,21 @@ func checkEgressGateExternalEndpoints(deps []v1alpha1.AgenticRunnerDeployment, o
 			endpoints = append(endpoints, endpoint{label: fmt.Sprintf("spec.agent.mcpServers[%d].url", i), raw: mcp.URL})
 		}
 		for _, ep := range endpoints {
-			port, ok := classifyExternalNon443Endpoint(ep.raw)
+			port, implicit, ok := classifyExternalNon443Endpoint(ep.raw)
 			if !ok {
 				continue
+			}
+			portDesc := fmt.Sprintf("explicit port %s", port)
+			if implicit {
+				portDesc = "the implicit :80 of an http:// URL with no explicit port (issue #310)"
 			}
 			report.Add(Check{
 				Category: CategoryKubernetes,
 				ID:       egressGateExternalNon443CheckID,
 				Status:   StatusWarn,
-				Message: fmt.Sprintf("deployment %s/%s endpoint %s=%q is external (not an in-cluster Service FQDN) on explicit port %s: with --egress-gate-address set, the runner NetworkPolicy no longer opens 0.0.0.0/0 and the gate tunnel allows only its --allowed-ports (default %s), so this endpoint would be unreachable under gating",
-					dep.Metadata.Namespace, dep.Metadata.Name, ep.label, ep.raw, port, egressGateDefaultAllowedPort),
-				Hint: fmt.Sprintf("Move the endpoint in-cluster (in-cluster Services keep their own NetworkPolicy rules), add port %s to the egress-gate's --allowed-ports, or keep the deployment in static, ungated mode until then.", port),
+				Message: fmt.Sprintf("deployment %s/%s endpoint %s=%q is external (not an in-cluster Service FQDN) on %s: with --egress-gate-address set, the runner NetworkPolicy no longer opens 0.0.0.0/0 and the gate tunnel allows only its --allowed-ports (default %s), so this endpoint would be unreachable under gating",
+					dep.Metadata.Namespace, dep.Metadata.Name, ep.label, ep.raw, portDesc, egressGateDefaultAllowedPort),
+				Hint: fmt.Sprintf("Move the endpoint in-cluster (in-cluster Services keep their own NetworkPolicy rules), move it to https://, add port %s to the egress-gate's --allowed-ports, or keep the deployment in static, ungated mode until then.", port),
 			})
 		}
 	}
