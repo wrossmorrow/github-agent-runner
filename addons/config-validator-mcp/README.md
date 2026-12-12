@@ -157,10 +157,12 @@ fail at build time, and the contract test re-asserts the base. Do not
 
 ## CI
 
-Image builds are on-demand via `just containerize-config-validator`; wiring
-it into `.github/workflows/**` (build/publish on release tags) is a
-deliberate follow-up, since workflow files are out of scope for this
-add-on.
+The add-on image is built and published by
+`.github/workflows/images-addons.yml`: pushes to `main` and `v*.*.*` tags,
+PR builds when `addons/config-validator-mcp/**` or `config/crd/**` change,
+and manual `workflow_dispatch` runs with an `addon`/`push` selector.
+Local builds remain available on-demand via
+`just containerize-config-validator`.
 
 ## Checks
 
@@ -168,7 +170,11 @@ add-on.
 just check-config-validator
 ```
 
-This target is also wired into the root `just check` recipe. Tests that
-require `helm` or `actionlint` skip cleanly when the binaries are absent;
+In CI, this target runs in the dedicated `config-validator-mcp` job in
+`.github/workflows/ci.yml` (triggered by changes to
+`addons/config-validator-mcp/`, `config/crd/`, `justfile`, or that
+workflow); the add-on check is intentionally run separately from
+`just check` rather than folded into it. Tests that require `helm` or
+`actionlint` skip cleanly when the binaries are absent;
 the `internal/deploytest` contract tests parse `deploy/*.yaml` and the
 Dockerfile without needing docker.
