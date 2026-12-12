@@ -22,6 +22,9 @@ spec:
     {{- include "config-validator-mcp.selectorLabels" . | nindent 4 }}
   ports:
     - name: mcp
+      # Stable client-facing port (the deploy/ manifests and
+      # AgenticRunnerMCPServer examples reference :8080/mcp); the
+      # targetPort follows listenAddr so the wiring never desyncs.
       port: 8080
-      targetPort: 8080
+      targetPort: {{ include "config-validator-mcp.mcpPort" . }}
       protocol: TCP

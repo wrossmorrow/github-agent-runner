@@ -63,15 +63,15 @@ kubectl apply -f addons/config-validator-mcp/deploy/mcpserver.yaml
 | `image.pullPolicy` | `IfNotPresent` | |
 | `replicas` | `1` | |
 | `resources` | 50m/64Mi → 1/512Mi | Container resource bounds. |
-| `listenAddr` | `:8080` | `--listen-addr`: Streamable HTTP MCP listener. `""` omits the flag (binary default). |
-| `healthAddr` | `:9090` | `--health-addr`: `/healthz` + `/metrics` listener (default-denied by the NetworkPolicy; kubelet probes are node-local). `""` omits the flag. |
+| `listenAddr` | `:8080` | `--listen-addr`: Streamable HTTP MCP listener. `""` omits the flag (binary default applies). The container port, Service `targetPort`, and NetworkPolicy ingress port are **derived from this value** (its `:<port>` suffix), so overriding it keeps the wiring in sync; the Service keeps exposing client-facing `:8080`. A value not ending in `:<port>` fails the render. |
+| `healthAddr` | `:9090` | `--health-addr`: `/healthz` + `/metrics` listener (default-denied by the NetworkPolicy; kubelet probes are node-local). `""` omits the flag. The health container port is derived from this value; the probes use the named `health` port, so they follow automatically. |
 | `maxConcurrent` | `8` | `--max-concurrent`: subprocess semaphore. `""` omits the flag. |
 | `validateTimeout` | `5s` | `--validate-timeout`: per-invocation validator timeout. `""` omits the flag. |
 | `envoyBinDir` | `/usr/local/bin` | `CONFIG_VALIDATOR_ENVOY_BIN_DIR`: directory of baked versioned envoy binaries. |
 | `envoyBin` | `""` | Optional `ENVOY_BIN` override forcing every envoy validation onto one binary. |
 | `peerNamespaceLabelKey` | `agentrunner.io/config-validator-peers` | Namespace label admitting runner pods (NetworkPolicy ingress `namespaceSelector`). Required. |
 | `peerNamespaceLabelValue` | `"true"` | Namespace label value. Required. |
-| `authToken.existingSecret` | `""` | **Existing** Secret holding the bearer token for `/mcp` (mounted at `/etc/config-validator-mcp/auth/token`, wired to `--auth-token-file`). Never inline the token in values. `""` = no auth (default). |
+| `authToken.existingSecret` | `""` | **Existing** Secret holding the bearer token for `/mcp` (mounted at `/etc/config-validator-mcp/auth/token`, wired to `--auth-token-file`). The kubelet writes Secret files root:root; the pod's `fsGroup: 65532` plus `defaultMode: 0440` makes the token group-readable by the nonroot container user. Never inline the token in values. `""` = no auth (default). |
 | `authToken.key` | `token` | Secret key holding the token (matches `AgenticRunnerMCPServer.spec.authSecretRef` semantics). |
 | `podAnnotations` / `nodeSelector` / `tolerations` | `{}` / `{}` / `[]` | Pod template passthroughs. |
 
@@ -79,8 +79,11 @@ kubectl apply -f addons/config-validator-mcp/deploy/mcpserver.yaml
 
 - `automountServiceAccountToken: false` — no ServiceAccount/Role/RoleBinding
   is rendered at all (the chart ships zero RBAC).
-- Nonroot `65532:65532`, `RuntimeDefault` seccomp, read-only root
-  filesystem, `capabilities.drop: [ALL]`, no privilege escalation.
+- Nonroot `65532:65532` with `fsGroup: 65532`, `RuntimeDefault` seccomp,
+  read-only root filesystem, `capabilities.drop: [ALL]`, no privilege
+  escalation. The `fsGroup` pairs with the optional auth-token Secret's
+  `defaultMode: 0440`: without it the kubelet-written root-owned 0400 file
+  would be unreadable (EACCES) and the binary fails closed.
 - `/tmp` is a size-limited (64Mi) `emptyDir` — the only writable path.
 - NetworkPolicy: ingress TCP `:8080` only, pairing
   `app.kubernetes.io/managed-by: agentrunner` podSelector with the

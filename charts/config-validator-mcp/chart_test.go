@@ -166,7 +166,7 @@ func TestTemplateGuards(t *testing.T) {
 		"namespaceSelector:",
 		".Values.peerNamespaceLabelKey",
 		".Values.peerNamespaceLabelValue",
-		"port: 8080",
+		`include "config-validator-mcp.mcpPort"`,
 		"egress: []",
 	} {
 		if !strings.Contains(netpol, needle) {
@@ -183,6 +183,8 @@ func TestTemplateGuards(t *testing.T) {
 		"runAsNonRoot: true",
 		"runAsUser: 65532",
 		"runAsGroup: 65532",
+		"fsGroup: 65532",
+		"defaultMode: 0440",
 		"RuntimeDefault",
 		"readOnlyRootFilesystem: true",
 		"allowPrivilegeEscalation: false",
@@ -202,9 +204,20 @@ func TestTemplateGuards(t *testing.T) {
 		t.Error("deployment template must not set serviceAccountName (zero-RBAC posture)")
 	}
 
-	// Service: single mcp/8080 port; :9090 is deliberately not advertised.
+	// Service: single mcp/8080 port with a listenAddr-derived targetPort;
+	// :9090 is deliberately not advertised.
 	if strings.Contains(service, "port: 9090") || strings.Contains(service, "targetPort: 9090") {
 		t.Error("service template must not advertise :9090 (deploy/service.yaml semantics)")
+	}
+	if !strings.Contains(service, `include "config-validator-mcp.mcpPort"`) {
+		t.Error("service targetPort must derive from listenAddr (no silent port desync)")
+	}
+
+	// Deployment: container ports derive from listenAddr/healthAddr so
+	// overriding the addr flags cannot desync the wiring.
+	if !strings.Contains(deployment, `include "config-validator-mcp.mcpPort"`) ||
+		!strings.Contains(deployment, `include "config-validator-mcp.healthPort"`) {
+		t.Error("deployment container ports must derive from listenAddr/healthAddr")
 	}
 }
 
@@ -349,6 +362,12 @@ func TestRenderDefaults(t *testing.T) {
 	if podSC["runAsNonRoot"] != true || podSC["runAsUser"] != float64(65532) || podSC["runAsGroup"] != float64(65532) {
 		t.Errorf("pod securityContext = %v, want runAsNonRoot 65532:65532", podSC)
 	}
+	// fsGroup pairs with the auth-token Secret volume's 0440 mode: the
+	// kubelet writes Secret files root:root, so group ownership + group read
+	// is what lets the nonroot user open the token.
+	if podSC["fsGroup"] != float64(65532) {
+		t.Errorf("pod securityContext fsGroup = %v, want 65532 (auth-token Secret readability)", podSC["fsGroup"])
+	}
 	if seccomp, _ := podSC["seccompProfile"].(map[string]any)["type"]; seccomp != "RuntimeDefault" {
 		t.Errorf("seccompProfile = %v, want RuntimeDefault", seccomp)
 	}
@@ -470,6 +489,11 @@ func TestRenderAuthToken(t *testing.T) {
 	if !containsString(args, "--auth-token-file=/etc/config-validator-mcp/auth/token") {
 		t.Errorf("authToken.existingSecret set must wire --auth-token-file, got args %v", args)
 	}
+	// The pod must set fsGroup so the group-readable token file is openable
+	// by the nonroot container user (the kubelet writes Secret files root:root).
+	if podSC := podSpec["securityContext"].(map[string]any); podSC["fsGroup"] != float64(65532) {
+		t.Errorf("auth-enabled pod must set fsGroup 65532, got securityContext %v", podSC)
+	}
 	var secretFound bool
 	for _, vol := range podSpec["volumes"].([]any) {
 		v := vol.(map[string]any)
@@ -481,8 +505,10 @@ func TestRenderAuthToken(t *testing.T) {
 		if sec["secretName"] != "validator-token" {
 			t.Errorf("auth-token volume secretName = %v, want validator-token", sec["secretName"])
 		}
-		if sec["defaultMode"] != float64(256) { // 0400
-			t.Errorf("auth-token volume defaultMode = %v, want 0400 (256)", sec["defaultMode"])
+		// 0440: group (fsGroup 65532) read — 0400 alone leaves UID 65532 with
+		// EACCES on the root-owned kubelet-written file and the pod crashloops.
+		if sec["defaultMode"] != float64(288) { // 0440
+			t.Errorf("auth-token volume defaultMode = %v, want 0440 (288) paired with fsGroup", sec["defaultMode"])
 		}
 		items := sec["items"].([]any)
 		item := items[0].(map[string]any)
@@ -502,6 +528,72 @@ func TestRenderAuthToken(t *testing.T) {
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err == nil {
 		t.Fatal("helm template must fail when authToken is not a map (wrong value shape)")
+	}
+}
+
+// TestRenderCustomPorts guards the review finding that listenAddr/healthAddr
+// were free-form values while ports/probes/Service/NetworkPolicy were
+// hardcoded: the whole port wiring must follow the addr values so a
+// non-default port cannot silently blackhole.
+func TestRenderCustomPorts(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	docs := renderDocs(t, "--set", "listenAddr=:8081", "--set", "healthAddr=:9091")
+
+	dep := docs["Deployment/config-validator-mcp"]
+	if dep == nil {
+		t.Fatal("missing Deployment/config-validator-mcp")
+	}
+	podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	c := podSpec["containers"].([]any)[0].(map[string]any)
+	ports := map[string]float64{}
+	for _, item := range c["ports"].([]any) {
+		p := item.(map[string]any)
+		ports[p["name"].(string)] = p["containerPort"].(float64)
+	}
+	if ports["mcp"] != 8081 || ports["health"] != 9091 {
+		t.Errorf("container ports = %v, want mcp 8081 / health 9091", ports)
+	}
+	args := toStringSlice(c["args"])
+	if !containsString(args, "--listen-addr=:8081") || !containsString(args, "--health-addr=:9091") {
+		t.Errorf("deployment args missing the custom addr flags: %v", args)
+	}
+	// Probes use the named health port, so they follow automatically.
+	for _, probe := range []string{"readinessProbe", "livenessProbe"} {
+		pr := c[probe].(map[string]any)["httpGet"].(map[string]any)
+		if pr["port"] != "health" {
+			t.Errorf("%s must probe the named health port, got %v", probe, pr)
+		}
+	}
+
+	svc := docs["Service/config-validator-mcp"]
+	if svc == nil {
+		t.Fatal("missing Service/config-validator-mcp")
+	}
+	svcPorts := svc["spec"].(map[string]any)["ports"].([]any)
+	sp := svcPorts[0].(map[string]any)
+	if sp["targetPort"].(float64) != 8081 {
+		t.Errorf("service targetPort = %v, want 8081 (derived from listenAddr)", sp["targetPort"])
+	}
+
+	np := docs["NetworkPolicy/config-validator-mcp"]
+	if np == nil {
+		t.Fatal("missing NetworkPolicy/config-validator-mcp")
+	}
+	ingress := np["spec"].(map[string]any)["ingress"].([]any)
+	if got := ingress[0].(map[string]any)["ports"].([]any)[0].(map[string]any)["port"].(float64); got != 8081 {
+		t.Errorf("networkpolicy ingress port = %v, want 8081 (derived from listenAddr)", got)
+	}
+
+	// An addr that does not end in :<port> must fail the render rather than
+	// silently desync the wiring.
+	cmd := exec.Command("helm", "template", "test-release", chartDir, "--namespace", "config-validator-mcp",
+		"--set", "listenAddr=8081abc")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatal("helm template must fail when listenAddr does not end in :<port>")
 	}
 }
 

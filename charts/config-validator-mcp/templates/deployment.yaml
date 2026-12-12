@@ -40,6 +40,12 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        # fsGroup makes group ownership of volume-mounted files 65532, which
+        # the optional auth-token Secret relies on: the kubelet writes Secret
+        # volume files as root:root, so with defaultMode 0440 group read
+        # (fsGroup 65532) is what lets the nonroot container user open the
+        # token file (0400 alone would EACCES and the binary fails closed).
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       {{- with .Values.nodeSelector }}
@@ -79,12 +85,15 @@ spec:
             - name: ENVOY_BIN
               value: {{ . | quote }}
             {{- end }}
+          # Container ports are derived from listenAddr/healthAddr (and the
+          # Service targetPort + NetworkPolicy ingress port from the same
+          # values) so overriding the addr flags cannot desync the wiring.
           ports:
             - name: mcp
-              containerPort: 8080
+              containerPort: {{ include "config-validator-mcp.mcpPort" . }}
               protocol: TCP
             - name: health
-              containerPort: 9090
+              containerPort: {{ include "config-validator-mcp.healthPort" . }}
               protocol: TCP
           securityContext:
             allowPrivilegeEscalation: false
@@ -121,13 +130,17 @@ spec:
           emptyDir:
             sizeLimit: 64Mi
         {{- if .Values.authToken.existingSecret }}
-        # Operator-provided bearer token; defaultMode 0400 keeps the token
-        # owner-read-only (the single nonroot container runs as the owner).
+        # Operator-provided bearer token. The kubelet writes Secret volume
+        # files as root:root; the pod's fsGroup: 65532 makes them group-
+        # owned by 65532, and defaultMode 0440 grants group (not owner/world)
+        # read so the nonroot container user can open the token. Do not
+        # tighten this to 0400 without fsGroup — the binary fails closed and
+        # the pod crashloops on EACCES.
         - name: auth-token
           secret:
             secretName: {{ .Values.authToken.existingSecret }}
             items:
               - key: {{ .Values.authToken.key | default "token" }}
                 path: token
-            defaultMode: 0400
+            defaultMode: 0440
         {{- end }}

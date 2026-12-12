@@ -46,7 +46,9 @@ spec:
             matchLabels:
               {{ $peerKey }}: {{ $peerValue | quote }}
       ports:
-        - port: 8080
+        # Follows listenAddr so a non-default MCP port stays admitted here
+        # instead of being silently denied by the policy.
+        - port: {{ include "config-validator-mcp.mcpPort" . }}
           protocol: TCP
   # Strictly zero outbound: air-gapped by design. Do NOT add DNS or any
   # other egress rule — the server and its baked-in validator binaries

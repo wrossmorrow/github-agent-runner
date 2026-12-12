@@ -34,6 +34,41 @@ helm.sh/chart: {{ printf "%s-%s" .ctx.Chart.Name .ctx.Chart.Version | replace "+
 {{- end -}}
 
 {{/*
+Port derived from an addr-style value (e.g. ":8080" -> 8080).
+
+The chart's wiring (container ports, probes via the named ports, Service
+targetPort, NetworkPolicy ingress port) is derived from listenAddr /
+healthAddr so overriding them cannot silently desync the wiring. An empty
+addr (flag omitted, binary default applies) falls back to .default. Any
+value whose last ":"-separated component is not a port number fails the
+render instead of silently blackholing traffic.
+
+  include "config-validator-mcp.portFromAddr" (dict "addr" $v "default" 8080 "name" "listenAddr")
+*/}}
+{{- define "config-validator-mcp.portFromAddr" -}}
+{{- $addr := toString (.addr | default "") -}}
+{{- if not $addr -}}
+{{- .default -}}
+{{- else -}}
+{{- $port := ($addr | splitList ":") | last -}}
+{{- if not ($port | regexMatch "^[0-9]+$") -}}
+{{- fail (printf "%s must end in :<port> (e.g. :%d); got %q" .name (.default | int) $addr) -}}
+{{- end -}}
+{{- $port -}}
+{{- end -}}
+{{- end -}}
+
+{{/* MCP listener port (containerPort, Service targetPort, NetworkPolicy ingress). */}}
+{{- define "config-validator-mcp.mcpPort" -}}
+{{- include "config-validator-mcp.portFromAddr" (dict "addr" .Values.listenAddr "default" 8080 "name" "listenAddr") -}}
+{{- end -}}
+
+{{/* Health/metrics listener port (containerPort; probes use the named port). */}}
+{{- define "config-validator-mcp.healthPort" -}}
+{{- include "config-validator-mcp.portFromAddr" (dict "addr" .Values.healthAddr "default" 9090 "name" "healthAddr") -}}
+{{- end -}}
+
+{{/*
 Path the optional bearer-token Secret is mounted at (wired to
 --auth-token-file).
 */}}
