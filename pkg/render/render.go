@@ -1250,8 +1250,10 @@ func decisionPointRoleName(dep *v1alpha1.AgenticRunnerDeployment) string {
 // server-options ConfigMap via egresswire.DecisionPointServerOptionsForTCP:
 // extproc_port pinned to the settled 8443 contract with all SDK ServerOptions
 // fields spelled out (ServerOptions replaces defaults wholesale). The payload
-// is byte-identical to the pre-swap vendored options.yaml (pinned by
-// TestEnvoyServerOptionsParity). This repo renders it in BOTH transports:
+// carries the same SDK ServerOptions field values as the pre-swap vendored
+// options.yaml; only the leading comment block and trailing newline differ
+// (TestEnvoyServerOptionsParity pins the five SDK ServerOptions fields,
+// not byte identity). This repo renders it in BOTH transports:
 // the default UDS transport ignores extproc_port; the pin remains for the
 // explicit extProcUnixSocket: false TCP opt-out, whose bootstrap endpoint
 // targets 127.0.0.1:8443.
@@ -1421,9 +1423,9 @@ func jsonNumbersToInt(v any) any {
 
 // legacySidecarVolumeOrder is the volume order the rendered manifests
 // carried before the pkg/egresswire swap (issue #307). egresswire.
-// SidecarVolumes emits its own stable order; the reorder keeps rendered
-// manifests byte-identical (a hard constraint of the swap) with no behavior
-// impact — Kubernetes does not care about volume order.
+// SidecarVolumes emits its own stable order; the reorder preserves the
+// pre-swap volume order in the rendered manifests with no behavior impact —
+// Kubernetes does not care about volume order.
 var legacySidecarVolumeOrder = []string{
 	"server-options",
 	"envoy-bootstrap",
