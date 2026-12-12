@@ -619,8 +619,16 @@ Kubernetes/ARC runners) to verify repo settings, rulesets, workflows,
 powers:
 
 ```bash
-go run github.com/wrossmorrow/github-agent-runner/cmd/agentrunner-doctor@main --repo owner/name
+git clone https://github.com/wrossmorrow/github-agent-runner.git
+cd github-agent-runner
+go run ./cmd/agentrunner-doctor --repo owner/name
 ```
+
+Run the doctor from a full checkout (or a container image built from one):
+`pkg/egresswire` is an in-tree module replaced in `go.mod`, and `replace`
+directives are ignored when the repository is consumed as an external module,
+so the old `go run …/cmd/agentrunner-doctor@main` one-liner no longer
+resolves.
 
 Useful flags:
 

@@ -153,7 +153,9 @@ agent instructions there so runners know how to react to a denial.
 Verify GitHub settings, rulesets, workflows, policy JSON, Actions variables/secrets, separation of powers, and Kubernetes/ARC health in one command:
 
 ```bash
-go run github.com/wrossmorrow/github-agent-runner/cmd/agentrunner-doctor@main \
+git clone https://github.com/wrossmorrow/github-agent-runner.git
+cd github-agent-runner
+go run ./cmd/agentrunner-doctor \
   --repo owner/name
 ```
 
