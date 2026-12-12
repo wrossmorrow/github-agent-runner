@@ -1,0 +1,100 @@
+{{/*
+Bootstrap PKI for the gate's :8443 TLS CONNECT listener, mirroring
+addons/egress-gate's cert-free `gen-cert` bootstrap: replace the manual
+`egress-gate gen-cert` + `kubectl create secret generic egress-gate-tls`
+dance with a cert-manager chain. Requires cert-manager installed in the
+cluster (cluster prerequisite). Gated on pki.enabled: with it false the
+operator provides Secret/egress-gate-tls out of band (the README gen-cert
+path) and CA distribution must be manual.
+
+Chain (all namespace-scoped in the release namespace):
+  egress-gate-selfsigned (self-signed bootstrap Issuer)
+    └─ signs Certificate/egress-gate-ca (isCA, Secret/egress-gate-ca)
+         └─ backs Issuer/egress-gate-ca-issuer
+              └─ signs Certificate/egress-gate-tls (Secret/egress-gate-tls),
+                 the serving leaf with the Service DNS SANs below —
+                 egress-gate's GetCertificate loader picks rotated pairs up
+                 live, no pod restarts.
+*/}}
+{{- if .Values.pki.enabled }}
+{{- $namespace := .Release.Namespace }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: egress-gate-selfsigned
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "egress-gate.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: egress-gate-ca
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "egress-gate.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  isCA: true
+  commonName: {{ $namespace }}-egress-gate-ca
+  secretName: egress-gate-ca
+  # 10y: the CA is the pinned trust anchor for distributed ca.crt copies
+  # (tlsDistributionNamespaces ConfigMaps consumed by
+  # --egress-gate-ca-configmap). Without an explicit duration
+  # cert-manager's 90d default would renew it ~day 60, and Go's x509 verifier
+  # checks validity periods of pooled roots, failing every leaf verification
+  # against stale ca.crt copies even though the key (rotationPolicy: Never)
+  # never changes. The trust anchor must outlive leaf rotation.
+  duration: 87600h
+  privateKey:
+    algorithm: RSA
+    size: 4096
+    encoding: PKCS1
+    # A CA must not rotate: rotating it would invalidate every leaf it
+    # issued (and every caller's trust anchor) with no re-issue path.
+    rotationPolicy: Never
+  issuerRef:
+    name: egress-gate-selfsigned
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: egress-gate-ca-issuer
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "egress-gate.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  ca:
+    secretName: egress-gate-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: egress-gate-tls
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "egress-gate.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  secretName: egress-gate-tls
+  dnsNames:
+    # pkg/render's egressGateSNI always sends SNI egress-gate.<ns>.svc
+    # (the service-name component is a hardcoded literal in the controller),
+    # so the leaf SANs must use the literal "egress-gate" prefix regardless
+    # of nameOverride — otherwise a renamed install's cert never matches the
+    # client SNI. Both short and FQDN forms are needed.
+    - egress-gate.{{ $namespace }}.svc
+    - egress-gate.{{ $namespace }}.svc.cluster.local
+  duration: 2160h # 90d leaf
+  renewBefore: 360h # renew at 75d
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    name: egress-gate-ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+{{- end }}

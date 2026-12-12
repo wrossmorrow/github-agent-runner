@@ -1,0 +1,22 @@
+{{/*
+Mirrors deploy/clusterrolebinding.yaml: binds the egress-gate
+ServiceAccount to the built-in `system:auth-delegator` ClusterRole, which
+permits creating `authentication.k8s.io/TokenReview` objects and nothing
+else. Do not add broader roles: egress-gate is a dumb, policy-free gate (see
+1B-Gate in docs/SECURITY.md) and must hold no read access to Secrets, pods,
+or other cluster state.
+*/}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "egress-gate.name" . }}-auth-delegator
+  labels:
+    {{- include "egress-gate.labels" (dict "ctx" .) | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "egress-gate.name" . }}
+    namespace: {{ .Release.Namespace }}

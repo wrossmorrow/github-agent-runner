@@ -1,0 +1,24 @@
+# Chart for the egress-gate (addons/egress-gate) install, mirroring the
+# settled reference manifests under addons/egress-gate/deploy/. The chart
+# reproduces the default render of those manifests; deploy/ stays the
+# operational source of truth until the chart has proven successful usage
+# (same decision as the envoyegress-proctor chart, #45 there).
+apiVersion: v2
+name: egress-gate
+description: >-
+  Stateless, policy-free TLS CONNECT egress gatekeeper for agentrunner
+  runner pods: mirrors addons/egress-gate/deploy/ (ServiceAccount +
+  system:auth-delegator ClusterRoleBinding, hardened Deployment, ClusterIP
+  Service, NetworkPolicy) with a cert-manager PKI bootstrap. pki.enabled
+  (the default) requires cert-manager installed cluster-side; set it to
+  false only if you provide Secret/egress-gate-tls out of band.
+type: application
+# Chart version. Bump on every chart change.
+version: 0.1.1
+keywords:
+  - egress
+  - envoy
+  - networking
+  - security
+maintainers:
+  - name: wrossmorrow
