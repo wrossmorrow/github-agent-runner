@@ -159,8 +159,13 @@ var metadataBlockCIDRs = []string{
 	"169.254.170.23/32",  // AWS NodeLocal DNS/pod pattern
 }
 
-// Vendored configs from wrossmorrow/agentrunner-envoyegress (kept verbatim in
-// pkg/render/testdata with parity tests; no Go imports from the sibling repo):
+// Vendored configs from wrossmorrow/agentrunner-envoyegress: envoyBootstrapYAML
+// and decisionPointServerOptionsYAML are kept verbatim in
+// pkg/render/testdata with parity tests (they remain the canonical dynamic-
+// mode payloads). The static-mode bootstrap render and the gate/static
+// bootstrap surfaces live in the upstream pkg/egresswire Go package
+// (imported since issue #306); only the netpol/sidecar/volume builders and
+// the dynamic-mode render-time mutations remain local until a later part.
 //
 //   - envoyBootstrapYAML is the Envoy bootstrap payload of upstream
 //     deploy/envoy/proctor-bootstrap.yaml: a static, policy-free forward-proxy
@@ -796,7 +801,10 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 		// Static mode (default): the generated Envoy bootstrap enforces the
 		// merged allowlist in its route config — no proctor port plumbed
 		// through the NetworkPolicy.
-		envoyBootstrapCM = buildStaticEnvoyBootstrapConfigMap(dep, tc, mcps, ns, envoyBootstrapCMName, opts)
+		envoyBootstrapCM, err = buildStaticEnvoyBootstrapConfigMap(dep, tc, mcps, ns, envoyBootstrapCMName, opts)
+		if err != nil {
+			return nil, err
+		}
 		_, endpointPorts, clusterEndpoints = egressDomainsAndPorts(dep, tc, mcps, opts)
 	}
 	var dpSA, dpRole, dpBinding K8sObject

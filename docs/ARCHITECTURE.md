@@ -194,8 +194,10 @@ at that proctor service. Division of labor:
 - The **proctor** owns all CR writes: the admin approval path (`proctor approve`)
   and the `/egress-request` comment intake (`proctor watch-comments`).
 - **agentrunner never reads EgressGrant itself** — coupling to the sibling
-  system is by address/config only (no Go imports, no CRD handling in the
-  agentrunner controller).
+  system is by address/config only (no CRD handling in the agentrunner
+  controller; the render package's one Go import of the sibling repo,
+  `pkg/egresswire`, is the static bootstrap *renderer* — no client/config
+  coupling).
 
 **Authenticated decision-point → proctor channel (agentrunner-envoyegress ≥
 v0.2.0).** The decision-point dials the proctor over TLS with a pinned CA —
@@ -341,8 +343,12 @@ never allow egress on its own.
 
 Two render inputs are vendored verbatim from
 [`wrossmorrow/agentrunner-envoyegress`](https://github.com/wrossmorrow/agentrunner-envoyegress)
-into [`pkg/render/testdata/`](../pkg/render/testdata/) (go:embed; no Go imports
-from the sibling repo):
+into [`pkg/render/testdata/`](../pkg/render/testdata/) (go:embed):
+
+The static-mode Envoy bootstrap is **not** vendored: since
+agentrunner-envoyegress v0.2.2 it is rendered by importing the sibling
+repo's `pkg/egresswire` Go package (`RenderStaticBootstrap`), the single
+source of truth shared across consumer repos (issue #306).
 
 | Vendored file | Upstream source | Guarded by |
 |---|---|---|
