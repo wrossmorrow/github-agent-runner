@@ -1,0 +1,56 @@
+{{/*
+NetworkPolicy, mirroring deploy/networkpolicy.yaml — the air-gap
+enforcement layer:
+
+- Ingress: TCP 8080 ONLY from agentrunner-managed runner pods
+  (`app.kubernetes.io/managed-by: agentrunner`, the label pkg/render stamps
+  on runner pods) running in namespaces labeled with
+  peerNamespaceLabelKey/peerNamespaceLabelValue (the podSelector +
+  namespaceSelector PAIR — a bare podSelector would only match pods in this
+  namespace, so the runner namespaces must be opted in with that label).
+  :9090 health/metrics stays default-denied (node-local kubelet probes are
+  exempted by standard CNIs).
+- Egress: `egress: []` — strictly ZERO outbound. The image is fully
+  air-gapped (pinned validator binaries + baked schemas), so nothing the pod
+  runs ever needs DNS, the Kubernetes API, or the internet. Egress is NOT
+  parameterized: do not add DNS or any other egress rule.
+*/}}
+{{- $peerKey := required "peerNamespaceLabelKey is required (label each runner namespace with it)" .Values.peerNamespaceLabelKey }}
+{{- $peerValue := required "peerNamespaceLabelValue is required" .Values.peerNamespaceLabelValue }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "config-validator-mcp.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "config-validator-mcp.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "config-validator-mcp.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Only agentrunner-managed runner pods may reach the MCP endpoint.
+    # :9090 is intentionally not admitted anywhere.
+    # podSelector alone matches pods only in this namespace, so pair it with
+    # a namespaceSelector: label each namespace that runs
+    # AgenticRunnerDeployment runners:
+    #   kubectl label namespace <runner-namespace> {{ $peerKey }}={{ $peerValue }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/managed-by: agentrunner
+          namespaceSelector:
+            matchLabels:
+              {{ $peerKey }}: {{ $peerValue | quote }}
+      ports:
+        # Follows listenAddr so a non-default MCP port stays admitted here
+        # instead of being silently denied by the policy.
+        - port: {{ include "config-validator-mcp.mcpPort" . }}
+          protocol: TCP
+  # Strictly zero outbound: air-gapped by design. Do NOT add DNS or any
+  # other egress rule — the server and its baked-in validator binaries
+  # never need the network.
+  egress: []
