@@ -14,9 +14,7 @@
     "config/crd/**",
     "charts/**/crds/**",
     "charts/**/templates/rbac.yaml",
-    "go.mod",
-    "go.sum",
-    "addons/**/go.mod",
-    "addons/**/go.sum"
+    "**/go.mod",
+    "**/go.sum"
   ]
 }
