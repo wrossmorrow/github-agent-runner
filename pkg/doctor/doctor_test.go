@@ -1845,6 +1845,41 @@ func TestRunEgressGateExternalNon443EndpointWarns(t *testing.T) {
 	}
 }
 
+// TestRunEgressGateExternalNon443EndpointWarnsImplicit80 pins the issue #310
+// extension: an external http:// endpoint with NO explicit port rides the
+// implicit :80 and must WARN under gating too (it used to be skipped by the
+// port == "" guard), with the message calling out the implicit :80.
+func TestRunEgressGateExternalNon443EndpointWarnsImplicit80(t *testing.T) {
+	m := healthyMockRunner()
+	withHealthySessionSinkEndpoint(m, "http://sink.example.com/ingest")
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	warns := checksWithID(report, "k8s.egress_gate.external_non443_endpoint")
+	var found bool
+	for _, c := range warns {
+		if c.Status != StatusWarn {
+			t.Fatalf("expected WARN, got %s (msg=%q)", c.Status, c.Message)
+		}
+		if strings.Contains(c.Message, "sink.example.com") {
+			found = true
+			if !strings.Contains(c.Message, "implicit :80") {
+				t.Fatalf("expected the message to call out the implicit :80, got %q", c.Message)
+			}
+			if !strings.Contains(c.Hint, "--allowed-ports") {
+				t.Fatalf("expected the remedies hint to mention --allowed-ports, got %q", c.Hint)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected a warning naming the implicit-:80 sink.example.com endpoint, got %+v", warns)
+	}
+}
+
 // TestRunEgressGateExternalNon443EndpointNoFinding pins the skip cases:
 // explicit :443, no explicit port, no host, and in-cluster Service FQDNs on
 // any port (in-cluster endpoints keep their namespaceSelector rules per
@@ -1856,7 +1891,7 @@ func TestRunEgressGateExternalNon443EndpointNoFinding(t *testing.T) {
 		sink    string
 	}{
 		{"external explicit 443", "https://gateway.example.com:443", ""},
-		{"external no explicit port", "https://gateway.example.com", ""},
+		{"external https no explicit port (implicit :443)", "https://gateway.example.com", ""},
 		{"host-less URL", "https:///sink", ""},
 		{"in-cluster FQDN .svc on custom port", "http://router.actions-runners.svc:8443", "http://sink.actions-runners.svc.cluster.local:9443"},
 		{"in-cluster bare .svc suffix", "http://router.svc:8080", ""},
@@ -1922,23 +1957,30 @@ func TestIsInClusterServiceFQDN(t *testing.T) {
 
 func TestClassifyExternalNon443Endpoint(t *testing.T) {
 	cases := []struct {
-		raw      string
-		wantPort string
-		wantOK   bool
+		raw          string
+		wantPort     string
+		wantImplicit bool
+		wantOK       bool
 	}{
-		{"https://gateway.example.com:8443", "8443", true},
-		{"http://router:80", "80", true},
-		{"https://gateway.example.com:443", "", false},
-		{"https://gateway.example.com", "", false},
-		{"http://router.actions-runners.svc.cluster.local:8080", "", false},
-		{"http://sink.actions-runners.svc:8080", "", false},
-		{"https:///sink", "", false},
-		{"", "", false},
+		{"https://gateway.example.com:8443", "8443", false, true},
+		{"http://router:80", "80", false, true},
+		// Issue #310: an http:// URL with no explicit port rides the implicit
+		// :80 and is flagged (implicit=true); an implicit https port is :443
+		// and stays skipped.
+		{"http://sink.example.com/ingest", "80", true, true},
+		{"http://sink.example.com", "80", true, true},
+		{"https://gateway.example.com:443", "", false, false},
+		{"https://gateway.example.com", "", false, false},
+		{"http://router.actions-runners.svc.cluster.local:8080", "", false, false},
+		{"http://sink.actions-runners.svc:8080", "", false, false},
+		{"http://sink.example.com:443", "", false, false},
+		{"https:///sink", "", false, false},
+		{"", "", false, false},
 	}
 	for _, c := range cases {
-		port, ok := classifyExternalNon443Endpoint(c.raw)
-		if port != c.wantPort || ok != c.wantOK {
-			t.Errorf("classifyExternalNon443Endpoint(%q) = (%q, %v), want (%q, %v)", c.raw, port, ok, c.wantPort, c.wantOK)
+		port, implicit, ok := classifyExternalNon443Endpoint(c.raw)
+		if port != c.wantPort || implicit != c.wantImplicit || ok != c.wantOK {
+			t.Errorf("classifyExternalNon443Endpoint(%q) = (%q, %v, %v), want (%q, %v, %v)", c.raw, port, implicit, ok, c.wantPort, c.wantImplicit, c.wantOK)
 		}
 	}
 }

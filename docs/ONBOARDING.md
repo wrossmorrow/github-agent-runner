@@ -503,13 +503,19 @@ Rollout order (each step must land before the next):
   rides port 443 (`--allowed-ports=443` on the gate by default). In-cluster
   endpoints keep their own `namespaceSelector` `NetworkPolicy` rules, but an
   **external** (non-cluster) session-sink/gateway endpoint on a custom port
-  (e.g. `:8443`) becomes silently unreachable under gating — doctor now flags
-  it: with the gate flags set, any configured endpoint (gateway, session-sink,
-  inline MCP servers) whose host is not an in-cluster Service FQDN and that
-  carries an explicit non-443 port WARNs as
+  (e.g. `:8443`) — or an `http://` endpoint on the implicit `:80` (no
+  explicit port) — becomes unreachable under gating (the ungated internet
+  rule is 443-only too: ungated renders already hard-fail external
+  `http://` endpoints on implicit/explicit `:80` per issue #310, since the
+  `NoPort80` netpol rule would blackhole them). Doctor now flags the gated
+  shapes: with the gate flags set, any configured endpoint (gateway,
+  session-sink, inline MCP servers) whose host is not an in-cluster Service
+  FQDN and that rides a port the gate would not allow — an explicit non-443
+  port or the implicit `:80` of an `http://` URL — WARNs as
   `k8s.egress_gate.external_non443_endpoint`. Either move such endpoints
-  in-cluster, add the port to the gate's `--allowed-ports`, or keep the
-  deployment in static, ungated mode until then.
+  in-cluster (or to `https://`), add the port to the gate's
+  `--allowed-ports`, or keep the deployment in static, ungated mode until
+  then.
 - [ ] **Re-render / redeploy every `AgenticRunnerDeployment`** so the new
   `NetworkPolicy`, proxy env, and allowlist land, then **verify with
   `agentrunner-doctor`** — pass the same `--egress-gate-address` /
@@ -521,7 +527,8 @@ Rollout order (each step must land before the next):
   rule at all permitting TCP 443/6443 to the kube-apiserver endpoints
   (`k8s.egress_gate.netpol.api_rule`), WARN when `k8s.egress_gate.dns_lockdown.*`
   spots a stale `AutoscalingRunnerSet` predating the `EGR-03` DNS lockdown or
-  an external endpoint on an explicit non-443 port
+  an external endpoint on a port the gate would not allow — an explicit
+  non-443 port or the implicit `:80` of an `http://` URL
   (`k8s.egress_gate.external_non443_endpoint`), WARN when the gate's own
   `NetworkPolicy` is missing entirely (`k8s.egress_gate.netpol` — the gate
   itself would be unconfined), and WARN on the reverse drift (gate deployed

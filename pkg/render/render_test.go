@@ -1671,18 +1671,44 @@ func TestStaticEnvoyPlainHTTPPosture(t *testing.T) {
 	}
 }
 
-// TestStaticEnvoyPlainHTTPImplicitPort pins that an implicit-port external
-// http:// endpoint (port 80) keeps the plain-HTTP allow route on the
-// bare-host vhost domain (authority "host") without emitting an
-// :80-suffixed domain.
+// TestStaticEnvoyPlainHTTPImplicitPort pins the ratified :80 posture for an
+// implicit-port external http:// endpoint (issue #310):
+//   - an UNGATED render hard-fails: the internet NetworkPolicy rule is
+//     443-only (egresswire.InternetEgressRule NoPort80), so the endpoint
+//     would render an Envoy route the pod policy then blackholes;
+//   - a GATED render still keeps the implicit-:80 plain-HTTP allow route on
+//     the bare-host vhost domain (authority "host") without emitting an
+//     :80-suffixed domain — under gating reachability is settled by the
+//     gate's --allowed-ports (an operator can add 80 there), not by the
+//     NetworkPolicy, and doctor's k8s.egress_gate.external_non443_endpoint
+//     check WARNs on the default (443-only) gate configuration.
 func TestStaticEnvoyPlainHTTPImplicitPort(t *testing.T) {
-	dep, tc := sampleInputs()
-	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
-		Endpoint: "http://sink.example.com/ingest",
+	newInputs := func() (*v1alpha1.AgenticRunnerDeployment, *v1alpha1.AgenticRunnerToolchain) {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+			Endpoint: "http://sink.example.com/ingest",
+		}
+		return dep, tc
 	}
-	bundle, err := Render(dep, tc, Options{})
+
+	// Ungated: the endpoint is unreachable under the 443-only posture, so
+	// Render must fail loudly instead of routing a blackholed request.
+	dep, tc := newInputs()
+	_, err := Render(dep, tc, Options{})
+	if err == nil || !strings.Contains(err.Error(), "port 80") || !strings.Contains(err.Error(), "spec.agent.sessionSink.endpoint") {
+		t.Fatalf("ungated implicit-:80 external http endpoint must hard-fail at render time (issue #310), got err=%v", err)
+	}
+
+	// Gated: the bootstrap keeps the implicit-:80 allow route, and the
+	// NetworkPolicy carries no 0.0.0.0/0 and no TCP 80 anywhere.
+	dep, tc = newInputs()
+	bundle, err := Render(dep, tc, Options{
+		EgressGateAddress:     "egress-gate.egress-gate.svc:8443",
+		EgressGateCAConfigMap: "egress-gate-ca",
+		EgressGateDNSServers:  []string{"169.254.20.10"},
+	})
 	if err != nil {
-		t.Fatalf("Render failed: %v", err)
+		t.Fatalf("gated Render failed: %v", err)
 	}
 	y := staticEgressBootstrap(t, bundle)
 	for _, want := range []string{
@@ -1697,6 +1723,158 @@ func TestStaticEnvoyPlainHTTPImplicitPort(t *testing.T) {
 	if strings.Contains(y, "'sink.example.com:80'") {
 		t.Fatalf("implicit-port http endpoint must not emit a host:80 vhost domain:\n%s", y)
 	}
+	for i, rule := range bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject) {
+		for _, p := range rule["ports"].([]K8sObject) {
+			if proto, _ := p["protocol"].(string); p["port"] == 80 && (proto == "TCP" || proto == "") {
+				t.Fatalf("gated NetworkPolicy rule %d allows TCP 80 (ratified 443-only posture, issue #310): %#v", i, rule["ports"])
+			}
+		}
+		for _, entry := range rule["to"].([]K8sObject) {
+			if ipBlock, _ := entry["ipBlock"].(K8sObject); ipBlock != nil && ipBlock["cidr"] == "0.0.0.0/0" {
+				t.Fatalf("gated NetworkPolicy rule %d keeps a 0.0.0.0/0 peer (EGR-01): %#v", i, entry)
+			}
+		}
+	}
+}
+
+// TestRenderRejectsExternalPlainHTTP80Endpoint is the issue #310 render-time
+// guard: external (non-cluster) endpoints whose effective port is 80 —
+// implicit :80 (http:// with no port) or an explicit :80 for any scheme
+// (including https://host:80) — hard-fail in both
+// egress modes because the ungated internet NetworkPolicy rule (443 +
+// explicit non-80 endpoint ports only) would blackhole them. In-cluster
+// endpoints (namespaceSelector-scoped rules, EGR-06), external endpoints on
+// other explicit ports, and gated renders all keep working.
+func TestRenderRejectsExternalPlainHTTP80Endpoint(t *testing.T) {
+	gateOpts := Options{
+		EgressGateAddress:     "egress-gate.egress-gate.svc:8443",
+		EgressGateCAConfigMap: "egress-gate-ca",
+		EgressGateDNSServers:  []string{"169.254.20.10"},
+	}
+
+	t.Run("rejects", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			mode    string
+			mutate  func(dep *v1alpha1.AgenticRunnerDeployment)
+			wantSub string // label the error must name
+		}{
+			{
+				name: "gateway implicit :80, static",
+				mutate: func(dep *v1alpha1.AgenticRunnerDeployment) {
+					dep.Spec.Agent.Gateway.Endpoint = "http://gw.example.com/v1"
+				},
+				wantSub: "spec.agent.gateway.endpoint",
+			},
+			{
+				name: "sink implicit :80, dynamic",
+				mode: v1alpha1.EgressModeDynamic,
+				mutate: func(dep *v1alpha1.AgenticRunnerDeployment) {
+					dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{Endpoint: "http://sink.example.com/ingest"}
+				},
+				wantSub: "spec.agent.sessionSink.endpoint",
+			},
+			{
+				name: "sink explicit :80, static",
+				mutate: func(dep *v1alpha1.AgenticRunnerDeployment) {
+					dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{Endpoint: "http://sink.example.com:80/ingest"}
+				},
+				wantSub: "sink.example.com:80",
+			},
+			{
+				name: "mcp implicit :80, static",
+				mutate: func(dep *v1alpha1.AgenticRunnerDeployment) {
+					dep.Spec.Agent.MCPServers = []v1alpha1.InlineMCPServerSpec{{
+						Name:                       "docs",
+						AgenticRunnerMCPServerSpec: v1alpha1.AgenticRunnerMCPServerSpec{URL: "http://mcp.example.com/mcp"},
+					}}
+				},
+				wantSub: "mcpServers[0].url",
+			},
+			{
+				name: "gateway explicit :80 https, static",
+				mutate: func(dep *v1alpha1.AgenticRunnerDeployment) {
+					dep.Spec.Agent.Gateway.Endpoint = "https://gw.example.com:80/v1"
+				},
+				wantSub: "gw.example.com:80",
+			},
+			{
+				name: "mcp explicit :80 https, dynamic",
+				mode: v1alpha1.EgressModeDynamic,
+				mutate: func(dep *v1alpha1.AgenticRunnerDeployment) {
+					dep.Spec.Agent.MCPServers = []v1alpha1.InlineMCPServerSpec{{
+						Name:                       "docs",
+						AgenticRunnerMCPServerSpec: v1alpha1.AgenticRunnerMCPServerSpec{URL: "https://mcp.example.com:80/mcp"},
+					}}
+				},
+				wantSub: "mcpServers[0].url",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dep, toolchain := sampleInputs()
+				if tc.mode != "" {
+					dep.Spec.Agent.Egress = &v1alpha1.EgressSpec{Mode: tc.mode}
+				}
+				tc.mutate(dep)
+				_, err := Render(dep, toolchain, Options{})
+				if err == nil {
+					t.Fatalf("expected render-time rejection for external :80 endpoint")
+				}
+				if !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("error must name %q, got %v", tc.wantSub, err)
+				}
+				if !strings.Contains(err.Error(), "443-only") {
+					t.Fatalf("error must cite the ratified 443-only posture, got %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("in-cluster-80-still-renders", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+			Endpoint: "http://sink.actions-runners.svc/ingest",
+		}
+		if _, err := Render(dep, tc, Options{}); err != nil {
+			t.Fatalf("in-cluster http:// :80 endpoint must keep rendering (EGR-06 scoped rule): %v", err)
+		}
+	})
+
+	t.Run("external-non-80-http-still-renders", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+			Endpoint: "http://sink.example.com:8080/ingest",
+		}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("external :8080 http endpoint must keep rendering (extras path): %v", err)
+		}
+		var saw8080 bool
+		for _, r := range bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject) {
+			for _, p := range r["ports"].([]K8sObject) {
+				if p["port"] == 8080 {
+					saw8080 = true
+				}
+				if proto, _ := p["protocol"].(string); p["port"] == 80 && (proto == "TCP" || proto == "") {
+					t.Fatalf("NetworkPolicy must never open TCP 80 (ratified 443-only posture, issue #310): %#v", r["ports"])
+				}
+			}
+		}
+		if !saw8080 {
+			t.Fatalf("NetworkPolicy must open the explicit :8080 endpoint port: %#v", bundle.NetworkPolicy["spec"].(K8sObject)["egress"])
+		}
+	})
+
+	t.Run("gated-implicit-80-still-renders", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+			Endpoint: "http://sink.example.com/ingest",
+		}
+		if _, err := Render(dep, tc, gateOpts); err != nil {
+			t.Fatalf("gated render must not hard-fail (gate --allowed-ports settles reachability): %v", err)
+		}
+	})
 }
 
 // TestStaticEnvoyPlainHTTPInternalHostDeny pins that an internal (NO_PROXY
@@ -4411,7 +4589,11 @@ func TestNetworkPolicyScopedDNSEgress(t *testing.T) {
 // pre-swap posture — no implicit TCP 80 on any egress rule (the 0.0.0.0/0
 // internet rule is 443/endpoint-ports only) and no node-local-dns pod peer
 // in the DNS rule — while still carrying the load-bearing 443 and
-// 169.254.20.10/32 allowances.
+// 169.254.20.10/32 allowances. The :80-endpoint scenario this posture guards
+// (external http:// endpoint on implicit/explicit :80) is pinned by
+// TestRenderRejectsExternalPlainHTTP80Endpoint / TestStaticEnvoyPlainHTTPImplicitPort
+// (issue #310): such endpoints hard-fail ungated instead of rendering a
+// route the netpol blackholes.
 func TestNetworkPolicyEgresswirePosture(t *testing.T) {
 	for _, mode := range []string{"", v1alpha1.EgressModeStatic, v1alpha1.EgressModeDynamic} {
 		dep, tc := sampleInputs()
@@ -4620,9 +4802,11 @@ func TestStaticEnvoyTLSInspectChain(t *testing.T) {
 	// A wildcard allowlist entry must reach server_names verbatim (Envoy
 	// matches "*.example.com" against any subdomain's SNI), and an external
 	// http:// endpoint keeps the plain-HTTP allow route on the
-	// dynamic_forward_proxy_cluster.
+	// dynamic_forward_proxy_cluster. The explicit :8080 port keeps this
+	// render within the ratified 443-only posture (an implicit :80 endpoint
+	// hard-fails ungated per issue #310).
 	dep.Spec.Agent.EgressAllowlist = append(dep.Spec.Agent.EgressAllowlist, "*.wildcard.example")
-	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{Endpoint: "http://sink.example.com/ingest"}
+	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{Endpoint: "http://sink.example.com:8080/ingest"}
 	bundle, err := Render(dep, tc, Options{})
 	if err != nil {
 		t.Fatalf("Render: %v", err)

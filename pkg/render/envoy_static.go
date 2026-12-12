@@ -92,7 +92,11 @@ type endpointPinInfo struct {
 	// no explicit port (implicit port 80), where both bare "host" and
 	// "host:80" authorities are valid. Hosts that ONLY pin an explicit non-80
 	// http:// port (e.g. http://sink.example.com:8080/ingest) do NOT enter
-	// plainImplicit80, so port 80 is not silently opened for them.
+	// plainImplicit80, so port 80 is not silently opened for them. Under the
+	// ratified 443-only posture (issue #310) this pin only survives in gated
+	// renders — ungated external implicit/explicit-:80 endpoints hard-fail in
+	// Render — where the gate's --allowed-ports (an operator can add 80 there)
+	// settles reachability, not the NetworkPolicy.
 	plainImplicit80 map[string]struct{}
 	// plain maps host -> the explicit ports pinned by that host's http://
 	// endpoint URLs. For external hosts each is emitted as a host:<port>
