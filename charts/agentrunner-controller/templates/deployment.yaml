@@ -19,6 +19,8 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
+      # No <SVC>_SERVICE_HOST/PORT env injection into the controller pod.
+      enableServiceLinks: false
       serviceAccountName: {{ include "agentrunner-controller.serviceAccountName" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:

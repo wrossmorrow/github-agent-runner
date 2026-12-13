@@ -238,6 +238,7 @@ func TestTemplateGuards(t *testing.T) {
 	// 0400 crashloops on EACCES).
 	for _, needle := range []string{
 		"automountServiceAccountToken: true",
+		"enableServiceLinks: false",
 		"secretName: egress-gate-tls",
 		"defaultMode: 0440",
 		"fsGroup: 65532",
@@ -396,6 +397,9 @@ func TestRenderDefaults(t *testing.T) {
 	// difference from the proctor chart, which projects the token).
 	if podSpec["automountServiceAccountToken"] != true {
 		t.Error("automountServiceAccountToken must be true (in-cluster TokenReview client)")
+	}
+	if podSpec["enableServiceLinks"] != false {
+		t.Error("enableServiceLinks must be false (no namespace Service env injection)")
 	}
 	podSC := podSpec["securityContext"].(map[string]any)
 	if podSC["runAsNonRoot"] != true || podSC["runAsUser"] != float64(65532) {

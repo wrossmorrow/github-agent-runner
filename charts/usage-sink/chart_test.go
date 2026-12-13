@@ -185,6 +185,7 @@ func TestNoRBACAnywhere(t *testing.T) {
 	deployment := readFile(t, filepath.Join("templates", "deployment.yaml"))
 	for _, needle := range []string{
 		"automountServiceAccountToken: false",
+		"enableServiceLinks: false",
 		"runAsNonRoot: true",
 		"fsGroup: 65532",
 		"readOnlyRootFilesystem: true",
@@ -367,6 +368,9 @@ func TestRenderDefaults(t *testing.T) {
 	}
 	if podSpec["automountServiceAccountToken"] != false {
 		t.Error("automountServiceAccountToken must be false (no Kubernetes API access)")
+	}
+	if podSpec["enableServiceLinks"] != false {
+		t.Error("enableServiceLinks must be false (no namespace Service env injection)")
 	}
 	podSC := podSpec["securityContext"].(map[string]any)
 	if podSC["runAsNonRoot"] != true {

@@ -2299,6 +2299,13 @@ func buildAutoscalingRunnerSet(
 	// Kubernetes API consumer at all, and dynamic mode's decision-point gets
 	// its credentials from the projected kube-api-token trio volume.
 	podSpec["automountServiceAccountToken"] = false
+	// Disable kubelet per-Service env injection (<SVC>_SERVICE_HOST/PORT for
+	// every Service in the namespace) for the untrusted agent/runner
+	// containers: namespace-recon surface and a collision hazard with CLI
+	// tools that read same-named env vars. KUBERNETES_SERVICE_HOST/PORT are
+	// still injected with service links disabled, so dynamic mode's decision
+	// point keeps rest.InClusterConfig().
+	podSpec["enableServiceLinks"] = false
 
 	runnerSpec := K8sObject{
 		"githubConfigUrl":    dep.Spec.Runner.GitHubConfigURL,
