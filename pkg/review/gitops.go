@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,6 +18,207 @@ import (
 
 // DefaultProtectedBranches lists branch names rejected by default unless overridden on GhPoster.ProtectedBranches.
 var DefaultProtectedBranches = []string{"main", "master", "HEAD"}
+
+// neutralGitConfigArgs returns the global `-c` option prefix every agentrunnerd
+// git invocation carries (EGR-13b). During a write-branch run `pi` shares
+// agentrunnerd's UID and can plant `.git/config` entries (core.fsmonitor,
+// core.hooksPath, filter.* clean/smudge, credential.helper, ...) that git
+// would otherwise execute or load from these invocations. The options below
+// neutralize the dangerous ones; they mirror the SANDBOX_GIT_FLAGS posture of
+// actions/workflow-helper/save_dirty_workdir.py and must stay centralized
+// here so gitops.go, runner.go, poster.go, and archive.go share one flag set.
+func neutralGitConfigArgs(workspace string) []string {
+	args := make([]string, 0, 15)
+	if workspace != "" {
+		args = append(args, "-c", "safe.directory="+workspace)
+	}
+	return append(args,
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.pager=cat",
+		"-c", "core.editor=true",
+		"-c", "core.askpass=",
+		"-c", "credential.helper=",
+		"-c", "protocol.ext.allow=never",
+	)
+}
+
+// noExtDiffArgs disables external diff drivers and textconv filters (which a
+// planted diff.external / filter.<driver> entry could point at attacker code)
+// on every diff-family invocation.
+var noExtDiffArgs = []string{"--no-ext-diff", "--no-textconv"}
+
+// gitSubcommand returns the first argument that is not an option (the
+// subcommand), skipping `-c <value>` pairs the way git itself does. It returns
+// "" when no subcommand is present.
+func gitSubcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") {
+			return a
+		}
+		// -c/--config take a separate value argument; skip it.
+		if a == "-c" || a == "--config-env" {
+			i++
+		}
+	}
+	return ""
+}
+
+// readOnlyGitSubcommands lists subcommands agentrunnerd only ever uses to
+// inspect a repository. For these, GIT_OPTIONAL_LOCKS=0 is set so a read-only
+// `.git` cannot make the call fail by blocking an optional index refresh lock
+// (defensive; today's runners keep the workspace writable).
+var readOnlyGitSubcommands = map[string]bool{
+	"status": true, "diff": true, "rev-parse": true, "log": true, "show": true,
+	"tag": true, "describe": true, "ls-files": true, "shortlog": true,
+	"blame": true, "cat-file": true, "config": true,
+}
+
+// buildGitArgs assembles the argv that follows the `git` binary: the
+// neutralizing global options, `-C <workspace>`, the caller's arguments, and
+// --no-ext-diff/--no-textconv for diff-family subcommands.
+func buildGitArgs(workspace string, args []string) []string {
+	full := append(neutralGitConfigArgs(workspace), "-C", workspace)
+	full = append(full, args...)
+	if gitSubcommand(args) == "diff" {
+		full = append(full, noExtDiffArgs...)
+	}
+	return full
+}
+
+// githubHost is the only remote host agentrunnerd is allowed to push to or
+// fetch from. A prompt-injected agent that rewrites remote.origin.url to an
+// attacker-owned repository is confined by egress allowlisting to
+// github.com/api.github.com; attacker-owned repos on those hosts remain an
+// EGR-12 problem, but non-GitHub hosts are refused outright here.
+const githubHost = "github.com"
+
+var scpStyleRemoteRegex = regexp.MustCompile(`^(?:[^/:@\s]+@)?([A-Za-z0-9._-]+):`)
+
+// remoteURLHost extracts the lowercase hostname a remote URL would dial.
+// It returns ("", false) for hostless URLs (local filesystem paths and
+// file:// URLs), which cannot egress the pod and are therefore allowed.
+func remoteURLHost(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	if i := strings.Index(raw, "://"); i >= 0 {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", true // unparseable URL: fail closed
+		}
+		return strings.ToLower(u.Hostname()), u.Hostname() != ""
+	}
+	// scp-style syntax: [user@]host:path
+	if m := scpStyleRemoteRegex.FindStringSubmatch(raw); m != nil {
+		return strings.ToLower(m[1]), true
+	}
+	// Plain local filesystem path: no host, no egress.
+	return "", false
+}
+
+// validateGitDirConfig fail-closed validates the workspace `.git` directory
+// before agentrunnerd performs any index/branch/commit/push mutation (EGR-13b).
+// A prompt-injected agent can write `.git/config` during a write-branch run;
+// this refuses to run mutations when the config plants executables or hooks
+// (core.fsmonitor, core.hooksPath != /dev/null, core.pager/editor/askpass/
+// shell, diff.external, diff.tool, filter.* clean/smudge/process,
+// credential.helper, url.*.insteadOf/pushInsteadOf, protocol.ext.*), when a
+// remote URL dials a non-github.com host, or when `.git` itself is a symlink
+// or gitfile (mirroring the action.yml EGR-13a guard). All violations wrap
+// ErrBlocked so they surface as BLOCKED runs rather than crashes.
+func validateGitDirConfig(ctx context.Context, workspace string) error {
+	if strings.TrimSpace(workspace) == "" {
+		return fmt.Errorf("%w: workspace is required to validate .git state", ErrBlocked)
+	}
+	gitPath := filepath.Join(workspace, ".git")
+	st, err := os.Lstat(gitPath)
+	switch {
+	case os.IsNotExist(err):
+		return fmt.Errorf("%w: workspace has no .git directory; refusing to mutate git state", ErrBlocked)
+	case err != nil:
+		return fmt.Errorf("%w: inspecting %s: %w", ErrBlocked, gitPath, err)
+	case st.Mode()&os.ModeSymlink != 0:
+		return fmt.Errorf("%w: %s is a symlink; refusing to mutate git state", ErrBlocked, gitPath)
+	case !st.IsDir():
+		return fmt.Errorf("%w: %s is a gitfile (not a git directory); refusing to mutate git state", ErrBlocked, gitPath)
+	}
+
+	configPath := filepath.Join(gitPath, "config")
+	if _, err := os.Stat(configPath); err != nil {
+		// No repo config to validate beyond the symlink/gitfile checks above.
+		return nil
+	}
+	out, err := runGit(ctx, workspace, "", "config", "--file", configPath, "--list")
+	if err != nil {
+		return fmt.Errorf("%w: reading %s: %w", ErrBlocked, configPath, err)
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		if why, bad := validateGitConfigEntry(key, strings.TrimSpace(value)); bad {
+			return fmt.Errorf("%w: .git/config sets %s (%s); refusing to mutate git state", ErrBlocked, key, why)
+		}
+	}
+
+	// Remote URL check. url.*.insteadOf/pushInsteadOf entries were rejected
+	// above, so the configured remote URLs are exactly the destinations git
+	// would dial — no insteadOf resolution is needed.
+	for _, line := range strings.Split(string(out), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		if !strings.HasPrefix(key, "remote.") || !strings.HasSuffix(key, ".url") {
+			continue
+		}
+		if host, hasHost := remoteURLHost(strings.TrimSpace(value)); hasHost && host != githubHost {
+			return fmt.Errorf("%w: remote %s URL %q targets non-github.com host %q; refusing to mutate git state", ErrBlocked, strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".url"), strings.TrimSpace(value), host)
+		}
+	}
+	return nil
+}
+
+// validateGitConfigEntry reports whether a single lowercased .git/config key
+// (and its value) is a planted entry agentrunnerd refuses, with a short
+// human-readable reason.
+func validateGitConfigEntry(key, value string) (string, bool) {
+	switch key {
+	case "core.fsmonitor":
+		return "core.fsmonitor runs an external monitor on every git call", true
+	case "core.hookspath":
+		if value != "/dev/null" {
+			return "core.hooksPath redirects hook execution", true
+		}
+	case "core.pager", "core.editor", "core.askpass", "core.shell",
+		"diff.external", "diff.tool", "credential.helper":
+		return key + " spawns an external process", true
+	}
+	if strings.HasPrefix(key, "credential.") && strings.HasSuffix(key, ".helper") {
+		return key + " spawns an external credential helper", true
+	}
+	if strings.HasPrefix(key, "filter.") {
+		for _, suffix := range []string{".clean", ".smudge", ".process"} {
+			if strings.HasSuffix(key, suffix) {
+				return key + " registers a content filter driver", true
+			}
+		}
+	}
+	if strings.HasPrefix(key, "url.") &&
+		(strings.HasSuffix(key, ".insteadof") || strings.HasSuffix(key, ".pushinsteadof")) {
+		return key + " rewrites remote URLs git dials", true
+	}
+	if strings.HasPrefix(key, "protocol.ext.") {
+		return key + " enables the external protocol", true
+	}
+	return "", false
+}
 
 // validateTargetBranch ensures the push target is a safe, non-protected branch ref name.
 func validateTargetBranch(branch string, protected []string) (string, error) {
@@ -225,6 +428,11 @@ func isNonFastForwardPushError(err error) bool {
 }
 
 func (p *GhPoster) pushBranch(ctx context.Context, workspace, token, branch string, forceWithLease bool, req Request) error {
+	// EGR-13b: fail closed before any remote mutation if the agent planted
+	// hostile .git state (this also gates the fetch/rebase retry path).
+	if err := validateGitDirConfig(ctx, workspace); err != nil {
+		return err
+	}
 	args := []string{"push"}
 	if forceWithLease {
 		args = append(args, "--force-with-lease")
@@ -322,6 +530,10 @@ func (p *GhPoster) maybeCreatePR(ctx context.Context, ghBin, token string, req R
 func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, req Request, res *Result) error {
 	if strings.TrimSpace(req.Workspace) == "" {
 		return fmt.Errorf("workspace is required for output %q", req.Output)
+	}
+	// EGR-13b: validate .git state before any checkout/add/commit/push mutation.
+	if err := validateGitDirConfig(ctx, req.Workspace); err != nil {
+		return err
 	}
 
 	branchSpec := strings.TrimSpace(req.TargetBranch)
@@ -538,9 +750,14 @@ func findOpenPRNumber(ctx context.Context, ghBin, token, repo, headBranch string
 }
 
 func runGit(ctx context.Context, workspace, githubToken string, args ...string) ([]byte, error) {
-	fullArgs := append([]string{"-C", workspace}, args...)
+	fullArgs := buildGitArgs(workspace, args)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if readOnlyGitSubcommands[gitSubcommand(args)] {
+		// Read-only inspection must not fail on an optional-lock refresh
+		// (e.g. a read-only .git); mutations keep the default.
+		env = append(env, "GIT_OPTIONAL_LOCKS=0")
+	}
 	if githubToken != "" {
 		creds := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + githubToken))
 		env = append(env,

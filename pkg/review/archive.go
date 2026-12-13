@@ -245,7 +245,7 @@ func runPatchGit(ctx context.Context, workspace string, args ...string) ([]byte,
 }
 
 func runPatchGitWithEnv(ctx context.Context, workspace string, extraEnv []string, args ...string) ([]byte, error) {
-	fullArgs := append([]string{"-c", "safe.directory=" + workspace, "-C", workspace}, args...)
+	fullArgs := buildGitArgs(workspace, args)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	env = append(env, extraEnv...)
