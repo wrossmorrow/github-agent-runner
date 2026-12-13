@@ -674,9 +674,13 @@ func (b *Broker) verifyThreadRepo(ctx context.Context, token, id string) error {
 // ---------------------------------------------------------------------------
 
 func (b *Broker) handleGit(w http.ResponseWriter, r *http.Request, segs []string) {
-	// segs: ["git", owner, "<repo>.git", action...]; repo pinned to the
-	// configured repository.
-	if len(segs) < 4 || segs[1] != b.owner || segs[2] != b.repo+".git" {
+	// segs: ["git", owner, "<repo>[.git]", action...]; repo pinned to the
+	// configured repository. Both the bare and '.git'-suffixed forms are
+	// accepted: standard checkout remotes (actions/checkout, git clone of
+	// https://github.com/<owner>/<repo>) carry no suffix, and RunGitBroker's
+	// insteadOf rewrite preserves whatever the remote used. Both forms pin to
+	// the same repository and are forwarded to the upstream '<repo>.git' path.
+	if len(segs) < 4 || segs[1] != b.owner || (segs[2] != b.repo && segs[2] != b.repo+".git") {
 		b.deny(w, r, "git path does not target the configured repository")
 		return
 	}

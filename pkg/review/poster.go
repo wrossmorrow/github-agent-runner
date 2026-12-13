@@ -198,7 +198,11 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 		if p.brokerEnabled() {
 			reviewsPath := fmt.Sprintf("repos/%s/pulls/%d/reviews", req.Repo, req.PRNumber)
 			out, err := p.Broker.REST(ctx, "POST", reviewsPath, payload)
-			if err != nil && len(inlineGH) > 0 && isHTTP422(out) {
+			// On a non-2xx the broker client returns the raw body in out AND an
+			// error string carrying resp.Status; a GitHub 422 body ("Validation
+			// Failed") need not contain the literal 422, so match the error
+			// string too or the inline-comment-drop fallback never fires.
+			if err != nil && len(inlineGH) > 0 && (isHTTP422(out) || isHTTP422([]byte(err.Error()))) {
 				fallbackPayload, merr := json.Marshal(map[string]any{
 					"event":    mapEvent(res.Verdict),
 					"body":     appendSessionFooter(p.redactBody(SanitizeOutboundMarkdown(formatReviewMarkdown(res))), req.SessionID),

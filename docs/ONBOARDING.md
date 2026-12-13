@@ -665,6 +665,14 @@ thin client of that surface. See the `EGR-15b`/`EGR-14b` rows and the Pitfall
   `agent` container still mounts `gh-token`, lacks
   `AGENTRUNNER_GH_BROKER_URL`, or whose `github-auth` container lacks
   `GH_BROKER_MODE` wiring.
+- **Image prerequisite:** the broker-capable `github-auth` image (one that
+  ships `cmd/gh-broker`) must actually be deployed before enabling this.
+  On a non-broker-capable image the agent has no `gh-token` mount and
+  nothing listens on `127.0.0.1:8585`, so all GitHub access — `gh` calls
+  via the shim, and the broker-routed git fetch/push path in write modes —
+  fails for that deployment. Doctor's `k8s.gh_broker.*` checks validate the
+  render shape (env/mounts), not broker liveness, so they still pass in
+  that state; pin the image tag that ships the broker.
 - The broker listens on plain HTTP loopback: it is reachable by every
   container in the pod netns by design (the pod is the trust boundary and the
   broker's own allowlist is the enforcement surface — EGR-15a/15b rows in

@@ -81,8 +81,13 @@ broker_request() {
 
 # require_number asserts s is a bare decimal integer (never a path segment).
 require_number() {
-    [[ "$1" =~ ^[0-9]{1,20}$ ]] || die "expected a numeric id, got %q" "$1"
+    [[ "$1" =~ ^[0-9]{1,20}$ ]] || die "expected a numeric id, got '$1'"
 }
+
+# urlenc percent-encodes a query-value component. Branch/owner values may
+# legally contain '+', '&', '%' etc., which the GitHub query parser would
+# otherwise form-decode ('+' -> space) or split on ('&' -> extra params).
+urlenc() { jq -rn --arg v "$1" '$v|@uri'; }
 
 # resolve_repo picks the target repo: --repo flag value, else GITHUB_REPOSITORY.
 resolve_repo() {
@@ -353,7 +358,7 @@ case "$cmd" in
                     if [ -z "$BRANCH" ] || [ "$BRANCH" = "HEAD" ]; then
                         reject "$cmd" "$sub" "(no PR number and not on a branch)"
                     fi
-                    if resp="$(broker_request GET "repos/$REPO/pulls?state=open&head=$OWNER:$BRANCH&per_page=1")"; then
+                    if resp="$(broker_request GET "repos/$REPO/pulls?state=open&head=$(urlenc "$OWNER"):$(urlenc "$BRANCH")&per_page=1")"; then
                         NUM="$(printf '%s' "$resp" | jq -r '.[0].number // empty')"
                     else
                         exit 1
@@ -387,11 +392,15 @@ case "$cmd" in
             pr:list)
                 QUERY="state=${STATE:-open}&per_page=${LIMIT:-100}"
                 if [ -n "$HEAD_REF" ]; then
+                    HEAD_OWNER="$OWNER"
+                    HEAD_BRANCH="$HEAD_REF"
                     case "$HEAD_REF" in
-                        *:*) ;;
-                        *) HEAD_REF="$OWNER:$HEAD_REF" ;;
+                        *:*)
+                            HEAD_OWNER="${HEAD_REF%%:*}"
+                            HEAD_BRANCH="${HEAD_REF#*:}"
+                            ;;
                     esac
-                    QUERY="$QUERY&head=$HEAD_REF"
+                    QUERY="$QUERY&head=$(urlenc "$HEAD_OWNER"):$(urlenc "$HEAD_BRANCH")"
                 fi
                 if resp="$(broker_request GET "repos/$REPO/pulls?$QUERY")"; then
                     printf '%s\n' "$resp"
@@ -407,12 +416,21 @@ case "$cmd" in
                     BASE="main"
                 fi
                 body_from_args "${BODY_ARGS[@]}"
+                # Default --head to the current branch (like real gh pr create):
+                # an empty head makes GitHub reject the PR with a 422.
+                PR_HEAD="${HEAD_REF:-${GITHUB_REF_NAME:-}}"
+                if [ -z "$PR_HEAD" ]; then
+                    PR_HEAD="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+                fi
+                if [ -z "$PR_HEAD" ] || [ "$PR_HEAD" = "HEAD" ]; then
+                    die "gh pr create: cannot determine --head (not on a named branch); pass --head owner:branch"
+                fi
                 if [ "$DRAFT" -eq 1 ]; then
-                    payload="$(jq -cn --arg title "$TITLE" --arg head "${HEAD_REF:-${GITHUB_REF_NAME:-}}" \
+                    payload="$(jq -cn --arg title "$TITLE" --arg head "$PR_HEAD" \
                         --arg base "$BASE" --arg body "$REQ_BODY" \
                         '{title: $title, head: $head, base: $base, body: $body, draft: true}')"
                 else
-                    payload="$(jq -cn --arg title "$TITLE" --arg head "${HEAD_REF:-${GITHUB_REF_NAME:-}}" \
+                    payload="$(jq -cn --arg title "$TITLE" --arg head "$PR_HEAD" \
                         --arg base "$BASE" --arg body "$REQ_BODY" \
                         '{title: $title, head: $head, base: $base, body: $body}')"
                 fi

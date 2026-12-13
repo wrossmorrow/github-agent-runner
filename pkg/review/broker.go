@@ -131,7 +131,7 @@ func NewGHBrokerClient(baseURL string) (*GHBrokerClient, error) {
 	}, nil
 }
 
-// GitBase returns the broker's smart-HTTP base URL: runGitBroker maps
+// GitBase returns the broker's smart-HTTP base URL: RunGitBroker maps
 // https://github.com/ remotes onto it via url.<base>.insteadOf so
 // fetch/push ride the broker with no client-side credentials (the broker
 // injects Basic auth upstream-only).

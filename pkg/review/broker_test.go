@@ -98,6 +98,60 @@ func TestGhPosterIssueCommentViaBroker(t *testing.T) {
 	}
 }
 
+// TestGhPosterPRReviewViaBroker422Fallback pins the broker-mode 422
+// inline-comment drop: GHBrokerClient.REST returns a GitHub 422 as the raw
+// body in out plus an error string carrying resp.Status, and an
+// outdated-diff body ("Validation Failed") does not itself contain "422" —
+// the fallback must fire off the error string, not only the body.
+func TestGhPosterPRReviewViaBroker422Fallback(t *testing.T) {
+	var payloads []map[string]any
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !strings.Contains(r.URL.Path, "/reviews") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		var p map[string]any
+		_ = json.Unmarshal(body, &p)
+		payloads = append(payloads, p)
+		if len(payloads) == 1 {
+			// Outdated-diff 422: the body deliberately lacks the literal 422.
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"message": "Validation Failed", "errors": [{"resource": "PullReviewComment", "code": "DONE"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"html_url": "https://github.com/o/r/pull/7#pullrequestreview-1"}`))
+	})
+	poster := &GhPoster{Broker: c}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:     "o/r",
+		PRNumber: 7,
+		Output:   OutputPRReview,
+	}, &Result{
+		Verdict: "COMMENT",
+		Summary: "s",
+		Body:    "b",
+		Comments: []Comment{
+			{Path: "./pkg/a.go", Line: 99, Severity: "error", Body: "Outside hunk"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected 422 fallback to succeed, got %v", err)
+	}
+	if len(payloads) != 2 {
+		t.Fatalf("expected 2 review POSTs (initial + 422 fallback), got %d", len(payloads))
+	}
+	first, _ := payloads[0]["comments"].([]any)
+	if len(first) == 0 {
+		t.Fatalf("first payload should carry the inline comment: %v", payloads[0])
+	}
+	retry, _ := payloads[1]["comments"].([]any)
+	if len(retry) != 0 {
+		t.Fatalf("fallback payload should drop inline comments: %v", payloads[1])
+	}
+}
+
 func TestGhPosterPRReviewViaBroker(t *testing.T) {
 	var gotPath, gotMethod string
 	var gotBody map[string]any
@@ -276,6 +330,41 @@ func TestGhPosterMaybeCreatePRViaBroker(t *testing.T) {
 	}
 }
 
+// TestFindOpenPRNumberForViaBrokerEscapesBranch pins the query escaping in
+// the broker open-PR lookup: branch metacharacters ('+', '&', '%') must be
+// percent-encoded so GitHub (and the broker, which forwards RawQuery
+// verbatim) parses one intact head= value instead of splitting/mis-decoding.
+func TestFindOpenPRNumberForViaBrokerEscapesBranch(t *testing.T) {
+	var gotRawQuery, gotHead string
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		gotRawQuery = r.URL.RawQuery
+		gotHead = r.URL.Query().Get("head")
+		_, _ = w.Write([]byte(`[{"number": 7}]`))
+	})
+	poster := &GhPoster{Broker: c}
+	branch := "fix/a+b&c%d"
+	n, err := poster.findOpenPRNumberFor(context.Background(), "gh", "", "o/r", branch)
+	if err != nil {
+		t.Fatalf("findOpenPRNumberFor: %v", err)
+	}
+	if n != 7 {
+		t.Fatalf("n = %d, want 7", n)
+	}
+	// The decoded value must round-trip exactly; the raw query must not carry
+	// the branch's metacharacters unescaped ('&' would split the query).
+	if gotHead != "o:"+branch {
+		t.Fatalf("decoded head = %q, want %q", gotHead, "o:"+branch)
+	}
+	for _, frag := range []string{"%2F", "%2B", "%25"} {
+		if !strings.Contains(gotRawQuery, frag) {
+			t.Fatalf("raw query %q missing escape %s", gotRawQuery, frag)
+		}
+	}
+	if strings.Contains(gotRawQuery, "a+b") || strings.Contains(gotRawQuery, "&c") {
+		t.Fatalf("raw query %q carries unescaped branch metacharacters", gotRawQuery)
+	}
+}
+
 // TestRunGitBrokerInjectsInsteadOfOnly pins the EGR-15b git transport: the
 // hardened env plus exactly one GIT_CONFIG triple rewriting
 // https://github.com/ onto the broker's smart-HTTP base — and no
@@ -290,9 +379,9 @@ func TestRunGitBrokerInjectsInsteadOfOnly(t *testing.T) {
 	}
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 
-	out, err := runGitBroker(context.Background(), dir, "http://127.0.0.1:8585/git", "push", "origin", "HEAD:refs/heads/b")
+	out, err := RunGitBroker(context.Background(), dir, "http://127.0.0.1:8585/git", "push", "origin", "HEAD:refs/heads/b")
 	if err != nil {
-		t.Fatalf("runGitBroker: %v", err)
+		t.Fatalf("RunGitBroker: %v", err)
 	}
 	if !strings.Contains(string(out), "push origin HEAD:refs/heads/b") {
 		t.Fatalf("fake git output = %q", out)

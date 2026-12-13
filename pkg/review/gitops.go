@@ -999,8 +999,16 @@ func findOpenPRNumber(ctx context.Context, ghBin, token, repo, headBranch string
 func (p *GhPoster) findOpenPRNumberFor(ctx context.Context, ghBin, token, repo, headBranch string) (int, error) {
 	if p.brokerEnabled() {
 		owner, _, _ := strings.Cut(repo, "/")
+		// Percent-encode the query values: branch names may legally contain
+		// '+', '&', '%' etc., which the GitHub query parser would otherwise
+		// form-decode ('+' -> space) or split on ('&' -> extra params), making
+		// the open-PR lookup miss and maybeCreatePR open a duplicate PR. The
+		// broker forwards RawQuery through verbatim, so the encoding must be
+		// correct client-side. ('owner' is regex-validated, so escaping it is
+		// a no-op; escaping the ':' separator is likewise harmless.)
 		out, err := p.Broker.REST(ctx, "GET",
-			fmt.Sprintf("repos/%s/pulls?state=open&head=%s:%s&per_page=1", repo, owner, headBranch), nil)
+			fmt.Sprintf("repos/%s/pulls?state=open&head=%s:%s&per_page=1",
+				repo, url.QueryEscape(owner), url.QueryEscape(headBranch)), nil)
 		if err != nil {
 			return 0, err
 		}
@@ -1023,25 +1031,29 @@ func (p *GhPoster) findOpenPRNumberFor(ctx context.Context, ghBin, token, repo, 
 }
 
 // runGitRemote runs a remote-touching git operation (fetch/push): legacy
-// credential-injecting runGit, or in EGR-15b broker mode runGitBroker, which
+// credential-injecting runGit, or in EGR-15b broker mode RunGitBroker, which
 // rewrites the remote through the broker's smart-HTTP proxy over loopback
 // with no client-side credential injection (the broker authenticates
 // upstream-only).
 func (p *GhPoster) runGitRemote(ctx context.Context, workspace, token string, args ...string) ([]byte, error) {
 	if p.brokerEnabled() {
-		return runGitBroker(ctx, workspace, p.Broker.GitBase(), args...)
+		return RunGitBroker(ctx, workspace, p.Broker.GitBase(), args...)
 	}
 	return runGit(ctx, workspace, token, args...)
 }
 
-// runGitBroker is the EGR-15b broker-mode git transport. It hardens the
-// environment exactly like runGit, then insteadOf-maps https://github.com/
+// RunGitBroker is the EGR-15b broker-mode git transport. Exported so the
+// cmd/gh-broker integration tests can exercise this exact env/rewrite shape
+// against the broker's own policy check (actions/checkout-style remotes
+// carry no '.git' suffix; the broker accepts both forms).
+//
+// It hardens the environment exactly like runGit, then insteadOf-maps https://github.com/
 // onto the broker's smart-HTTP base (url.<broker-base>.insteadOf) so
 // fetch/push ride the broker, which injects its credentials upstream-only.
 // The receive-pack half of the proxy is gated by GH_BROKER_MODE
 // (allowsReceivePack), so a read-only broker rejects pushes at the proxy
 // even though the client carries no token either way.
-func runGitBroker(ctx context.Context, workspace, gitBase string, args ...string) ([]byte, error) {
+func RunGitBroker(ctx context.Context, workspace, gitBase string, args ...string) ([]byte, error) {
 	fullArgs := buildGitArgs(workspace, args)
 
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
