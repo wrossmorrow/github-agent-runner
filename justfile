@@ -62,11 +62,10 @@ containerize toolchain="agent" tag="latest" *args="":
         {{ args }} \
         -t "{{ image_repository }}/{{ image_name_prefix }}-{{ toolchain }}:{{ tag }}" .
 
-# build the github-auth token-minter sidecar image
+# build the github-auth token-minter + gh-broker sidecar image
 containerize-github-auth tag="latest":
     docker build -f images/github-auth/Dockerfile \
-        -t {{ image_repository }}/{{ image_name_prefix }}-github-auth:{{ tag }} \
-        images/github-auth
+        -t {{ image_repository }}/{{ image_name_prefix }}-github-auth:{{ tag }} .
 
 # build the Kubernetes controller image
 containerize-controller tag="latest":
