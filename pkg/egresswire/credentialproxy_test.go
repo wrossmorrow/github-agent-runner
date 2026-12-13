@@ -545,6 +545,58 @@ func TestCredentialSDSDocumentsRejectsUnsafeFields(t *testing.T) {
 	}
 }
 
+func TestInjectCredentialProxyAuthSchemes(t *testing.T) {
+	base, err := RenderStaticBootstrap(StaticOptions{
+		Domains: []string{"api.github.com"},
+	})
+	if err != nil {
+		t.Fatalf("RenderStaticBootstrap: %v", err)
+	}
+
+	out, err := InjectCredentialProxy(base, CredentialProxyOptions{
+		Endpoints: []CredentialProxyEndpoint{
+			{
+				Slug:        "build-cache-basic",
+				Prefix:      "/build-cache-basic",
+				HostRewrite: "bazel-remote.infra.svc:8080",
+				TokenFile:   "build-cache-basic-token",
+				Address:     "bazel-remote.infra.svc",
+				Port:        8080,
+				AuthScheme:  "basic",
+			},
+			{
+				Slug:        "build-cache-raw",
+				Prefix:      "/build-cache-raw",
+				HostRewrite: "bazel-remote.infra.svc:8080",
+				TokenFile:   "build-cache-raw-token",
+				Address:     "bazel-remote.infra.svc",
+				Port:        8080,
+				AuthScheme:  "raw",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("InjectCredentialProxy: %v", err)
+	}
+	if !strings.Contains(out, "header_value_prefix: 'Basic '") && !strings.Contains(out, `header_value_prefix: "Basic "`) {
+		t.Fatalf("expected Basic header_value_prefix in rendered bootstrap:\n%s", out)
+	}
+
+	if _, err := InjectCredentialProxy(base, CredentialProxyOptions{
+		Endpoints: []CredentialProxyEndpoint{{
+			Slug:        "bad",
+			Prefix:      "/bad",
+			HostRewrite: "example.com",
+			TokenFile:   "bad-token",
+			Address:     "example.com",
+			Port:        443,
+			AuthScheme:  "digest",
+		}},
+	}); err == nil {
+		t.Fatal("expected unsupported authScheme to fail")
+	}
+}
+
 func listenerNames(listeners []any) []string {
 	var out []string
 	for _, raw := range listeners {

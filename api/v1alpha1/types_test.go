@@ -700,6 +700,33 @@ func TestBuildCacheValidate(t *testing.T) {
 		t.Fatal("expected hostPath IsManagedPVC=false and ResolvedClaimName=''")
 	}
 
+	pureRemote := &AgenticRunnerBuildCache{
+		Metadata: ObjectMeta{Name: "bazel-remote"},
+		Spec: AgenticRunnerBuildCacheSpec{
+			Remote: &RemoteBuildCacheSpec{HTTP: &RemoteHTTPBuildCacheSpec{
+				Endpoint:      "http://bazel-remote.infra.svc:8080",
+				Prefix:        "go-v1",
+				AuthSecretRef: &SecretRef{Name: "bazel-remote-rw", Key: "basic"},
+				AuthScheme:    "basic",
+			}},
+		},
+	}
+	if err := pureRemote.Validate(); err != nil {
+		t.Fatalf("pure remote BuildCache failed validation: %v", err)
+	}
+	hybridCache := &AgenticRunnerBuildCache{
+		Metadata: ObjectMeta{Name: "hybrid-cache"},
+		Spec: AgenticRunnerBuildCacheSpec{
+			PersistentVolumeClaim: &PVCBuildCacheSpec{ClaimName: "deps-pvc"},
+			Remote: &RemoteBuildCacheSpec{HTTP: &RemoteHTTPBuildCacheSpec{
+				Endpoint: "http://bazel-remote.infra.svc:8080",
+			}},
+		},
+	}
+	if err := hybridCache.Validate(); err != nil {
+		t.Fatalf("hybrid BuildCache failed validation: %v", err)
+	}
+
 	cases := []struct {
 		name    string
 		cache   AgenticRunnerBuildCache
@@ -713,7 +740,7 @@ func TestBuildCacheValidate(t *testing.T) {
 		{
 			name:    "neither backend set",
 			cache:   AgenticRunnerBuildCache{Metadata: ObjectMeta{Name: "shared-cache"}},
-			wantErr: "exactly one of persistentVolumeClaim or hostPath",
+			wantErr: "at least one of persistentVolumeClaim, hostPath, or remote.http",
 		},
 		{
 			name: "both backends set",
@@ -724,7 +751,54 @@ func TestBuildCacheValidate(t *testing.T) {
 					HostPath:              &HostPathBuildCacheSpec{Path: "/tmp/cache"},
 				},
 			},
-			wantErr: "exactly one of persistentVolumeClaim or hostPath",
+			wantErr: "must not set both persistentVolumeClaim and hostPath",
+		},
+		{
+			name: "empty remote block",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec:     AgenticRunnerBuildCacheSpec{Remote: &RemoteBuildCacheSpec{}},
+			},
+			wantErr: "spec.remote must set http",
+		},
+		{
+			name: "remote http userinfo rejected",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec: AgenticRunnerBuildCacheSpec{
+					Remote: &RemoteBuildCacheSpec{HTTP: &RemoteHTTPBuildCacheSpec{
+						Endpoint: "http://user:pass@bazel-remote.infra.svc:8080",
+					}},
+				},
+			},
+			wantErr: "must not contain userinfo",
+		},
+		{
+			name: "remote http authScheme without authSecretRef",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec: AgenticRunnerBuildCacheSpec{
+					Remote: &RemoteBuildCacheSpec{HTTP: &RemoteHTTPBuildCacheSpec{
+						Endpoint:   "http://bazel-remote.infra.svc:8080",
+						AuthScheme: "basic",
+					}},
+				},
+			},
+			wantErr: "authScheme requires spec.remote.http.authSecretRef",
+		},
+		{
+			name: "remote http unsupported authScheme",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec: AgenticRunnerBuildCacheSpec{
+					Remote: &RemoteBuildCacheSpec{HTTP: &RemoteHTTPBuildCacheSpec{
+						Endpoint:      "http://bazel-remote.infra.svc:8080",
+						AuthSecretRef: &SecretRef{Name: "cache-cred"},
+						AuthScheme:    "digest",
+					}},
+				},
+			},
+			wantErr: "unsupported spec.remote.http.authScheme",
 		},
 		{
 			name: "pvc both claimName and size",

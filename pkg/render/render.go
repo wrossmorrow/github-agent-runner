@@ -793,7 +793,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	// k8s.egress_gate.external_non443_endpoint check WARNs on the gated
 	// equivalents (implicit :80 included).
 	if !opts.egressGateEnabled() {
-		if eps := externalPort80Endpoints(dep, mcps); len(eps) > 0 {
+		if eps := externalPort80Endpoints(dep, mcps, opts.BuildCache); len(eps) > 0 {
 			return nil, fmt.Errorf("egress: external endpoint(s) %s ride port 80 (implicit :80 http:// or an explicit :80, any scheme), which is unreachable under this repo's ratified 443-only egress posture: the internet NetworkPolicy rule (egresswire.InternetEgressRule NoPort80) allows port 443 plus explicit non-80 endpoint ports only, so Envoy would route the request and the pod policy would blackhole the upstream dial (issue #310); move the endpoint to https:// on port 443 (or an explicit non-80 port), move it in-cluster (in-cluster endpoints keep namespaceSelector-scoped NetworkPolicy rules), or enable the egress-gate and add port 80 to its --allowed-ports", strings.Join(eps, "; "))
 		}
 	}
@@ -871,7 +871,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	// them; agentrunner-doctor mirrors the condition as
 	// k8s.egress_gate.credentialed_external_endpoint so operators get the
 	// same documented signal from the doctor side.
-	creds, err := resolveCredentialedEndpoints(dep, mcps)
+	creds, err := resolveCredentialedEndpoints(dep, mcps, opts.BuildCache)
 	if err != nil {
 		return nil, err
 	}
@@ -1139,6 +1139,11 @@ func mergedEgressAllowlist(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 			addHost(h)
 		}
 	}
+	if rh := remoteHTTPBuildCache(dep, opts.BuildCache); rh != nil {
+		if u, err := url.Parse(strings.TrimSpace(rh.Endpoint)); err == nil && u.Hostname() != "" && clusterServiceNamespace(u.Hostname()) == "" {
+			addHost(u.Hostname())
+		}
+	}
 	sort.Strings(domains)
 	return domains
 }
@@ -1217,6 +1222,9 @@ func egressDomainsAndPorts(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 			addEndpoint(m.runtime.URL)
 		}
 	}
+	if rh := remoteHTTPBuildCache(dep, opts.BuildCache); rh != nil {
+		addEndpoint(rh.Endpoint)
+	}
 
 	sort.Strings(domains)
 	sort.Ints(ports)
@@ -1239,7 +1247,7 @@ func egressDomainsAndPorts(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 // endpoints on other explicit ports (e.g. :8080) stay allowed via the
 // endpoint-ports extras path, and in-cluster (<svc>.<ns>.svc...) hosts keep
 // namespaceSelector-scoped rules (EGR-06) on any port, :80 included.
-func externalPort80Endpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedMCPServer) []string {
+func externalPort80Endpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedMCPServer, buildCache *v1alpha1.AgenticRunnerBuildCache) []string {
 	var out []string
 	add := func(label, raw string) {
 		raw = strings.TrimSpace(raw)
@@ -1277,7 +1285,50 @@ func externalPort80Endpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []resol
 	for i, m := range mcps {
 		add(fmt.Sprintf("spec.agent.mcpServers[%d].url", i), m.runtime.URL)
 	}
+	if rh := remoteHTTPBuildCache(dep, buildCache); rh != nil {
+		add("buildCache.spec.remote.http.endpoint", rh.Endpoint)
+	}
 	return out
+}
+
+func effectiveBuildCacheReadOnly(dep *v1alpha1.AgenticRunnerDeployment, cache *v1alpha1.AgenticRunnerBuildCache) bool {
+	if cache == nil {
+		return false
+	}
+	ro := cache.Spec.ReadOnly
+	if dep != nil && dep.Spec.BuildCacheRef != nil && dep.Spec.BuildCacheRef.ReadOnly != nil {
+		ro = *dep.Spec.BuildCacheRef.ReadOnly
+	}
+	return ro
+}
+
+func remoteHTTPBuildCache(dep *v1alpha1.AgenticRunnerDeployment, cache *v1alpha1.AgenticRunnerBuildCache) *v1alpha1.RemoteHTTPBuildCacheSpec {
+	if dep == nil || dep.Spec.BuildCacheRef == nil || cache == nil || cache.Spec.Remote == nil {
+		return nil
+	}
+	return cache.Spec.Remote.HTTP
+}
+
+func remoteBuildCachePrefix(dep *v1alpha1.AgenticRunnerDeployment, cache *v1alpha1.AgenticRunnerBuildCache, ns string) string {
+	var parts []string
+	if rh := remoteHTTPBuildCache(dep, cache); rh != nil {
+		if p := strings.Trim(strings.TrimSpace(rh.Prefix), "/"); p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if dep != nil && dep.Spec.BuildCacheRef != nil {
+		if s := strings.Trim(strings.TrimSpace(dep.Spec.BuildCacheRef.SubPath), "/"); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	if len(parts) == 0 && dep != nil {
+		if repo := extractRepoName(dep.Spec.Runner.GitHubConfigURL); repo != "" {
+			parts = append(parts, repo)
+		} else {
+			parts = append(parts, ns+"/"+dep.Metadata.Name)
+		}
+	}
+	return path.Clean(strings.Join(parts, "/"))
 }
 
 // extProcTCPEnabled reports whether the deployment explicitly opts back into
@@ -1932,6 +1983,9 @@ func buildAutoscalingRunnerSet(
 			addNoProxy(m.runtime.URL)
 		}
 	}
+	if rh := remoteHTTPBuildCache(dep, opts.BuildCache); rh != nil {
+		addNoProxy(rh.Endpoint)
+	}
 	// Gating-off byte-identical guarantee: runner and github-auth only receive
 	// the loopback NO_PROXY set (proxyEnv below) when egress-gate is enabled;
 	// agent keeps the full loopback + internal-host set.
@@ -2022,61 +2076,76 @@ func buildAutoscalingRunnerSet(
 	}
 
 	if dep.Spec.BuildCacheRef != nil && opts.BuildCache != nil {
-		cacheReadOnly := opts.BuildCache.Spec.ReadOnly
-		if dep.Spec.BuildCacheRef.ReadOnly != nil {
-			cacheReadOnly = *dep.Spec.BuildCacheRef.ReadOnly
-		}
+		cacheReadOnly := effectiveBuildCacheReadOnly(dep, opts.BuildCache)
 
-		var subParts []string
-		if s := strings.Trim(opts.BuildCache.Spec.SubPath, "/"); s != "" {
-			subParts = append(subParts, s)
-		}
-		if s := strings.Trim(dep.Spec.BuildCacheRef.SubPath, "/"); s != "" {
-			subParts = append(subParts, s)
-		}
-		effectiveSubPath := ""
-		if len(subParts) > 0 {
-			effectiveSubPath = path.Clean(strings.Join(subParts, "/"))
-		}
+		if opts.BuildCache.Spec.PersistentVolumeClaim != nil || opts.BuildCache.Spec.HostPath != nil {
+			var subParts []string
+			if s := strings.Trim(opts.BuildCache.Spec.SubPath, "/"); s != "" {
+				subParts = append(subParts, s)
+			}
+			if s := strings.Trim(dep.Spec.BuildCacheRef.SubPath, "/"); s != "" {
+				subParts = append(subParts, s)
+			}
+			effectiveSubPath := ""
+			if len(subParts) > 0 {
+				effectiveSubPath = path.Clean(strings.Join(subParts, "/"))
+			}
 
-		const buildCacheVolName = "build-cache"
-		switch {
-		case opts.BuildCache.Spec.PersistentVolumeClaim != nil:
-			pvcSource := K8sObject{
-				"claimName": opts.BuildCache.ResolvedClaimName(),
+			const buildCacheVolName = "build-cache"
+			switch {
+			case opts.BuildCache.Spec.PersistentVolumeClaim != nil:
+				pvcSource := K8sObject{
+					"claimName": opts.BuildCache.ResolvedClaimName(),
+				}
+				if cacheReadOnly {
+					pvcSource["readOnly"] = true
+				}
+				volumes = append(volumes, K8sObject{
+					"name":                  buildCacheVolName,
+					"persistentVolumeClaim": pvcSource,
+				})
+			case opts.BuildCache.Spec.HostPath != nil:
+				hpType := opts.BuildCache.Spec.HostPath.Type
+				if hpType == "" {
+					hpType = "DirectoryOrCreate"
+				}
+				volumes = append(volumes, K8sObject{
+					"name": buildCacheVolName,
+					"hostPath": K8sObject{
+						"path": opts.BuildCache.Spec.HostPath.Path,
+						"type": hpType,
+					},
+				})
+			}
+
+			cacheMount := K8sObject{
+				"name":      buildCacheVolName,
+				"mountPath": SharedCachePath,
+			}
+			if effectiveSubPath != "" {
+				cacheMount["subPath"] = effectiveSubPath
 			}
 			if cacheReadOnly {
-				pvcSource["readOnly"] = true
+				cacheMount["readOnly"] = true
 			}
-			volumes = append(volumes, K8sObject{
-				"name":                  buildCacheVolName,
-				"persistentVolumeClaim": pvcSource,
-			})
-		case opts.BuildCache.Spec.HostPath != nil:
-			hpType := opts.BuildCache.Spec.HostPath.Type
-			if hpType == "" {
-				hpType = "DirectoryOrCreate"
-			}
-			volumes = append(volumes, K8sObject{
-				"name": buildCacheVolName,
-				"hostPath": K8sObject{
-					"path": opts.BuildCache.Spec.HostPath.Path,
-					"type": hpType,
-				},
-			})
+			agentMounts = append(agentMounts, cacheMount)
 		}
 
-		cacheMount := K8sObject{
-			"name":      buildCacheVolName,
-			"mountPath": SharedCachePath,
+		if rh := remoteHTTPBuildCache(dep, opts.BuildCache); rh != nil {
+			effectiveEndpoint := strings.TrimRight(strings.TrimSpace(rh.Endpoint), "/")
+			if ep, ok := credentialedEndpointBySlug(creds, "build-cache"); ok {
+				effectiveEndpoint = credentialProxyRewriteURL(ep)
+			}
+			prefix := remoteBuildCachePrefix(dep, opts.BuildCache, ns)
+			cmd := fmt.Sprintf("/usr/local/bin/gocacheprog --endpoint %s --prefix %s", effectiveEndpoint, prefix)
+			if cacheReadOnly {
+				cmd += " --read-only"
+			}
+			agentEnv = append(agentEnv, K8sObject{
+				"name":  "GOCACHEPROG",
+				"value": cmd,
+			})
 		}
-		if effectiveSubPath != "" {
-			cacheMount["subPath"] = effectiveSubPath
-		}
-		if cacheReadOnly {
-			cacheMount["readOnly"] = true
-		}
-		agentMounts = append(agentMounts, cacheMount)
 	}
 
 	if dep.Spec.Agent.SystemPromptRef != nil {

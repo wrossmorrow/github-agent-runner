@@ -285,7 +285,7 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 	}
 	checkEgressPolicyConfig(kc, opts, report)
 	checkEgressGate(kc, matching, opts, report)
-	checkEgressGateExternalEndpoints(matching, opts, report)
+	checkEgressGateExternalEndpoints(kc, matching, opts, report)
 	checkEgressGateCredentialedEndpoints(kc, matching, opts, report)
 	checkEgressGateNetpol(kc, opts, report)
 	checkEgressGateDNSLockdown(kc, matching, opts, report)
@@ -1117,7 +1117,7 @@ func classifyExternalNon443Endpoint(raw string) (port string, implicit bool, ok 
 // never FAIL: the in-cluster/external classification is a Service-FQDN shape
 // heuristic, DNS resolution from doctor's host is best-effort/noisy, and an
 // operator can legitimately widen the gate's --allowed-ports.
-func checkEgressGateExternalEndpoints(deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
+func checkEgressGateExternalEndpoints(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
 	if strings.TrimSpace(opts.EgressGateAddress) == "" {
 		return
 	}
@@ -1133,6 +1133,18 @@ func checkEgressGateExternalEndpoints(deps []v1alpha1.AgenticRunnerDeployment, o
 			}
 			endpoints = append(endpoints, endpoint{label: fmt.Sprintf("spec.agent.mcpServers[%d].url", i), raw: mcp.URL})
 		}
+		if kc != nil && dep.Spec.BuildCacheRef != nil && strings.TrimSpace(dep.Spec.BuildCacheRef.Name) != "" {
+			name := strings.TrimSpace(dep.Spec.BuildCacheRef.Name)
+			if out, _, err := kc.kubectl("get", "agenticrunnerbuildcache", name, "-n", dep.Metadata.Namespace, "-o", "json"); err == nil {
+				var cache v1alpha1.AgenticRunnerBuildCache
+				if json.Unmarshal(out, &cache) == nil && cache.Spec.Remote != nil && cache.Spec.Remote.HTTP != nil && strings.TrimSpace(cache.Spec.Remote.HTTP.Endpoint) != "" {
+					endpoints = append(endpoints, endpoint{
+						label: fmt.Sprintf("buildCacheRef[%s].remote.http.endpoint", name),
+						raw:   cache.Spec.Remote.HTTP.Endpoint,
+					})
+				}
+			}
+		}
 		for _, ep := range endpoints {
 			port, implicit, ok := classifyExternalNon443Endpoint(ep.raw)
 			if !ok {
@@ -1147,7 +1159,7 @@ func checkEgressGateExternalEndpoints(deps []v1alpha1.AgenticRunnerDeployment, o
 				ID:       egressGateExternalNon443CheckID,
 				Status:   StatusWarn,
 				Message: fmt.Sprintf("deployment %s/%s endpoint %s=%q is external (not an in-cluster Service FQDN) on %s: with --egress-gate-address set, the runner NetworkPolicy no longer opens 0.0.0.0/0 and the gate tunnel allows only its --allowed-ports (default %s), so this endpoint would be unreachable under gating",
-					dep.Metadata.Namespace, dep.Metadata.Name, ep.label, ep.raw, portDesc, egressGateDefaultAllowedPort),
+					dep.Metadata.Namespace, dep.Metadata.Name, ep.label, render.RedactEndpoint(ep.raw), portDesc, egressGateDefaultAllowedPort),
 				Hint: fmt.Sprintf("Move the endpoint in-cluster (in-cluster Services keep their own NetworkPolicy rules), move it to https://, add port %s to the egress-gate's --allowed-ports, or keep the deployment in static, ungated mode until then.", port),
 			})
 		}
@@ -1233,6 +1245,21 @@ func checkEgressGateCredentialedEndpoints(kc *k8sChecker, deps []v1alpha1.Agenti
 				continue
 			}
 			endpoints = append(endpoints, credEndpoint{fmt.Sprintf("mcpServerRefs[%s].url", name), mcp.Spec.URL})
+		}
+		if ref := dep.Spec.BuildCacheRef; ref != nil && strings.TrimSpace(ref.Name) != "" {
+			name := strings.TrimSpace(ref.Name)
+			if out, _, err := kc.kubectl("get", "agenticrunnerbuildcache", name, "-n", ns, "-o", "json"); err == nil {
+				var cache v1alpha1.AgenticRunnerBuildCache
+				if json.Unmarshal(out, &cache) == nil && cache.Spec.Remote != nil && cache.Spec.Remote.HTTP != nil && cache.Spec.Remote.HTTP.AuthSecretRef != nil {
+					readOnly := cache.Spec.ReadOnly
+					if ref.ReadOnly != nil {
+						readOnly = *ref.ReadOnly
+					}
+					if !readOnly {
+						endpoints = append(endpoints, credEndpoint{fmt.Sprintf("buildCacheRef[%s].remote.http.endpoint", name), cache.Spec.Remote.HTTP.Endpoint})
+					}
+				}
+			}
 		}
 		for _, ep := range endpoints {
 			u, err := url.Parse(strings.TrimSpace(ep.endpoint))
@@ -1868,19 +1895,30 @@ func checkBuildCacheWritability(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDep
 		if readOnly {
 			continue
 		}
-		backend := "persistentVolumeClaim"
+		var backends []string
 		switch {
 		case cache.Spec.HostPath != nil:
-			backend = "hostPath"
+			backends = append(backends, "hostPath")
 		case cache.Spec.PersistentVolumeClaim != nil:
-			backend = "persistentVolumeClaim"
+			backends = append(backends, "persistentVolumeClaim")
+		}
+		if cache.Spec.Remote != nil && cache.Spec.Remote.HTTP != nil {
+			backends = append(backends, "remote.http")
+		}
+		backend := strings.Join(backends, "+")
+		if backend == "" {
+			backend = "unknown"
+		}
+		verb := "mounts"
+		if cache.Spec.HostPath == nil && cache.Spec.PersistentVolumeClaim == nil {
+			verb = "uses"
 		}
 		report.Add(Check{
 			Category: CategoryKubernetes,
 			ID:       "k8s.build_cache." + dep.Metadata.Name,
 			Status:   StatusWarn,
-			Message: fmt.Sprintf("read-only deployment %s/%s mounts the AgenticRunnerBuildCache %q writable (backend=%s, readOnly unset): a compromised review session could stage data into, or poison cached packages consumed by, other pods sharing this cache",
-				ns, dep.Metadata.Name, name, backend),
+			Message: fmt.Sprintf("read-only deployment %s/%s %s the AgenticRunnerBuildCache %q writable (backend=%s, readOnly unset): a compromised review session could stage data into, or poison cached artifacts consumed by, other pods sharing this cache",
+				ns, dep.Metadata.Name, verb, name, backend),
 			Hint: "Set spec.buildCacheRef.readOnly=true (or spec.readOnly=true on the AgenticRunnerBuildCache), or give the deployment a deployment-private build cache.",
 		})
 	}

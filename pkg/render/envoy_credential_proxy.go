@@ -77,6 +77,7 @@ type credentialedEndpoint struct {
 	endpoint   string
 	secretName string
 	secretKey  string
+	authScheme string
 
 	// hostHeader is the endpoint's original u.Host spelling (host or
 	// host:port) and becomes the inner routes' host_rewrite_literal
@@ -149,10 +150,10 @@ func RedactEndpoint(endpoint string) string {
 // reconstructs the endpoint from scheme-agnostic prefix + path only, so a
 // configured query (e.g. Azure-style ?api-version=...) would be silently
 // dropped and the upstream would 400 with no render-time signal.
-func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedMCPServer) ([]credentialedEndpoint, error) {
+func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedMCPServer, buildCache *v1alpha1.AgenticRunnerBuildCache) ([]credentialedEndpoint, error) {
 	var out []credentialedEndpoint
 	seenSlug := map[string]struct{}{}
-	add := func(slug, prefix, endpoint string, ref *v1alpha1.SecretRef) error {
+	add := func(slug, prefix, endpoint string, ref *v1alpha1.SecretRef, authScheme string) error {
 		if _, dup := seenSlug[slug]; dup {
 			return fmt.Errorf("credentialed endpoint %q is declared twice", slug)
 		}
@@ -199,6 +200,7 @@ func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []
 			endpoint:   strings.TrimSpace(endpoint),
 			secretName: ref.Name,
 			secretKey:  secretRefKeyOrDefault(ref),
+			authScheme: authScheme,
 			hostHeader: u.Host,
 			address:    u.Hostname(),
 			port:       port,
@@ -208,12 +210,12 @@ func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []
 		return nil
 	}
 	if ref := dep.Spec.Agent.Gateway.AuthSecretRef; ref != nil {
-		if err := add("gateway", "/gateway", dep.Spec.Agent.Gateway.Endpoint, ref); err != nil {
+		if err := add("gateway", "/gateway", dep.Spec.Agent.Gateway.Endpoint, ref, ""); err != nil {
 			return nil, err
 		}
 	}
 	if ss := dep.Spec.Agent.SessionSink; ss != nil && ss.AuthSecretRef != nil {
-		if err := add("session-sink", "/session-sink", ss.Endpoint, ss.AuthSecretRef); err != nil {
+		if err := add("session-sink", "/session-sink", ss.Endpoint, ss.AuthSecretRef, ""); err != nil {
 			return nil, err
 		}
 	}
@@ -222,8 +224,20 @@ func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []
 			continue
 		}
 		slug := "mcp-" + m.runtime.Name
-		if err := add(slug, "/mcp/"+m.runtime.Name, m.runtime.URL, m.authSecretRef); err != nil {
+		if err := add(slug, "/mcp/"+m.runtime.Name, m.runtime.URL, m.authSecretRef, ""); err != nil {
 			return nil, err
+		}
+	}
+	// Opt-in remote HTTP build cache (AgenticRunnerBuildCache.spec.remote.http):
+	// mount authSecretRef into Envoy only on read-write deployments; on
+	// read-only deployments (spec.readOnly or spec.buildCacheRef.readOnly),
+	// omit the write credential completely so reviewers never hold write access.
+	if dep.Spec.BuildCacheRef != nil && buildCache != nil && buildCache.Spec.Remote != nil && buildCache.Spec.Remote.HTTP != nil {
+		rh := buildCache.Spec.Remote.HTTP
+		if rh.AuthSecretRef != nil && !effectiveBuildCacheReadOnly(dep, buildCache) {
+			if err := add("build-cache", "/build-cache", rh.Endpoint, rh.AuthSecretRef, rh.AuthScheme); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return out, nil
@@ -278,6 +292,7 @@ func credentialProxyOptions(creds []credentialedEndpoint) egresswire.CredentialP
 			Address:     ep.address,
 			Port:        ep.port,
 			UseTLS:      ep.useTLS,
+			AuthScheme:  ep.authScheme,
 		})
 	}
 	return egresswire.CredentialProxyOptions{Endpoints: endpoints}

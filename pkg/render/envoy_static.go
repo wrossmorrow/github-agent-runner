@@ -114,7 +114,7 @@ type endpointPinInfo struct {
 // allow alongside :443, while plainHosts/plainImplicit80/plain record the
 // http:// endpoints (hosts, implicit :80, and explicit ports) that plain-HTTP
 // routing covers.
-func endpointPortsByHost(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedMCPServer) endpointPinInfo {
+func endpointPortsByHost(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedMCPServer, buildCache *v1alpha1.AgenticRunnerBuildCache) endpointPinInfo {
 	info := endpointPinInfo{
 		connect:         map[string]map[int]struct{}{},
 		plainHosts:      map[string]struct{}{},
@@ -164,6 +164,9 @@ func endpointPortsByHost(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedM
 			add(m.runtime.URL)
 		}
 	}
+	if rh := remoteHTTPBuildCache(dep, buildCache); rh != nil {
+		add(rh.Endpoint)
+	}
 	return info
 }
 
@@ -190,7 +193,7 @@ func endpointPortsByHost(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedM
 //     addons/egress-gate chart and the NetworkPolicy egress-gate rule.
 func buildStaticEnvoyBootstrapYAML(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, mcps []resolvedMCPServer, opts Options) (string, error) {
 	domains, _, _ := egressDomainsAndPorts(dep, tc, mcps, opts)
-	pins := endpointPortsByHost(dep, mcps)
+	pins := endpointPortsByHost(dep, mcps, opts.BuildCache)
 
 	sopts := egresswire.StaticOptions{
 		ListenerPort: envoyBootstrapListenerPort,
