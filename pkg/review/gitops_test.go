@@ -1604,6 +1604,12 @@ func TestValidateGitDirConfig(t *testing.T) {
 			wantBlocked: true,
 		},
 		{
+			name: "core.editor=true is allowed (set by action.yml on force-with-lease runs)",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.editor", "true")
+			},
+		},
+		{
 			name: "planted diff.external",
 			plant: func(t *testing.T, w string) {
 				runTestGit(t, w, "config", "--file", ".git/config", "diff.external", "/tmp/evil")
