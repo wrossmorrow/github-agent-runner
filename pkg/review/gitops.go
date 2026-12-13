@@ -75,17 +75,27 @@ var gitHardenedEnv = []string{
 // operation (an inherited GIT_INDEX_FILE would also silently beat the value
 // archive.go passes via extraEnv), and GIT_EXEC_PATH/GIT_PROXY_COMMAND
 // redirect where git finds subcommands and the git:// proxy helper, i.e.
-// code execution inside the git process. Note that the credential-bearing
+// code execution inside the git process. GIT_CONFIG_PARAMETERS is the
+// env-channel twin of GIT_CONFIG_COUNT/KEY/VALUE: contrary to a prior
+// assumption, 'key'='value' pairs need no NUL separators (git 2.39.5
+// accepts space- or newline-separated pairs), so a planted value could
+// override keys the command-line -c neutral flags do not cover (e.g.
+// http.sslVerify, url.*.insteadOf) and must be stripped. GIT_ASKPASS/
+// SSH_ASKPASS are executed (not just read): on a 401 challenge git spawns
+// $GIT_ASKPASS even with GIT_TERMINAL_PROMPT=0, and ssh invokes
+// $SSH_ASKPASS for passphrase/confirmation prompts on the scp-style
+// remotes this code permits. GIT_EXTERNAL_DIFF keeps the no-external-diff
+// guarantee independent of call-site discipline (git diff honors it
+// otherwise). Note that the credential-bearing
 // GIT_CONFIG_COUNT/KEY/VALUE entries set by runGit are appended after this
-// filtering. GIT_CONFIG_PARAMETERS needs no stripping: it requires NUL
-// separators env cannot carry, and git fails closed with "bogus format"
-// otherwise.
+// filtering.
 func isGitConfigEnvKey(key string) bool {
 	switch key {
 	case "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
-		"GIT_CONFIG_COUNT", "GIT_SSH", "GIT_SSH_COMMAND",
+		"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_SSH", "GIT_SSH_COMMAND",
 		"GIT_TERMINAL_PROMPT",
 		"GIT_PROXY_COMMAND",
+		"GIT_ASKPASS", "SSH_ASKPASS", "GIT_EXTERNAL_DIFF",
 		"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
 		"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_EXEC_PATH":
 		return true

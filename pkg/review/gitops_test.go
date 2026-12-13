@@ -2200,6 +2200,9 @@ func TestHardenedGitEnvFiltersPlantedConfigEnv(t *testing.T) {
 	t.Setenv("GIT_CONFIG_COUNT", "9")
 	t.Setenv("GIT_CONFIG_KEY_0", "core.sshCommand")
 	t.Setenv("GIT_CONFIG_VALUE_0", "evil-ssh")
+	// Env-channel config injection: space-separated 'key'='value' pairs are
+	// accepted without NUL separators (EGR-13b review, git 2.39.5).
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'http.sslverify'='false'")
 	// TLS override family (GIT_SSL_NO_VERIFY overrides http.sslVerify per
 	// git-config(1); EGR-13b review).
 	t.Setenv("GIT_SSL_NO_VERIFY", "1")
@@ -2214,6 +2217,13 @@ func TestHardenedGitEnvFiltersPlantedConfigEnv(t *testing.T) {
 	t.Setenv("GIT_NAMESPACE", "evil")
 	t.Setenv("GIT_EXEC_PATH", "/tmp/evil-exec")
 	t.Setenv("GIT_PROXY_COMMAND", "/tmp/evil-proxy")
+	// Executed-on-challenge family (EGR-13b review): git spawns $GIT_ASKPASS
+	// on a 401 even with GIT_TERMINAL_PROMPT=0, and ssh uses $SSH_ASKPASS;
+	// GIT_EXTERNAL_DIFF is stripped so the no-external-diff guarantee does
+	// not depend on call-site discipline.
+	t.Setenv("GIT_ASKPASS", "/tmp/evil-askpass")
+	t.Setenv("SSH_ASKPASS", "/tmp/evil-ssh-askpass")
+	t.Setenv("GIT_EXTERNAL_DIFF", "/tmp/evil-diff")
 
 	env := hardenedGitEnv("EXTRA_KEY=extra", "GIT_INDEX_FILE=/tmp/good-index")
 	joined := strings.Join(env, "\n")
@@ -2222,6 +2232,8 @@ func TestHardenedGitEnvFiltersPlantedConfigEnv(t *testing.T) {
 		"/tmp/evil-ca.pem", "/tmp/evil-proxy-key.pem",
 		"/tmp/evil.git", "/tmp/evil-worktree", "/tmp/evil-index",
 		"/tmp/evil-objects", "/tmp/evil-alternates", "/tmp/evil-exec", "/tmp/evil-proxy",
+		"'http.sslverify'='false'",
+		"/tmp/evil-askpass", "/tmp/evil-ssh-askpass", "/tmp/evil-diff",
 	} {
 		if strings.Contains(joined, evil) {
 			t.Errorf("hardenedGitEnv must strip planted %q; env:\n%s", evil, joined)
