@@ -845,11 +845,12 @@ func TestBuildCacheValidate(t *testing.T) {
 }
 
 // TestDeploymentValidateGitHubBrokerMode guards spec.agent.githubBrokerMode:
-// unset (default derivation), read-only, write, and release are valid; any
-// other value (including near-misses like "Release" or "read_write") is
-// rejected with an error naming the field and the supported set.
+// unset (default derivation), read-only, write, release, and release-draft
+// are valid; any other value (including near-misses like "Release" or
+// "read_write") is rejected with an error naming the field and the supported
+// set.
 func TestDeploymentValidateGitHubBrokerMode(t *testing.T) {
-	for _, mode := range []string{"", GHBrokerModeReadOnly, GHBrokerModeWrite, GHBrokerModeRelease} {
+	for _, mode := range []string{"", GHBrokerModeReadOnly, GHBrokerModeWrite, GHBrokerModeRelease, GHBrokerModeReleaseDraft} {
 		obj := validDeployment()
 		obj.Spec.Agent.GitHubBrokerMode = mode
 		if err := obj.Validate(); err != nil {

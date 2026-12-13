@@ -721,10 +721,13 @@ func ghBrokerURL() string {
 // cmd/gh-broker's ParseMode). An explicit spec.agent.githubBrokerMode wins;
 // when unset, the mode is derived from the deployment's effective agent mode:
 // write-branch allows git-receive-pack pushes and PR creation (write);
-// read-only and suggest stay read-only. Release mode (draft-release
-// endpoints) is selected explicitly via spec.agent.githubBrokerMode: release
-// (Validate() rejects anything outside read-only/write/release), which lets a
-// release-notes deployment run a release broker without a write agent mode.
+// read-only and suggest stay read-only. Release modes (draft-release
+// endpoints) are selected explicitly via spec.agent.githubBrokerMode:
+// release (the legacy write-superset) or release-draft (read-only plus
+// draft releases, the least-privilege release-notes choice; Validate()
+// rejects anything outside read-only/write/release/release-draft), which
+// lets a release-notes deployment run a release broker without a write agent
+// mode.
 func ghBrokerModeFor(dep *v1alpha1.AgenticRunnerDeployment) string {
 	if m := strings.TrimSpace(dep.Spec.Agent.GitHubBrokerMode); m != "" {
 		return m

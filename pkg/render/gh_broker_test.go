@@ -212,6 +212,24 @@ func TestGHBrokerModeOverrideReleaseOnReadOnly(t *testing.T) {
 	}
 }
 
+func TestGHBrokerModeOverrideReleaseDraftPassthrough(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.GitHubBroker = boolPtr(true)
+	// Agent mode stays read-only (sampleInputs default); the explicit mode
+	// override must select the least-privilege release-draft broker
+	// (draft-release endpoints, no pushes/PRs) verbatim.
+	dep.Spec.Agent.GitHubBrokerMode = v1alpha1.GHBrokerModeReleaseDraft
+
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("githubBrokerMode: release-draft render: %v", err)
+	}
+	ghAuthEnv := containerEnvByName(renderAgentByName(t, bundle, "github-auth"))
+	if got := ghAuthEnv["GH_BROKER_MODE"]; got != "release-draft" {
+		t.Fatalf("GH_BROKER_MODE = %q, want release-draft (explicit spec.agent.githubBrokerMode wins)", got)
+	}
+}
+
 func TestGHBrokerModeOverrideReadOnlyOnWriteBranch(t *testing.T) {
 	dep, tc := sampleInputs()
 	dep.Spec.Agent.GitHubBroker = boolPtr(true)

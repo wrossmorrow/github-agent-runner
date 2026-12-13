@@ -94,9 +94,9 @@ spec:
                       description: Opt-in (EGR-15b, issue #352) for the github-auth broker render. When true (or when the --gh-broker controller/render/doctor flag is set), the agent container drops its gh-token mount and gh/git traffic routes through the github-auth sidecar's broker over plain-HTTP loopback instead. Unset or false keeps the token-mount render byte-identical.
                       type: boolean
                     githubBrokerMode:
-                      description: "Optional override of the broker capability mode (GH_BROKER_MODE) wired into the github-auth sidecar's broker. Must be read-only, write, or release (cmd/gh-broker's ParseMode vocabulary). Unset selects the mode derived from the effective agent mode (write for write-branch, read-only otherwise). Modes are cumulative: write adds git-receive-pack/PR creation to read-only; release adds draft-release endpoints on top of write. Setting release on a read-only agent therefore also grants broker-mediated pushes and PR creation on the pinned repo. Only takes effect when the broker is enabled for the deployment (spec.agent.githubBroker: true or the controller --gh-broker flag); otherwise this field is ignored."
+                      description: "Optional override of the broker capability mode (GH_BROKER_MODE) wired into the github-auth sidecar's broker. Must be read-only, write, release, or release-draft (cmd/gh-broker's ParseMode vocabulary). Unset selects the mode derived from the effective agent mode (write for write-branch, read-only otherwise). Modes are cumulative: write adds git-receive-pack/PR creation to read-only; release adds draft-release endpoints on top of write (a legacy write-superset kept unchanged for existing deployments); release-draft adds draft-release endpoints on top of read-only only, the least-privilege choice for release-notes runners. Only takes effect when the broker is enabled for the deployment (spec.agent.githubBroker: true or the controller --gh-broker flag); otherwise this field is ignored."
                       type: string
-                      enum: [read-only, write, release]
+                      enum: [read-only, write, release, release-draft]
                     model:
                       type: string
                     allowedModels:
