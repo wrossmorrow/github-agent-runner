@@ -76,15 +76,30 @@ var readOnlyGitSubcommands = map[string]bool{
 }
 
 // buildGitArgs assembles the argv that follows the `git` binary: the
-// neutralizing global options, `-C <workspace>`, the caller's arguments, and
-// --no-ext-diff/--no-textconv for diff-family subcommands.
+// neutralizing global options, `-C <workspace>`, and the caller's arguments.
+// For diff-family subcommands, --no-ext-diff/--no-textconv are spliced in
+// immediately after the subcommand token, so a trailing `-- <pathspec>` can
+// never silently swallow the flags as pathspecs (EGR-13b).
 func buildGitArgs(workspace string, args []string) []string {
 	full := append(neutralGitConfigArgs(workspace), "-C", workspace)
-	full = append(full, args...)
 	if gitSubcommand(args) == "diff" {
-		full = append(full, noExtDiffArgs...)
+		spliced := make([]string, 0, len(args)+len(noExtDiffArgs))
+		splicedFlag := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			spliced = append(spliced, a)
+			if !splicedFlag && !strings.HasPrefix(a, "-") {
+				if a == "diff" {
+					spliced = append(spliced, noExtDiffArgs...)
+				}
+				splicedFlag = true
+			} else if a == "-c" || a == "--config-env" {
+				i++ // skip the option's separate value argument
+			}
+		}
+		return append(full, spliced...)
 	}
-	return full
+	return append(full, args...)
 }
 
 // githubHost is the only remote host agentrunnerd is allowed to push to or
@@ -123,8 +138,10 @@ func remoteURLHost(raw string) (string, bool) {
 // before agentrunnerd performs any index/branch/commit/push mutation (EGR-13b).
 // A prompt-injected agent can write `.git/config` during a write-branch run;
 // this refuses to run mutations when the config plants executables or hooks
-// (core.fsmonitor, core.hooksPath != /dev/null, core.pager/editor/askpass/
-// shell, diff.external, diff.tool, filter.* clean/smudge/process,
+// (include.path/includeif.*, core.fsmonitor, core.hooksPath != /dev/null,
+// core.pager/editor/askpass/shell/worktree/sshCommand/sshProxy/gitProxy,
+// diff.external, diff.tool, diff.*.textconv, gpg programs, commit.gpgsign,
+// tag.gpgsign, filter.* clean/smudge/process, merge.*.driver/required,
 // credential.helper, url.*.insteadOf/pushInsteadOf, protocol.ext.*), when a
 // remote URL dials a non-github.com host, or when `.git` itself is a symlink
 // or gitfile (mirroring the action.yml EGR-13a guard). All violations wrap
@@ -166,9 +183,10 @@ func validateGitDirConfig(ctx context.Context, workspace string) error {
 		}
 	}
 
-	// Remote URL check. url.*.insteadOf/pushInsteadOf entries were rejected
-	// above, so the configured remote URLs are exactly the destinations git
-	// would dial — no insteadOf resolution is needed.
+	// Remote URL check. include.path/includeIf.* and url.*.insteadOf/
+	// pushInsteadOf entries were rejected above, so the configured remote
+	// URLs are exactly the destinations git would dial — no insteadOf or
+	// included-config resolution is needed.
 	for _, line := range strings.Split(string(out), "\n") {
 		key, value, ok := strings.Cut(line, "=")
 		if !ok {
@@ -189,6 +207,15 @@ func validateGitDirConfig(ctx context.Context, workspace string) error {
 // (and its value) is a planted entry agentrunnerd refuses, with a short
 // human-readable reason.
 func validateGitConfigEntry(key, value string) (string, bool) {
+	// `git config --file <path> --list` (used by validateGitDirConfig) does
+	// NOT expand [include]/[includeif] entries — git resolves them from the
+	// *effective* config the mutations run with. Any blocked key could simply
+	// be moved into an included file (verified on git 2.39.5: a planted
+	// core.hooksPath in an include passed validation and its hook fired), so
+	// includes are rejected outright and included config never reaches a run.
+	if key == "include.path" || strings.HasPrefix(key, "includeif.") {
+		return "include directives smuggle unvalidated config past this check", true
+	}
 	switch key {
 	case "core.fsmonitor":
 		return "core.fsmonitor runs an external monitor on every git call", true
@@ -196,8 +223,13 @@ func validateGitConfigEntry(key, value string) (string, bool) {
 		if value != "/dev/null" {
 			return "core.hooksPath redirects hook execution", true
 		}
+	case "core.worktree":
+		return "core.worktree redirects git operations outside the workspace", true
 	case "core.pager", "core.editor", "core.askpass", "core.shell",
-		"diff.external", "diff.tool", "credential.helper":
+		"diff.external", "diff.tool", "credential.helper",
+		"core.sshcommand", "core.sshproxy", "core.gitproxy",
+		"gpg.program", "gpg.x509.program", "gpg.ssh.program",
+		"commit.gpgsign", "tag.gpgsign":
 		return key + " spawns an external process", true
 	}
 	if strings.HasPrefix(key, "credential.") && strings.HasSuffix(key, ".helper") {
@@ -209,6 +241,18 @@ func validateGitConfigEntry(key, value string) (string, bool) {
 				return key + " registers a content filter driver", true
 			}
 		}
+	}
+	// merge.<driver>.driver is executed by git during merges/rebases (the
+	// push-retry path runs `git rebase FETCH_HEAD`) when a .gitattributes
+	// entry sets merge=<driver>; diff.<driver>.textconv is the textconv
+	// analogue. Both are rejected as defense-in-depth even where neutral
+	// flags currently cover them.
+	if strings.HasPrefix(key, "merge.") &&
+		(strings.HasSuffix(key, ".driver") || strings.HasSuffix(key, ".required")) {
+		return key + " registers an external merge driver", true
+	}
+	if strings.HasPrefix(key, "diff.") && strings.HasSuffix(key, ".textconv") {
+		return key + " registers a textconv driver", true
 	}
 	if strings.HasPrefix(key, "url.") &&
 		(strings.HasSuffix(key, ".insteadof") || strings.HasSuffix(key, ".pushinsteadof")) {

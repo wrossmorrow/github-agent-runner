@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -1638,6 +1639,111 @@ func TestValidateGitDirConfig(t *testing.T) {
 			wantBlocked: true,
 		},
 		{
+			name: "planted include.path",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "include.path", "/tmp/evil.inc")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted includeIf directive",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "includeIf.gitdir:x.path", "/tmp/evil.inc")
+			},
+			wantBlocked: true,
+		},
+		{
+			// `git config --file --list` does not expand includes; the effective
+			// config git resolves does. Rejecting include.* keeps them from
+			// smuggling any blocked key past the validator (EGR-13b review).
+			name: "include.path smuggling hooksPath is blocked via the include key",
+			plant: func(t *testing.T, w string) {
+				evil := filepath.Join(t.TempDir(), "evil.inc")
+				if err := os.WriteFile(evil, []byte("[core]\n\thooksPath = /tmp/hooks\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runTestGit(t, w, "config", "--file", ".git/config", "include.path", evil)
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted core.sshCommand",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.sshCommand", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted core.sshProxy",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.sshProxy", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted core.gitProxy",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.gitProxy", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted gpg.program",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "gpg.program", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted gpg.ssh.program",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "gpg.ssh.program", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted commit.gpgsign",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "commit.gpgsign", "true")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted tag.gpgsign",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "tag.gpgsign", "true")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted core.worktree",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.worktree", "/tmp/elsewhere")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted merge driver",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "merge.evil.driver", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted merge driver required",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "merge.evil.required", "true")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted textconv driver",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "diff.evil.textconv", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
 			name: "non-github https remote",
 			plant: func(t *testing.T, w string) {
 				runTestGit(t, w, "remote", "set-url", "origin", "https://gitlab.com/evil/repo.git")
@@ -1803,6 +1909,50 @@ func TestRemoteURLHost(t *testing.T) {
 		host, hasHost := remoteURLHost(tc.raw)
 		if host != tc.wantHost || hasHost != tc.wantHasHost {
 			t.Errorf("remoteURLHost(%q) = (%q, %v), want (%q, %v)", tc.raw, host, hasHost, tc.wantHost, tc.wantHasHost)
+		}
+	}
+}
+
+func TestBuildGitArgsSplicesNoExtDiffFlags(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{"plain diff", []string{"diff", "--name-only", "main...HEAD"}},
+		{"diff with trailing pathspec separator", []string{"diff", "--name-only", "main...HEAD", "--", "pkg/"}},
+		{"diff with leading -c option", []string{"-c", "core.pager=cat", "diff", "--name-only", "HEAD", "--", "."}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildGitArgs("/workspace", tc.args)
+			// Locate the caller's subcommand token and the flags relative to it.
+			subIdx := -1
+			for i, a := range got {
+				if a == "diff" {
+					subIdx = i
+					break
+				}
+			}
+			if subIdx < 0 || subIdx+2 >= len(got) {
+				t.Fatalf("buildGitArgs(%q) missing spliced flags: %q", tc.args, got)
+			}
+			if got[subIdx+1] != "--no-ext-diff" || got[subIdx+2] != "--no-textconv" {
+				t.Fatalf("--no-ext-diff/--no-textconv must immediately follow the diff subcommand; got %q", got)
+			}
+			// With a trailing `--`, the flags must come before the separator so
+			// they are options, not pathspecs.
+			if sep := slices.Index(got, "--"); sep >= 0 && sep < subIdx+1 {
+				t.Fatalf("`--` separator must not precede the spliced flags: %q", got)
+			}
+		})
+	}
+	// Non-diff subcommands never carry the flags.
+	for _, args := range [][]string{
+		{"status", "--porcelain"},
+		{"-c", "user.name=x", "commit", "-m", "msg"},
+	} {
+		if got := buildGitArgs("/workspace", args); slices.Contains(got, "--no-ext-diff") {
+			t.Fatalf("non-diff call %q must not carry --no-ext-diff: %q", args, got)
 		}
 	}
 }
