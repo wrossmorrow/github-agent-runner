@@ -555,7 +555,7 @@ func (c *AgenticRunnerBuildCache) Validate() error {
 		} else {
 			if u, err := url.Parse(rh.Endpoint); err == nil {
 				if u.Hostname() == "" {
-					errs = append(errs, fmt.Errorf("spec.remote.http.endpoint must include a hostname: %q", rh.Endpoint))
+					errs = append(errs, errors.New("spec.remote.http.endpoint must include a hostname"))
 				}
 				if u.User != nil {
 					errs = append(errs, errors.New("spec.remote.http.endpoint must not contain userinfo (use authSecretRef instead)"))

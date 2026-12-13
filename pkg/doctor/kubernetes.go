@@ -1234,6 +1234,21 @@ func checkEgressGateCredentialedEndpoints(kc *k8sChecker, deps []v1alpha1.Agenti
 			}
 			endpoints = append(endpoints, credEndpoint{fmt.Sprintf("mcpServerRefs[%s].url", name), mcp.Spec.URL})
 		}
+		if ref := dep.Spec.BuildCacheRef; ref != nil && strings.TrimSpace(ref.Name) != "" {
+			name := strings.TrimSpace(ref.Name)
+			if out, _, err := kc.kubectl("get", "agenticrunnerbuildcache", name, "-n", ns, "-o", "json"); err == nil {
+				var cache v1alpha1.AgenticRunnerBuildCache
+				if json.Unmarshal(out, &cache) == nil && cache.Spec.Remote != nil && cache.Spec.Remote.HTTP != nil && cache.Spec.Remote.HTTP.AuthSecretRef != nil {
+					readOnly := cache.Spec.ReadOnly
+					if ref.ReadOnly != nil {
+						readOnly = *ref.ReadOnly
+					}
+					if !readOnly {
+						endpoints = append(endpoints, credEndpoint{fmt.Sprintf("buildCacheRef[%s].remote.http.endpoint", name), cache.Spec.Remote.HTTP.Endpoint})
+					}
+				}
+			}
+		}
 		for _, ep := range endpoints {
 			u, err := url.Parse(strings.TrimSpace(ep.endpoint))
 			if err != nil || u.Hostname() == "" {
@@ -1868,19 +1883,30 @@ func checkBuildCacheWritability(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDep
 		if readOnly {
 			continue
 		}
-		backend := "persistentVolumeClaim"
+		var backends []string
 		switch {
 		case cache.Spec.HostPath != nil:
-			backend = "hostPath"
+			backends = append(backends, "hostPath")
 		case cache.Spec.PersistentVolumeClaim != nil:
-			backend = "persistentVolumeClaim"
+			backends = append(backends, "persistentVolumeClaim")
+		}
+		if cache.Spec.Remote != nil && cache.Spec.Remote.HTTP != nil {
+			backends = append(backends, "remote.http")
+		}
+		backend := strings.Join(backends, "+")
+		if backend == "" {
+			backend = "unknown"
+		}
+		verb := "mounts"
+		if cache.Spec.HostPath == nil && cache.Spec.PersistentVolumeClaim == nil {
+			verb = "uses"
 		}
 		report.Add(Check{
 			Category: CategoryKubernetes,
 			ID:       "k8s.build_cache." + dep.Metadata.Name,
 			Status:   StatusWarn,
-			Message: fmt.Sprintf("read-only deployment %s/%s mounts the AgenticRunnerBuildCache %q writable (backend=%s, readOnly unset): a compromised review session could stage data into, or poison cached packages consumed by, other pods sharing this cache",
-				ns, dep.Metadata.Name, name, backend),
+			Message: fmt.Sprintf("read-only deployment %s/%s %s the AgenticRunnerBuildCache %q writable (backend=%s, readOnly unset): a compromised review session could stage data into, or poison cached artifacts consumed by, other pods sharing this cache",
+				ns, dep.Metadata.Name, verb, name, backend),
 			Hint: "Set spec.buildCacheRef.readOnly=true (or spec.readOnly=true on the AgenticRunnerBuildCache), or give the deployment a deployment-private build cache.",
 		})
 	}
