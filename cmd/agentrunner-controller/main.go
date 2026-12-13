@@ -43,6 +43,7 @@ func main() {
 		egressGateAudience       string
 		egressSinkAddress        string
 		egressSinkNamespace      string
+		ghBroker                 bool
 	)
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "Address the metrics endpoint binds to.")
@@ -71,6 +72,7 @@ func main() {
 	flag.StringVar(&egressGateDNSServers, "egress-gate-dns-servers", "", "Comma-separated cluster DNS resolver IPs (e.g. the kube-dns/CoreDNS Service ClusterIP and/or the GKE NodeLocal DNSCache link-local address 169.254.20.10) pinned as dnsConfig.nameservers on gated runner pods (EGR-03). Required when egress gating is enabled: dnsPolicy None has no node-resolver fallback, so the render fails closed without explicit nameservers.")
 	flag.StringVar(&egressSinkAddress, "egress-sink-address", "", "host:port of the optional Envoy ALS (AccessLogService) egress sink (docs/notes/future-addons.md §3.4). Empty disables the sink (default off). Fail-open: Envoy drops ALS logs when the sink is unreachable; egress is never blocked by sink health.")
 	flag.StringVar(&egressSinkNamespace, "egress-sink-namespace", render.DefaultEgressSinkNamespace, "Namespace hosting the egress-sink, used for the NetworkPolicy sink egress rule. A namespace embedded in a cluster-scoped --egress-sink-address (<svc>.<ns>.svc) wins over this flag.")
+	flag.BoolVar(&ghBroker, "gh-broker", false, "Opt every rendered deployment into the EGR-15b GitHub broker rewiring (issue #352): the agent container's gh-token mount is dropped, the agent is pointed at the in-pod gh-broker loopback URL (AGENTRUNNER_GH_BROKER_URL), and GH_BROKER_MODE is wired into the github-auth sidecar. Off by default: broker-off renders stay byte-identical. Deployments can also opt in individually via spec.agent.githubBroker.")
 
 	zapOpts := zap.Options{Development: true}
 	zapOpts.BindFlags(flag.CommandLine)
@@ -116,6 +118,7 @@ func main() {
 			EgressGateDNSServers:        splitCSV(egressGateDNSServers),
 			EgressSinkAddress:           egressSinkAddress,
 			EgressSinkNamespace:         egressSinkNamespace,
+			GitHubBroker:                ghBroker,
 		},
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {

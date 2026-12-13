@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -194,6 +196,7 @@ var matrixCases = []matrixCase{
 	{"post pr line comment", http.MethodPost, "/repos/octo/cats/pulls/3/comments", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
 	{"post pr review", http.MethodPost, "/repos/octo/cats/pulls/3/reviews", mustJSON(map[string]any{"event": "COMMENT", "body": "ok"}), modes(ModeReadOnly, ModeWrite, ModeRelease)},
 	{"post pending review comment", http.MethodPost, "/repos/octo/cats/pulls/3/reviews/77/comments", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
+	{"post thread reply", http.MethodPost, "/repos/octo/cats/pulls/3/comments/55/replies", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
 	{"patch pr review", http.MethodPatch, "/repos/octo/cats/pulls/3/reviews/77", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
 
 	// PR creation: write/release only.
@@ -433,12 +436,13 @@ func TestGitSmartHTTP(t *testing.T) {
 		query  string
 	}{
 		{"upload-pack refs", http.MethodGet, uploadRefs, modes(ModeReadOnly, ModeWrite, ModeRelease), "/octo/cats.git/info/refs", "git-upload-pack"},
+		{"upload-pack refs no .git suffix", http.MethodGet, "/git/octo/cats/info/refs?service=git-upload-pack", modes(ModeReadOnly, ModeWrite, ModeRelease), "/octo/cats.git/info/refs", "git-upload-pack"},
 		{"upload-pack post", http.MethodPost, "/git/octo/cats.git/git-upload-pack", modes(ModeReadOnly, ModeWrite, ModeRelease), "/octo/cats.git/git-upload-pack", ""},
 		{"receive-pack refs", http.MethodGet, receiveRefs, modes(ModeWrite, ModeRelease), "/octo/cats.git/info/refs", "git-receive-pack"},
 		{"receive-pack post", http.MethodPost, "/git/octo/cats.git/git-receive-pack", modes(ModeWrite, ModeRelease), "/octo/cats.git/git-receive-pack", ""},
 		{"cross-repo", http.MethodGet, "/git/evil/cats.git/info/refs?service=git-upload-pack", nil, "", ""},
 		{"cross-name", http.MethodGet, "/git/octo/dogs.git/info/refs?service=git-upload-pack", nil, "", ""},
-		{"bare repo no .git suffix", http.MethodGet, "/git/octo/cats/info/refs?service=git-upload-pack", nil, "", ""},
+		{"cross-name no .git suffix", http.MethodGet, "/git/octo/dogs/info/refs?service=git-upload-pack", nil, "", ""},
 		{"traversal", http.MethodPost, "/git/octo/cats.git/../other.git/git-receive-pack", nil, "", ""},
 		{"deep path", http.MethodGet, "/git/octo/cats.git/objects/pack/pack-1.pack", nil, "", ""},
 		{"extra query param", http.MethodGet, "/git/octo/cats.git/info/refs?service=git-upload-pack&evil=1", nil, "", ""},
@@ -487,6 +491,95 @@ func TestGitSmartHTTP(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// TestRunGitBrokerLsRemoteAgainstPolicy is the cross-component integration
+// test (PR #355 review): the exact env/rewrite shape review.RunGitBroker
+// produces for a standard checkout remote (https://github.com/octo/cats with
+// no '.git' suffix, insteadOf-mapped onto the broker) must pass the
+// broker's own handleGit policy and ride through to upstream as the pinned
+// '/octo/cats.git' path — not be denied 403. The fake upstream is a real
+// `git http-backend` serving a real bare repo, so `git ls-remote` completes
+// end-to-end through the broker.
+func TestRunGitBrokerLsRemoteAgainstPolicy(t *testing.T) {
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not available")
+	}
+
+	// Real bare repo with one commit so the advertisement is non-empty.
+	tmp := t.TempDir()
+	work := filepath.Join(tmp, "work")
+	bare := filepath.Join(tmp, "src.git")
+	for _, args := range [][]string{
+		{"init", "-q", work},
+		{"-C", work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"},
+		{"clone", "-q", "--bare", work, bare},
+	} {
+		if out, err := exec.Command(gitBin, args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	// http-backend refuses to serve repos without the export marker.
+	if err := os.WriteFile(filepath.Join(bare, "git-daemon-export-ok"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Upstream: git http-backend CGI serving the bare repo regardless of the
+	// brokered path (the broker pins the path; upstream serves the pinned repo).
+	br, up, _, _ := newTestBroker(t, ModeReadOnly)
+	up.handler = func(w http.ResponseWriter, r *http.Request) {
+		endpoint := strings.TrimPrefix(r.URL.Path, "/"+testOwner+"/"+testRepo+".git")
+		cmd := exec.Command(gitBin, "http-backend")
+		cmd.Env = append(os.Environ(),
+			"GIT_PROJECT_ROOT="+bare,
+			"PATH_INFO="+endpoint,
+			"REQUEST_METHOD="+r.Method,
+			"QUERY_STRING="+r.URL.RawQuery,
+			"GATEWAY_INTERFACE=CGI/1.1",
+			"SERVER_PROTOCOL=HTTP/1.1",
+			"REMOTE_ADDR=127.0.0.1",
+		)
+		out, _ := cmd.Output()
+		header, body, _ := bytes.Cut(out, []byte("\r\n\r\n"))
+		for _, line := range strings.Split(string(header), "\r\n") {
+			if k, v, ok := strings.Cut(line, ":"); ok && !strings.EqualFold(k, "Status") {
+				w.Header().Add(k, strings.TrimSpace(v))
+			}
+		}
+		_, _ = w.Write(body)
+	}
+
+	// Serve the real broker: RunGitBroker points its insteadOf rewrite at
+	// this listener, so the policy check under test is the broker's own.
+	brokerSrv := httptest.NewServer(br)
+	t.Cleanup(brokerSrv.Close)
+
+	// Workspace with the standard checkout-style remote: no '.git' suffix.
+	dir := filepath.Join(t.TempDir(), "ws")
+	for _, args := range [][]string{
+		{"init", "-q", dir},
+		{"-C", dir, "remote", "add", "origin", "https://github.com/" + testOwner + "/" + testRepo},
+	} {
+		if out, err := exec.Command(gitBin, args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+
+	out, err := review.RunGitBroker(context.Background(), dir, brokerSrv.URL+"/git", "ls-remote", "origin")
+	if err != nil {
+		t.Fatalf("RunGitBroker ls-remote through broker: %v", err)
+	}
+	if !strings.Contains(string(out), "refs/heads/") {
+		t.Fatalf("ls-remote output missing refs: %q", out)
+	}
+	got := up.last(t)
+	if got.path != "/octo/cats.git/info/refs" {
+		t.Fatalf("upstream path = %q, want %q", got.path, "/octo/cats.git/info/refs")
+	}
+	if got.query.Get("service") != "git-upload-pack" {
+		t.Fatalf("upstream service = %q, want git-upload-pack", got.query.Get("service"))
 	}
 }
 

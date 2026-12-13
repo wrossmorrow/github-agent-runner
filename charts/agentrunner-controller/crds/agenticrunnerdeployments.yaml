@@ -90,6 +90,9 @@ spec:
                       type: string
                       enum: [read-only, suggest, write-branch]
                       default: read-only
+                    githubBroker:
+                      description: Opt-in (EGR-15b, issue #352) for the github-auth broker render. When true (or when the --gh-broker controller/render/doctor flag is set), the agent container drops its gh-token mount and gh/git traffic routes through the github-auth sidecar's broker over plain-HTTP loopback instead. Unset or false keeps the token-mount render byte-identical.
+                      type: boolean
                     model:
                       type: string
                     allowedModels:

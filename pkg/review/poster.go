@@ -64,6 +64,12 @@ type Poster interface {
 type GhPoster struct {
 	TokenFile string
 	GHBin     string
+	// Broker is the EGR-15b (issue #352) in-pod gh-broker client. When set,
+	// agentrunnerd talks to the broker over plain-HTTP loopback instead of
+	// the gh CLI + token file: TokenFile is unused (the agent container has
+	// no gh-token mount in broker-on renders), and every posting path rides
+	// the broker's allowlisted endpoints. Nil = legacy broker-off behavior.
+	Broker *GHBrokerClient
 	// Redactor scrubs configured secret values and common secret formats from
 	// every GitHub-posted body. Immutable after construction (agentrunnerd
 	// shares one poster across concurrent requests); nil falls back to
@@ -120,9 +126,15 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 		ghBin = "gh"
 	}
 
-	token, err := p.readToken()
-	if err != nil {
-		return err
+	// EGR-15b: broker mode carries no client-side token — the broker reads
+	// the minted token inside github-auth and injects it upstream-only.
+	var token string
+	if !p.brokerEnabled() {
+		tok, err := p.readToken()
+		if err != nil {
+			return err
+		}
+		token = tok
 	}
 
 	switch req.Output {
@@ -139,6 +151,14 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 			return fmt.Errorf("issueNumber is required to post output %q", req.Output)
 		}
 		issueBody := appendSessionFooter(p.redactBody(SanitizeOutboundMarkdown(formatReviewMarkdown(res))), req.SessionID)
+		if p.brokerEnabled() {
+			payload, merr := json.Marshal(map[string]any{"body": issueBody})
+			if merr != nil {
+				return merr
+			}
+			_, err := p.Broker.REST(ctx, "POST", fmt.Sprintf("repos/%s/issues/%d/comments", req.Repo, issueNum), payload)
+			return err
+		}
 		args := []string{"issue", "comment", strconv.Itoa(issueNum), "--repo", req.Repo, "--body", issueBody}
 		_, err := runGH(ctx, ghBin, token, args, nil)
 		return err
@@ -147,18 +167,20 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 			return fmt.Errorf("repo and prNumber are required to post output %q", req.Output)
 		}
 		commentBody := appendSessionFooter(p.redactBody(SanitizeOutboundMarkdown(formatReviewMarkdown(res))), req.SessionID)
+		if p.brokerEnabled() {
+			payload, merr := json.Marshal(map[string]any{"body": commentBody})
+			if merr != nil {
+				return merr
+			}
+			_, err := p.Broker.REST(ctx, "POST", fmt.Sprintf("repos/%s/issues/%d/comments", req.Repo, req.PRNumber), payload)
+			return err
+		}
 		args := []string{"pr", "comment", strconv.Itoa(req.PRNumber), "--repo", req.Repo, "--body", commentBody}
 		_, err := runGH(ctx, ghBin, token, args, nil)
 		return err
 	case OutputPRReview, OutputSuggest:
 		if req.PRNumber <= 0 {
 			return fmt.Errorf("repo and prNumber are required to post output %q", req.Output)
-		}
-		args := []string{
-			"api",
-			fmt.Sprintf("repos/%s/pulls/%d/reviews", req.Repo, req.PRNumber),
-			"--method", "POST",
-			"--input", "-",
 		}
 		validLines := loadPRDiffLines(ctx, req.Workspace, req.BaseRef)
 		inline, offDiff := partitionComments(res.Comments, validLines)
@@ -173,6 +195,37 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 			return err
 		}
 
+		if p.brokerEnabled() {
+			reviewsPath := fmt.Sprintf("repos/%s/pulls/%d/reviews", req.Repo, req.PRNumber)
+			out, err := p.Broker.REST(ctx, "POST", reviewsPath, payload)
+			// On a non-2xx the broker client returns the raw body in out AND an
+			// error string carrying resp.Status; a GitHub 422 body ("Validation
+			// Failed") need not contain the literal 422, so match the error
+			// string too or the inline-comment-drop fallback never fires.
+			if err != nil && len(inlineGH) > 0 && (isHTTP422(out) || isHTTP422([]byte(err.Error()))) {
+				fallbackPayload, merr := json.Marshal(map[string]any{
+					"event":    mapEvent(res.Verdict),
+					"body":     appendSessionFooter(p.redactBody(SanitizeOutboundMarkdown(formatReviewMarkdown(res))), req.SessionID),
+					"comments": []map[string]any{},
+				})
+				if merr != nil {
+					return merr
+				}
+				_, err = p.Broker.REST(ctx, "POST", reviewsPath, fallbackPayload)
+			}
+			if err != nil {
+				return err
+			}
+			p.resolvePriorThreads(ctx, p.Broker, req, res)
+			return nil
+		}
+
+		args := []string{
+			"api",
+			fmt.Sprintf("repos/%s/pulls/%d/reviews", req.Repo, req.PRNumber),
+			"--method", "POST",
+			"--input", "-",
+		}
 		out, err := runGH(ctx, ghBin, token, args, payload)
 		if err != nil && len(inlineGH) > 0 && isHTTP422(out) {
 			fallbackPayload, merr := json.Marshal(map[string]any{
@@ -188,7 +241,7 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 		if err != nil {
 			return err
 		}
-		p.resolvePriorThreads(ctx, ghBin, token, req, res)
+		p.resolvePriorThreads(ctx, ghCLIAPI{ghBin: ghBin, token: token}, req, res)
 		return nil
 	default:
 		return fmt.Errorf("unsupported output mode %q", req.Output)
@@ -223,7 +276,7 @@ func isResolveForbiddenError(err error) bool {
 // to res.PendingResolvedThreadIds in order. Non-forbidden errors (e.g.
 // transient network/HTTP errors) do not short-circuit: subsequent threads are
 // still attempted and only failed allowlisted IDs are recorded.
-func (p *GhPoster) resolvePriorThreads(ctx context.Context, ghBin, token string, req Request, res *Result) {
+func (p *GhPoster) resolvePriorThreads(ctx context.Context, api ghAPI, req Request, res *Result) {
 	if req.Output != OutputPRReview && req.Output != OutputSuggest {
 		return
 	}
@@ -247,7 +300,7 @@ func (p *GhPoster) resolvePriorThreads(ctx context.Context, ghBin, token string,
 			continue
 		}
 		seen[id] = true
-		if err := resolveReviewThread(ctx, ghBin, token, id); err != nil {
+		if err := resolveReviewThread(ctx, api, id); err != nil {
 			if isResolveForbiddenError(err) {
 				_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not resolve review thread %s: %v (remaining allowlisted threads deferred to downstream resolution)\n", id, err)
 				res.PendingResolvedThreadIds = append(res.PendingResolvedThreadIds, id)
@@ -352,6 +405,17 @@ func (p *GhPoster) postThreadReplies(ctx context.Context, ghBin, token string, r
 			continue
 		}
 		apiPath := fmt.Sprintf("repos/%s/pulls/%d/comments/%s/replies", req.Repo, req.PRNumber, id)
+		if p.brokerEnabled() {
+			payload, merr := json.Marshal(map[string]any{"body": body})
+			if merr != nil {
+				_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not encode thread reply to comment %s: %v\n", id, merr)
+				continue
+			}
+			if _, err := p.Broker.REST(ctx, "POST", apiPath, payload); err != nil {
+				_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not post thread reply to comment %s: %v\n", id, err)
+			}
+			continue
+		}
 		if _, err := runGH(ctx, ghBin, token, []string{"api", apiPath, "--method", "POST", "-f", "body=" + body}, nil); err != nil {
 			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not post thread reply to comment %s: %v\n", id, err)
 		}
@@ -409,6 +473,10 @@ func (p *GhPoster) postReleaseDraft(ctx context.Context, ghBin, token string, re
 	}
 	notes = p.redactBody(SanitizeOutboundMarkdown(notes))
 
+	if p.brokerEnabled() {
+		return p.postReleaseDraftBroker(ctx, req, tag, title, notes)
+	}
+
 	viewArgs := []string{"release", "view", tag, "--repo", req.Repo, "--json", "isDraft"}
 	if out, err := runGH(ctx, ghBin, token, viewArgs, nil); err == nil {
 		var info struct {
@@ -427,6 +495,39 @@ func (p *GhPoster) postReleaseDraft(ctx context.Context, ghBin, token string, re
 
 	createArgs := []string{"release", "create", tag, "--repo", req.Repo, "--draft", "--verify-tag", "--title", title, "--notes-file", "-"}
 	_, err = runGH(ctx, ghBin, token, createArgs, []byte(notes+"\n"))
+	return err
+}
+
+// postReleaseDraftBroker is the EGR-15b broker-mode release-draft flow:
+// view the tag's release over the broker (GET is repo-scoped in every
+// mode), refuse to touch published releases, PATCH an existing draft, or
+// POST a new draft release (the broker's release policy requires draft:
+// true and never allows republishing).
+func (p *GhPoster) postReleaseDraftBroker(ctx context.Context, req Request, tag, title, notes string) error {
+	out, err := p.Broker.REST(ctx, "GET", fmt.Sprintf("repos/%s/releases/tags/%s", req.Repo, tag), nil)
+	if err == nil {
+		var rel struct {
+			ID    int64 `json:"id"`
+			Draft bool  `json:"draft"`
+		}
+		if jerr := json.Unmarshal(out, &rel); jerr != nil {
+			return fmt.Errorf("parsing release view response for %q: %w", tag, jerr)
+		}
+		if !rel.Draft {
+			return fmt.Errorf("refusing to overwrite published release %q", tag)
+		}
+		payload, merr := json.Marshal(map[string]any{"draft": true, "title": title, "body": notes + "\n"})
+		if merr != nil {
+			return merr
+		}
+		_, err = p.Broker.REST(ctx, "PATCH", fmt.Sprintf("repos/%s/releases/%d", req.Repo, rel.ID), payload)
+		return err
+	}
+	payload, merr := json.Marshal(map[string]any{"tag_name": tag, "draft": true, "name": title, "body": notes + "\n"})
+	if merr != nil {
+		return merr
+	}
+	_, err = p.Broker.REST(ctx, "POST", fmt.Sprintf("repos/%s/releases", req.Repo), payload)
 	return err
 }
 

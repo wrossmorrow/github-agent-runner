@@ -48,13 +48,28 @@ func main() {
 		protectedBranches = *cfg.ProtectedBranches
 	}
 
+	// EGR-15b (issue #352): when the render opts into the github-auth broker
+	// (spec.agent.githubBroker / --gh-broker), the agent container carries no
+	// gh-token mount and AGENTRUNNER_GH_BROKER_URL points at the broker's
+	// plain-HTTP loopback listener. All posting and read-only pre-fetches then
+	// ride the broker; AGENTRUNNER_GH_TOKEN_FILE is unused in this mode.
+	poster := &review.GhPoster{
+		ProtectedBranches: protectedBranches,
+		Redactor:          review.NewSecretRedactor(cfg),
+	}
+	if brokerURL := strings.TrimSpace(os.Getenv("AGENTRUNNER_GH_BROKER_URL")); brokerURL != "" {
+		broker, err := review.NewGHBrokerClient(brokerURL)
+		if err != nil {
+			log.Fatalf("invalid AGENTRUNNER_GH_BROKER_URL: %v", err)
+		}
+		poster.Broker = broker
+	} else {
+		poster.TokenFile = tokenFile
+	}
+
 	runner := &review.Runner{
 		Config: cfg,
-		Poster: &review.GhPoster{
-			TokenFile:         tokenFile,
-			ProtectedBranches: protectedBranches,
-			Redactor:          review.NewSecretRedactor(cfg),
-		},
+		Poster: poster,
 	}
 
 	srv := &http.Server{

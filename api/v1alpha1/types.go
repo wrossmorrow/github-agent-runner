@@ -172,6 +172,23 @@ type AgentSpec struct {
 	// remain protected only by the 127.0.0.1 bind and the pod network boundary
 	// (legacy behavior).
 	RunAuthSecretRef *SecretRef `json:"runAuthSecretRef,omitempty"`
+
+	// GitHubBroker opts the deployment into the EGR-15b GitHub broker
+	// rewiring (issue #352): the render drops the agent container's gh-token
+	// mount, points the agent at the in-pod gh-broker over loopback
+	// (AGENTRUNNER_GH_BROKER_URL), and wires GH_BROKER_MODE into the
+	// github-auth sidecar so gh/git traffic is brokered instead of carrying a
+	// minted token file into the agent container. Opt-in only: with the field
+	// unset (and the controller --gh-broker flag off) the render is
+	// byte-identical to the pre-broker shape.
+	GitHubBroker *bool `json:"githubBroker,omitempty"`
+}
+
+// GitHubBrokerEnabled reports whether the deployment opts into the GitHub
+// broker render (spec.agent.githubBroker: true). Unset and explicit false
+// both select the byte-identical legacy render.
+func (s AgentSpec) GitHubBrokerEnabled() bool {
+	return s.GitHubBroker != nil && *s.GitHubBroker
 }
 
 // EgressSpec selects the agent egress mode rendered alongside the runner.

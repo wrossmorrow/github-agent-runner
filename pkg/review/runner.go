@@ -646,18 +646,30 @@ func fetchPriorBotThreads(ctx context.Context, poster Poster, req Request, logOu
 	}
 	ghBin := "gh"
 	var token string
+	var broker *GHBrokerClient
 	if ghPoster, ok := poster.(*GhPoster); ok {
 		if ghPoster.GHBin != "" {
 			ghBin = ghPoster.GHBin
 		}
-		if tok, err := ghPoster.readToken(); err == nil {
-			token = strings.TrimSpace(tok)
+		// EGR-15b: broker mode pre-fetches through the broker; no token read
+		// (the agent container has no gh-token mount in broker-on renders).
+		broker = ghPoster.Broker
+		if broker == nil {
+			if tok, err := ghPoster.readToken(); err == nil {
+				token = strings.TrimSpace(tok)
+			}
 		}
 	}
-	if token == "" {
+	if broker == nil && token == "" {
 		return nil
 	}
-	threads, err := fetchUnresolvedBotThreads(ctx, ghBin, token, req.Repo, req.PRNumber)
+	var threads []ReviewThread
+	var err error
+	if broker != nil {
+		threads, err = fetchUnresolvedBotThreadsBroker(ctx, broker, req.Repo, req.PRNumber)
+	} else {
+		threads, err = fetchUnresolvedBotThreads(ctx, ghBin, token, req.Repo, req.PRNumber)
+	}
 	if err != nil {
 		if logOut != nil {
 			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not fetch unresolved bot review threads: %v (continuing without them)\n", err)
@@ -711,7 +723,25 @@ func prefetchPriorReviewCommentIDs(ctx context.Context, poster Poster, req Reque
 		return nil
 	}
 	ghBin, token := "gh", ""
-	if resolver, ok := poster.(ghBinTokenResolver); ok {
+	broker, _ := poster.(*GhPoster)
+	if broker != nil {
+		ghBin, token = broker.ghBinToken()
+		// EGR-15b: broker mode rides the broker's repo-pinned REST GETs; the
+		// token is minted inside github-auth and never read client-side.
+		if broker.Broker != nil {
+			ids, err := fetchLatestReviewCommentIDsBroker(ctx, broker.Broker, req.Repo, req.PRNumber)
+			if err != nil {
+				if logOut != nil {
+					_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not fetch latest review comment IDs: %v (continuing without an allowlist)\n", err)
+				}
+				return nil
+			}
+			if len(ids) > 0 && logOut != nil {
+				_, _ = fmt.Fprintf(logOut, "agentrunner: found %d inline comment ID(s) from the latest review for PR #%d\n", len(ids), req.PRNumber)
+			}
+			return ids
+		}
+	} else if resolver, ok := poster.(ghBinTokenResolver); ok {
 		ghBin, token = resolver.ghBinToken()
 	}
 	if token == "" {

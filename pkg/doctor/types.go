@@ -209,6 +209,15 @@ type Options struct {
 	// hosting the egress-sink. A namespace embedded in a cluster-scoped
 	// EgressSinkAddress (<svc>.<ns>.svc...) wins over this value.
 	EgressSinkNamespace string
+	// GitHubBroker mirrors the controller/render --gh-broker flag
+	// (EGR-15b, issue #352). When set, doctor verifies the broker rewiring
+	// of every matching deployment's live AutoscalingRunnerSet: the agent
+	// container must not mount gh-token and must carry
+	// AGENTRUNNER_GH_BROKER_URL, and the github-auth sidecar must carry
+	// GH_BROKER_MODE (broker-capable image wiring) plus the repo-pinned
+	// GITHUB_REPO_NAME. Deployments carrying spec.agent.githubBroker: true
+	// are verified even when the mirror flag is unset.
+	GitHubBroker bool
 }
 
 // CmdRunner executes external CLI commands (`gh`, `kubectl`) for inspection.

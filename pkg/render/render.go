@@ -32,8 +32,16 @@ const (
 	DefaultARCControllerNamespace = "arc-systems"
 	DefaultARCControllerSA        = "arc-gha-rs-controller"
 	DefaultAgentRunnerPort        = 8788
-	DefaultEgressProxyPort        = 10000
-	DefaultEgressProctorAddress   = "agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443"
+	// DefaultGHBrokerPort is the loopback port the in-pod gh-broker
+	// (cmd/gh-broker) listens on in the github-auth sidecar
+	// (GH_BROKER_ADDR default). Broker-on renders point the agent at
+	// http://127.0.0.1:<DefaultGHBrokerPort> via AGENTRUNNER_GH_BROKER_URL;
+	// plain HTTP on loopback is deliberate (issue #352 decision record in
+	// docs/SECURITY.md): the pod netns is the trust boundary, so no TLS and
+	// no privileged port are involved.
+	DefaultGHBrokerPort         = 8585
+	DefaultEgressProxyPort      = 10000
+	DefaultEgressProctorAddress = "agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443"
 	// DefaultEgressProctorCAConfigMap is the ConfigMap name (in each runner
 	// namespace) holding the proctor TLS CA bundle (ca.crt): the name
 	// agentrunner-envoyegress v0.2.0 distributes per caller namespace
@@ -425,6 +433,14 @@ type Options struct {
 	// egressGateSelectorNamespace so the rule can never disagree about where
 	// the sink lives).
 	EgressSinkNamespace string
+	// GitHubBroker opts every render into the EGR-15b GitHub broker
+	// rewiring (--gh-broker): the agent container's gh-token mount is
+	// dropped, the agent is pointed at the in-pod gh-broker loopback URL
+	// (AGENTRUNNER_GH_BROKER_URL), and GH_BROKER_MODE is wired into the
+	// github-auth sidecar. A deployment can also opt in on its own via
+	// spec.agent.githubBroker. Off by default: broker-off renders stay
+	// byte-identical (gh-token stays mounted read-only into the agent).
+	GitHubBroker bool
 }
 
 func (o Options) withDefaults() Options {
@@ -685,6 +701,35 @@ func effectiveMode(dep *v1alpha1.AgenticRunnerDeployment) string {
 	return v1alpha1.AgentModeReadOnly
 }
 
+// ghBrokerEnabledFor reports whether a deployment's render opts into the
+// EGR-15b GitHub broker rewiring: the operator-level --gh-broker flag
+// (Options.GitHubBroker) or the deployment's own spec.agent.githubBroker.
+// Both default off; broker-off renders stay byte-identical.
+func ghBrokerEnabledFor(dep *v1alpha1.AgenticRunnerDeployment, opts Options) bool {
+	return opts.GitHubBroker || dep.Spec.Agent.GitHubBrokerEnabled()
+}
+
+// ghBrokerURL is the loopback URL the agent-side gh-shim/agentrunnerd
+// present to the in-pod gh-broker. Plain HTTP on 127.0.0.1 is deliberate:
+// the pod netns is the trust boundary and the broker's only listener
+// (docs/SECURITY.md, issue #352 decision record).
+func ghBrokerURL() string {
+	return fmt.Sprintf("http://127.0.0.1:%d", DefaultGHBrokerPort)
+}
+
+// ghBrokerModeFor derives the broker capability mode (GH_BROKER_MODE, see
+// cmd/gh-broker's ParseMode) from the deployment's effective agent mode:
+// write-branch allows git-receive-pack pushes and PR creation (write); read-only
+// and suggest stay read-only. Release mode (draft-release endpoints) has no
+// deployment-level agent mode yet; a release-draft deployment gets it by
+// running with GH_BROKER_MODE=release until such a mode exists.
+func ghBrokerModeFor(dep *v1alpha1.AgenticRunnerDeployment) string {
+	if effectiveMode(dep) == v1alpha1.AgentModeWriteBranch {
+		return "write"
+	}
+	return "read-only"
+}
+
 // Render validates dep and tc and builds the complete Kubernetes resource bundle.
 func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToolchain, opts Options) (*Bundle, error) {
 	if dep == nil || tc == nil {
@@ -698,6 +743,9 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 	}
 	if dep.Spec.ToolchainRef.Name != tc.Metadata.Name {
 		return nil, fmt.Errorf("deployment references toolchain %q, got %q", dep.Spec.ToolchainRef.Name, tc.Metadata.Name)
+	}
+	if ghBrokerEnabledFor(dep, opts) && extractRepoName(dep.Spec.Runner.GitHubConfigURL) == "" {
+		return nil, fmt.Errorf("github broker mode requires a repo-level spec.runner.githubConfigUrl (owner/repo) so the gh-broker can pin its repo allowlist")
 	}
 	var buildCacheName string
 	if dep.Spec.BuildCacheRef != nil {
@@ -1819,6 +1867,7 @@ func buildAutoscalingRunnerSet(
 	dynamic := dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic
 	extProcUDS := dynamic && !extProcTCPEnabled(dep)
 	envoyBootstrapCMName := dep.Metadata.Name + "-envoy-bootstrap"
+	brokerOn := ghBrokerEnabledFor(dep, opts)
 
 	volumes := []K8sObject{
 		{"name": "work", "emptyDir": K8sObject{}},
@@ -1899,6 +1948,18 @@ func buildAutoscalingRunnerSet(
 		},
 	)
 
+	// EGR-15b: broker-on renders point the agent's gh-shim and agentrunnerd
+	// at the in-pod gh-broker over plain-HTTP loopback. The loopback address
+	// is already inside the rendered NO_PROXY set, so the broker URL is
+	// dialed directly (never through envoy). Broker-off renders gain nothing
+	// here and stay byte-identical.
+	if brokerOn {
+		agentEnv = append(agentEnv, K8sObject{
+			"name":  "AGENTRUNNER_GH_BROKER_URL",
+			"value": ghBrokerURL(),
+		})
+	}
+
 	// EGR-14a: AGENT_GATEWAY_TOKEN / SESSION_SINK_TOKEN /
 	// AGENTRUNNER_MCP_TOKEN_* env vars are no longer rendered: those tokens
 	// ride the envoy credential-injection proxy (see
@@ -1915,9 +1976,16 @@ func buildAutoscalingRunnerSet(
 
 	agentMounts := []K8sObject{
 		{"name": "work", "mountPath": SharedWorkPath},
-		{"name": "gh-token", "mountPath": "/tokens", "readOnly": true},
-		{"name": "agent-config", "mountPath": "/etc/agentrunner", "readOnly": true},
 	}
+	// EGR-15b: broker-off keeps the gh-token (minted GitHub token) mount in
+	// the agent container; broker-on drops it — the token stays behind in
+	// github-auth (whose readiness probe still gates on /tokens/token) and
+	// gh/git traffic rides the broker instead. Slice order keeps the
+	// broker-off render byte-identical.
+	if !brokerOn {
+		agentMounts = append(agentMounts, K8sObject{"name": "gh-token", "mountPath": "/tokens", "readOnly": true})
+	}
+	agentMounts = append(agentMounts, K8sObject{"name": "agent-config", "mountPath": "/etc/agentrunner", "readOnly": true})
 
 	// Optional run-token auth (spec.agent.runAuthSecretRef): mount the Secret
 	// read-only into both `agent` (agentrunnerd verifies the bearer token) and
@@ -2111,6 +2179,12 @@ func buildAutoscalingRunnerSet(
 	}
 	if repoName := extractRepoName(dep.Spec.Runner.GitHubConfigURL); repoName != "" {
 		ghAuthEnv = append(ghAuthEnv, K8sObject{"name": "GITHUB_REPO_NAME", "value": repoName})
+	}
+	if brokerOn {
+		// EGR-15b: wire the broker capability mode into the github-auth
+		// sidecar (GH_BROKER_MODE, cmd/gh-broker). Render already validated
+		// that GITHUB_REPO_NAME resolved (broker repo pinning is required).
+		ghAuthEnv = append(ghAuthEnv, K8sObject{"name": "GH_BROKER_MODE", "value": ghBrokerModeFor(dep)})
 	}
 	if opts.egressGateEnabled() {
 		// EGR-01 (1B-Gate): github-auth mints tokens with plain curl to

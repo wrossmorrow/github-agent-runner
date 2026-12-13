@@ -44,6 +44,7 @@ func main() {
 	egressGateDNSServers := flag.String("egress-gate-dns-servers", "", "Comma-separated cluster DNS resolver IPs (mirror of the controller/render --egress-gate-dns-servers flag, EGR-03) pinned as dnsConfig.nameservers on gated runner pods. When set, the k8s.egress_gate.dns_lockdown.* check verifies the live ARS pods carry these exact nameservers; when unset it only requires the list to be non-empty.")
 	egressSinkAddress := flag.String("egress-sink-address", "", "mirror of the controller/render --egress-sink-address flag: host:port of the optional Envoy ALS (AccessLogService) egress sink (docs/notes/future-addons.md §3.4). Empty disables the sink (default off, fail-open).")
 	egressSinkNamespace := flag.String("egress-sink-namespace", render.DefaultEgressSinkNamespace, "Namespace hosting the egress-sink (mirror of the controller/render flag). A namespace embedded in a cluster-scoped --egress-sink-address (<svc>.<ns>.svc) wins over this flag.")
+	ghBroker := flag.Bool("gh-broker", false, "mirror of the controller/render --gh-broker flag (EGR-15b, issue #352): when set, doctor verifies the broker rewiring of every matching deployment's live AutoscalingRunnerSet (no gh-token mount on agent, AGENTRUNNER_GH_BROKER_URL present on agent, GH_BROKER_MODE + repo-pinned GITHUB_REPO_NAME on the github-auth sidecar). Deployments carrying spec.agent.githubBroker: true are verified even when this flag is unset.")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -139,6 +140,7 @@ func main() {
 		EgressGateDNSServers:     splitCSV(*egressGateDNSServers),
 		EgressSinkAddress:        *egressSinkAddress,
 		EgressSinkNamespace:      *egressSinkNamespace,
+		GitHubBroker:             *ghBroker,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agentrunner-doctor: %v\n", err)
