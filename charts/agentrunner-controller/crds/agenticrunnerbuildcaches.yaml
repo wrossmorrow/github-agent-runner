@@ -93,10 +93,9 @@ spec:
                               type: string
                               default: token
                         authScheme:
-                          description: Authorization header scheme injected by Envoy credential_injector when authSecretRef is set (bearer -> 'Bearer ', basic -> 'Basic ', raw -> no prefix)
+                          description: Authorization header scheme injected by Envoy credential_injector when authSecretRef is set (bearer -> 'Bearer ', basic -> 'Basic ', raw -> no prefix); defaults to bearer when unset
                           type: string
                           enum: [bearer, basic, raw]
-                          default: bearer
                 subPath:
                   description: Optional relative subPath within the volume mounted at /home/runner/_work/_cache
                   type: string
