@@ -285,7 +285,7 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 	}
 	checkEgressPolicyConfig(kc, opts, report)
 	checkEgressGate(kc, matching, opts, report)
-	checkEgressGateExternalEndpoints(matching, opts, report)
+	checkEgressGateExternalEndpoints(kc, matching, opts, report)
 	checkEgressGateCredentialedEndpoints(kc, matching, opts, report)
 	checkEgressGateNetpol(kc, opts, report)
 	checkEgressGateDNSLockdown(kc, matching, opts, report)
@@ -1117,7 +1117,7 @@ func classifyExternalNon443Endpoint(raw string) (port string, implicit bool, ok 
 // never FAIL: the in-cluster/external classification is a Service-FQDN shape
 // heuristic, DNS resolution from doctor's host is best-effort/noisy, and an
 // operator can legitimately widen the gate's --allowed-ports.
-func checkEgressGateExternalEndpoints(deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
+func checkEgressGateExternalEndpoints(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
 	if strings.TrimSpace(opts.EgressGateAddress) == "" {
 		return
 	}
@@ -1132,6 +1132,18 @@ func checkEgressGateExternalEndpoints(deps []v1alpha1.AgenticRunnerDeployment, o
 				continue
 			}
 			endpoints = append(endpoints, endpoint{label: fmt.Sprintf("spec.agent.mcpServers[%d].url", i), raw: mcp.URL})
+		}
+		if kc != nil && dep.Spec.BuildCacheRef != nil && strings.TrimSpace(dep.Spec.BuildCacheRef.Name) != "" {
+			name := strings.TrimSpace(dep.Spec.BuildCacheRef.Name)
+			if out, _, err := kc.kubectl("get", "agenticrunnerbuildcache", name, "-n", dep.Metadata.Namespace, "-o", "json"); err == nil {
+				var cache v1alpha1.AgenticRunnerBuildCache
+				if json.Unmarshal(out, &cache) == nil && cache.Spec.Remote != nil && cache.Spec.Remote.HTTP != nil && strings.TrimSpace(cache.Spec.Remote.HTTP.Endpoint) != "" {
+					endpoints = append(endpoints, endpoint{
+						label: fmt.Sprintf("buildCacheRef[%s].remote.http.endpoint", name),
+						raw:   cache.Spec.Remote.HTTP.Endpoint,
+					})
+				}
+			}
 		}
 		for _, ep := range endpoints {
 			port, implicit, ok := classifyExternalNon443Endpoint(ep.raw)

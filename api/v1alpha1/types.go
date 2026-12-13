@@ -808,7 +808,7 @@ func validateURL(raw, field string) error {
 	}
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("%s must be a valid http(s) URL: %q", field, raw)
+		return fmt.Errorf("%s must be a valid http(s) URL", field)
 	}
 	return nil
 }
