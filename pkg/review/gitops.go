@@ -48,17 +48,32 @@ func neutralGitConfigArgs(workspace string) []string {
 // on every diff-family invocation.
 var noExtDiffArgs = []string{"--no-ext-diff", "--no-textconv"}
 
+// gitOptionTakesValue reports whether a git option consumes a separate value
+// argument (the way git itself parses `-c <value>`, `-C <dir>`, ...). Both
+// gitSubcommand and the buildGitArgs splice loop must skip the option's value
+// so it is never mistaken for the subcommand token (EGR-13b review: a future
+// caller passing `-C <dir>`/`--git-dir`/`--work-tree`/`--namespace` before the
+// subcommand would otherwise silently disable the --no-ext-diff splice and the
+// GIT_OPTIONAL_LOCKS classification).
+func gitOptionTakesValue(a string) bool {
+	switch a {
+	case "-c", "--config-env", "-C", "--git-dir", "--work-tree", "--namespace":
+		return true
+	}
+	return false
+}
+
 // gitSubcommand returns the first argument that is not an option (the
-// subcommand), skipping `-c <value>` pairs the way git itself does. It returns
-// "" when no subcommand is present.
+// subcommand), skipping option/value pairs the way git itself does. It
+// returns "" when no subcommand is present.
 func gitSubcommand(args []string) string {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if !strings.HasPrefix(a, "-") {
 			return a
 		}
-		// -c/--config take a separate value argument; skip it.
-		if a == "-c" || a == "--config-env" {
+		// The option takes a separate value argument; skip it.
+		if gitOptionTakesValue(a) {
 			i++
 		}
 	}
@@ -93,9 +108,9 @@ func buildGitArgs(workspace string, args []string) []string {
 					spliced = append(spliced, noExtDiffArgs...)
 				}
 				splicedFlag = true
-			} else if a == "-c" || a == "--config-env" {
+			} else if gitOptionTakesValue(a) {
 				// The option takes a separate value argument: append it too so
-				// the caller's `-c <value>` pair survives intact (EGR-13b
+				// the caller's option/value pair survives intact (EGR-13b
 				// review). Note the residual corner: after the subcommand a
 				// `-c` token is git's diff combined flag taking a <rev>, not a
 				// config pair; appending the value keeps the argv valid either
@@ -153,8 +168,12 @@ func remoteURLHost(raw string) (string, bool) {
 // tag.gpgsign, filter.* clean/smudge/process, merge.*.driver/required,
 // credential.helper, url.*.insteadOf/pushInsteadOf, protocol.ext.*), when a
 // remote url/pushurl dials a non-github.com host, http.proxy /
-// remote.*.proxy / http.ssl* override the transport, or `.git` itself is a
-// symlink or gitfile (mirroring the action.yml EGR-13a guard). All violations wrap
+// remote.*.proxy / http.ssl* override the transport, truthy or not
+// extensions.worktreeConfig (which activates .git/config.worktree as a second
+// source of effective-config entries, EGR-13b review), or `.git` itself is a
+// symlink or gitfile (mirroring the action.yml EGR-13a guard). `.git/config.worktree`
+// is additionally scanned with the same key rules whenever it exists, so
+// pre-existing worktree configs are covered too. All violations wrap
 // ErrBlocked so they surface as BLOCKED runs rather than crashes.
 func validateGitDirConfig(ctx context.Context, workspace string) error {
 	if strings.TrimSpace(workspace) == "" {
@@ -173,17 +192,36 @@ func validateGitDirConfig(ctx context.Context, workspace string) error {
 		return fmt.Errorf("%w: %s is a gitfile (not a git directory); refusing to mutate git state", ErrBlocked, gitPath)
 	}
 
-	configPath := filepath.Join(gitPath, "config")
-	if _, err := os.Stat(configPath); err != nil {
-		if os.IsNotExist(err) {
-			// No repo config to validate beyond the symlink/gitfile checks above.
-			return nil
+	// git merges .git/config and (when extensions.worktreeConfig is set, or
+	// in newer git whenever the file exists) .git/config.worktree into the
+	// effective config; a planted entry in either file can execute code or
+	// redirect the push (EGR-13b review). validateGitConfigEntry rejects
+	// extensions.worktreeConfig outright, and config.worktree is scanned
+	// with the same key rules whenever it exists so pre-existing worktree
+	// configs never reach a mutation unvalidated.
+	for _, name := range []string{"config", "config.worktree"} {
+		configPath := filepath.Join(gitPath, name)
+		if _, err := os.Stat(configPath); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			// Any other stat failure (EACCES, ELOOP, ...) fails closed: an
+			// unreadable or unusable config cannot be validated, and the rest
+			// of this function is deliberately fail-closed (EGR-13b review).
+			return fmt.Errorf("%w: inspecting %s: %w", ErrBlocked, configPath, err)
 		}
-		// Any other stat failure (EACCES, ELOOP, ...) fails closed: an
-		// unreadable or unusable config cannot be validated, and the rest of
-		// this function is deliberately fail-closed (EGR-13b review).
-		return fmt.Errorf("%w: inspecting %s: %w", ErrBlocked, configPath, err)
+		if err := scanGitConfigFile(ctx, workspace, configPath, ".git/"+name); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+// scanGitConfigFile fail-closed validates a single git config file
+// (`.git/config` or `.git/config.worktree`) against the planted-key rules of
+// validateGitConfigEntry and the remote URL host rules; label is the config
+// file's workspace-relative path used in error messages.
+func scanGitConfigFile(ctx context.Context, workspace, configPath, label string) error {
 	out, err := runGit(ctx, workspace, "", "config", "--file", configPath, "--list")
 	if err != nil {
 		return fmt.Errorf("%w: reading %s: %w", ErrBlocked, configPath, err)
@@ -195,7 +233,7 @@ func validateGitDirConfig(ctx context.Context, workspace string) error {
 		}
 		key = strings.ToLower(strings.TrimSpace(key))
 		if why, bad := validateGitConfigEntry(key, strings.TrimSpace(value)); bad {
-			return fmt.Errorf("%w: .git/config sets %s (%s); refusing to mutate git state", ErrBlocked, key, why)
+			return fmt.Errorf("%w: %s sets %s (%s); refusing to mutate git state", ErrBlocked, label, key, why)
 		}
 	}
 
@@ -224,7 +262,7 @@ func validateGitDirConfig(ctx context.Context, workspace string) error {
 			continue
 		}
 		if host, hasHost := remoteURLHost(strings.TrimSpace(value)); hasHost && host != githubHost {
-			return fmt.Errorf("%w: remote %s %s %q targets non-github.com host %q; refusing to mutate git state", ErrBlocked, strings.TrimSuffix(strings.TrimPrefix(key, "remote."), urlKind), urlKind, strings.TrimSpace(value), host)
+			return fmt.Errorf("%w: remote %s %s %q in %s targets non-github.com host %q; refusing to mutate git state", ErrBlocked, strings.TrimSuffix(strings.TrimPrefix(key, "remote."), urlKind), urlKind, strings.TrimSpace(value), label, host)
 		}
 	}
 	return nil
@@ -242,6 +280,15 @@ func validateGitConfigEntry(key, value string) (string, bool) {
 	// includes are rejected outright and included config never reaches a run.
 	if key == "include.path" || strings.HasPrefix(key, "includeif.") {
 		return "include directives smuggle unvalidated config past this check", true
+	}
+	// extensions.worktreeConfig makes git read .git/config.worktree into the
+	// effective config too (EGR-13b review: a planted gpg.program, filter
+	// driver, or url.insteadOf there was verified to execute/redirect on the
+	// mutation paths). Rejected outright like include.*; config.worktree is
+	// additionally scanned with the same key rules whenever it exists, so
+	// pre-existing worktree configs are covered as well.
+	if key == "extensions.worktreeconfig" {
+		return "extensions.worktreeConfig activates a second config file merged into the effective config", true
 	}
 	switch key {
 	case "core.fsmonitor":

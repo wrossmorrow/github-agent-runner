@@ -1826,6 +1826,54 @@ func TestValidateGitDirConfig(t *testing.T) {
 			},
 			wantBlocked: true,
 		},
+		{
+			// extensions.worktreeConfig activates .git/config.worktree in the
+			// effective config (EGR-13b review: a planted gpg.program/filter/
+			// insteadOf there was verified to execute/redirect); rejected like
+			// include.*, regardless of value.
+			name: "planted extensions.worktreeConfig",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "extensions.worktreeConfig", "true")
+			},
+			wantBlocked: true,
+		},
+		{
+			// config.worktree is scanned with the same rules as .git/config
+			// whenever it exists (EGR-13b review).
+			name: "planted filter driver in config.worktree",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config.worktree", "filter.evil.clean", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted gpg.program in config.worktree",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config.worktree", "gpg.program", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted insteadOf redirect in config.worktree",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config.worktree", "url.https://attacker.example/.insteadOf", "https://github.com/")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted non-github pushurl in config.worktree",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "remote", "set-url", "origin", "https://github.com/org/repo.git")
+				runTestGit(t, w, "config", "--file", ".git/config.worktree", "remote.origin.pushurl", "https://gitlab.com/evil/repo.git")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "benign config.worktree passes",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config.worktree", "user.email", "bot@example.com")
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1953,6 +2001,13 @@ func TestGitSubcommand(t *testing.T) {
 		{[]string{"-c", "user.name=x", "rebase", "FETCH_HEAD"}, "rebase"},
 		{[]string{"-c", "user.name=x", "-c", "user.email=y@z", "commit", "-m", "msg"}, "commit"},
 		{[]string{"diff", "--name-only", "main...HEAD"}, "diff"},
+		// Global options with value arguments must not be mistaken for the
+		// subcommand (EGR-13b review: INFO finding).
+		{[]string{"-C", "/workspace", "status", "--porcelain"}, "status"},
+		{[]string{"--git-dir", "/workspace/.git", "rev-parse", "HEAD"}, "rev-parse"},
+		{[]string{"--work-tree", "/workspace", "add", "-A"}, "add"},
+		{[]string{"--namespace", "ns", "rev-parse", "HEAD"}, "rev-parse"},
+		{[]string{"--namespace"}, ""},
 		{[]string{"-c"}, ""},
 		{nil, ""},
 	}
@@ -1994,6 +2049,7 @@ func TestBuildGitArgsSplicesNoExtDiffFlags(t *testing.T) {
 		{"plain diff", []string{"diff", "--name-only", "main...HEAD"}},
 		{"diff with trailing pathspec separator", []string{"diff", "--name-only", "main...HEAD", "--", "pkg/"}},
 		{"diff with leading -c option", []string{"-c", "core.pager=cat", "diff", "--name-only", "HEAD", "--", "."}},
+		{"diff with leading -C option", []string{"-C", "/workspace", "diff", "--name-only", "HEAD"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

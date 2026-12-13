@@ -208,6 +208,15 @@ func captureDirtyWorkdirPatch(ctx context.Context, workspace string, maxBytes in
 	}
 	indexFile := filepath.Join(tmpDir, "index")
 
+	// EGR-13b review: `git add` executes planted clean/smudge filters from
+	// .git/config (and config.worktree), so the staging side needs the same
+	// .git validation as the commit/push path. Keep the archive's fail-open
+	// posture: warn and skip the patch rather than failing the run.
+	if err := validateGitDirConfig(ctx, workspace); err != nil {
+		warn(fmt.Errorf("validating .git state before staging: %w", err))
+		return nil, baseSHA
+	}
+
 	// Stage everything into the temp index without touching the real one,
 	// excluding the telemetry collector's metrics.jsonl artifact.
 	if _, err := runPatchGitWithEnv(ctx, workspace, []string{
