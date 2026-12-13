@@ -183,39 +183,40 @@ var safeBody = mustJSON(map[string]any{"body": "lgtm, ship it"})
 
 var matrixCases = []matrixCase{
 	// Reads: allowed in every mode, repo-pinned.
-	{"get repo", http.MethodGet, "/repos/octo/cats", "", modes(ModeReadOnly, ModeWrite, ModeRelease)},
-	{"get repo subpath", http.MethodGet, "/repos/octo/cats/issues/5/comments", "", modes(ModeReadOnly, ModeWrite, ModeRelease)},
-	{"get repo with query", http.MethodGet, "/repos/octo/cats/pulls?state=open", "", modes(ModeReadOnly, ModeWrite, ModeRelease)},
+	{"get repo", http.MethodGet, "/repos/octo/cats", "", modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft)},
+	{"get repo subpath", http.MethodGet, "/repos/octo/cats/issues/5/comments", "", modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft)},
+	{"get repo with query", http.MethodGet, "/repos/octo/cats/pulls?state=open", "", modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft)},
 	{"get cross-owner repo", http.MethodGet, "/repos/evil/cats", "", nil},
 	{"get cross-repo", http.MethodGet, "/repos/octo/dogs", "", nil},
 	{"get user endpoint", http.MethodGet, "/user", "", nil},
-	{"get releases list", http.MethodGet, "/repos/octo/cats/releases", "", modes(ModeReadOnly, ModeWrite, ModeRelease)},
+	{"get releases list", http.MethodGet, "/repos/octo/cats/releases", "", modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft)},
 
 	// Issue/PR comment + review endpoints: allowed in every mode (sanitized).
-	{"post issue comment", http.MethodPost, "/repos/octo/cats/issues/5/comments", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
-	{"patch issue comment", http.MethodPatch, "/repos/octo/cats/issues/comments/9", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
-	{"post pr line comment", http.MethodPost, "/repos/octo/cats/pulls/3/comments", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
-	{"post pr review", http.MethodPost, "/repos/octo/cats/pulls/3/reviews", mustJSON(map[string]any{"event": "COMMENT", "body": "ok"}), modes(ModeReadOnly, ModeWrite, ModeRelease)},
-	{"post pending review comment", http.MethodPost, "/repos/octo/cats/pulls/3/reviews/77/comments", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
-	{"post thread reply", http.MethodPost, "/repos/octo/cats/pulls/3/comments/55/replies", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
-	{"patch pr review", http.MethodPatch, "/repos/octo/cats/pulls/3/reviews/77", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
+	{"post issue comment", http.MethodPost, "/repos/octo/cats/issues/5/comments", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft)},
+	{"patch issue comment", http.MethodPatch, "/repos/octo/cats/issues/comments/9", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft)},
+	{"post pr line comment", http.MethodPost, "/repos/octo/cats/pulls/3/comments", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft)},
+	{"post pr review", http.MethodPost, "/repos/octo/cats/pulls/3/reviews", mustJSON(map[string]any{"event": "COMMENT", "body": "ok"}), modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft)},
+	{"post pending review comment", http.MethodPost, "/repos/octo/cats/pulls/3/reviews/77/comments", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft)},
+	{"post thread reply", http.MethodPost, "/repos/octo/cats/pulls/3/comments/55/replies", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft)},
+	{"patch pr review", http.MethodPatch, "/repos/octo/cats/pulls/3/reviews/77", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft)},
 
-	// PR creation: write/release only.
+	// PR creation: write/release only (release-draft is deliberately excluded).
 	{"create pr", http.MethodPost, "/repos/octo/cats/pulls",
 		mustJSON(map[string]any{"title": "t", "head": "b", "base": "main", "body": "ok"}),
 		modes(ModeWrite, ModeRelease)},
 
-	// Releases: release mode only, draft-only (PATCH also requires the
-	// target release to already be a draft — verified via a GET lookup).
+	// Releases: release/release-draft modes only, draft-only (PATCH also
+	// requires the target release to already be a draft — verified via a GET
+	// lookup).
 	{"create draft release", http.MethodPost, "/repos/octo/cats/releases",
 		mustJSON(map[string]any{"tag_name": "v1.0.0", "draft": true, "body": "notes"}),
-		modes(ModeRelease)},
+		modes(ModeRelease, ModeReleaseDraft)},
 	{"create published release blocked", http.MethodPost, "/repos/octo/cats/releases",
 		mustJSON(map[string]any{"tag_name": "v1.0.0", "draft": false, "body": "notes"}),
 		nil},
 	{"patch draft release", http.MethodPatch, "/repos/octo/cats/releases/42",
 		mustJSON(map[string]any{"draft": true, "body": "edited"}),
-		modes(ModeRelease)},
+		modes(ModeRelease, ModeReleaseDraft)},
 	{"republish release blocked", http.MethodPatch, "/repos/octo/cats/releases/42",
 		mustJSON(map[string]any{"draft": false}),
 		nil},
@@ -236,7 +237,7 @@ var matrixCases = []matrixCase{
 }
 
 func TestModeMatrix(t *testing.T) {
-	allModes := []Mode{ModeReadOnly, ModeWrite, ModeRelease}
+	allModes := []Mode{ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft}
 	for _, mode := range allModes {
 		t.Run(string(mode), func(t *testing.T) {
 			br, up, _, _ := newTestBroker(t, mode)
@@ -320,10 +321,10 @@ func TestGraphQLPolicy(t *testing.T) {
 	}{
 		{"thread query", http.MethodPost,
 			graphqlBody(graphqlThreadQuery, map[string]any{"owner": testOwner, "name": testRepo, "number": 3}),
-			modes(ModeReadOnly, ModeWrite, ModeRelease)},
+			modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft)},
 		{"thread query reformatted", http.MethodPost,
 			graphqlBody(reformattedThreadQuery(), map[string]any{"owner": testOwner, "name": testRepo}),
-			modes(ModeReadOnly, ModeWrite, ModeRelease)},
+			modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft)},
 		{"thread query cross-repo", http.MethodPost,
 			graphqlBody(graphqlThreadQuery, map[string]any{"owner": "evil", "name": testRepo}),
 			nil},
@@ -348,7 +349,7 @@ func TestGraphQLPolicy(t *testing.T) {
 		{"not json", http.MethodPost, "query=everything", nil},
 		{"get", http.MethodGet, "", nil},
 	}
-	for _, mode := range []Mode{ModeReadOnly, ModeWrite, ModeRelease} {
+	for _, mode := range []Mode{ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft} {
 		t.Run(string(mode), func(t *testing.T) {
 			br, up, _, _ := newTestBroker(t, mode)
 			// The broker verifies resolveReviewThread targets via a node(id:)
@@ -436,9 +437,10 @@ func TestGitSmartHTTP(t *testing.T) {
 		upPath string
 		query  string
 	}{
-		{"upload-pack refs", http.MethodGet, uploadRefs, modes(ModeReadOnly, ModeWrite, ModeRelease), "/octo/cats.git/info/refs", "git-upload-pack"},
-		{"upload-pack refs no .git suffix", http.MethodGet, "/git/octo/cats/info/refs?service=git-upload-pack", modes(ModeReadOnly, ModeWrite, ModeRelease), "/octo/cats.git/info/refs", "git-upload-pack"},
-		{"upload-pack post", http.MethodPost, "/git/octo/cats.git/git-upload-pack", modes(ModeReadOnly, ModeWrite, ModeRelease), "/octo/cats.git/git-upload-pack", ""},
+		{"upload-pack refs", http.MethodGet, uploadRefs, modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft), "/octo/cats.git/info/refs", "git-upload-pack"},
+		{"upload-pack refs no .git suffix", http.MethodGet, "/git/octo/cats/info/refs?service=git-upload-pack", modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft), "/octo/cats.git/info/refs", "git-upload-pack"},
+		{"upload-pack post", http.MethodPost, "/git/octo/cats.git/git-upload-pack", modes(ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft), "/octo/cats.git/git-upload-pack", ""},
+		// receive-pack (push): write/release only — release-draft is denied.
 		{"receive-pack refs", http.MethodGet, receiveRefs, modes(ModeWrite, ModeRelease), "/octo/cats.git/info/refs", "git-receive-pack"},
 		{"receive-pack post", http.MethodPost, "/git/octo/cats.git/git-receive-pack", modes(ModeWrite, ModeRelease), "/octo/cats.git/git-receive-pack", ""},
 		{"cross-repo", http.MethodGet, "/git/evil/cats.git/info/refs?service=git-upload-pack", nil, "", ""},
@@ -450,7 +452,7 @@ func TestGitSmartHTTP(t *testing.T) {
 		{"delete", http.MethodDelete, "/git/octo/cats.git/git-upload-pack", nil, "", ""},
 		{"empty service", http.MethodGet, "/git/octo/cats.git/info/refs", nil, "", ""},
 	}
-	for _, mode := range []Mode{ModeReadOnly, ModeWrite, ModeRelease} {
+	for _, mode := range []Mode{ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft} {
 		t.Run(string(mode), func(t *testing.T) {
 			br, up, _, _ := newTestBroker(t, mode)
 			for _, tc := range cases {
@@ -640,7 +642,7 @@ func TestBodySanitizationRejections(t *testing.T) {
 		{"pem key block", mustJSON(map[string]any{"body": "-----BEGIN RSA PRIVATE KEY-----\nZm9v\n-----END RSA PRIVATE KEY-----"})},
 		{"not json", "body=raw-text"},
 	}
-	for _, mode := range []Mode{ModeReadOnly, ModeWrite, ModeRelease} {
+	for _, mode := range []Mode{ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft} {
 		t.Run(string(mode), func(t *testing.T) {
 			br, up, _, _ := newTestBroker(t, mode)
 			for _, tc := range cases {
@@ -750,6 +752,8 @@ func TestParseMode(t *testing.T) {
 		{" READ-ONLY ", ModeReadOnly, false},
 		{"write", ModeWrite, false},
 		{"release", ModeRelease, false},
+		{"release-draft", ModeReleaseDraft, false},
+		{" RELEASE-DRAFT ", ModeReleaseDraft, false},
 		{"admin", "", true},
 	} {
 		got, err := ParseMode(tc.in)

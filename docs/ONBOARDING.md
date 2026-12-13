@@ -662,10 +662,13 @@ thin client of that surface. See the `EGR-15b`/`EGR-14b` rows and the Pitfall
   org-level URL because the broker pins its allowlist to one repo.
 - The broker capability mode defaults to the agent mode (write for
   write-branch, read-only otherwise) and can be overridden per deployment
-  with `spec.agent.githubBrokerMode: read-only|write|release`. Modes are
-  **cumulative**: `release` adds the draft-release endpoints on top of
-  `write`, so `release` on a read-only agent also grants broker-mediated
-  pushes and PR creation on the pinned repo. The mode is only honored when
+  with `spec.agent.githubBrokerMode: read-only|write|release|release-draft`.
+  Modes are **cumulative**: `release` adds the draft-release endpoints on top
+  of `write` (a legacy write-superset kept unchanged for existing
+  deployments), so `release` on a read-only agent also grants broker-mediated
+  pushes and PR creation on the pinned repo; `release-draft` adds only the
+  draft-release endpoints on top of `read-only` and is the least-privilege
+  choice for release-notes runners. The mode is only honored when
   the broker is enabled for the deployment (`spec.agent.githubBroker: true`
   or the controller `--gh-broker` flag); with the broker off, a configured
   `githubBrokerMode` is silently inert (legacy token-mount render).

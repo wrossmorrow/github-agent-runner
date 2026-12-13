@@ -26,7 +26,8 @@ import (
 
 // TestGHBrokerModeCRDSchema guards the spec.agent.githubBrokerMode schema in
 // both CRD copies: the enum must carry exactly the GH_BROKER_MODE vocabulary
-// (cmd/gh-broker's ParseMode: read-only, write, release) and must not carry
+// (cmd/gh-broker's ParseMode: read-only, write, release, release-draft) and
+// must not carry
 // an API-server default — unset means "derive from the agent mode" in
 // pkg/render, which a persisted default would defeat.
 func TestGHBrokerModeCRDSchema(t *testing.T) {
@@ -60,7 +61,7 @@ func TestGHBrokerModeCRDSchema(t *testing.T) {
 			if typ, _ := schema["type"].(string); typ != "string" {
 				t.Errorf("%s: expected githubBrokerMode type string, got %v", path, schema["type"])
 			}
-			want := []any{GHBrokerModeReadOnly, GHBrokerModeWrite, GHBrokerModeRelease}
+			want := []any{GHBrokerModeReadOnly, GHBrokerModeWrite, GHBrokerModeRelease, GHBrokerModeReleaseDraft}
 			got, _ := schema["enum"].([]any)
 			if !reflect.DeepEqual(got, want) {
 				t.Errorf("%s: expected githubBrokerMode enum %v, got %v", path, want, schema["enum"])

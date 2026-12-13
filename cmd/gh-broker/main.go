@@ -15,7 +15,12 @@
 //   - release: write plus draft-release endpoints: created releases must be
 //     drafts, and PATCH may only edit releases that are already drafts
 //     (verified server-side), so published releases can never be mutated
-//     or republished.
+//     or republished. Legacy write-superset mode, kept unchanged for
+//     existing deployments.
+//   - release-draft: read-only plus the same draft-release endpoints as
+//     release, without git-receive-pack pushes, PR creation, or
+//     review-thread resolution — the least-privilege mode for release-notes
+//     runners.
 //
 // Git traffic is proxied as smart-HTTP to https://github.com/<owner>/<repo>.git
 // with Basic (x-access-token:<token>) auth injected upstream-only; REST and

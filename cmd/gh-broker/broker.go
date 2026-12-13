@@ -26,13 +26,18 @@ import (
 // read-only is the default and the most restrictive; write adds branch
 // mutation (git-receive-pack, PR creation) and review-thread resolution;
 // release adds draft-release endpoints (created releases must be drafts;
-// PATCH may only edit releases that are already drafts).
+// PATCH may only edit releases that are already drafts) on top of the write
+// capabilities. release is therefore a legacy write-superset mode kept
+// unchanged for existing deployments; release-draft is the least-privilege
+// choice for release-notes runners: read-only plus draft-release endpoints,
+// with no git-receive-pack pushes, PR creation, or review-thread resolution.
 type Mode string
 
 const (
-	ModeReadOnly Mode = "read-only"
-	ModeWrite    Mode = "write"
-	ModeRelease  Mode = "release"
+	ModeReadOnly     Mode = "read-only"
+	ModeWrite        Mode = "write"
+	ModeRelease      Mode = "release"
+	ModeReleaseDraft Mode = "release-draft"
 )
 
 // ParseMode normalizes a GH_BROKER_MODE value. An empty value selects the
@@ -45,8 +50,10 @@ func ParseMode(s string) (Mode, error) {
 		return ModeWrite, nil
 	case string(ModeRelease):
 		return ModeRelease, nil
+	case string(ModeReleaseDraft):
+		return ModeReleaseDraft, nil
 	default:
-		return "", fmt.Errorf("unknown GH_BROKER_MODE %q (want read-only, write, or release)", s)
+		return "", fmt.Errorf("unknown GH_BROKER_MODE %q (want read-only, write, release, or release-draft)", s)
 	}
 }
 
@@ -54,7 +61,7 @@ func ParseMode(s string) (Mode, error) {
 func (m Mode) allowsReceivePack() bool    { return m == ModeWrite || m == ModeRelease }
 func (m Mode) allowsPullCreation() bool   { return m.allowsReceivePack() }
 func (m Mode) allowsResolveThreads() bool { return m.allowsReceivePack() }
-func (m Mode) allowsReleases() bool       { return m == ModeRelease }
+func (m Mode) allowsReleases() bool       { return m == ModeRelease || m == ModeReleaseDraft }
 
 // repoNamePattern validates owner/repo strings before they are used to pin
 // broker routes (mirrors pkg/review's repo pattern).
@@ -114,7 +121,7 @@ func newBroker(cfg brokerConfig) (*Broker, error) {
 		return nil, fmt.Errorf("invalid repo %q/%q", cfg.owner, cfg.repo)
 	}
 	switch cfg.mode {
-	case ModeReadOnly, ModeWrite, ModeRelease:
+	case ModeReadOnly, ModeWrite, ModeRelease, ModeReleaseDraft:
 	case "":
 		cfg.mode = ModeReadOnly
 	default:
@@ -300,7 +307,7 @@ func (b *Broker) policyREST(method string, rest []string) (restKind, bool) {
 			// POST /repos/<repo>/pulls — PR creation, write/release only.
 			return restKind{sanitize: true}, b.mode.allowsPullCreation()
 		case len(rest) == 1 && rest[0] == "releases":
-			// POST /repos/<repo>/releases — draft releases, release mode only.
+			// POST /repos/<repo>/releases — draft releases, release/release-draft only.
 			return restKind{sanitize: true, draft: draftRequiredTrue}, b.mode.allowsReleases()
 		case len(rest) == 3 && rest[0] == "issues" && isNumberSegment(rest[1]) && rest[2] == "comments":
 			return restKind{sanitize: true}, true
