@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -24,7 +25,8 @@ import (
 // Mode is the per-deployment capability mode of the broker (GH_BROKER_MODE).
 // read-only is the default and the most restrictive; write adds branch
 // mutation (git-receive-pack, PR creation) and review-thread resolution;
-// release adds draft-release endpoints.
+// release adds draft-release endpoints (created releases must be drafts;
+// PATCH may only edit releases that are already drafts).
 type Mode string
 
 const (
@@ -128,6 +130,11 @@ func newBroker(cfg brokerConfig) (*Broker, error) {
 		cfg.gitBase = &url.URL{Scheme: "https", Host: "github.com"}
 	}
 	if cfg.redactor == nil {
+		// Default: pattern-based redaction plus the AGENT_GATEWAY_TOKEN and
+		// SESSION_SINK_TOKEN literals. The EGR-15b wiring PR (github-auth
+		// sidecar mount) must pass the same review.Config the runtime uses
+		// (MCPServers AuthTokenEnv / inline Authorization headers included)
+		// so the broker's defense-in-depth matches the rest of the pipeline.
 		cfg.redactor = review.NewSecretRedactor(review.Config{})
 	}
 	if cfg.apiClient == nil {
@@ -304,7 +311,9 @@ func (b *Broker) policyREST(method string, rest []string) (restKind, bool) {
 			rest[2] == "reviews" && isNumberSegment(rest[3]):
 			return restKind{sanitize: true}, true
 		case len(rest) == 2 && rest[0] == "releases" && isNumberSegment(rest[1]):
-			// PATCH draft releases — never republish (body must not set draft:false).
+			// PATCH releases — only when the target release is already a draft
+			// (verified by a GET before forwarding); a published release can
+			// never be mutated or republished (body must also not set draft:false).
 			return restKind{sanitize: true, draft: draftNeverPublish}, b.mode.allowsReleases()
 		}
 	}
@@ -358,6 +367,16 @@ func (b *Broker) handleREST(w http.ResponseWriter, r *http.Request, segs []strin
 		b.log.Printf("gh-broker: error: %v", err)
 		http.Error(w, "gh-broker: token unavailable", http.StatusInternalServerError)
 		return
+	}
+
+	// draftNeverPublish applies only to PATCH /releases/{id}: the target must
+	// itself already be a draft, so a published release can never be edited
+	// (e.g. retargeted at a freshly pushed tag) or unpublished.
+	if kind.draft == draftNeverPublish && r.Method == http.MethodPatch {
+		if !b.releaseIsDraft(r.Context(), token, rest[1]) {
+			b.deny(w, r, "release mode only edits existing draft releases (target is published or missing)")
+			return
+		}
 	}
 
 	target := *b.apiBase
@@ -437,6 +456,46 @@ func (b *Broker) checkBodyPolicy(raw []byte, kind restKind) error {
 	return nil
 }
 
+// releaseIsDraft reports whether GET /repos/<owner>/<repo>/releases/{id}
+// returns a currently-draft release. Any upstream error, non-200 status,
+// unparseable body, or missing draft flag fails closed (false): the caller
+// then denies the PATCH.
+func (b *Broker) releaseIsDraft(ctx context.Context, token, id string) bool {
+	target := *b.apiBase
+	target.Path = "/repos/" + b.owner + "/" + b.repo + "/releases/" + id
+	upReq, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		b.log.Printf("gh-broker: building release lookup: %v", err)
+		return false
+	}
+	upReq.Header.Set("Authorization", "Bearer "+token)
+	upReq.Header.Set("Accept", "application/vnd.github+json")
+	upReq.Header.Set("User-Agent", "gh-broker/1.0")
+	resp, err := b.apiClient.Do(upReq)
+	if err != nil {
+		b.log.Printf("gh-broker: release lookup failed: %v", err)
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		b.log.Printf("gh-broker: release lookup status %d", resp.StatusCode)
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
+	if err != nil {
+		b.log.Printf("gh-broker: reading release lookup: %v", err)
+		return false
+	}
+	var rel struct {
+		Draft bool `json:"draft"`
+	}
+	if err := json.Unmarshal(body, &rel); err != nil {
+		b.log.Printf("gh-broker: parsing release lookup: %v", err)
+		return false
+	}
+	return rel.Draft
+}
+
 // ---------------------------------------------------------------------------
 // GraphQL policy
 // ---------------------------------------------------------------------------
@@ -482,6 +541,22 @@ const graphqlResolveMutation = `mutation($id: ID!) {
   }
 }`
 
+// graphqlThreadRepoQuery is the broker-internal repo-pinning lookup for the
+// resolveReviewThread mutation. Thread node IDs are global cross-repo
+// identifiers, so the broker resolves the node's repository itself and
+// denies mutations of threads outside the configured repo (this query is
+// never sent to the agent's client and is not part of the allowlist).
+const graphqlThreadRepoQuery = `query($id: ID!) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      repository {
+        owner { login }
+        name
+      }
+    }
+  }
+}`
+
 func normalizeGraphQLQuery(q string) string {
 	return strings.Join(strings.Fields(q), " ")
 }
@@ -501,14 +576,14 @@ func (b *Broker) handleGraphQL(w http.ResponseWriter, r *http.Request) {
 		b.deny(w, r, "graphql request body too large or unreadable")
 		return
 	}
-	if err := b.policyGraphQL(body); err != nil {
-		b.deny(w, r, err.Error())
-		return
-	}
 	token, err := b.readToken()
 	if err != nil {
 		b.log.Printf("gh-broker: error: %v", err)
 		http.Error(w, "gh-broker: token unavailable", http.StatusInternalServerError)
+		return
+	}
+	if err := b.policyGraphQL(r.Context(), body, token); err != nil {
+		b.deny(w, r, err.Error())
 		return
 	}
 	target := *b.apiBase
@@ -526,8 +601,11 @@ func (b *Broker) handleGraphQL(w http.ResponseWriter, r *http.Request) {
 
 // policyGraphQL validates a GraphQL request body against the allowlisted
 // query shapes. For the review-thread fetch the owner/name variables must
-// target the configured repository (cross-repo queries are denied).
-func (b *Broker) policyGraphQL(body []byte) error {
+// target the configured repository (cross-repo queries are denied). For the
+// resolveReviewThread mutation the target thread's repository is resolved
+// server-side and pinned to the configured repo (thread node IDs are global
+// cross-repo identifiers).
+func (b *Broker) policyGraphQL(ctx context.Context, body []byte, token string) error {
 	var req struct {
 		Query     string         `json:"query"`
 		Variables map[string]any `json:"variables"`
@@ -551,10 +629,70 @@ func (b *Broker) policyGraphQL(body []byte) error {
 		if strings.TrimSpace(id) == "" {
 			return errors.New("missing review thread id")
 		}
-		return nil
+		return b.verifyThreadRepo(ctx, token, id)
 	default:
 		return errors.New("graphql query not in allowlist")
 	}
+}
+
+// verifyThreadRepo checks that the review-thread node ID belongs to the
+// configured repository before the resolve mutation is forwarded. Any lookup
+// failure (transport error, non-200, missing/untypeable node, mismatched
+// owner/name) fails closed.
+func (b *Broker) verifyThreadRepo(ctx context.Context, token, id string) error {
+	payload, err := json.Marshal(map[string]any{
+		"query":     graphqlThreadRepoQuery,
+		"variables": map[string]any{"id": id},
+	})
+	if err != nil {
+		return fmt.Errorf("building thread repo lookup: %w", err)
+	}
+	target := *b.apiBase
+	target.Path = "/graphql"
+	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("building thread repo lookup: %w", err)
+	}
+	upReq.Header.Set("Authorization", "Bearer "+token)
+	upReq.Header.Set("Accept", "application/vnd.github+json")
+	upReq.Header.Set("Content-Type", "application/json")
+	upReq.Header.Set("User-Agent", "gh-broker/1.0")
+	resp, err := b.apiClient.Do(upReq)
+	if err != nil {
+		return fmt.Errorf("thread repo lookup failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("thread repo lookup returned status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
+	if err != nil {
+		return fmt.Errorf("reading thread repo lookup: %w", err)
+	}
+	var out struct {
+		Data struct {
+			Node *struct {
+				Repository *struct {
+					Owner struct {
+						Login string `json:"login"`
+					} `json:"owner"`
+					Name string `json:"name"`
+				} `json:"repository"`
+			} `json:"node"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return fmt.Errorf("parsing thread repo lookup: %w", err)
+	}
+	node := out.Data.Node
+	if node == nil || node.Repository == nil {
+		return errors.New("review thread not found or not a PullRequestReviewThread; refusing to resolve")
+	}
+	if !strings.EqualFold(node.Repository.Owner.Login, b.owner) || !strings.EqualFold(node.Repository.Name, b.repo) {
+		return fmt.Errorf("review thread belongs to %s/%s, not the configured repository",
+			node.Repository.Owner.Login, node.Repository.Name)
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -668,11 +806,13 @@ var hopByHopRequestHeaders = map[string]bool{
 	"Transfer-Encoding":   true,
 	"Upgrade":             true,
 	"User-Agent":          true, // replaced with the broker's own identity
+	"Accept-Encoding":     true, // broker transport negotiates + decodes; agent-selected codings (e.g. git's "deflate, gzip, br, zstd") cannot be honored once Content-Encoding is stripped
 }
 
 // hopByHopResponseHeaders are response headers never copied upstream->client.
-// Content-Length/Content-Encoding are dropped because the broker streams the
-// (identity-decoded) body itself.
+// Content-Length/Content-Encoding are dropped because the inbound
+// Accept-Encoding is stripped, so the broker's transport negotiates gzip and
+// transparently decodes: the streamed body is always identity.
 var hopByHopResponseHeaders = map[string]bool{
 	"Connection":          true,
 	"Keep-Alive":          true,

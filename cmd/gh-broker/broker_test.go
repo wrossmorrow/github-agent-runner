@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -79,6 +80,13 @@ func (u *upstreamRecorder) count() int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return len(u.requests)
+}
+
+// all returns a snapshot of every request the upstream recorded.
+func (u *upstreamRecorder) all() []recordedRequest {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]recordedRequest(nil), u.requests...)
 }
 
 func (u *upstreamRecorder) reset() {
@@ -193,7 +201,8 @@ var matrixCases = []matrixCase{
 		mustJSON(map[string]any{"title": "t", "head": "b", "base": "main", "body": "ok"}),
 		modes(ModeWrite, ModeRelease)},
 
-	// Releases: release mode only, draft-only.
+	// Releases: release mode only, draft-only (PATCH also requires the
+	// target release to already be a draft — verified via a GET lookup).
 	{"create draft release", http.MethodPost, "/repos/octo/cats/releases",
 		mustJSON(map[string]any{"tag_name": "v1.0.0", "draft": true, "body": "notes"}),
 		modes(ModeRelease)},
@@ -205,6 +214,9 @@ var matrixCases = []matrixCase{
 		modes(ModeRelease)},
 	{"republish release blocked", http.MethodPatch, "/repos/octo/cats/releases/42",
 		mustJSON(map[string]any{"draft": false}),
+		nil},
+	{"patch published release blocked", http.MethodPatch, "/repos/octo/cats/releases/43",
+		mustJSON(map[string]any{"tag_name": "v9", "body": "retargeted"}),
 		nil},
 
 	// Other methods/endpoints fail closed in every mode.
@@ -224,6 +236,16 @@ func TestModeMatrix(t *testing.T) {
 	for _, mode := range allModes {
 		t.Run(string(mode), func(t *testing.T) {
 			br, up, _, _ := newTestBroker(t, mode)
+			// Release PATCHes trigger a broker-side GET lookup of the target
+			// release; id 42 is a draft, any other id (e.g. 43) is not.
+			up.handler = func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodGet && r.URL.Path == "/repos/octo/cats/releases/42" {
+					_, _ = fmt.Fprint(w, `{"id":42,"draft":true}`)
+					return
+				}
+				_, _ = fmt.Fprint(w, `{"ok":true}`)
+			}
 			for _, tc := range matrixCases {
 				t.Run(tc.name, func(t *testing.T) {
 					up.reset()
@@ -248,8 +270,13 @@ func TestModeMatrix(t *testing.T) {
 						if rec.Code != http.StatusForbidden {
 							t.Fatalf("status = %d, want 403 (body %q)", rec.Code, rec.Body.String())
 						}
-						if up.count() != 0 {
-							t.Fatalf("upstream received %d requests, want 0 for denied case", up.count())
+						// The denied request must never be forwarded. Release
+						// PATCHes may trigger a read-only draft-target lookup
+						// (a GET), so match on method+path rather than raw count.
+						for _, rq := range up.all() {
+							if rq.method == tc.method && rq.path == pathOf(tc.path) {
+								t.Fatalf("denied request was forwarded upstream (%s %s)", rq.method, rq.path)
+							}
 						}
 					}
 				})
@@ -302,6 +329,12 @@ func TestGraphQLPolicy(t *testing.T) {
 		{"resolve mutation", http.MethodPost,
 			graphqlBody(graphqlResolveMutation, map[string]any{"id": "PRRT_kwDOCID123"}),
 			modes(ModeWrite, ModeRelease)},
+		{"resolve mutation foreign repo", http.MethodPost,
+			graphqlBody(graphqlResolveMutation, map[string]any{"id": "PRRT_foreign-1"}),
+			nil},
+		{"resolve mutation missing node", http.MethodPost,
+			graphqlBody(graphqlResolveMutation, map[string]any{"id": "PRRT_null"}),
+			nil},
 		{"resolve mutation missing id", http.MethodPost,
 			graphqlBody(graphqlResolveMutation, map[string]any{}),
 			nil},
@@ -314,6 +347,33 @@ func TestGraphQLPolicy(t *testing.T) {
 	for _, mode := range []Mode{ModeReadOnly, ModeWrite, ModeRelease} {
 		t.Run(string(mode), func(t *testing.T) {
 			br, up, _, _ := newTestBroker(t, mode)
+			// The broker verifies resolveReviewThread targets via a node(id:)
+			// lookup before forwarding: PRRT_foreign-* lives in evil/dogs and
+			// PRRT_null resolves to no node at all.
+			up.handler = func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				var req struct {
+					Query     string         `json:"query"`
+					Variables map[string]any `json:"variables"`
+				}
+				_ = json.Unmarshal(body, &req)
+				w.Header().Set("Content-Type", "application/json")
+				if strings.Contains(req.Query, "node(id:") {
+					id, _ := req.Variables["id"].(string)
+					if id == "PRRT_null" {
+						_, _ = fmt.Fprint(w, `{"data":{"node":null}}`)
+						return
+					}
+					owner, name := testOwner, testRepo
+					if strings.HasPrefix(id, "PRRT_foreign") {
+						owner, name = "evil", "dogs"
+					}
+					fmt.Fprintf(w, `{"data":{"node":{"__typename":"PullRequestReviewThread","repository":{"owner":{"login":%q},"name":%q}}}}`,
+						owner, name)
+					return
+				}
+				_, _ = fmt.Fprint(w, `{"data":{}}`)
+			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
 					up.reset()
@@ -337,7 +397,15 @@ func TestGraphQLPolicy(t *testing.T) {
 						if rec.Code != http.StatusForbidden {
 							t.Fatalf("status = %d, want 403 (body %q)", rec.Code, rec.Body.String())
 						}
-						if up.count() != 0 {
+						if strings.Contains(tc.body, "resolveReviewThread") {
+							// A repo-pinning lookup may reach upstream, but the
+							// denied mutation itself must never be forwarded.
+							for _, rq := range up.all() {
+								if bytes.Contains(rq.body, []byte("resolveReviewThread")) {
+									t.Fatal("denied resolve mutation was forwarded upstream")
+								}
+							}
+						} else if up.count() != 0 {
 							t.Fatalf("upstream received %d requests, want 0", up.count())
 						}
 					}
@@ -653,5 +721,106 @@ func TestPinnedGitHubClient(t *testing.T) {
 	}
 	if tr.Proxy != nil {
 		t.Fatal("environment proxies must not be used")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Accept-Encoding handling (coded-but-unlabeled responses must not leak)
+// ---------------------------------------------------------------------------
+
+// TestAcceptEncodingNegotiatedByIdBroker verifies the broker strips the
+// client's Accept-Encoding before the upstream hop, so its own transport
+// negotiates gzip and transparently decodes: a client sending git's explicit
+// "deflate, gzip, br, zstd" must receive identity bytes with no
+// Content-Encoding header, never coded-but-unlabeled payload.
+func TestAcceptEncodingNegotiatedByIdBroker(t *testing.T) {
+	br, up, _, _ := newTestBroker(t, ModeReadOnly)
+	plain := "hello from github"
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write([]byte(plain)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	encoded := gz.Bytes()
+	up.handler = func(w http.ResponseWriter, r *http.Request) {
+		if ae := r.Header.Get("Accept-Encoding"); strings.Contains(ae, "br") {
+			t.Errorf("client Accept-Encoding leaked upstream: %q", ae)
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(encoded)
+	}
+	// git itself sends an explicit Accept-Encoding (git 2.39.5).
+	hdr := http.Header{"Accept-Encoding": []string{"deflate, gzip, br, zstd"}}
+	rec := doBroker(t, br, http.MethodGet, "/repos/octo/cats", hdr, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if rec.Body.String() != plain {
+		t.Fatalf("response body = %q, want transparently decoded %q", rec.Body.String(), plain)
+	}
+	if ce := rec.Header().Get("Content-Encoding"); ce != "" {
+		t.Fatalf("Content-Encoding = %q, want stripped (body is identity)", ce)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Release PATCH draft-target verification
+// ---------------------------------------------------------------------------
+
+// TestReleasePatchRequiresDraftTarget verifies PATCH /releases/{id} in
+// release mode is only forwarded when the target release is already a draft:
+// a published release can never be retargeted or unpublished, and a target
+// whose draft flag cannot be confirmed fails closed.
+func TestReleasePatchRequiresDraftTarget(t *testing.T) {
+	br, up, _, _ := newTestBroker(t, ModeRelease)
+	up.handler = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/octo/cats/releases/50":
+			_, _ = fmt.Fprint(w, `{"id":50,"draft":false,"tag_name":"v1.0.0"}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/octo/cats/releases/51":
+			_, _ = fmt.Fprint(w, `{"id":51,"draft":true,"tag_name":"v2.0.0"}`)
+		default:
+			_, _ = fmt.Fprint(w, `{"ok":true}`)
+		}
+	}
+
+	// Published target: denied, and the PATCH itself never reaches upstream.
+	rec := doBroker(t, br, http.MethodPatch, "/repos/octo/cats/releases/50", nil,
+		`{"tag_name":"retargeted"}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("published target: status = %d, want 403 (body %q)", rec.Code, rec.Body.String())
+	}
+	for _, rq := range up.all() {
+		if rq.method == http.MethodPatch {
+			t.Fatal("PATCH was forwarded to a published release")
+		}
+	}
+
+	// Draft target: allowed and forwarded.
+	up.reset()
+	rec = doBroker(t, br, http.MethodPatch, "/repos/octo/cats/releases/51", nil,
+		`{"tag_name":"v2.0.0","body":"edited notes"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("draft target: status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	got := up.last(t)
+	if got.method != http.MethodPatch || got.path != "/repos/octo/cats/releases/51" {
+		t.Fatalf("upstream saw %s %s, want PATCH /repos/octo/cats/releases/51", got.method, got.path)
+	}
+
+	// Unconfirmable target (no draft flag / unknown id): fails closed.
+	up.reset()
+	rec = doBroker(t, br, http.MethodPatch, "/repos/octo/cats/releases/99", nil, `{"body":"x"}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unknown target: status = %d, want 403 (body %q)", rec.Code, rec.Body.String())
+	}
+	for _, rq := range up.all() {
+		if rq.method == http.MethodPatch {
+			t.Fatal("PATCH was forwarded for an unconfirmed target")
+		}
 	}
 }

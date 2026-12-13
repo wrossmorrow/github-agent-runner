@@ -12,7 +12,10 @@
 //     endpoints only after server-side sanitization passes.
 //   - write: read-only plus git-receive-pack (push), POST /pulls, and the
 //     GraphQL review-thread resolution mutation.
-//   - release: write plus draft-release endpoints (never republish).
+//   - release: write plus draft-release endpoints: created releases must be
+//     drafts, and PATCH may only edit releases that are already drafts
+//     (verified server-side), so published releases can never be mutated
+//     or republished.
 //
 // Git traffic is proxied as smart-HTTP to https://github.com/<owner>/<repo>.git
 // with Basic (x-access-token:<token>) auth injected upstream-only; REST and
