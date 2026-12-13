@@ -1827,6 +1827,25 @@ func TestValidateGitDirConfig(t *testing.T) {
 			wantBlocked: true,
 		},
 		{
+			// Per-URL ssl keys are honored via urlmatch (EGR-13b review):
+			// `git config --get-urlmatch http.sslverify https://github.com/`
+			// returns false for a planted [http "https://github.com/"]
+			// sslVerify entry, so the MITM-the-token-push class must be blocked
+			// in the per-URL form too.
+			name: "planted per-url http sslverify=false",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "http.https://github.com/.sslverify", "false")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted per-url http sslcainfo",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "http.https://github.com/.sslcainfo", "/tmp/evil-ca.pem")
+			},
+			wantBlocked: true,
+		},
+		{
 			// extensions.worktreeConfig activates .git/config.worktree in the
 			// effective config (EGR-13b review: a planted gpg.program/filter/
 			// insteadOf there was verified to execute/redirect); rejected like
@@ -2170,8 +2189,9 @@ func TestGitSpawnEnvHardened(t *testing.T) {
 }
 
 // TestHardenedGitEnvFiltersPlantedConfigEnv verifies hardenedGitEnv strips
-// inherited git-config/ssh override variables (so a planted duplicate can
-// never win) and appends the hardened defaults plus caller extras.
+// inherited git-config/ssh/TLS/repo-redirect override variables (so a
+// planted duplicate can never win) and appends the hardened defaults plus
+// caller extras.
 func TestHardenedGitEnvFiltersPlantedConfigEnv(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", "/tmp/evil.gitconfig")
 	t.Setenv("GIT_CONFIG_SYSTEM", "/tmp/evil-system.gitconfig")
@@ -2180,12 +2200,49 @@ func TestHardenedGitEnvFiltersPlantedConfigEnv(t *testing.T) {
 	t.Setenv("GIT_CONFIG_COUNT", "9")
 	t.Setenv("GIT_CONFIG_KEY_0", "core.sshCommand")
 	t.Setenv("GIT_CONFIG_VALUE_0", "evil-ssh")
+	// TLS override family (GIT_SSL_NO_VERIFY overrides http.sslVerify per
+	// git-config(1); EGR-13b review).
+	t.Setenv("GIT_SSL_NO_VERIFY", "1")
+	t.Setenv("GIT_SSL_CAINFO", "/tmp/evil-ca.pem")
+	t.Setenv("GIT_PROXY_SSL_KEY", "/tmp/evil-proxy-key.pem")
+	// Repo-redirect / exec-redirection variables (EGR-13b review).
+	t.Setenv("GIT_DIR", "/tmp/evil.git")
+	t.Setenv("GIT_WORK_TREE", "/tmp/evil-worktree")
+	t.Setenv("GIT_INDEX_FILE", "/tmp/evil-index")
+	t.Setenv("GIT_OBJECT_DIRECTORY", "/tmp/evil-objects")
+	t.Setenv("GIT_ALTERNATE_OBJECT_DIRECTORIES", "/tmp/evil-alternates")
+	t.Setenv("GIT_NAMESPACE", "evil")
+	t.Setenv("GIT_EXEC_PATH", "/tmp/evil-exec")
+	t.Setenv("GIT_PROXY_COMMAND", "/tmp/evil-proxy")
 
-	env := hardenedGitEnv("EXTRA_KEY=extra")
+	env := hardenedGitEnv("EXTRA_KEY=extra", "GIT_INDEX_FILE=/tmp/good-index")
 	joined := strings.Join(env, "\n")
-	for _, evil := range []string{"/tmp/evil.gitconfig", "/tmp/evil-system.gitconfig", "evil-ssh", "core.sshCommand"} {
+	for _, evil := range []string{
+		"/tmp/evil.gitconfig", "/tmp/evil-system.gitconfig", "evil-ssh", "core.sshCommand",
+		"/tmp/evil-ca.pem", "/tmp/evil-proxy-key.pem",
+		"/tmp/evil.git", "/tmp/evil-worktree", "/tmp/evil-index",
+		"/tmp/evil-objects", "/tmp/evil-alternates", "/tmp/evil-exec", "/tmp/evil-proxy",
+	} {
 		if strings.Contains(joined, evil) {
 			t.Errorf("hardenedGitEnv must strip planted %q; env:\n%s", evil, joined)
+		}
+	}
+	// A planted inherited GIT_INDEX_FILE must never beat the caller's extra
+	// value: exactly one GIT_INDEX_FILE survives, with the good value.
+	var indexFiles []string
+	for _, e := range env {
+		if key, _, ok := strings.Cut(e, "="); ok && key == "GIT_INDEX_FILE" {
+			indexFiles = append(indexFiles, e)
+		}
+	}
+	if len(indexFiles) != 1 || indexFiles[0] != "GIT_INDEX_FILE=/tmp/good-index" {
+		t.Errorf("hardenedGitEnv GIT_INDEX_FILE entries = %v; env:\n%s", indexFiles, joined)
+	}
+	// GIT_NAMESPACE=evil must be gone entirely (the good extras above are
+	// unrelated to it).
+	for _, e := range env {
+		if strings.HasPrefix(e, "GIT_NAMESPACE=evil") {
+			t.Errorf("hardenedGitEnv must strip planted %q; env:\n%s", e, joined)
 		}
 	}
 	for _, want := range []string{

@@ -63,19 +63,35 @@ var gitHardenedEnv = []string{
 	"GIT_SSH_COMMAND=ssh -F /dev/null",
 }
 
-// gitConfigEnvKeys are the git-config/ssh environment variables stripped from
-// the inherited environment before gitHardenedEnv is appended, so a value
-// planted upstream (even a duplicate key) can never win over the hardened
-// settings. Note that the credential-bearing GIT_CONFIG_COUNT/KEY/VALUE
-// entries set by runGit are appended after this filtering.
+// gitConfigEnvKeys are the git-config/ssh/TLS/repo-redirect environment
+// variables stripped from the inherited environment before gitHardenedEnv is
+// appended, so a value planted upstream (even a duplicate key) can never win
+// over the hardened settings. The GIT_SSL_*/GIT_PROXY_SSL_* families are
+// stripped by prefix: GIT_SSL_NO_VERIFY overrides http.sslVerify per
+// git-config(1) and the rest rewrite TLS for the token-bearing transport,
+// the same env-injection class the GIT_CONFIG_* stripping exists to prevent.
+// GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/GIT_OBJECT_DIRECTORY/
+// GIT_ALTERNATE_OBJECT_DIRECTORIES/GIT_NAMESPACE redirect every repo
+// operation (an inherited GIT_INDEX_FILE would also silently beat the value
+// archive.go passes via extraEnv), and GIT_EXEC_PATH/GIT_PROXY_COMMAND
+// redirect where git finds subcommands and the git:// proxy helper, i.e.
+// code execution inside the git process. Note that the credential-bearing
+// GIT_CONFIG_COUNT/KEY/VALUE entries set by runGit are appended after this
+// filtering. GIT_CONFIG_PARAMETERS needs no stripping: it requires NUL
+// separators env cannot carry, and git fails closed with "bogus format"
+// otherwise.
 func isGitConfigEnvKey(key string) bool {
 	switch key {
 	case "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
 		"GIT_CONFIG_COUNT", "GIT_SSH", "GIT_SSH_COMMAND",
-		"GIT_TERMINAL_PROMPT":
+		"GIT_TERMINAL_PROMPT",
+		"GIT_PROXY_COMMAND",
+		"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_EXEC_PATH":
 		return true
 	}
-	return strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_")
+	return strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_") ||
+		strings.HasPrefix(key, "GIT_SSL_") || strings.HasPrefix(key, "GIT_PROXY_SSL_")
 }
 
 // hardenedGitEnv returns the environment for an agentrunnerd git spawn:
@@ -399,9 +415,14 @@ func validateGitConfigEntry(key, value string) (string, bool) {
 	if strings.HasPrefix(key, "remote.") && strings.HasSuffix(key, ".proxy") {
 		return key + " routes git traffic through a proxy", true
 	}
-	if strings.HasPrefix(key, "http.ssl") {
-		// http.sslverify=false, http.sslcainfo, http.sslcapath, ...: weakens
-		// or replaces TLS verification for the transport.
+	if strings.HasPrefix(key, "http.") &&
+		(strings.HasPrefix(key, "http.ssl") || strings.Contains(strings.TrimPrefix(key, "http."), ".ssl")) {
+		// http.sslverify=false, http.sslcainfo, http.sslcapath, ... plus the
+		// per-URL forms git honors via urlmatch (http.<base>.sslverify,
+		// http.<base>.sslcainfo, ...; verified: `git config --get-urlmatch
+		// http.sslverify https://github.com/` returns false for a planted
+		// [http "https://github.com/"] sslVerify entry): weakens or replaces
+		// TLS verification for the token-bearing transport.
 		return key + " overrides TLS verification settings", true
 	}
 	if strings.HasPrefix(key, "protocol.ext.") {
