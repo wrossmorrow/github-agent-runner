@@ -380,7 +380,15 @@ func validateGitConfigEntry(key, value string) (string, bool) {
 		}
 	case "core.worktree":
 		return "core.worktree redirects git operations outside the workspace", true
-	case "core.pager", "core.editor", "core.askpass", "core.shell",
+	case "core.editor":
+		// action/action.yml sets `core.editor = true` on force-with-lease
+		// rebase runs so non-interactive rebases never launch an editor;
+		// allow the exact "true" neutralizer (mirroring core.hooksPath=/dev/null)
+		// while rejecting any other value.
+		if value != "true" {
+			return "core.editor spawns an external process", true
+		}
+	case "core.pager", "core.askpass", "core.shell",
 		"diff.external", "diff.tool", "credential.helper",
 		"core.sshcommand", "core.sshproxy", "core.gitproxy",
 		"gpg.program", "gpg.x509.program", "gpg.ssh.program",
