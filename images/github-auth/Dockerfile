@@ -1,3 +1,4 @@
+ARG ALPINE_TAG=3.22
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 ARG TARGETOS
 ARG TARGETARCH
@@ -18,7 +19,6 @@ RUN os="${TARGETOS:-linux}" arch="${TARGETARCH:-$(go env GOARCH)}" \
     && printf '%s\n' "${meta}" | grep -q "GOOS=${os}" \
     && printf '%s\n' "${meta}" | grep -q "GOARCH=${arch}"
 
-ARG ALPINE_TAG=3.22
 FROM alpine:${ALPINE_TAG}
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 
