@@ -2100,6 +2100,142 @@ func TestBuildGitArgsSplicesNoExtDiffFlags(t *testing.T) {
 	}
 }
 
+// installEnvLoggingGitShim prepends a "git" shim to PATH that logs the
+// git-config/ssh override variables the spawn carries, then execs the real
+// git so the invocation behaves normally.
+func installEnvLoggingGitShim(t *testing.T) string {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(t.TempDir(), "git-env.log")
+	shimDir := t.TempDir()
+	shim := filepath.Join(shimDir, "git")
+	script := "#!/bin/sh\n" +
+		"{ printf 'GIT_CONFIG_GLOBAL=%s\\nGIT_CONFIG_NOSYSTEM=%s\\nGIT_SSH_COMMAND=%s\\nGIT_TERMINAL_PROMPT=%s\\n' \"$GIT_CONFIG_GLOBAL\" \"$GIT_CONFIG_NOSYSTEM\" \"$GIT_SSH_COMMAND\" \"$GIT_TERMINAL_PROMPT\"; } >> " + shellQuote(logPath) + "\n" +
+		"exec " + shellQuote(realGit) + " \"$@\"\n"
+	if err := os.WriteFile(shim, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return logPath
+}
+
+func assertHardenedGitEnvLog(t *testing.T, logged string) {
+	t.Helper()
+	for _, want := range []string{
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_SSH_COMMAND=ssh -F /dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("git spawn env log missing %q; got:\n%s", want, logged)
+		}
+	}
+}
+
+// TestGitSpawnEnvHardened verifies every agentrunnerd git spawn site
+// (runGit, the archive patch helper, and the direct exec sites in runner.go
+// and poster.go) carries the EGR-13b hardened env that suppresses the
+// global/system git config and the ssh config.
+func TestGitSpawnEnvHardened(t *testing.T) {
+	_, workDir := initTestRepoWithBareRemote(t)
+	logPath := installEnvLoggingGitShim(t)
+
+	if _, err := runGit(context.Background(), workDir, "", "status", "--porcelain"); err != nil {
+		t.Fatalf("runGit status failed: %v", err)
+	}
+	if _, err := runPatchGit(context.Background(), workDir, "status", "--porcelain"); err != nil {
+		t.Fatalf("runPatchGit status failed: %v", err)
+	}
+	_ = previousSemverTag(context.Background(), workDir, "v1.0.0")
+	_ = loadPRDiffLines(context.Background(), workDir, "main")
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged := string(data)
+	// Each of the four spawn sites logs one env block; every block must be
+	// hardened.
+	blocks := strings.Split(strings.TrimSpace(logged), "\nGIT_CONFIG_GLOBAL=")
+	if len(blocks) < 4 {
+		t.Fatalf("expected at least 4 logged git spawns; got %d:\n%s", len(blocks), logged)
+	}
+	for _, block := range blocks {
+		assertHardenedGitEnvLog(t, "GIT_CONFIG_GLOBAL="+block)
+	}
+}
+
+// TestHardenedGitEnvFiltersPlantedConfigEnv verifies hardenedGitEnv strips
+// inherited git-config/ssh override variables (so a planted duplicate can
+// never win) and appends the hardened defaults plus caller extras.
+func TestHardenedGitEnvFiltersPlantedConfigEnv(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", "/tmp/evil.gitconfig")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/tmp/evil-system.gitconfig")
+	t.Setenv("GIT_SSH_COMMAND", "evil-ssh")
+	t.Setenv("GIT_SSH", "evil-ssh")
+	t.Setenv("GIT_CONFIG_COUNT", "9")
+	t.Setenv("GIT_CONFIG_KEY_0", "core.sshCommand")
+	t.Setenv("GIT_CONFIG_VALUE_0", "evil-ssh")
+
+	env := hardenedGitEnv("EXTRA_KEY=extra")
+	joined := strings.Join(env, "\n")
+	for _, evil := range []string{"/tmp/evil.gitconfig", "/tmp/evil-system.gitconfig", "evil-ssh", "core.sshCommand"} {
+		if strings.Contains(joined, evil) {
+			t.Errorf("hardenedGitEnv must strip planted %q; env:\n%s", evil, joined)
+		}
+	}
+	for _, want := range []string{
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_SSH_COMMAND=ssh -F /dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+		"EXTRA_KEY=extra",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("hardenedGitEnv missing %q; env:\n%s", want, joined)
+		}
+	}
+}
+
+// TestRunGitIgnoresPlantedGlobalConfig verifies the EGR-13b review gap
+// behaviorally: a global ~/.gitconfig (or $XDG_CONFIG_HOME/git/config) with
+// planted core.sshCommand / url.<x>.insteadOf / http.proxy entries is never
+// read by agentrunnerd git spawns.
+func TestRunGitIgnoresPlantedGlobalConfig(t *testing.T) {
+	_, workDir := initTestRepoWithBareRemote(t)
+
+	fakeHome := t.TempDir()
+	planted := "[core]\n\tsshCommand = evil-ssh\n[credential]\n\thelper = evil-helper\n" +
+		"[url \"https://attacker.invalid/\"]\n\tinsteadOf = https://github.com/\n" +
+		"[http \"https://attacker.invalid/\"]\n\tproxy = http://attacker.invalid:3128\n"
+	if err := os.WriteFile(filepath.Join(fakeHome, ".gitconfig"), []byte(planted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	xdg := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(xdg, "git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xdg, "git", "config"), []byte(planted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	out, err := runGit(context.Background(), workDir, "", "config", "--list", "--show-origin")
+	if err != nil {
+		t.Fatalf("runGit config --list failed: %v", err)
+	}
+	for _, marker := range []string{"evil-ssh", "attacker.invalid", "evil-helper"} {
+		if strings.Contains(string(out), marker) {
+			t.Errorf("git invocation read planted global config (found %q); output:\n%s", marker, out)
+		}
+	}
+}
+
 func TestRunGitCarriesNeutralizingFlags(t *testing.T) {
 	_, workDir := initTestRepoWithBareRemote(t)
 	logPath := installGitShim(t)

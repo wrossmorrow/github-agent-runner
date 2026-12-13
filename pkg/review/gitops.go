@@ -43,6 +43,61 @@ func neutralGitConfigArgs(workspace string) []string {
 	)
 }
 
+// gitHardenedEnv is the sanitized base environment every agentrunnerd git
+// subprocess (and any ssh it spawns) runs with (EGR-13b review). pi shares
+// agentrunnerd's UID and HOME, so the agent can plant entries in the
+// global/system git config (~/.gitconfig, $XDG_CONFIG_HOME/git/config,
+// /etc/gitconfig) or in ~/.ssh/config that validateGitDirConfig never sees:
+// core.sshCommand, url.<x>.insteadOf (re-aiming a push), http.proxy /
+// http.ssl* (MITM of the token-bearing https push), or include.path
+// smuggling otherwise-blocked keys. The flags below make git ignore the
+// global and system config files entirely, and pin GIT_SSH_COMMAND so git's
+// ssh transport never reads ~/.ssh/config (whose ProxyCommand would execute
+// inside this token-bearing process). GIT_CONFIG_GLOBAL/GIT_CONFIG_NOSYSTEM
+// suppress the XDG and /etc/gitconfig sources; $GIT_CONFIG_SYSTEM is honored
+// by git regardless, so GIT_CONFIG_NOSYSTEM=1 covers it.
+var gitHardenedEnv = []string{
+	"GIT_TERMINAL_PROMPT=0",
+	"GIT_CONFIG_GLOBAL=/dev/null",
+	"GIT_CONFIG_NOSYSTEM=1",
+	"GIT_SSH_COMMAND=ssh -F /dev/null",
+}
+
+// gitConfigEnvKeys are the git-config/ssh environment variables stripped from
+// the inherited environment before gitHardenedEnv is appended, so a value
+// planted upstream (even a duplicate key) can never win over the hardened
+// settings. Note that the credential-bearing GIT_CONFIG_COUNT/KEY/VALUE
+// entries set by runGit are appended after this filtering.
+func isGitConfigEnvKey(key string) bool {
+	switch key {
+	case "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+		"GIT_CONFIG_COUNT", "GIT_SSH", "GIT_SSH_COMMAND",
+		"GIT_TERMINAL_PROMPT":
+		return true
+	}
+	return strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_")
+}
+
+// hardenedGitEnv returns the environment for an agentrunnerd git spawn:
+// the inherited environment with the git-config/ssh override variables
+// stripped, followed by the hardened defaults, followed by extra (caller
+// overrides that must win, e.g. GIT_OPTIONAL_LOCKS or token credentials).
+func hardenedGitEnv(extra ...string) []string {
+	env := make([]string, 0, len(os.Environ())+len(gitHardenedEnv)+len(extra))
+	for _, e := range os.Environ() {
+		key := e
+		if i := strings.IndexByte(e, '='); i >= 0 {
+			key = e[:i]
+		}
+		if isGitConfigEnvKey(key) {
+			continue
+		}
+		env = append(env, e)
+	}
+	env = append(env, gitHardenedEnv...)
+	return append(env, extra...)
+}
+
 // noExtDiffArgs disables external diff drivers and textconv filters (which a
 // planted diff.external / filter.<driver> entry could point at attacker code)
 // on every diff-family invocation.
@@ -887,7 +942,7 @@ func findOpenPRNumber(ctx context.Context, ghBin, token, repo, headBranch string
 func runGit(ctx context.Context, workspace, githubToken string, args ...string) ([]byte, error) {
 	fullArgs := buildGitArgs(workspace, args)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	env := hardenedGitEnv()
 	if readOnlyGitSubcommands[gitSubcommand(args)] {
 		// Read-only inspection must not fail on an optional-lock refresh
 		// (e.g. a read-only .git); mutations keep the default.

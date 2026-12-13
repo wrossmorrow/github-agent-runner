@@ -1155,7 +1155,7 @@ func previousSemverTag(ctx context.Context, workspace, currentTag string) string
 		return ""
 	}
 	cmd := exec.CommandContext(ctx, "git", buildGitArgs(workspace, []string{"tag", "-l", "v*.*.*"})...)
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = hardenedGitEnv("GIT_OPTIONAL_LOCKS=0")
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -1193,7 +1193,7 @@ func resolvePreviousTag(ctx context.Context, workspace, currentTag string) strin
 	}
 	for _, ref := range candidates {
 		cmd := exec.CommandContext(ctx, "git", buildGitArgs(workspace, []string{"describe", "--tags", "--abbrev=0", ref})...)
-		cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+		cmd.Env = hardenedGitEnv("GIT_OPTIONAL_LOCKS=0")
 		if out, err := cmd.Output(); err == nil {
 			if prev := strings.TrimSpace(string(out)); prev != "" {
 				return prev
@@ -1212,7 +1212,7 @@ func readDiffStat(ctx context.Context, workspace, baseRef, headSHA string) strin
 		target = headSHA
 	}
 	cmd := exec.CommandContext(ctx, "git", buildGitArgs(workspace, []string{"diff", "--stat", baseRef + "..." + target})...)
-	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+	cmd.Env = hardenedGitEnv("GIT_OPTIONAL_LOCKS=0")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
