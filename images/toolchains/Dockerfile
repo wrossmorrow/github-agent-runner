@@ -57,6 +57,22 @@ RUN os="${TARGETOS:-linux}" arch="${TARGETARCH:-$(go env GOARCH)}" \
     && printf '%s\n' "${meta}" | grep -q "GOOS=${os}" \
     && printf '%s\n' "${meta}" | grep -q "GOARCH=${arch}"
 
+# Build gocacheprog (Go 1.24+ GOCACHEPROG client for bazel-remote HTTP CAS/AC).
+# Baked into the golang toolchain stage below (zero external deps, CGO_ENABLED=0).
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS gocacheprog-build
+ARG TARGETOS
+ARG TARGETARCH
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY pkg/egresswire/ ./pkg/egresswire/
+COPY cmd/gocacheprog/ ./cmd/gocacheprog/
+RUN os="${TARGETOS:-linux}" arch="${TARGETARCH:-$(go env GOARCH)}" \
+    && CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="-s -w" -o /gocacheprog ./cmd/gocacheprog \
+    && meta="$(go version -m /gocacheprog)" \
+    && printf '%s\n' "${meta}" | grep -q "CGO_ENABLED=0" \
+    && printf '%s\n' "${meta}" | grep -q "GOOS=${os}" \
+    && printf '%s\n' "${meta}" | grep -q "GOARCH=${arch}"
+
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 
 # Main agent base container stage
@@ -186,6 +202,8 @@ RUN curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${TARGETARCH}.ta
     && tar -xzf /tmp/helm.tar.gz -C /tmp \
     && mv "/tmp/linux-${TARGETARCH}/helm" /usr/local/bin/helm \
     && rm -rf /tmp/helm.tar.gz "/tmp/linux-${TARGETARCH}"
+
+COPY --from=gocacheprog-build --chmod=755 /gocacheprog /usr/local/bin/gocacheprog
 
 # Shared module download cache under /home/runner/_work/_cache; keep GOCACHE and
 # GOLANGCI_LINT_CACHE pod-local (like CARGO_TARGET_DIR) so small-file build/lint
