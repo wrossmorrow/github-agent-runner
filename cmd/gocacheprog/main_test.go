@@ -166,14 +166,19 @@ func byID(t *testing.T, resps []ProgResponse, id int64) ProgResponse {
 	return ProgResponse{}
 }
 
+func fakeHash(label string) []byte {
+	s := sha256.Sum256([]byte(label))
+	return s[:]
+}
+
 func TestLocalOnlyRoundTripAndEmptyBody(t *testing.T) {
 	dir := t.TempDir()
-	act1 := []byte("action-one")
-	out1 := []byte("output-one")
+	act1 := fakeHash("action-one")
+	out1 := fakeHash("output-one")
 	body1 := []byte("compiled-object-bytes")
 
-	act2 := []byte("action-empty")
-	out2 := []byte("output-empty")
+	act2 := fakeHash("action-empty")
+	out2 := fakeHash("output-empty")
 
 	in := encodeRequests(t,
 		ProgRequest{ID: 1, Command: "get", ActionID: act1},
@@ -230,8 +235,8 @@ func TestRemoteBazelRemotePutAndCrossPodGet(t *testing.T) {
 	remote := newFakeBazelRemote()
 	client := &http.Client{Transport: remote}
 
-	act := []byte("shared-action-id")
-	outID := []byte("shared-output-id")
+	act := fakeHash("shared-action-id")
+	outID := fakeHash("shared-output-id")
 	body := []byte("hello bazel-remote cas payload")
 
 	// Pod A (writer): puts object, closes (draining async uploads).
@@ -271,7 +276,7 @@ func TestRemoteBazelRemotePutAndCrossPodGet(t *testing.T) {
 	}
 	inB := encodeRequests(t,
 		ProgRequest{ID: 1, Command: "get", ActionID: act},
-		ProgRequest{ID: 2, Command: "put", ActionID: []byte("ro-put"), OutputID: []byte("ro-out"), BodySize: 3},
+		ProgRequest{ID: 2, Command: "put", ActionID: fakeHash("ro-put"), OutputID: fakeHash("ro-out"), BodySize: 3},
 		[]byte("xyz"),
 		ProgRequest{ID: 3, Command: "close"},
 	)
@@ -324,8 +329,8 @@ func TestRemoteFailOpenAndCorruptCASRejected(t *testing.T) {
 		workers:  2,
 	}
 	in := encodeRequests(t,
-		ProgRequest{ID: 1, Command: "get", ActionID: []byte("a")},
-		ProgRequest{ID: 2, Command: "put", ActionID: []byte("a"), OutputID: []byte("o"), BodySize: 4},
+		ProgRequest{ID: 1, Command: "get", ActionID: fakeHash("a")},
+		ProgRequest{ID: 2, Command: "put", ActionID: fakeHash("a"), OutputID: fakeHash("o"), BodySize: 4},
 		[]byte("data"),
 		ProgRequest{ID: 3, Command: "close"},
 	)
@@ -344,11 +349,11 @@ func TestRemoteFailOpenAndCorruptCASRejected(t *testing.T) {
 	// 2. Corrupted remote CAS payload -> SHA-256 verification fails open as a miss.
 	remote := newFakeBazelRemote()
 	client := &http.Client{Transport: remote}
-	act := []byte("corrupt-action")
+	act := fakeHash("corrupt-action")
 	body := []byte("authentic-bytes")
 	wCfg := config{endpoint: "http://bazel-remote.infra.svc:8080", dir: t.TempDir(), timeout: 2 * time.Second, workers: 1}
 	inW := encodeRequests(t,
-		ProgRequest{ID: 1, Command: "put", ActionID: act, OutputID: []byte("o"), BodySize: int64(len(body))},
+		ProgRequest{ID: 1, Command: "put", ActionID: act, OutputID: fakeHash("o"), BodySize: int64(len(body))},
 		body,
 		ProgRequest{ID: 2, Command: "close"},
 	)
@@ -369,5 +374,67 @@ func TestRemoteFailOpenAndCorruptCASRejected(t *testing.T) {
 	}
 	if !byID(t, decodeResponses(t, outR.Bytes()), 1).Miss {
 		t.Fatal("corrupted CAS blob must be rejected as a miss")
+	}
+}
+
+type blockingTransport struct{}
+
+func (blockingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestCloseDrainTimeoutCancelsBlackholedUploads(t *testing.T) {
+	cfg := config{
+		endpoint:     "http://blackhole.invalid:8080",
+		dir:          t.TempDir(),
+		timeout:      10 * time.Second,
+		drainTimeout: 100 * time.Millisecond,
+		workers:      2,
+	}
+	in := encodeRequests(t,
+		ProgRequest{ID: 1, Command: "put", ActionID: fakeHash("a1"), OutputID: fakeHash("o1"), BodySize: 4},
+		[]byte("data"),
+		ProgRequest{ID: 2, Command: "close"},
+	)
+	var out, errBuf bytes.Buffer
+	start := time.Now()
+	if err := runWithClient(context.Background(), cfg, &http.Client{Transport: blockingTransport{}}, in, &out, &errBuf); err != nil {
+		t.Fatalf("close with blackholed remote failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("close stalled for %v despite 100ms drainTimeout", elapsed)
+	}
+}
+
+func TestShortOutputIDRejectedAsMiss(t *testing.T) {
+	remote := newFakeBazelRemote()
+	client := &http.Client{Transport: remote}
+	act := fakeHash("short-out-act")
+	body := []byte("payload")
+	sum := sha256.Sum256(body)
+	casKey := hex.EncodeToString(sum[:])
+	acSum := sha256.Sum256(act)
+	acKey := hex.EncodeToString(acSum[:])
+	remote.cas[casKey] = body
+	badAC, _ := json.Marshal(acRecord{
+		OutputID: "deadbeef", // 4 bytes, not sha256.Size (32)
+		CASKey:   casKey,
+		Size:     int64(len(body)),
+		Time:     time.Now().UTC(),
+	})
+	remote.ac[acKey] = badAC
+
+	cfg := config{endpoint: "http://bazel-remote.infra.svc:8080", dir: t.TempDir(), timeout: 2 * time.Second, workers: 1}
+	in := encodeRequests(t,
+		ProgRequest{ID: 1, Command: "get", ActionID: act},
+		ProgRequest{ID: 2, Command: "close"},
+	)
+	var out, errBuf bytes.Buffer
+	if err := runWithClient(context.Background(), cfg, client, in, &out, &errBuf); err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	if !byID(t, decodeResponses(t, out.Bytes()), 1).Miss {
+		t.Fatal("short OutputID in AC record must be rejected as a miss")
 	}
 }

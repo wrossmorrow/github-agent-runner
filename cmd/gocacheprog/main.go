@@ -64,14 +64,20 @@ type acRecord struct {
 	Time     time.Time `json:"time"`
 }
 
+const (
+	maxACBytes  int64 = 64 << 10  // 64 KiB cap for AC JSON records
+	maxCASBytes int64 = 512 << 20 // 512 MiB cap for a single compiled/test CAS blob
+)
+
 type config struct {
-	endpoint string
-	dir      string
-	prefix   string
-	readOnly bool
-	timeout  time.Duration
-	workers  int
-	verbose  bool
+	endpoint     string
+	dir          string
+	prefix       string
+	readOnly     bool
+	timeout      time.Duration
+	drainTimeout time.Duration
+	workers      int
+	verbose      bool
 }
 
 type uploadJob struct {
@@ -85,10 +91,12 @@ type cacheProg struct {
 	cfg    config
 	client *http.Client
 
-	putCh   chan uploadJob
-	putWG   sync.WaitGroup
-	closeMu sync.Mutex
-	closed  bool
+	uploadCtx    context.Context
+	uploadCancel context.CancelFunc
+	putCh        chan uploadJob
+	putWG        sync.WaitGroup
+	closeMu      sync.Mutex
+	closed       bool
 
 	writeMu sync.Mutex
 	enc     *json.Encoder
@@ -129,6 +137,7 @@ func parseFlags(args []string, getenv func(string) string) config {
 	fs.StringVar(&cfg.prefix, "prefix", strings.TrimSpace(getenv("GOCACHEPROG_PREFIX")), "optional key namespace prefix mixed into action IDs")
 	fs.BoolVar(&cfg.readOnly, "read-only", defaultRO, "disable remote PUTs (remote GETs and local disk caching remain enabled)")
 	fs.DurationVar(&cfg.timeout, "timeout", 15*time.Second, "per-request HTTP timeout for remote cache operations")
+	fs.DurationVar(&cfg.drainTimeout, "drain-timeout", 10*time.Second, "maximum time to wait for in-flight remote uploads on close before dropping remaining uploads")
 	fs.IntVar(&cfg.workers, "workers", 8, "maximum concurrent background HTTP upload workers")
 	fs.BoolVar(&cfg.verbose, "verbose", false, "log cache stats and remote errors to stderr")
 	_ = fs.Parse(args)
@@ -139,6 +148,9 @@ func parseFlags(args []string, getenv func(string) string) config {
 	}
 	if cfg.timeout <= 0 {
 		cfg.timeout = 15 * time.Second
+	}
+	if cfg.drainTimeout <= 0 {
+		cfg.drainTimeout = 10 * time.Second
 	}
 	return cfg
 }
@@ -164,12 +176,15 @@ func runWithClient(ctx context.Context, cfg config, client *http.Client, stdin i
 		return fmt.Errorf("create local cas dir: %w", err)
 	}
 
+	uploadCtx, uploadCancel := context.WithCancel(ctx)
 	bw := bufio.NewWriterSize(stdout, 64*1024)
 	cp := &cacheProg{
-		cfg:    cfg,
-		client: client,
-		bw:     bw,
-		enc:    json.NewEncoder(bw),
+		cfg:          cfg,
+		client:       client,
+		uploadCtx:    uploadCtx,
+		uploadCancel: uploadCancel,
+		bw:           bw,
+		enc:          json.NewEncoder(bw),
 	}
 
 	if cfg.endpoint != "" && !cfg.readOnly {
@@ -252,7 +267,34 @@ func (cp *cacheProg) drainUploads() {
 		close(cp.putCh)
 	}
 	cp.closeMu.Unlock()
-	cp.putWG.Wait()
+
+	if cp.putCh == nil {
+		cp.uploadCancel()
+		return
+	}
+
+	done := make(chan struct{})
+	go func() {
+		cp.putWG.Wait()
+		close(done)
+	}()
+
+	drain := cp.cfg.drainTimeout
+	if drain <= 0 {
+		drain = 10 * time.Second
+	}
+	timer := time.NewTimer(drain)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		cp.uploadCancel()
+	case <-timer.C:
+		// Cancel in-flight HTTP uploads so close never stalls build shutdown
+		// when a remote cache is congested or blackholing connections.
+		cp.uploadCancel()
+		<-done
+	}
 }
 
 func (cp *cacheProg) handle(ctx context.Context, req ProgRequest, body []byte, stderr io.Writer) ProgResponse {
@@ -315,7 +357,7 @@ func (cp *cacheProg) tryLocalGet(reqID int64, acKey string) (ProgResponse, bool)
 		return ProgResponse{}, false
 	}
 	outID, err := hex.DecodeString(rec.OutputID)
-	if err != nil || !isSHA256Hex(rec.CASKey) {
+	if err != nil || len(outID) != sha256.Size || !isSHA256Hex(rec.CASKey) {
 		return ProgResponse{}, false
 	}
 	casPath := cp.casLocalPath(rec.CASKey)
@@ -335,7 +377,7 @@ func (cp *cacheProg) tryLocalGet(reqID int64, acKey string) (ProgResponse, bool)
 
 func (cp *cacheProg) tryRemoteGet(ctx context.Context, reqID int64, acKey string, stderr io.Writer) (ProgResponse, bool) {
 	acURL := cp.cfg.endpoint + "/ac/" + acKey
-	acBody, err := cp.httpGet(ctx, acURL)
+	acBody, err := cp.httpGet(ctx, acURL, maxACBytes)
 	if err != nil {
 		if !errors.Is(err, errNotFound) {
 			cp.recordRemoteErr(stderr, "GET %s: %v", acURL, err)
@@ -349,7 +391,7 @@ func (cp *cacheProg) tryRemoteGet(ctx context.Context, reqID int64, acKey string
 		return ProgResponse{}, false
 	}
 	outID, err := hex.DecodeString(rec.OutputID)
-	if err != nil || !isSHA256Hex(rec.CASKey) || rec.Size < 0 {
+	if err != nil || len(outID) != sha256.Size || !isSHA256Hex(rec.CASKey) || rec.Size < 0 || rec.Size > maxCASBytes {
 		cp.recordRemoteErr(stderr, "malformed AC record for %s", acKey)
 		return ProgResponse{}, false
 	}
@@ -357,7 +399,7 @@ func (cp *cacheProg) tryRemoteGet(ctx context.Context, reqID int64, acKey string
 	casPath := cp.casLocalPath(rec.CASKey)
 	if st, err := os.Stat(casPath); err != nil || st.Size() != rec.Size {
 		casURL := cp.cfg.endpoint + "/cas/" + rec.CASKey
-		blob, err := cp.httpGet(ctx, casURL)
+		blob, err := cp.httpGet(ctx, casURL, rec.Size)
 		if err != nil {
 			if !errors.Is(err, errNotFound) {
 				cp.recordRemoteErr(stderr, "GET %s: %v", casURL, err)
@@ -441,7 +483,11 @@ func (cp *cacheProg) handlePut(req ProgRequest, body []byte) ProgResponse {
 func (cp *cacheProg) uploadWorker(stderr io.Writer) {
 	defer cp.putWG.Done()
 	for job := range cp.putCh {
-		ctx, cancel := context.WithTimeout(context.Background(), cp.cfg.timeout)
+		if cp.uploadCtx.Err() != nil {
+			cp.remoteErrs.Add(1)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(cp.uploadCtx, cp.cfg.timeout)
 		casData, err := os.ReadFile(job.casPath)
 		if err != nil {
 			cp.recordRemoteErr(stderr, "read local CAS %s for upload: %v", job.casKey, err)
@@ -468,7 +514,7 @@ func (cp *cacheProg) uploadWorker(stderr io.Writer) {
 
 var errNotFound = errors.New("not found")
 
-func (cp *cacheProg) httpGet(ctx context.Context, rawURL string) ([]byte, error) {
+func (cp *cacheProg) httpGet(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
@@ -486,7 +532,14 @@ func (cp *cacheProg) httpGet(ctx context.Context, rawURL string) ([]byte, error)
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("response exceeds limit of %d bytes", maxBytes)
+	}
+	return data, nil
 }
 
 func (cp *cacheProg) httpPut(ctx context.Context, rawURL string, data []byte, contentType string) error {
