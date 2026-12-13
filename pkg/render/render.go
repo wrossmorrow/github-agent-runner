@@ -1139,6 +1139,11 @@ func mergedEgressAllowlist(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.A
 			addHost(h)
 		}
 	}
+	if rh := remoteHTTPBuildCache(dep, opts.BuildCache); rh != nil {
+		if u, err := url.Parse(strings.TrimSpace(rh.Endpoint)); err == nil && u.Hostname() != "" && clusterServiceNamespace(u.Hostname()) == "" {
+			addHost(u.Hostname())
+		}
+	}
 	sort.Strings(domains)
 	return domains
 }

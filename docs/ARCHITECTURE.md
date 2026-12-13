@@ -580,7 +580,11 @@ lock contention and small-file NFS latency across concurrent pods.
 | `spec.persistentVolumeClaim.accessModes` | no | `[ReadWriteMany]` | Access modes for a controller-managed PVC. |
 | `spec.hostPath.path` / `type` | one backend | `DirectoryOrCreate` | Node-local directory backend (for dedicated single-tenant / kind / pinned runner pools). |
 | `spec.subPath` | no | `""` | Optional base relative subPath within the cache volume (joined with `spec.buildCacheRef.subPath`). |
-| `spec.readOnly` | no | `false` | Mount the cache read-only (for example on read-only reviewers sharing an author cache). |
+| `spec.readOnly` | no | `false` | Mount the cache read-only (for example on read-only reviewers sharing an author cache); when `spec.remote.http` is configured, also omits `authSecretRef` and passes `--read-only` to `gocacheprog`. |
+| `spec.remote.http.endpoint` | optional remote backend | — | Base HTTP(S) URL of a `bazel-remote`-compatible CAS/AC remote cache (pure-remote or hybrid alongside a PVC/hostPath). Injects `GOCACHEPROG` on `agent` and wires `NetworkPolicy` + `NO_PROXY` automatically. |
+| `spec.remote.http.prefix` | no | deployment repo / name | Optional key namespace prefix mixed into remote action IDs (joined with `spec.buildCacheRef.subPath`). |
+| `spec.remote.http.authSecretRef` | no | — | Optional Secret in the same namespace for write/auth credentials. Mounted into `envoy` only (`127.0.0.1:10001/build-cache`) on read-write deployments; **omitted completely** on `readOnly: true` deployments (reads must be allowed anonymously or via a separate read-only cache resource). |
+| `spec.remote.http.authScheme` | no | `bearer` | Authorization header scheme injected by Envoy when `authSecretRef` is set: `bearer` (`Bearer `), `basic` (`Basic `, for `bazel-remote --htpasswd_file`), or `raw` (no prefix). |
 
 > **Security & lifecycle notes:** Because `hostPath` grants the `agent` sidecar read/write access to an arbitrary directory on the scheduled node, avoid enabling `hostPath` `AgenticRunnerBuildCache` creation (or restrict `AgenticRunnerBuildCache` RBAC and node pools) in multi-tenant clusters — prefer namespace-scoped RWX PVCs instead. For controller-managed PVCs (`spec.persistentVolumeClaim.size`), the PVC is created once and left untouched so storage changes never loop; patch the PVC spec or recreate it if you need to grow capacity.
 

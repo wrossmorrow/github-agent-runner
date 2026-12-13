@@ -149,4 +149,40 @@ func TestRenderBuildCacheRemoteHTTP(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("external remote cache endpoint gets static port pin and dynamic allowlist", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		dep.Spec.BuildCacheRef = &v1alpha1.BuildCacheRef{Name: "ext-cache"}
+		cache := &v1alpha1.AgenticRunnerBuildCache{
+			Metadata: v1alpha1.ObjectMeta{Name: "ext-cache", Namespace: "actions-runners"},
+			Spec: v1alpha1.AgenticRunnerBuildCacheSpec{
+				Remote: &v1alpha1.RemoteBuildCacheSpec{
+					HTTP: &v1alpha1.RemoteHTTPBuildCacheSpec{
+						Endpoint: "https://cache.example.com:8443",
+					},
+				},
+			},
+		}
+
+		staticBundle, err := Render(dep, tc, Options{BuildCache: cache})
+		if err != nil {
+			t.Fatalf("static Render failed: %v", err)
+		}
+		envoyYAML := staticBundle.EnvoyBootstrapConfigMap["data"].(map[string]string)["envoy.yaml"]
+		if !strings.Contains(envoyYAML, "cache.example.com:8443") {
+			t.Fatal("expected static Envoy bootstrap to pin cache.example.com:8443")
+		}
+
+		// Dynamic mode: mergedEgressAllowlist feeds decision-point --allow.
+		allow := mergedEgressAllowlist(dep, tc, nil, Options{BuildCache: cache})
+		found := false
+		for _, h := range allow {
+			if h == "cache.example.com" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected cache.example.com in mergedEgressAllowlist, got %v", allow)
+		}
+	})
 }

@@ -59,7 +59,9 @@ We prototyped and benchmarked `actions/cache@v4` over `/home/runner/_work/_cache
 
 ---
 
-## 3. Future Option: Platform-Level Remote Blob Store Caching (`spec.remote`)
+## 3. Platform-Level Remote Blob Store Caching (`spec.remote.http` — Implemented for Go)
+
+> **Status:** `AgenticRunnerBuildCache.spec.remote.http` + `cmd/gocacheprog` (baked into the `golang` toolchain image) are now implemented for opt-in Go `GOCACHEPROG` caching against `bazel-remote`-compatible HTTP CAS/AC caches (pure-remote or hybrid alongside a PVC/hostPath volume; `authSecretRef` + `authScheme: bearer|basic|raw` routed via Envoy `:10001` on read-write pods and omitted on `readOnly: true` pods). GCS/S3 backends and `sccache`/Gradle remote injection remain future work below.
 
 To get **multi-node scaling without RWX NFS/Filestore**, **no PVC provisioning/GC**, **Rust `rustc` object reuse**, and **sub-second incremental fetches**, the next evolutionary step is injecting **native tool-level remote blob store caches** directly at the platform layer (`AgenticRunnerToolchain` + `AgenticRunnerBuildCache`).
 
