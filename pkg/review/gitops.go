@@ -94,7 +94,16 @@ func buildGitArgs(workspace string, args []string) []string {
 				}
 				splicedFlag = true
 			} else if a == "-c" || a == "--config-env" {
-				i++ // skip the option's separate value argument
+				// The option takes a separate value argument: append it too so
+				// the caller's `-c <value>` pair survives intact (EGR-13b
+				// review). Note the residual corner: after the subcommand a
+				// `-c` token is git's diff combined flag taking a <rev>, not a
+				// config pair; appending the value keeps the argv valid either
+				// way (no current caller passes diff -c).
+				if i+1 < len(args) {
+					i++
+					spliced = append(spliced, args[i])
+				}
 			}
 		}
 		return append(full, spliced...)
@@ -143,8 +152,9 @@ func remoteURLHost(raw string) (string, bool) {
 // diff.external, diff.tool, diff.*.textconv, gpg programs, commit.gpgsign,
 // tag.gpgsign, filter.* clean/smudge/process, merge.*.driver/required,
 // credential.helper, url.*.insteadOf/pushInsteadOf, protocol.ext.*), when a
-// remote URL dials a non-github.com host, or when `.git` itself is a symlink
-// or gitfile (mirroring the action.yml EGR-13a guard). All violations wrap
+// remote url/pushurl dials a non-github.com host, http.proxy /
+// remote.*.proxy / http.ssl* override the transport, or `.git` itself is a
+// symlink or gitfile (mirroring the action.yml EGR-13a guard). All violations wrap
 // ErrBlocked so they surface as BLOCKED runs rather than crashes.
 func validateGitDirConfig(ctx context.Context, workspace string) error {
 	if strings.TrimSpace(workspace) == "" {
@@ -165,8 +175,14 @@ func validateGitDirConfig(ctx context.Context, workspace string) error {
 
 	configPath := filepath.Join(gitPath, "config")
 	if _, err := os.Stat(configPath); err != nil {
-		// No repo config to validate beyond the symlink/gitfile checks above.
-		return nil
+		if os.IsNotExist(err) {
+			// No repo config to validate beyond the symlink/gitfile checks above.
+			return nil
+		}
+		// Any other stat failure (EACCES, ELOOP, ...) fails closed: an
+		// unreadable or unusable config cannot be validated, and the rest of
+		// this function is deliberately fail-closed (EGR-13b review).
+		return fmt.Errorf("%w: inspecting %s: %w", ErrBlocked, configPath, err)
 	}
 	out, err := runGit(ctx, workspace, "", "config", "--file", configPath, "--list")
 	if err != nil {
@@ -186,18 +202,29 @@ func validateGitDirConfig(ctx context.Context, workspace string) error {
 	// Remote URL check. include.path/includeIf.* and url.*.insteadOf/
 	// pushInsteadOf entries were rejected above, so the configured remote
 	// URLs are exactly the destinations git would dial — no insteadOf or
-	// included-config resolution is needed.
+	// included-config resolution is needed. Both `url` and `pushurl` are
+	// checked: `git push` dials remote.<name>.pushurl when set and falls
+	// back to remote.<name>.url only otherwise (EGR-13b review).
 	for _, line := range strings.Split(string(out), "\n") {
 		key, value, ok := strings.Cut(line, "=")
 		if !ok {
 			continue
 		}
 		key = strings.ToLower(strings.TrimSpace(key))
-		if !strings.HasPrefix(key, "remote.") || !strings.HasSuffix(key, ".url") {
+		var urlKind string
+		switch {
+		case strings.HasSuffix(key, ".url"):
+			urlKind = "url"
+		case strings.HasSuffix(key, ".pushurl"):
+			urlKind = "pushurl"
+		default:
+			continue
+		}
+		if !strings.HasPrefix(key, "remote.") {
 			continue
 		}
 		if host, hasHost := remoteURLHost(strings.TrimSpace(value)); hasHost && host != githubHost {
-			return fmt.Errorf("%w: remote %s URL %q targets non-github.com host %q; refusing to mutate git state", ErrBlocked, strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".url"), strings.TrimSpace(value), host)
+			return fmt.Errorf("%w: remote %s %s %q targets non-github.com host %q; refusing to mutate git state", ErrBlocked, strings.TrimSuffix(strings.TrimPrefix(key, "remote."), urlKind), urlKind, strings.TrimSpace(value), host)
 		}
 	}
 	return nil
@@ -257,6 +284,23 @@ func validateGitConfigEntry(key, value string) (string, bool) {
 	if strings.HasPrefix(key, "url.") &&
 		(strings.HasSuffix(key, ".insteadof") || strings.HasSuffix(key, ".pushinsteadof")) {
 		return key + " rewrites remote URLs git dials", true
+	}
+	// Proxy and TLS-override knobs can reroute or MITM the credentialed
+	// fetch/push traffic that rides on the injected http.*.extraHeader
+	// (EGR-13b review). Egress allowlisting backstops non-github hosts, but
+	// these overrides are rejected here as defense-in-depth, the same class
+	// as the insteadOf gap above.
+	if strings.HasPrefix(key, "http.") && strings.HasSuffix(key, ".proxy") {
+		// Covers http.proxy and http.<url>.proxy.
+		return key + " routes git traffic through a proxy", true
+	}
+	if strings.HasPrefix(key, "remote.") && strings.HasSuffix(key, ".proxy") {
+		return key + " routes git traffic through a proxy", true
+	}
+	if strings.HasPrefix(key, "http.ssl") {
+		// http.sslverify=false, http.sslcainfo, http.sslcapath, ...: weakens
+		// or replaces TLS verification for the transport.
+		return key + " overrides TLS verification settings", true
 	}
 	if strings.HasPrefix(key, "protocol.ext.") {
 		return key + " enables the external protocol", true

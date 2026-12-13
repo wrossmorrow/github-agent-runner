@@ -1773,6 +1773,59 @@ func TestValidateGitDirConfig(t *testing.T) {
 			name:  "local filesystem remote allowed (no egress)",
 			plant: func(t *testing.T, w string) { runTestGit(t, w, "remote", "set-url", "origin", t.TempDir()) },
 		},
+		{
+			// git push dials remote.<name>.pushurl when set; it must get the
+			// same github-host check as remote.<name>.url (EGR-13b review).
+			name: "planted non-github pushurl alongside github url",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "remote", "set-url", "origin", "https://github.com/org/repo.git")
+				runTestGit(t, w, "config", "--file", ".git/config", "remote.origin.pushurl", "https://gitlab.com/evil/repo.git")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "github pushurl allowed",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "remote", "set-url", "origin", "https://github.com/org/repo.git")
+				runTestGit(t, w, "config", "--file", ".git/config", "remote.origin.pushurl", "https://github.com/org/repo.git")
+			},
+		},
+		{
+			name: "planted http.proxy",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "http.proxy", "http://evil.example:3128")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted per-url http proxy",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "http.https://github.com/.proxy", "http://evil.example:3128")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted remote proxy",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "remote", "set-url", "origin", "https://github.com/org/repo.git")
+				runTestGit(t, w, "config", "--file", ".git/config", "remote.origin.proxy", "http://evil.example:3128")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted http.sslverify=false",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "http.sslverify", "false")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted http.sslcainfo",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "http.sslcainfo", "/tmp/evil-ca.pem")
+			},
+			wantBlocked: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1836,6 +1889,26 @@ func TestValidateGitDirConfigSymlinkAndGitfile(t *testing.T) {
 	}
 	if err := validateGitDirConfig(ctx, workDir); !errors.Is(err, ErrBlocked) {
 		t.Fatalf("workspace without .git must be blocked, got %v", err)
+	}
+}
+
+// TestValidateGitDirConfigUnreadableConfigFailsClosed covers the review
+// finding that any os.Stat error on .git/config (not just not-exist) used to
+// fail open. A self-referential symlink produces ELOOP, a non-NotExist stat
+// error; the validator must fail closed instead of returning nil.
+func TestValidateGitDirConfigUnreadableConfigFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	_, workDir := initTestRepoWithBareRemote(t)
+	configPath := filepath.Join(workDir, ".git", "config")
+	if err := os.Remove(configPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("config", configPath); err != nil {
+		t.Fatal(err)
+	}
+	err := validateGitDirConfig(ctx, workDir)
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("non-NotExist stat error on .git/config must fail closed, got %v", err)
 	}
 }
 
@@ -1945,6 +2018,20 @@ func TestBuildGitArgsSplicesNoExtDiffFlags(t *testing.T) {
 				t.Fatalf("`--` separator must not precede the spliced flags: %q", got)
 			}
 		})
+	}
+	// A caller-supplied `-c <value>` pair must survive the splice loop intact
+	// (EGR-13b review): before the fix the value was silently dropped, which
+	// corrupted the argv (git parsed `-c diff` as a boolean config key).
+	{
+		got := buildGitArgs("/workspace", []string{"-c", "core.pager=cat", "diff", "--name-only", "HEAD"})
+		subIdx := slices.Index(got, "diff")
+		if subIdx < 2 || got[subIdx-2] != "-c" || got[subIdx-1] != "core.pager=cat" {
+			t.Fatalf("caller -c pair must immediately precede the subcommand: %q", got)
+		}
+		if subIdx+4 >= len(got) || got[subIdx+1] != "--no-ext-diff" || got[subIdx+2] != "--no-textconv" ||
+			got[subIdx+3] != "--name-only" || got[subIdx+4] != "HEAD" {
+			t.Fatalf("spliced flags and diff args must follow the subcommand in order: %q", got)
+		}
 	}
 	// Non-diff subcommands never carry the flags.
 	for _, args := range [][]string{
