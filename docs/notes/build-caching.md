@@ -14,11 +14,11 @@ All language stages redirect their cache directories under `/home/runner/_work/_
 | :--- | :--- | :--- |
 | `agent` | `AGENTRUNNER_CACHE_DIR`, `npm_config_cache`, `PNPM_STORE_DIR` | Node/npm/pnpm store |
 | `python` | `PIP_CACHE_DIR`, `UV_CACHE_DIR` | pip + uv wheels/archives |
-| `golang` | `GOCACHE`, `GOMODCACHE`, `GOLANGCI_LINT_CACHE` | Go module zip/mod cache, compiled objects (`-race` included), linter cache |
+| `golang` | `GOMODCACHE=/home/runner/_work/_cache/go-mod` | Go module zip/mod cache (`GOCACHE` and `GOLANGCI_LINT_CACHE` stay pod-local at `/home/runner/_work/_go_build` and `/home/runner/_work/_golangci_lint`) |
 | `rust` | `CARGO_HOME=/home/runner/_work/_cache/cargo` | Registry index & crate tarballs (`CARGO_TARGET_DIR` stays pod-local at `/home/runner/_work/_cargo_target`) |
 | `java` | `GRADLE_USER_HOME`, `MAVEN_OPTS` (`-Dmaven.repo.local=...`) | Gradle user home & Maven local repository |
 
-Keeping `CARGO_TARGET_DIR` on the ephemeral pod `work` volume prevents two concurrent Rust pods (`maxRunners > 1`) from contending on `target/` file locks when sharing `/home/runner/_work/_cache`.
+Keeping `CARGO_TARGET_DIR`, `GOCACHE`, and `GOLANGCI_LINT_CACHE` on the ephemeral pod `work` volume prevents concurrent pods (`maxRunners > 1`) from contending on locks or hitting small-file NFS metadata latency when sharing `/home/runner/_work/_cache`.
 
 ### Kubernetes CRD (`AgenticRunnerBuildCache` + `spec.buildCacheRef`)
 

@@ -187,9 +187,12 @@ RUN curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${TARGETARCH}.ta
     && mv "/tmp/linux-${TARGETARCH}/helm" /usr/local/bin/helm \
     && rm -rf /tmp/helm.tar.gz "/tmp/linux-${TARGETARCH}"
 
-ENV GOCACHE=/home/runner/_work/_cache/go-build \
+# Shared module download cache under /home/runner/_work/_cache; keep GOCACHE and
+# GOLANGCI_LINT_CACHE pod-local (like CARGO_TARGET_DIR) so small-file build/lint
+# caches avoid lock contention and NFS metadata latency on shared RWX volumes.
+ENV GOCACHE=/home/runner/_work/_go_build \
     GOMODCACHE=/home/runner/_work/_cache/go-mod \
-    GOLANGCI_LINT_CACHE=/home/runner/_work/_cache/golangci-lint
+    GOLANGCI_LINT_CACHE=/home/runner/_work/_golangci_lint
 
 USER node
 WORKDIR /home/runner/_work

@@ -564,12 +564,13 @@ Shared Kubernetes build/dependency cache mounted at `/home/runner/_work/_cache`
 inside the `agent` sidecar only (when omitted, `/home/runner/_work/_cache` stays
 on the pod's ephemeral `work` `emptyDir`). Runner pods always set
 `fsGroupChangePolicy: OnRootMismatch` so warm PVCs do not incur recursive
-`chown` overhead on pod startup. Go (`GOCACHE`, `GOMODCACHE`,
-`GOLANGCI_LINT_CACHE`), Python (`PIP_CACHE_DIR`, `UV_CACHE_DIR`), Node
-(`npm_config_cache`, `PNPM_STORE_DIR`), Java (`GRADLE_USER_HOME`,
-`MAVEN_OPTS`), and Cargo registry (`CARGO_HOME`) are concurrent-safe across pods;
-Rust `CARGO_TARGET_DIR` stays pod-local (`/home/runner/_work/_cargo_target`) to
-prevent target lock contention.
+`chown` overhead on pod startup. Go modules (`GOMODCACHE`), Python
+(`PIP_CACHE_DIR`, `UV_CACHE_DIR`), Node (`npm_config_cache`, `PNPM_STORE_DIR`),
+Java (`GRADLE_USER_HOME`, `MAVEN_OPTS`), and Cargo registry (`CARGO_HOME`) stay
+on the shared cache; Go build/lint caches (`GOCACHE=/home/runner/_work/_go_build`,
+`GOLANGCI_LINT_CACHE=/home/runner/_work/_golangci_lint`) and Rust
+`CARGO_TARGET_DIR` (`/home/runner/_work/_cargo_target`) stay pod-local to avoid
+lock contention and small-file NFS latency across concurrent pods.
 
 | Field | Required | Default | Purpose |
 |---|---|---|---|
