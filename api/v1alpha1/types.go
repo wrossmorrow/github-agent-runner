@@ -20,6 +20,14 @@ const (
 	AgentModeSuggest     = "suggest"
 	AgentModeWriteBranch = "write-branch"
 
+	// Broker capability mode selections for spec.agent.githubBrokerMode /
+	// GH_BROKER_MODE (cmd/gh-broker's ParseMode is the single vocabulary):
+	// read-only allows read endpoints only; write adds git-receive-pack and
+	// PR creation; release additionally allows the draft-release endpoints.
+	GHBrokerModeReadOnly = "read-only"
+	GHBrokerModeWrite    = "write"
+	GHBrokerModeRelease  = "release"
+
 	// Egress mode selections for spec.agent.egress.mode: static renders the
 	// always-on Envoy forward proxy with an allowlist baked into its route
 	// config (the default); dynamic additionally runs the decision-point
@@ -182,6 +190,14 @@ type AgentSpec struct {
 	// unset (and the controller --gh-broker flag off) the render is
 	// byte-identical to the pre-broker shape.
 	GitHubBroker *bool `json:"githubBroker,omitempty"`
+
+	// GitHubBrokerMode optionally overrides the broker capability mode
+	// (GH_BROKER_MODE, see cmd/gh-broker's ParseMode): read-only, write, or
+	// release. Unset (the default) selects the mode derived from the
+	// effective agent mode (write for write-branch, read-only otherwise);
+	// set it to run a release broker (draft-release endpoints) from a
+	// read-only agent deployment. Anything else is rejected by Validate().
+	GitHubBrokerMode string `json:"githubBrokerMode,omitempty"`
 }
 
 // GitHubBrokerEnabled reports whether the deployment opts into the GitHub
@@ -560,6 +576,12 @@ func (d *AgenticRunnerDeployment) Validate() error {
 	case "", AgentModeReadOnly, AgentModeSuggest, AgentModeWriteBranch:
 	default:
 		errs = append(errs, fmt.Errorf("unsupported spec.agent.mode %q", d.Spec.Agent.Mode))
+	}
+	switch d.Spec.Agent.GitHubBrokerMode {
+	case "", GHBrokerModeReadOnly, GHBrokerModeWrite, GHBrokerModeRelease:
+	default:
+		errs = append(errs, fmt.Errorf("unsupported spec.agent.githubBrokerMode %q (supported: %s, %s, %s)",
+			d.Spec.Agent.GitHubBrokerMode, GHBrokerModeReadOnly, GHBrokerModeWrite, GHBrokerModeRelease))
 	}
 	errs = append(errs, validateEgressAllowlist("spec.agent.egressAllowlist", d.Spec.Agent.EgressAllowlist)...)
 	if egress := d.Spec.Agent.Egress; egress != nil {

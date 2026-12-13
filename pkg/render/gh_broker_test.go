@@ -194,3 +194,47 @@ func equalK8sObject(a, b K8sObject) bool {
 	}
 	return string(aj) == string(bj)
 }
+
+func TestGHBrokerModeOverrideReleaseOnReadOnly(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.GitHubBroker = boolPtr(true)
+	// Agent mode stays read-only (sampleInputs default); the explicit mode
+	// override must still select the release broker (draft-release endpoints).
+	dep.Spec.Agent.GitHubBrokerMode = v1alpha1.GHBrokerModeRelease
+
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("githubBrokerMode: release render: %v", err)
+	}
+	ghAuthEnv := containerEnvByName(renderAgentByName(t, bundle, "github-auth"))
+	if got := ghAuthEnv["GH_BROKER_MODE"]; got != "release" {
+		t.Fatalf("GH_BROKER_MODE = %q, want release (explicit spec.agent.githubBrokerMode wins)", got)
+	}
+}
+
+func TestGHBrokerModeOverrideReadOnlyOnWriteBranch(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.GitHubBroker = boolPtr(true)
+	dep.Spec.Agent.Mode = v1alpha1.AgentModeWriteBranch
+	dep.Spec.Agent.GitHubBrokerMode = v1alpha1.GHBrokerModeReadOnly
+
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("explicit read-only override render: %v", err)
+	}
+	ghAuthEnv := containerEnvByName(renderAgentByName(t, bundle, "github-auth"))
+	if got := ghAuthEnv["GH_BROKER_MODE"]; got != "read-only" {
+		t.Fatalf("GH_BROKER_MODE = %q, want read-only (explicit spec.agent.githubBrokerMode wins over the write-branch derivation)", got)
+	}
+}
+
+func TestGHBrokerModeRejectsUnsupportedValue(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.GitHubBroker = boolPtr(true)
+	dep.Spec.Agent.GitHubBrokerMode = "release-notes" // not in ParseMode's vocabulary
+
+	_, err := Render(dep, tc, Options{})
+	if err == nil || !strings.Contains(err.Error(), "spec.agent.githubBrokerMode") {
+		t.Fatalf("expected unsupported githubBrokerMode rejection naming the field, got: %v", err)
+	}
+}

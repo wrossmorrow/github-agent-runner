@@ -93,6 +93,10 @@ spec:
                     githubBroker:
                       description: Opt-in (EGR-15b, issue #352) for the github-auth broker render. When true (or when the --gh-broker controller/render/doctor flag is set), the agent container drops its gh-token mount and gh/git traffic routes through the github-auth sidecar's broker over plain-HTTP loopback instead. Unset or false keeps the token-mount render byte-identical.
                       type: boolean
+                    githubBrokerMode:
+                      description: Optional override of the broker capability mode (GH_BROKER_MODE) wired into the github-auth sidecar's broker. Must be read-only, write, or release (cmd/gh-broker's ParseMode vocabulary). Unset selects the mode derived from the effective agent mode (write for write-branch, read-only otherwise); set to release to run a release broker (draft-release endpoints) from a read-only agent deployment.
+                      type: string
+                      enum: [read-only, write, release]
                     model:
                       type: string
                     allowedModels:
