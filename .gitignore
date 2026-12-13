@@ -3,6 +3,7 @@
 /dist/
 /agentrunnerd
 /agentrunner-render
+/gh-broker
 *.exe
 *.dll
 *.so
