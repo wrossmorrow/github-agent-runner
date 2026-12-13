@@ -660,6 +660,15 @@ thin client of that surface. See the `EGR-15b`/`EGR-14b` rows and the Pitfall
 - The broker requires a **repo-level** `spec.runner.githubConfigUrl`
   (`https://github.com/<owner>/<repo>`); render and doctor fail closed on an
   org-level URL because the broker pins its allowlist to one repo.
+- The broker capability mode defaults to the agent mode (write for
+  write-branch, read-only otherwise) and can be overridden per deployment
+  with `spec.agent.githubBrokerMode: read-only|write|release`. Modes are
+  **cumulative**: `release` adds the draft-release endpoints on top of
+  `write`, so `release` on a read-only agent also grants broker-mediated
+  pushes and PR creation on the pinned repo. The mode is only honored when
+  the broker is enabled for the deployment (`spec.agent.githubBroker: true`
+  or the controller `--gh-broker` flag); with the broker off, a configured
+  `githubBrokerMode` is silently inert (legacy token-mount render).
 - The `github-auth` sidecar must run a broker-capable image; doctor's
   `k8s.gh_broker.<deployment>` checks FAIL a broker-on deployment whose
   `agent` container still mounts `gh-token`, lacks

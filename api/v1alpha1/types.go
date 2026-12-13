@@ -194,9 +194,18 @@ type AgentSpec struct {
 	// GitHubBrokerMode optionally overrides the broker capability mode
 	// (GH_BROKER_MODE, see cmd/gh-broker's ParseMode): read-only, write, or
 	// release. Unset (the default) selects the mode derived from the
-	// effective agent mode (write for write-branch, read-only otherwise);
-	// set it to run a release broker (draft-release endpoints) from a
-	// read-only agent deployment. Anything else is rejected by Validate().
+	// effective agent mode (write for write-branch, read-only otherwise).
+	// Modes are cumulative: write adds git-receive-pack/PR creation on top
+	// of read-only; release adds draft-release endpoints on top of write, so
+	// setting release on a read-only agent deployment also grants broker-
+	// mediated pushes and PR creation on the pinned repo. Anything else is
+	// rejected by Validate().
+	//
+	// This field is only honored when the broker rewiring is enabled for the
+	// deployment (spec.agent.githubBroker: true or the controller/render
+	// --gh-broker flag): with the broker off, GH_BROKER_MODE is never wired
+	// into the github-auth sidecar and the field is inert (the render is the
+	// legacy token-mount shape regardless of this setting).
 	GitHubBrokerMode string `json:"githubBrokerMode,omitempty"`
 }
 
