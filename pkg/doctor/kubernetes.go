@@ -1485,7 +1485,11 @@ func checkEgressGateDNSLockdown(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDep
 // gh-token (the minted token stays behind in github-auth) and must expose
 // AGENTRUNNER_GH_BROKER_URL, and the `github-auth` sidecar must carry
 // GH_BROKER_MODE (the broker-capable image wiring) plus the repo-pinned
-// GITHUB_REPO_NAME the broker allowlists. A deployment is broker-opted when
+// GITHUB_REPO_NAME the broker allowlists, and the live GH_BROKER_MODE must
+// match the deployment's expected mode (explicit spec.agent.githubBrokerMode,
+// else the render's agent-mode derivation: write for write-branch, else
+// read-only) — a mismatch means a stale render from before the mode override
+// landed. A deployment is broker-opted when
 // it carries spec.agent.githubBroker: true or the --gh-broker mirror flag is
 // set. Broker-off deployments are never inspected (their render keeps the
 // legacy gh-token mount byte-identically). Silent (no checks emitted) when
@@ -1612,10 +1616,12 @@ func checkGHBroker(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, opts
 			missing = append(missing, "agent container lacks AGENTRUNNER_GH_BROKER_URL (gh-shim/agentrunnerd would fall back to a token-less gh)")
 		}
 		haveMode, haveRepo := false, false
+		foundMode := ""
 		for _, e := range ghAuth.Env {
 			switch e.Name {
 			case "GH_BROKER_MODE":
 				haveMode = strings.TrimSpace(e.Value) != ""
+				foundMode = strings.TrimSpace(e.Value)
 			case "GITHUB_REPO_NAME":
 				haveRepo = strings.TrimSpace(e.Value) != ""
 			}
@@ -1625,6 +1631,25 @@ func checkGHBroker(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, opts
 		}
 		if !haveRepo {
 			missing = append(missing, "github-auth container lacks GITHUB_REPO_NAME (the broker cannot pin its repo allowlist)")
+		}
+
+		// The live mode must match the deployment's expected broker mode:
+		// explicit spec.agent.githubBrokerMode wins, else the render derives
+		// it from the agent mode (write for write-branch, read-only otherwise;
+		// pkg/render's ghBrokerModeFor).
+		if haveMode {
+			expectedMode := strings.TrimSpace(dep.Spec.Agent.GitHubBrokerMode)
+			if expectedMode == "" {
+				if dep.Spec.Agent.Mode == v1alpha1.AgentModeWriteBranch {
+					expectedMode = v1alpha1.GHBrokerModeWrite
+				} else {
+					expectedMode = v1alpha1.GHBrokerModeReadOnly
+				}
+			}
+			if foundMode != expectedMode {
+				missing = append(missing, fmt.Sprintf("github-auth GH_BROKER_MODE is stale: found %q, expected %q (spec.agent.githubBrokerMode %q or the agent-mode derivation)",
+					foundMode, expectedMode, dep.Spec.Agent.GitHubBrokerMode))
+			}
 		}
 
 		if len(missing) > 0 {

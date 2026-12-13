@@ -843,3 +843,25 @@ func TestBuildCacheValidate(t *testing.T) {
 		t.Fatalf("expected buildCacheRef.subPath error, got %v", err)
 	}
 }
+
+// TestDeploymentValidateGitHubBrokerMode guards spec.agent.githubBrokerMode:
+// unset (default derivation), read-only, write, and release are valid; any
+// other value (including near-misses like "Release" or "read_write") is
+// rejected with an error naming the field and the supported set.
+func TestDeploymentValidateGitHubBrokerMode(t *testing.T) {
+	for _, mode := range []string{"", GHBrokerModeReadOnly, GHBrokerModeWrite, GHBrokerModeRelease} {
+		obj := validDeployment()
+		obj.Spec.Agent.GitHubBrokerMode = mode
+		if err := obj.Validate(); err != nil {
+			t.Fatalf("expected githubBrokerMode %q to be valid, got %v", mode, err)
+		}
+	}
+	for _, mode := range []string{"release-notes", "Release", "read_write", "read-only ", "readonly"} {
+		obj := validDeployment()
+		obj.Spec.Agent.GitHubBrokerMode = mode
+		err := obj.Validate()
+		if err == nil || !strings.Contains(err.Error(), "spec.agent.githubBrokerMode") {
+			t.Fatalf("expected githubBrokerMode %q to be rejected naming the field, got %v", mode, err)
+		}
+	}
+}

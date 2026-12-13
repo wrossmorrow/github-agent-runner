@@ -717,17 +717,22 @@ func ghBrokerURL() string {
 	return fmt.Sprintf("http://127.0.0.1:%d", DefaultGHBrokerPort)
 }
 
-// ghBrokerModeFor derives the broker capability mode (GH_BROKER_MODE, see
-// cmd/gh-broker's ParseMode) from the deployment's effective agent mode:
-// write-branch allows git-receive-pack pushes and PR creation (write); read-only
-// and suggest stay read-only. Release mode (draft-release endpoints) has no
-// deployment-level agent mode yet; a release-draft deployment gets it by
-// running with GH_BROKER_MODE=release until such a mode exists.
+// ghBrokerModeFor resolves the broker capability mode (GH_BROKER_MODE, see
+// cmd/gh-broker's ParseMode). An explicit spec.agent.githubBrokerMode wins;
+// when unset, the mode is derived from the deployment's effective agent mode:
+// write-branch allows git-receive-pack pushes and PR creation (write);
+// read-only and suggest stay read-only. Release mode (draft-release
+// endpoints) is selected explicitly via spec.agent.githubBrokerMode: release
+// (Validate() rejects anything outside read-only/write/release), which lets a
+// release-notes deployment run a release broker without a write agent mode.
 func ghBrokerModeFor(dep *v1alpha1.AgenticRunnerDeployment) string {
-	if effectiveMode(dep) == v1alpha1.AgentModeWriteBranch {
-		return "write"
+	if m := strings.TrimSpace(dep.Spec.Agent.GitHubBrokerMode); m != "" {
+		return m
 	}
-	return "read-only"
+	if effectiveMode(dep) == v1alpha1.AgentModeWriteBranch {
+		return v1alpha1.GHBrokerModeWrite
+	}
+	return v1alpha1.GHBrokerModeReadOnly
 }
 
 // Render validates dep and tc and builds the complete Kubernetes resource bundle.

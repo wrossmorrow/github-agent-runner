@@ -153,3 +153,72 @@ func TestGHBrokerDoctorFailsOrgLevelURL(t *testing.T) {
 		t.Fatalf("expected repo-level URL FAIL, got %s: %s", check.Status, check.Message)
 	}
 }
+
+func TestGHBrokerDoctorModeMismatchFails(t *testing.T) {
+	// Deployment asks for the release broker (spec.agent.githubBrokerMode),
+	// but the live ARS still carries read-only: stale render, FAIL with
+	// found vs expected.
+	m := brokerMockRunner(t, true, false)
+	depsKey := "kubectl get agenticrunnerdeployments -A -o json"
+	var deps map[string]any
+	if err := json.Unmarshal([]byte(m.responses[depsKey].stdout), &deps); err != nil {
+		t.Fatal(err)
+	}
+	agent := deps["items"].([]any)[0].(map[string]any)["spec"].(map[string]any)["agent"].(map[string]any)
+	agent["githubBrokerMode"] = "release"
+	out, err := json.Marshal(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.responses[depsKey] = mockResp{stdout: string(out)}
+
+	report, err := Run(context.Background(), m, Options{EgressStrictPrivateBlock: true})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	check := findCheck(t, report, "k8s.gh_broker.review-runner")
+	if check.Status != StatusFail {
+		t.Fatalf("expected FAIL for stale GH_BROKER_MODE, got %s: %s", check.Status, check.Message)
+	}
+	for _, want := range []string{"read-only", "release"} {
+		if !strings.Contains(check.Message, want) {
+			t.Errorf("FAIL message missing %q: %s", want, check.Message)
+		}
+	}
+}
+
+func TestGHBrokerDoctorModeMatchReleasePasses(t *testing.T) {
+	// Deployment and live ARS both carry release: PASS.
+	m := brokerMockRunner(t, true, false)
+	depsKey := "kubectl get agenticrunnerdeployments -A -o json"
+	var deps map[string]any
+	if err := json.Unmarshal([]byte(m.responses[depsKey].stdout), &deps); err != nil {
+		t.Fatal(err)
+	}
+	agent := deps["items"].([]any)[0].(map[string]any)["spec"].(map[string]any)["agent"].(map[string]any)
+	agent["githubBrokerMode"] = "release"
+	out, err := json.Marshal(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.responses[depsKey] = mockResp{stdout: string(out)}
+
+	arsKey := "kubectl get autoscalingrunnersets github-agent-runner-review -n actions-runners -o json"
+	ars := m.responses[arsKey].stdout
+	ars = strings.Replace(ars,
+		`{"name": "GH_BROKER_MODE", "value": "read-only"}`,
+		`{"name": "GH_BROKER_MODE", "value": "release"}`, 1)
+	if ars == m.responses[arsKey].stdout {
+		t.Fatal("failed to rewrite the mock ARS GH_BROKER_MODE")
+	}
+	m.responses[arsKey] = mockResp{stdout: ars}
+
+	report, err := Run(context.Background(), m, Options{EgressStrictPrivateBlock: true})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	check := findCheck(t, report, "k8s.gh_broker.review-runner")
+	if check.Status != StatusPass {
+		t.Fatalf("expected PASS for matching release mode, got %s: %s", check.Status, check.Message)
+	}
+}
