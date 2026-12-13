@@ -1159,7 +1159,7 @@ func checkEgressGateExternalEndpoints(kc *k8sChecker, deps []v1alpha1.AgenticRun
 				ID:       egressGateExternalNon443CheckID,
 				Status:   StatusWarn,
 				Message: fmt.Sprintf("deployment %s/%s endpoint %s=%q is external (not an in-cluster Service FQDN) on %s: with --egress-gate-address set, the runner NetworkPolicy no longer opens 0.0.0.0/0 and the gate tunnel allows only its --allowed-ports (default %s), so this endpoint would be unreachable under gating",
-					dep.Metadata.Namespace, dep.Metadata.Name, ep.label, ep.raw, portDesc, egressGateDefaultAllowedPort),
+					dep.Metadata.Namespace, dep.Metadata.Name, ep.label, render.RedactEndpoint(ep.raw), portDesc, egressGateDefaultAllowedPort),
 				Hint: fmt.Sprintf("Move the endpoint in-cluster (in-cluster Services keep their own NetworkPolicy rules), move it to https://, add port %s to the egress-gate's --allowed-ports, or keep the deployment in static, ungated mode until then.", port),
 			})
 		}
