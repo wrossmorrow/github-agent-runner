@@ -143,6 +143,9 @@ spec:
     spec:
       serviceAccountName: {{ $distName }}
       automountServiceAccountToken: true
+      # No <SVC>_SERVICE_HOST/PORT env injection; the kubectl helper only
+      # needs the always-injected KUBERNETES_SERVICE_HOST/PORT.
+      enableServiceLinks: false
       restartPolicy: Never
       securityContext:
         # uid 1001: run the kubectl helper non-root even though its image

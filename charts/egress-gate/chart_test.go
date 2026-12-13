@@ -238,6 +238,7 @@ func TestTemplateGuards(t *testing.T) {
 	// 0400 crashloops on EACCES).
 	for _, needle := range []string{
 		"automountServiceAccountToken: true",
+		"enableServiceLinks: false",
 		"secretName: egress-gate-tls",
 		"defaultMode: 0440",
 		"fsGroup: 65532",
@@ -396,6 +397,9 @@ func TestRenderDefaults(t *testing.T) {
 	// difference from the proctor chart, which projects the token).
 	if podSpec["automountServiceAccountToken"] != true {
 		t.Error("automountServiceAccountToken must be true (in-cluster TokenReview client)")
+	}
+	if podSpec["enableServiceLinks"] != false {
+		t.Error("enableServiceLinks must be false (no namespace Service env injection)")
 	}
 	podSC := podSpec["securityContext"].(map[string]any)
 	if podSC["runAsNonRoot"] != true || podSC["runAsUser"] != float64(65532) {
@@ -833,6 +837,14 @@ func TestRenderCaDistribution(t *testing.T) {
 	}
 	if bl := job["spec"].(map[string]any)["backoffLimit"]; bl != float64(0) {
 		t.Errorf("hook Job backoffLimit = %v, want 0 (in-container retry owns the wait budget)", bl)
+	}
+
+	// The hook pod spec sets enableServiceLinks: false like every other
+	// pod in this chart: the kubectl helper only needs the always-injected
+	// KUBERNETES_SERVICE_HOST/PORT.
+	jobPodSpec := job["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if jobPodSpec["enableServiceLinks"] != false {
+		t.Errorf("hook Job enableServiceLinks = %#v, want false (no namespace Service env injection)", jobPodSpec["enableServiceLinks"])
 	}
 
 	// Hook image digest pin: the tag alone is a mutable upstream reference.

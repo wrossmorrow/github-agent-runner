@@ -85,6 +85,9 @@ spec:
         app.kubernetes.io/name: agentrunner-controller
     spec:
       serviceAccountName: agentrunner-controller
+      # No <SVC>_SERVICE_HOST/PORT env injection; KUBERNETES_SERVICE_HOST/PORT
+      # are injected regardless of service links (see docs/SECURITY.md).
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
       containers:

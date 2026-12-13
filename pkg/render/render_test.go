@@ -1386,6 +1386,9 @@ func TestRenderStaticEnvoyShape(t *testing.T) {
 	if got := podSpec["automountServiceAccountToken"]; got != false {
 		t.Fatalf("static pod automountServiceAccountToken = %#v, want false", got)
 	}
+	if got := podSpec["enableServiceLinks"]; got != false {
+		t.Fatalf("static pod enableServiceLinks = %#v, want false", got)
+	}
 	vols := map[string]K8sObject{}
 	for _, v := range podSpec["volumes"].([]K8sObject) {
 		vols[v["name"].(string)] = v
@@ -3865,6 +3868,9 @@ func TestEnvoyPodServiceAccountAndAutomount(t *testing.T) {
 	if got := podSpec["automountServiceAccountToken"]; got != false {
 		t.Fatalf("envoy pod automountServiceAccountToken = %#v, want false", got)
 	}
+	if got := podSpec["enableServiceLinks"]; got != false {
+		t.Fatalf("envoy pod enableServiceLinks = %#v, want false", got)
+	}
 
 	// Explicit runner SA wins on the pod (grant scope follows
 	// EGRESS_SERVICE_ACCOUNT = actual pod SA either way).
@@ -3881,6 +3887,9 @@ func TestEnvoyPodServiceAccountAndAutomount(t *testing.T) {
 	}
 	if got := podSpec["automountServiceAccountToken"]; got != false {
 		t.Fatalf("envoy pod automountServiceAccountToken = %#v, want false", got)
+	}
+	if got := podSpec["enableServiceLinks"]; got != false {
+		t.Fatalf("envoy pod enableServiceLinks = %#v, want false", got)
 	}
 	// The trio is still emitted so the documented default SA exists.
 	if bundle.DecisionPointServiceAccount == nil {
@@ -3919,6 +3928,9 @@ func TestEnvoyPodServiceAccountAndAutomount(t *testing.T) {
 	}
 	if got := staticPodSpec["automountServiceAccountToken"]; got != false {
 		t.Fatalf("static pod automountServiceAccountToken = %#v, want false", got)
+	}
+	if got := staticPodSpec["enableServiceLinks"]; got != false {
+		t.Fatalf("static pod enableServiceLinks = %#v, want false", got)
 	}
 }
 

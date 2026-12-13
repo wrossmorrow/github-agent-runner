@@ -36,6 +36,8 @@ spec:
       # Air-gapped contract: no Kubernetes API access, no RBAC, no Secrets
       # (except the optional operator-provided auth-token Secret).
       automountServiceAccountToken: false
+      # No <SVC>_SERVICE_HOST/PORT env injection into the air-gapped MCP pod.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

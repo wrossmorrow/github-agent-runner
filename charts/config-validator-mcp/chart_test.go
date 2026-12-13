@@ -180,6 +180,7 @@ func TestTemplateGuards(t *testing.T) {
 	// Deployment: the air-gap contract is hard-coded, not parameterized.
 	for _, needle := range []string{
 		"automountServiceAccountToken: false",
+		"enableServiceLinks: false",
 		"runAsNonRoot: true",
 		"runAsUser: 65532",
 		"runAsGroup: 65532",
@@ -357,6 +358,9 @@ func TestRenderDefaults(t *testing.T) {
 	}
 	if podSpec["automountServiceAccountToken"] != false {
 		t.Error("automountServiceAccountToken must be false (air-gap contract)")
+	}
+	if podSpec["enableServiceLinks"] != false {
+		t.Error("enableServiceLinks must be false (no namespace Service env injection)")
 	}
 	podSC := podSpec["securityContext"].(map[string]any)
 	if podSC["runAsNonRoot"] != true || podSC["runAsUser"] != float64(65532) || podSC["runAsGroup"] != float64(65532) {

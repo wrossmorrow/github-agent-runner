@@ -39,6 +39,8 @@ spec:
       # No ServiceAccount is created: the receiver needs zero Kubernetes
       # API access, and the projected token is never mounted.
       automountServiceAccountToken: false
+      # No <SVC>_SERVICE_HOST/PORT env injection into the receiver pod.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
