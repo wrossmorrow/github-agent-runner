@@ -134,6 +134,9 @@ metadata:
 spec:
   serviceAccountName: decision-point
   automountServiceAccountToken: false
+  # No <SVC>_SERVICE_HOST/PORT env injection; KUBERNETES_SERVICE_HOST/PORT
+  # are injected regardless of service links (see docs/SECURITY.md).
+  enableServiceLinks: false
   # Native sidecar shape (required, see docs/ARCHITECTURE.md render contract
   # item 2): both enforcement containers are initContainers with
   # restartPolicy: Always, decision-point first. Ordering alone does not wait

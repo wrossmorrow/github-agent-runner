@@ -839,6 +839,14 @@ func TestRenderCaDistribution(t *testing.T) {
 		t.Errorf("hook Job backoffLimit = %v, want 0 (in-container retry owns the wait budget)", bl)
 	}
 
+	// The hook pod spec sets enableServiceLinks: false like every other
+	// pod in this chart: the kubectl helper only needs the always-injected
+	// KUBERNETES_SERVICE_HOST/PORT.
+	jobPodSpec := job["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if jobPodSpec["enableServiceLinks"] != false {
+		t.Errorf("hook Job enableServiceLinks = %#v, want false (no namespace Service env injection)", jobPodSpec["enableServiceLinks"])
+	}
+
 	// Hook image digest pin: the tag alone is a mutable upstream reference.
 	containers := job["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
 	if len(containers) != 1 {

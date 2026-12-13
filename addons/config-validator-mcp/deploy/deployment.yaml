@@ -29,6 +29,9 @@ spec:
     spec:
       # Air-gapped contract: no Kubernetes API access, no RBAC, no Secrets.
       automountServiceAccountToken: false
+      # No <SVC>_SERVICE_HOST/PORT env injection; KUBERNETES_SERVICE_HOST/PORT
+      # are injected regardless of service links (see docs/SECURITY.md).
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

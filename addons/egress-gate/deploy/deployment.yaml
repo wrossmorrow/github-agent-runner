@@ -35,6 +35,9 @@ spec:
       # Required so the in-cluster TokenReview client can read its
       # projected ServiceAccount token and CA bundle.
       automountServiceAccountToken: true
+      # No <SVC>_SERVICE_HOST/PORT env injection; the in-cluster client still
+      # gets KUBERNETES_SERVICE_HOST/PORT (service links do not gate those).
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
