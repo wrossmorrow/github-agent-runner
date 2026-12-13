@@ -164,7 +164,17 @@ func newBroker(cfg brokerConfig) (*Broker, error) {
 // verified against the system CA bundle with the hostname explicitly pinned
 // via ServerName (mirroring the trusted_ca/SNI posture of the Envoy egress
 // gate: the broker only ever dials the pinned GitHub hosts, never a host the
-// agent can choose). Environment proxies are deliberately ignored.
+// agent can choose).
+//
+// HTTP(S)_PROXY is honored via http.ProxyFromEnvironment so the broker works
+// behind the egress gate (--egress-gate-address), where the pod NetworkPolicy
+// removes 0.0.0.0/0 and pkg/render wires HTTPS_PROXY=http://127.0.0.1:10000
+// into the github-auth sidecar. This is safe because github-auth is a trusted
+// sidecar whose environment is controller-rendered (pkg/render proxyEnv) and
+// never writable by pi; and for HTTPS targets Go dials the proxy via a
+// CONNECT tunnel, so the TLSClientConfig ServerName pin plus system RootCAs
+// verification still pin upstream TLS end-to-end — the proxy never sees or
+// terminates the GitHub TLS session.
 func pinnedGitHubClient(host string) *http.Client {
 	roots, err := x509.SystemCertPool()
 	if err != nil || roots == nil {
@@ -179,7 +189,7 @@ func pinnedGitHubClient(host string) *http.Client {
 		}
 	}
 	return &http.Client{Transport: &http.Transport{
-		Proxy:                 nil,
+		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSClientConfig:       &tls.Config{RootCAs: roots, ServerName: host, MinVersion: tls.VersionTLS12},
 		TLSHandshakeTimeout:   15 * time.Second,

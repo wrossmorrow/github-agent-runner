@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -803,6 +804,13 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 }
 
+// TestPinnedGitHubClient verifies the broker's TLS-pinned GitHub client keeps
+// its ServerName pin and honors environment proxies (required behind the
+// egress gate, EGR-01: the pod NetworkPolicy removes 0.0.0.0/0 and pkg/render
+// wires HTTPS_PROXY into the github-auth sidecar). The proxy environment is
+// snapshotted by net/http's ProxyFromEnvironment on its first evaluation per
+// process, so the proxied behavior is exercised here while the direct-dial
+// (cleared-env) direction runs in a fresh subprocess below.
 func TestPinnedGitHubClient(t *testing.T) {
 	c := pinnedGitHubClient("github.com")
 	tr, ok := c.Transport.(*http.Transport)
@@ -812,8 +820,116 @@ func TestPinnedGitHubClient(t *testing.T) {
 	if tr.TLSClientConfig == nil || tr.TLSClientConfig.ServerName != "github.com" {
 		t.Fatal("TLS ServerName not pinned to github.com")
 	}
-	if tr.Proxy != nil {
-		t.Fatal("environment proxies must not be used")
+	if tr.Proxy == nil {
+		t.Fatal("transport must honor environment proxies (required behind the egress gate)")
+	}
+
+	// A configured HTTPS_PROXY is honored for both pinned GitHub hosts.
+	// ProxyFromEnvironment reads the environment, so t.Setenv is used
+	// rather than mutating the transport.
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		http.Error(w, "test stub proxy", http.StatusBadGateway)
+	}))
+	t.Cleanup(proxySrv.Close)
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+
+	wantProxy, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{
+		"https://api.github.com/repos/octo/cats",
+		"https://github.com/octo/cats.git/info/refs",
+	} {
+		req, err := http.NewRequest(http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := tr.Proxy(req)
+		if err != nil {
+			t.Fatalf("Proxy(%q): %v", target, err)
+		}
+		if got == nil || got.String() != wantProxy.String() {
+			t.Fatalf("Proxy(%q) = %v, want configured proxy %s", target, got, wantProxy)
+		}
+	}
+
+	// A real request actually dials the configured proxy rather than the
+	// blackholed direct route: the stub records the CONNECT dial and
+	// answers it with 502, so the client must fail with a transport error.
+	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/octo/cats", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("request via stub proxy should fail, want transport error")
+	}
+	if proxyHits.Load() == 0 {
+		t.Fatal("HTTPS_PROXY was configured but the proxy was never dialed")
+	}
+}
+
+// TestPinnedGitHubClientDirectDial verifies that with the proxy environment
+// cleared, the pinned client resolves a nil proxy and dials the GitHub hosts
+// directly. Because http.ProxyFromEnvironment snapshots the environment on
+// its first evaluation per process (net/http's envProxyOnce), this check runs
+// in a fresh test-binary subprocess spawned by the orchestrator half of this
+// test; in the child, the first (and only) proxy evaluation must happen with
+// the cleared environment.
+func TestPinnedGitHubClientDirectDial(t *testing.T) {
+	const childMarker = "GHBROKER_DIRECT_DIAL_CHILD"
+	proxyEnvKeys := []string{
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+		"http_proxy", "https_proxy", "no_proxy",
+	}
+
+	if os.Getenv(childMarker) != "1" {
+		// Orchestrator: re-run this test in a fresh process with all proxy
+		// environment variables cleared.
+		cmd := exec.Command(os.Args[0], "-test.run=^TestPinnedGitHubClientDirectDial$")
+		env := os.Environ()
+		for _, key := range proxyEnvKeys {
+			env = append(env, key+"=")
+		}
+		cmd.Env = append(env, childMarker+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("direct-dial child failed: %v\n%s", err, out)
+		}
+		return
+	}
+
+	// Child: clear the environment defensively, then the first proxy
+	// evaluation must resolve no proxy for either pinned host.
+	for _, key := range proxyEnvKeys {
+		t.Setenv(key, "")
+	}
+	c := pinnedGitHubClient("github.com")
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("transport is not *http.Transport")
+	}
+	for _, target := range []string{
+		"https://api.github.com/repos/octo/cats",
+		"https://github.com/octo/cats.git/info/refs",
+	} {
+		req, err := http.NewRequest(http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := tr.Proxy(req)
+		if err != nil {
+			t.Fatalf("Proxy(%q) with cleared env: %v", target, err)
+		}
+		if got != nil {
+			t.Fatalf("Proxy(%q) with cleared env = %v, want nil (direct dial)", target, got)
+		}
 	}
 }
 
