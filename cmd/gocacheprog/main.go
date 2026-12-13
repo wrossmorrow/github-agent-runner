@@ -357,7 +357,7 @@ func (cp *cacheProg) tryLocalGet(reqID int64, acKey string) (ProgResponse, bool)
 		return ProgResponse{}, false
 	}
 	outID, err := hex.DecodeString(rec.OutputID)
-	if err != nil || len(outID) != sha256.Size || !isSHA256Hex(rec.CASKey) {
+	if err != nil || len(outID) != sha256.Size || !isSHA256Hex(rec.CASKey) || hex.EncodeToString(outID) != rec.CASKey {
 		return ProgResponse{}, false
 	}
 	casPath := cp.casLocalPath(rec.CASKey)
@@ -391,7 +391,7 @@ func (cp *cacheProg) tryRemoteGet(ctx context.Context, reqID int64, acKey string
 		return ProgResponse{}, false
 	}
 	outID, err := hex.DecodeString(rec.OutputID)
-	if err != nil || len(outID) != sha256.Size || !isSHA256Hex(rec.CASKey) || rec.Size < 0 || rec.Size > maxCASBytes {
+	if err != nil || len(outID) != sha256.Size || !isSHA256Hex(rec.CASKey) || hex.EncodeToString(outID) != rec.CASKey || rec.Size < 0 || rec.Size > maxCASBytes {
 		cp.recordRemoteErr(stderr, "malformed AC record for %s", acKey)
 		return ProgResponse{}, false
 	}
@@ -525,11 +525,11 @@ func (cp *cacheProg) httpGet(ctx context.Context, rawURL string, maxBytes int64)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxACBytes))
 		return nil, errNotFound
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxACBytes))
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
@@ -554,7 +554,7 @@ func (cp *cacheProg) httpPut(ctx context.Context, rawURL string, data []byte, co
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxACBytes))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("status %d", resp.StatusCode)
 	}

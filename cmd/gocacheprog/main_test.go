@@ -174,11 +174,11 @@ func fakeHash(label string) []byte {
 func TestLocalOnlyRoundTripAndEmptyBody(t *testing.T) {
 	dir := t.TempDir()
 	act1 := fakeHash("action-one")
-	out1 := fakeHash("output-one")
 	body1 := []byte("compiled-object-bytes")
+	out1 := fakeHash(string(body1))
 
 	act2 := fakeHash("action-empty")
-	out2 := fakeHash("output-empty")
+	out2 := fakeHash("")
 
 	in := encodeRequests(t,
 		ProgRequest{ID: 1, Command: "get", ActionID: act1},
@@ -236,8 +236,8 @@ func TestRemoteBazelRemotePutAndCrossPodGet(t *testing.T) {
 	client := &http.Client{Transport: remote}
 
 	act := fakeHash("shared-action-id")
-	outID := fakeHash("shared-output-id")
 	body := []byte("hello bazel-remote cas payload")
+	outID := fakeHash(string(body))
 
 	// Pod A (writer): puts object, closes (draining async uploads).
 	writerCfg := config{
@@ -276,7 +276,7 @@ func TestRemoteBazelRemotePutAndCrossPodGet(t *testing.T) {
 	}
 	inB := encodeRequests(t,
 		ProgRequest{ID: 1, Command: "get", ActionID: act},
-		ProgRequest{ID: 2, Command: "put", ActionID: fakeHash("ro-put"), OutputID: fakeHash("ro-out"), BodySize: 3},
+		ProgRequest{ID: 2, Command: "put", ActionID: fakeHash("ro-put"), OutputID: fakeHash("xyz"), BodySize: 3},
 		[]byte("xyz"),
 		ProgRequest{ID: 3, Command: "close"},
 	)
@@ -330,7 +330,7 @@ func TestRemoteFailOpenAndCorruptCASRejected(t *testing.T) {
 	}
 	in := encodeRequests(t,
 		ProgRequest{ID: 1, Command: "get", ActionID: fakeHash("a")},
-		ProgRequest{ID: 2, Command: "put", ActionID: fakeHash("a"), OutputID: fakeHash("o"), BodySize: 4},
+		ProgRequest{ID: 2, Command: "put", ActionID: fakeHash("a"), OutputID: fakeHash("data"), BodySize: 4},
 		[]byte("data"),
 		ProgRequest{ID: 3, Command: "close"},
 	)
@@ -353,7 +353,7 @@ func TestRemoteFailOpenAndCorruptCASRejected(t *testing.T) {
 	body := []byte("authentic-bytes")
 	wCfg := config{endpoint: "http://bazel-remote.infra.svc:8080", dir: t.TempDir(), timeout: 2 * time.Second, workers: 1}
 	inW := encodeRequests(t,
-		ProgRequest{ID: 1, Command: "put", ActionID: act, OutputID: fakeHash("o"), BodySize: int64(len(body))},
+		ProgRequest{ID: 1, Command: "put", ActionID: act, OutputID: fakeHash(string(body)), BodySize: int64(len(body))},
 		body,
 		ProgRequest{ID: 2, Command: "close"},
 	)
@@ -436,5 +436,25 @@ func TestShortOutputIDRejectedAsMiss(t *testing.T) {
 	}
 	if !byID(t, decodeResponses(t, out.Bytes()), 1).Miss {
 		t.Fatal("short OutputID in AC record must be rejected as a miss")
+	}
+
+	// Valid 32-byte OutputID that disagrees with CASKey must also be rejected.
+	mismatchAC, _ := json.Marshal(acRecord{
+		OutputID: hex.EncodeToString(fakeHash("different-blob")),
+		CASKey:   casKey,
+		Size:     int64(len(body)),
+		Time:     time.Now().UTC(),
+	})
+	remote.ac[acKey] = mismatchAC
+	inM := encodeRequests(t,
+		ProgRequest{ID: 1, Command: "get", ActionID: act},
+		ProgRequest{ID: 2, Command: "close"},
+	)
+	var outM bytes.Buffer
+	if err := runWithClient(context.Background(), cfg, client, inM, &outM, &errBuf); err != nil {
+		t.Fatalf("mismatch run failed: %v", err)
+	}
+	if !byID(t, decodeResponses(t, outM.Bytes()), 1).Miss {
+		t.Fatal("mismatched OutputID vs CASKey in AC record must be rejected as a miss")
 	}
 }
