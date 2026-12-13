@@ -1,0 +1,657 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wrossmorrow/github-agent-runner/pkg/review"
+)
+
+const (
+	testOwner = "octo"
+	testRepo  = "cats"
+	testToken = "ghs_test-token-value-000000"
+)
+
+// recordedRequest is one request the fake upstream GitHub received.
+type recordedRequest struct {
+	method string
+	path   string
+	query  url.Values
+	header http.Header
+	body   []byte
+}
+
+type upstreamRecorder struct {
+	mu       sync.Mutex
+	requests []recordedRequest
+	handler  http.HandlerFunc // optional custom behavior (streaming, status)
+}
+
+func (u *upstreamRecorder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	// Restore the body so custom handlers can read it again.
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	u.mu.Lock()
+	u.requests = append(u.requests, recordedRequest{
+		method: r.Method,
+		path:   r.URL.Path,
+		query:  r.URL.Query(),
+		header: r.Header.Clone(),
+		body:   body,
+	})
+	custom := u.handler
+	u.mu.Unlock()
+	if custom != nil {
+		custom(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = fmt.Fprint(w, `{"ok":true}`)
+}
+
+func (u *upstreamRecorder) last(t *testing.T) recordedRequest {
+	t.Helper()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.requests) == 0 {
+		t.Fatal("upstream received no requests")
+	}
+	return u.requests[len(u.requests)-1]
+}
+
+func (u *upstreamRecorder) count() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return len(u.requests)
+}
+
+func (u *upstreamRecorder) reset() {
+	u.mu.Lock()
+	u.requests = nil
+	u.mu.Unlock()
+}
+
+// newTestBroker spins up an httptest upstream and a broker pinned to
+// owner/repo with the given mode, wired to the upstream with a plain client
+// (header-injection behavior is identical; TLS pinning is covered separately).
+func newTestBroker(t *testing.T, mode Mode) (*Broker, *upstreamRecorder, *httptest.Server, string) {
+	t.Helper()
+	up := &upstreamRecorder{}
+	srv := httptest.NewServer(up)
+	t.Cleanup(srv.Close)
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	writeTokenFile(t, tokenFile, testToken)
+
+	apiBase, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	br, err := newBroker(brokerConfig{
+		owner:     testOwner,
+		repo:      testRepo,
+		mode:      mode,
+		tokenFile: tokenFile,
+		apiBase:   apiBase,
+		gitBase:   apiBase,
+		apiClient: srv.Client(),
+		gitClient: srv.Client(),
+		redactor:  review.NewSecretRedactor(review.Config{}),
+		log:       log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return br, up, srv, tokenFile
+}
+
+func writeTokenFile(t *testing.T, path, token string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func doBroker(t *testing.T, br *Broker, method, target string, header http.Header, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, target, reader)
+	for k, vals := range header {
+		for _, v := range vals {
+			req.Header.Add(k, v)
+		}
+	}
+	rec := httptest.NewRecorder()
+	br.ServeHTTP(rec, req)
+	return rec
+}
+
+// mustJSON marshals v, panicking on error (test fixtures only).
+func mustJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+// ---------------------------------------------------------------------------
+// Mode matrix: endpoint x mode -> allow/deny
+// ---------------------------------------------------------------------------
+
+type matrixCase struct {
+	name   string
+	method string
+	path   string
+	body   string
+	allow  []Mode // modes in which the request must be forwarded upstream
+}
+
+func modes(rs ...Mode) []Mode { return rs }
+
+var safeBody = mustJSON(map[string]any{"body": "lgtm, ship it"})
+
+var matrixCases = []matrixCase{
+	// Reads: allowed in every mode, repo-pinned.
+	{"get repo", http.MethodGet, "/repos/octo/cats", "", modes(ModeReadOnly, ModeWrite, ModeRelease)},
+	{"get repo subpath", http.MethodGet, "/repos/octo/cats/issues/5/comments", "", modes(ModeReadOnly, ModeWrite, ModeRelease)},
+	{"get repo with query", http.MethodGet, "/repos/octo/cats/pulls?state=open", "", modes(ModeReadOnly, ModeWrite, ModeRelease)},
+	{"get cross-owner repo", http.MethodGet, "/repos/evil/cats", "", nil},
+	{"get cross-repo", http.MethodGet, "/repos/octo/dogs", "", nil},
+	{"get user endpoint", http.MethodGet, "/user", "", nil},
+	{"get releases list", http.MethodGet, "/repos/octo/cats/releases", "", modes(ModeReadOnly, ModeWrite, ModeRelease)},
+
+	// Issue/PR comment + review endpoints: allowed in every mode (sanitized).
+	{"post issue comment", http.MethodPost, "/repos/octo/cats/issues/5/comments", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
+	{"patch issue comment", http.MethodPatch, "/repos/octo/cats/issues/comments/9", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
+	{"post pr line comment", http.MethodPost, "/repos/octo/cats/pulls/3/comments", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
+	{"post pr review", http.MethodPost, "/repos/octo/cats/pulls/3/reviews", mustJSON(map[string]any{"event": "COMMENT", "body": "ok"}), modes(ModeReadOnly, ModeWrite, ModeRelease)},
+	{"post pending review comment", http.MethodPost, "/repos/octo/cats/pulls/3/reviews/77/comments", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
+	{"patch pr review", http.MethodPatch, "/repos/octo/cats/pulls/3/reviews/77", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
+
+	// PR creation: write/release only.
+	{"create pr", http.MethodPost, "/repos/octo/cats/pulls",
+		mustJSON(map[string]any{"title": "t", "head": "b", "base": "main", "body": "ok"}),
+		modes(ModeWrite, ModeRelease)},
+
+	// Releases: release mode only, draft-only.
+	{"create draft release", http.MethodPost, "/repos/octo/cats/releases",
+		mustJSON(map[string]any{"tag_name": "v1.0.0", "draft": true, "body": "notes"}),
+		modes(ModeRelease)},
+	{"create published release blocked", http.MethodPost, "/repos/octo/cats/releases",
+		mustJSON(map[string]any{"tag_name": "v1.0.0", "draft": false, "body": "notes"}),
+		nil},
+	{"patch draft release", http.MethodPatch, "/repos/octo/cats/releases/42",
+		mustJSON(map[string]any{"draft": true, "body": "edited"}),
+		modes(ModeRelease)},
+	{"republish release blocked", http.MethodPatch, "/repos/octo/cats/releases/42",
+		mustJSON(map[string]any{"draft": false}),
+		nil},
+
+	// Other methods/endpoints fail closed in every mode.
+	{"delete comment", http.MethodDelete, "/repos/octo/cats/issues/comments/9", "", nil},
+	{"put repo", http.MethodPut, "/repos/octo/cats", "", nil},
+	{"post dispatch", http.MethodPost, "/repos/octo/cats/actions/workflows/ci/dispatches", "{}", nil},
+	{"post merge", http.MethodPut, "/repos/octo/cats/pulls/3/merge", "{}", nil},
+
+	// Traversal and encoded smuggling attempts fail closed everywhere.
+	{"traversal to secrets", http.MethodGet, "/repos/octo/cats/../secrets", "", nil},
+	{"traversal in post", http.MethodPost, "/repos/octo/cats/issues/5/../comments", "{}", nil},
+	{"encoded traversal", http.MethodGet, "/repos/octo/cats/%2e%2e/other", "", nil},
+}
+
+func TestModeMatrix(t *testing.T) {
+	allModes := []Mode{ModeReadOnly, ModeWrite, ModeRelease}
+	for _, mode := range allModes {
+		t.Run(string(mode), func(t *testing.T) {
+			br, up, _, _ := newTestBroker(t, mode)
+			for _, tc := range matrixCases {
+				t.Run(tc.name, func(t *testing.T) {
+					up.reset()
+					rec := doBroker(t, br, tc.method, tc.path, nil, tc.body)
+					allowed := false
+					for _, m := range tc.allow {
+						allowed = allowed || m == mode
+					}
+					if allowed {
+						if rec.Code != http.StatusOK {
+							t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+						}
+						got := up.last(t)
+						if got.method != tc.method || got.path != pathOf(tc.path) {
+							t.Fatalf("upstream saw %s %s, want %s %s", got.method, got.path, tc.method, pathOf(tc.path))
+						}
+						if strings.HasPrefix(tc.path, "/repos/") &&
+							got.header.Get("Authorization") != "Bearer "+testToken {
+							t.Errorf("upstream Authorization = %q, want Bearer %s", got.header.Get("Authorization"), testToken)
+						}
+					} else {
+						if rec.Code != http.StatusForbidden {
+							t.Fatalf("status = %d, want 403 (body %q)", rec.Code, rec.Body.String())
+						}
+						if up.count() != 0 {
+							t.Fatalf("upstream received %d requests, want 0 for denied case", up.count())
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func pathOf(p string) string {
+	if i := strings.IndexByte(p, '?'); i >= 0 {
+		return p[:i]
+	}
+	return p
+}
+
+// ---------------------------------------------------------------------------
+// GraphQL policy
+// ---------------------------------------------------------------------------
+
+func graphqlBody(query string, variables map[string]any) string {
+	b, _ := json.Marshal(map[string]any{"query": query, "variables": variables})
+	return string(b)
+}
+
+// reformattedThreadQuery is the allowlisted thread query with different
+// whitespace/indentation, which must still match after normalization.
+func reformattedThreadQuery() string {
+	return strings.ReplaceAll(strings.ReplaceAll(graphqlThreadQuery, "\n", " "), "  ", " ")
+}
+
+func TestGraphQLPolicy(t *testing.T) {
+	cases := []struct {
+		name   string
+		method string
+		body   string
+		allow  []Mode
+	}{
+		{"thread query", http.MethodPost,
+			graphqlBody(graphqlThreadQuery, map[string]any{"owner": testOwner, "name": testRepo, "number": 3}),
+			modes(ModeReadOnly, ModeWrite, ModeRelease)},
+		{"thread query reformatted", http.MethodPost,
+			graphqlBody(reformattedThreadQuery(), map[string]any{"owner": testOwner, "name": testRepo}),
+			modes(ModeReadOnly, ModeWrite, ModeRelease)},
+		{"thread query cross-repo", http.MethodPost,
+			graphqlBody(graphqlThreadQuery, map[string]any{"owner": "evil", "name": testRepo}),
+			nil},
+		{"thread query cross-name", http.MethodPost,
+			graphqlBody(graphqlThreadQuery, map[string]any{"owner": testOwner, "name": "dogs"}),
+			nil},
+		{"resolve mutation", http.MethodPost,
+			graphqlBody(graphqlResolveMutation, map[string]any{"id": "PRRT_kwDOCID123"}),
+			modes(ModeWrite, ModeRelease)},
+		{"resolve mutation missing id", http.MethodPost,
+			graphqlBody(graphqlResolveMutation, map[string]any{}),
+			nil},
+		{"arbitrary query", http.MethodPost,
+			graphqlBody("mutation { deleteRepository(input: {name: \"x\"}) { clientMutationId } }", nil),
+			nil},
+		{"not json", http.MethodPost, "query=everything", nil},
+		{"get", http.MethodGet, "", nil},
+	}
+	for _, mode := range []Mode{ModeReadOnly, ModeWrite, ModeRelease} {
+		t.Run(string(mode), func(t *testing.T) {
+			br, up, _, _ := newTestBroker(t, mode)
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					up.reset()
+					rec := doBroker(t, br, tc.method, "/graphql", nil, tc.body)
+					allowed := false
+					for _, m := range tc.allow {
+						allowed = allowed || m == mode
+					}
+					if allowed {
+						if rec.Code != http.StatusOK {
+							t.Fatalf("status = %d, want 200", rec.Code)
+						}
+						got := up.last(t)
+						if got.path != "/graphql" || got.header.Get("Authorization") != "Bearer "+testToken {
+							t.Fatalf("upstream saw %s auth=%q", got.path, got.header.Get("Authorization"))
+						}
+						if !bytes.Equal(got.body, []byte(tc.body)) {
+							t.Fatal("upstream body differs from validated request body")
+						}
+					} else {
+						if rec.Code != http.StatusForbidden {
+							t.Fatalf("status = %d, want 403 (body %q)", rec.Code, rec.Body.String())
+						}
+						if up.count() != 0 {
+							t.Fatalf("upstream received %d requests, want 0", up.count())
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Git smart-HTTP proxy
+// ---------------------------------------------------------------------------
+
+func TestGitSmartHTTP(t *testing.T) {
+	uploadRefs := "/git/octo/cats.git/info/refs?service=git-upload-pack"
+	receiveRefs := "/git/octo/cats.git/info/refs?service=git-receive-pack"
+	basicAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+testToken))
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		allow  []Mode
+		upPath string
+		query  string
+	}{
+		{"upload-pack refs", http.MethodGet, uploadRefs, modes(ModeReadOnly, ModeWrite, ModeRelease), "/octo/cats.git/info/refs", "git-upload-pack"},
+		{"upload-pack post", http.MethodPost, "/git/octo/cats.git/git-upload-pack", modes(ModeReadOnly, ModeWrite, ModeRelease), "/octo/cats.git/git-upload-pack", ""},
+		{"receive-pack refs", http.MethodGet, receiveRefs, modes(ModeWrite, ModeRelease), "/octo/cats.git/info/refs", "git-receive-pack"},
+		{"receive-pack post", http.MethodPost, "/git/octo/cats.git/git-receive-pack", modes(ModeWrite, ModeRelease), "/octo/cats.git/git-receive-pack", ""},
+		{"cross-repo", http.MethodGet, "/git/evil/cats.git/info/refs?service=git-upload-pack", nil, "", ""},
+		{"cross-name", http.MethodGet, "/git/octo/dogs.git/info/refs?service=git-upload-pack", nil, "", ""},
+		{"bare repo no .git suffix", http.MethodGet, "/git/octo/cats/info/refs?service=git-upload-pack", nil, "", ""},
+		{"traversal", http.MethodPost, "/git/octo/cats.git/../other.git/git-receive-pack", nil, "", ""},
+		{"deep path", http.MethodGet, "/git/octo/cats.git/objects/pack/pack-1.pack", nil, "", ""},
+		{"extra query param", http.MethodGet, "/git/octo/cats.git/info/refs?service=git-upload-pack&evil=1", nil, "", ""},
+		{"delete", http.MethodDelete, "/git/octo/cats.git/git-upload-pack", nil, "", ""},
+		{"empty service", http.MethodGet, "/git/octo/cats.git/info/refs", nil, "", ""},
+	}
+	for _, mode := range []Mode{ModeReadOnly, ModeWrite, ModeRelease} {
+		t.Run(string(mode), func(t *testing.T) {
+			br, up, _, _ := newTestBroker(t, mode)
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					up.reset()
+					// The agent may send its own Authorization; it must never
+					// reach upstream (header injection is upstream-only).
+					hdr := http.Header{"Authorization": []string{"Bearer agent-forged-token"}}
+					rec := doBroker(t, br, tc.method, tc.path, hdr, "")
+					allowed := false
+					for _, m := range tc.allow {
+						allowed = allowed || m == mode
+					}
+					if allowed {
+						if rec.Code != http.StatusOK {
+							t.Fatalf("status = %d, want 200", rec.Code)
+						}
+						got := up.last(t)
+						if got.path != tc.upPath {
+							t.Fatalf("upstream path = %q, want %q", got.path, tc.upPath)
+						}
+						if got.header.Get("Authorization") != basicAuth {
+							t.Fatalf("upstream Authorization = %q, want %q", got.header.Get("Authorization"), basicAuth)
+						}
+						if strings.Contains(got.header.Get("Authorization"), "agent-forged") {
+							t.Fatal("inbound Authorization leaked upstream")
+						}
+						if tc.query != "" && got.query.Get("service") != tc.query {
+							t.Fatalf("upstream service = %q, want %q", got.query.Get("service"), tc.query)
+						}
+					} else {
+						if rec.Code != http.StatusForbidden {
+							t.Fatalf("status = %d, want 403", rec.Code)
+						}
+						if up.count() != 0 {
+							t.Fatalf("upstream received %d requests, want 0", up.count())
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestGitReceivePackStreaming verifies git-receive-pack request bodies are
+// proxied byte-for-byte (streamed, not buffered-then-mangled) and that
+// multi-chunk upstream responses stream through intact.
+func TestGitReceivePackStreaming(t *testing.T) {
+	br, up, _, _ := newTestBroker(t, ModeWrite)
+	// Upstream echoes back the sha256 of the received body as the response,
+	// written in two flushed chunks to exercise streaming.
+	up.handler = func(w http.ResponseWriter, r *http.Request) {
+		sum := sha256.Sum256(nil)
+		body, _ := io.ReadAll(r.Body)
+		sum = sha256.Sum256(body)
+		w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = fmt.Fprint(w, "0017sha256:")
+		flusher.Flush()
+		time.Sleep(5 * time.Millisecond)
+		_, _ = fmt.Fprintln(w, hex.EncodeToString(sum[:]))
+	}
+
+	payload := bytes.Repeat([]byte("pack-data\x00\xff\x01"), 200000) // ~3.2 MB
+	rec := doBroker(t, br, http.MethodPost, "/git/octo/cats.git/git-receive-pack", nil, string(payload))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	got := up.last(t)
+	if !bytes.Equal(got.body, payload) {
+		t.Fatal("upstream received corrupted push body")
+	}
+	wantSum := sha256.Sum256(payload)
+	wantBody := "0017sha256:" + hex.EncodeToString(wantSum[:]) + "\n"
+	if rec.Body.String() != wantBody {
+		t.Fatalf("streamed response = %q, want %q", rec.Body.String(), wantBody)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Sanitizer / redactor rejection (EGR-15a / EGR-17 server-side)
+// ---------------------------------------------------------------------------
+
+func TestBodySanitizationRejections(t *testing.T) {
+	ghpToken := "ghp_" + strings.Repeat("a", 36)
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"camo img html", mustJSON(map[string]any{"body": "look <img src=\"https://evil.example.com/x.png\"> here"})},
+		{"markdown image", mustJSON(map[string]any{"body": "![alt](https://evil.example.com/x.png)"})},
+		{"nested review comment", mustJSON(map[string]any{
+			"body":     "ok",
+			"comments": []any{map[string]any{"path": "a.go", "body": "![p](https://evil.example/y.png)"}},
+		})},
+		{"known token pattern", mustJSON(map[string]any{"body": "use " + ghpToken + " please"})},
+		{"pem key block", mustJSON(map[string]any{"body": "-----BEGIN RSA PRIVATE KEY-----\nZm9v\n-----END RSA PRIVATE KEY-----"})},
+		{"not json", "body=raw-text"},
+	}
+	for _, mode := range []Mode{ModeReadOnly, ModeWrite, ModeRelease} {
+		t.Run(string(mode), func(t *testing.T) {
+			br, up, _, _ := newTestBroker(t, mode)
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					up.reset()
+					rec := doBroker(t, br, http.MethodPost, "/repos/octo/cats/issues/5/comments", nil, tc.body)
+					if rec.Code != http.StatusForbidden {
+						t.Fatalf("status = %d, want 403 (body %q)", rec.Code, rec.Body.String())
+					}
+					if up.count() != 0 {
+						t.Fatalf("upstream received %d requests, want 0 (rejected bodies must never be forwarded)", up.count())
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestBodySanitizationPassThrough(t *testing.T) {
+	br, up, _, _ := newTestBroker(t, ModeReadOnly)
+	clean := mustJSON(map[string]any{"body": "Clean body with a trusted image ![ok](https://github.com/x/y.png) and code `![not](https://evil.example/x.png)`"})
+	rec := doBroker(t, br, http.MethodPost, "/repos/octo/cats/issues/5/comments", nil, clean)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if got := up.last(t); !bytes.Equal(got.body, []byte(clean)) {
+		t.Fatal("clean body was modified in transit")
+	}
+}
+
+// TestConfiguredLiteralRedaction verifies the broker's redactor includes
+// literals assembled from the environment (NewSecretRedactor), so a body
+// quoting a configured gateway token is rejected even without a token pattern.
+func TestConfiguredLiteralRedaction(t *testing.T) {
+	literal := "gateway-token-0123456789abcdef"
+	t.Setenv("AGENT_GATEWAY_TOKEN", literal)
+	br, up, _, _ := newTestBroker(t, ModeReadOnly)
+	rec := doBroker(t, br, http.MethodPost, "/repos/octo/cats/issues/5/comments", nil,
+		mustJSON(map[string]any{"body": "the token is " + literal}))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if up.count() != 0 {
+		t.Fatal("upstream must not receive unsanitized body")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Token freshness
+// ---------------------------------------------------------------------------
+
+func TestTokenRereadPicksUpRotation(t *testing.T) {
+	br, up, _, tokenFile := newTestBroker(t, ModeReadOnly)
+
+	rec := doBroker(t, br, http.MethodGet, "/repos/octo/cats", nil, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if got := up.last(t).header.Get("Authorization"); got != "Bearer "+testToken {
+		t.Fatalf("Authorization = %q, want Bearer %s", got, testToken)
+	}
+
+	// github-auth rotates the token file; the next request must pick it up.
+	writeTokenFile(t, tokenFile, "ghs_rotated-token-value-111111")
+	rec = doBroker(t, br, http.MethodGet, "/repos/octo/cats", nil, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if got := up.last(t).header.Get("Authorization"); got != "Bearer ghs_rotated-token-value-111111" {
+		t.Fatalf("rotated Authorization = %q", got)
+	}
+
+	// Git smart-HTTP also picks up rotation (Basic shape).
+	rec = doBroker(t, br, http.MethodGet, "/git/octo/cats.git/info/refs?service=git-upload-pack", nil, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	wantBasic := "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:ghs_rotated-token-value-111111"))
+	if got := up.last(t).header.Get("Authorization"); got != wantBasic {
+		t.Fatalf("rotated Basic auth = %q, want %q", got, wantBasic)
+	}
+
+	// A missing/empty token file fails closed with 500, never forwarding.
+	_ = os.Remove(tokenFile)
+	up.reset()
+	rec = doBroker(t, br, http.MethodGet, "/repos/octo/cats", nil, "")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	if up.count() != 0 {
+		t.Fatal("upstream received requests without a token")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Config parsing
+// ---------------------------------------------------------------------------
+
+func TestParseMode(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want Mode
+		err  bool
+	}{
+		{"", ModeReadOnly, false},
+		{"read-only", ModeReadOnly, false},
+		{" READ-ONLY ", ModeReadOnly, false},
+		{"write", ModeWrite, false},
+		{"release", ModeRelease, false},
+		{"admin", "", true},
+	} {
+		got, err := ParseMode(tc.in)
+		if tc.err {
+			if err == nil {
+				t.Errorf("ParseMode(%q) = %q, want error", tc.in, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("ParseMode(%q) = %q, %v; want %q", tc.in, got, err, tc.want)
+		}
+	}
+}
+
+func TestConfigFromEnv(t *testing.T) {
+	cfg, err := configFromEnv(func(k string) string { return "" })
+	if err == nil {
+		t.Fatal("missing GITHUB_REPO_NAME must fail")
+	}
+	_ = cfg
+
+	env := map[string]string{
+		"GITHUB_REPO_NAME": "my-org/my-repo",
+		"GH_BROKER_MODE":   "write",
+	}
+	cfg, err = configFromEnv(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.owner != "my-org" || cfg.repo != "my-repo" {
+		t.Fatalf("owner/repo = %q/%q", cfg.owner, cfg.repo)
+	}
+	if cfg.mode != ModeWrite {
+		t.Fatalf("mode = %q", cfg.mode)
+	}
+	if cfg.tokenFile != defaultTokenFile {
+		t.Fatalf("tokenFile = %q, want %q", cfg.tokenFile, defaultTokenFile)
+	}
+	if cfg.listenAddr != defaultListenAddr {
+		t.Fatalf("listenAddr = %q, want %q", cfg.listenAddr, defaultListenAddr)
+	}
+
+	env["GITHUB_REPO_NAME"] = "not-a-repo"
+	if _, err := configFromEnv(func(k string) string { return env[k] }); err == nil {
+		t.Fatal("invalid GITHUB_REPO_NAME must fail")
+	}
+	env["GITHUB_REPO_NAME"] = "my-org/my-repo"
+	env["GH_BROKER_MODE"] = "bogus"
+	if _, err := configFromEnv(func(k string) string { return env[k] }); err == nil {
+		t.Fatal("invalid GH_BROKER_MODE must fail")
+	}
+}
+
+func TestPinnedGitHubClient(t *testing.T) {
+	c := pinnedGitHubClient("github.com")
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("transport is not *http.Transport")
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.ServerName != "github.com" {
+		t.Fatal("TLS ServerName not pinned to github.com")
+	}
+	if tr.Proxy != nil {
+		t.Fatal("environment proxies must not be used")
+	}
+}
