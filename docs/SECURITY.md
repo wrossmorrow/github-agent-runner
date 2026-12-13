@@ -24,18 +24,20 @@ An autonomous runner pod runs untrusted, prompt-driven LLM tool execution (`pi`)
 |  |  - NO gateway/sink/MCP      | :10000|  - :10000 forward proxy + TLS SNI   |  |
 |  |    bearer tokens            | :10001|  - :10001 credential_injector (SDS) |  |
 |  |  - NO egress-gate JWT       |       |  - holds egress-creds & gate JWT    |  |
-|  +-----------------------------+       +------------------+------------------+  |
-|               ^                                           | (UDS, dynamic mode) |
-|               | POST /run                                 v                     |
+|  |  - NO /tokens (--gh-broker) |       +------------------+------------------+  |
+|  +--------------+--------------+                          | (UDS, dynamic mode) |
+|                 | :8585 (--gh-broker)                     v                     |
+|                 v                      +-------------------------------------+  |
+|  +-----------------------------+       | decision-point (opt-in, UID 65532)  |  |
+|  | github-auth (UID 1000)      |       |  - ext_proc over private UDS        |  |
+|  |  - mints 1h repo-scoped     |       |  - mTLS + JWT -> central proctor    |  |
+|  |    GitHub App tokens        |       +-------------------------------------+  |
+|  |  - opt-in gh-broker (:8585) |                                                |
 |  +-----------------------------+       +-------------------------------------+  |
-|  | runner (ARC, UID 1001)      |       | decision-point (opt-in, UID 65532)  |  |
-|  |  - git checkout & cleanup   |       |  - ext_proc over private UDS        |  |
-|  |  - .git/config snapshot     |       |  - mTLS + JWT -> central proctor    |  |
-|  +-----------------------------+       +-------------------------------------+  |
-|                                                                                 |
-|  +-----------------------------+                                                |
-|  | github-auth (UID 1000)      |  mints 1h repo-scoped GitHub App tokens        |
-|  +-----------------------------+                                                |
+|                                        | runner (ARC, UID 1001)              |  |
+|                                        |  - git checkout & cleanup           |  |
+|                                        |  - .git/config snapshot, POST /run  |  |
+|                                        +-------------------------------------+  |
 +-----------------------------------+---------------------------------------------+
                                     | Host CNI NetworkPolicy
                                     |  - Default: 0.0.0.0/0:443 minus IMDS/RFC1918/CGNAT
@@ -54,10 +56,10 @@ An autonomous runner pod runs untrusted, prompt-driven LLM tool execution (`pi`)
 
 | Container | UID / Rootfs | Holds | Explicitly Denied |
 |---|---|---|---|
-| `agent` (`agentrunnerd` + `pi`) | `1000`, writable `/tmp` & `$HOME`, `caps: drop ALL` | Workspace files, `run-token`, currently `/tokens/token` (moving out in `EGR-14b`/`EGR-15b`) | Gateway/SessionSink/MCP Secrets, `egress-gate` JWT, `proctor` CA/JWT, K8s SA token, `decision-point` UDS |
+| `agent` (`agentrunnerd` + `pi`) | `1000`, writable `/tmp` & `$HOME`, `caps: drop ALL` | Workspace files, `run-token` (and `/tokens/token` only when `--gh-broker` is off) | Gateway/SessionSink/MCP Secrets, `egress-gate` JWT, `proctor` CA/JWT, K8s SA token, `decision-point` UDS, `/tokens/token` (when `--gh-broker` is on) |
 | `envoy` (in-pod egress) | `101`, `readOnlyRootFilesystem: true`, `caps: drop ALL` | Allowlist bootstrap, Gateway/SessionSink/MCP Secrets (read-only SDS), `egress-gate` projected JWT (gated mode) | Workspace files, GitHub App private key, K8s API access |
 | `decision-point` *(opt-in dynamic mode)* | `65532`, `readOnlyRootFilesystem: true`, `caps: drop ALL` | `proctor` CA + projected JWT, `EgressGrant` watch RBAC, private UDS to `envoy` | Workspace files, application bearer tokens |
-| `github-auth` | `1000`, `caps: drop ALL` | GitHub App private key (Secret), mints 1h repo-scoped tokens | Workspace files, Gateway/SessionSink/MCP Secrets |
+| `github-auth` | `1000`, `caps: drop ALL` | GitHub App private key (Secret), mints 1h repo-scoped tokens, opt-in `gh-broker` (`127.0.0.1:8585`) | Workspace files, Gateway/SessionSink/MCP Secrets |
 | `runner` (ARC) | `1001`, writable `_diag`/`/tmp`, `caps: drop ALL` | ARC runner registration, workspace checkout & `EGR-13a` `.git` snapshot/restore | Application bearer tokens, `egress-gate` JWT |
 
 ---
@@ -85,6 +87,7 @@ An autonomous runner pod runs untrusted, prompt-driven LLM tool execution (`pi`)
 
 ### Credential Boundaries & Sideband Exfiltration
 - **Gateway, SessionSink & MCP bearer tokens (`127.0.0.1:10001`):** Any endpoint with `authSecretRef` mounts its Secret read-only into **`envoy` only** (never `agent`, `runner`, or `github-auth`). `pkg/render` rewrites `config.json` to `http://127.0.0.1:10001/{gateway,session-sink,mcp/<name>}`, drops the token env vars from `agent`, and Envoy's `credential_injector` attaches `Authorization: Bearer <token>` via per-credential file-backed SDS over pinned upstream TLS (`sni` + system `trusted_ca`). If you use an external credential protector (e.g. an MCP gateway, Infisical AgentVault, or mTLS), simply omit `authSecretRef` and point at its URL — `pkg/render` leaves tokenless endpoints untouched with no `:10001` rewrite and no Secret mounted.
+- **GitHub token isolation & API/git brokering (`--gh-broker`, `127.0.0.1:8585`):** Opting in via `--gh-broker` (controller) or `spec.agent.githubBroker: true` drops the `/tokens` mount from `agent` completely so `pi` never sees raw `ghs_` token bytes. `github-auth` runs `cmd/gh-broker` on `127.0.0.1:8585` (honoring `HTTPS_PROXY` behind `1B-Gate` with pinned upstream TLS), enforcing repo pinning (`<owner>/<repo>`), per-deployment capability gating (`GH_BROKER_MODE`: `read-only` / `write` / `release`), server-side `EGR-15a` Camo sanitization + `EGR-17` secret redaction on outbound bodies, and repo-pinned git smart-HTTP proxying without mounting the workspace into `github-auth`. `gh-shim.sh` switches to a thin HTTP client for the bounded `gh` surface, and `agentrunnerd` routes `GhPoster`, pre-fetches, and `gitops` through the broker.
 - **GitHub Camo image exfiltration:** `SanitizeOutboundMarkdown` (`goldmark` + `golang.org/x/net/html` with fail-closed post-verification) strips external Markdown/HTML images (`<img>`, `<source srcset>`, reference links, etc.) across all `GhPoster` outputs and `$GITHUB_STEP_SUMMARY`.
 - **Credential redaction & cache safety:** Known credential patterns (`ghs_`, `ghp_`, `github_pat_`, `AKIA…`, plus configured tokens) are redacted in `wip.patch` artifacts, `sessionSink` archives, and `GhPoster` bodies. `agentrunner-doctor` warns on writable `AgenticRunnerBuildCache` mounts on read-only reviewers and on org-level `githubConfigUrl` paired with `githubAppSecretRef`.
 - **Automated preflight verification:** `agentrunner-doctor` checks `NetworkPolicy` presence/drift, `kindnet` CNI warnings, `egress-gate` Service/endpoints/DNS lockdown, proctor CA presence, and gated external credentialed endpoints.
@@ -99,6 +102,7 @@ An autonomous runner pod runs untrusted, prompt-driven LLM tool execution (`pi`)
 | **Dynamic `EgressGrant` mode** | Off (`static`) | `spec.agent.egress.mode: dynamic`, `--egress-proctor-address`, `--egress-proctor-ca-configmap`, `--kubernetes-api-egress-cidrs` | Adds `decision-point` sidecar (`ext_proc` over UDS) for runtime allowlist escalations via `/egress-request` | Set `--kubernetes-api-egress-cidrs` under strict private block; UDS can be opted out via `extProcUnixSocket: false` |
 | **Hard L3/L4 egress gating (`1B-Gate`)** | Off | `--egress-gate-address`, `--egress-gate-ca-configmap`, `--egress-gate-dns-servers` | Removes `0.0.0.0/0` from runner pods; forces all external `:443` through `addons/egress-gate` with JWT auth + pod DNS lockdown | External credentialed endpoints fail render under gating (move in-cluster or run ungated); requires `charts/egress-gate` |
 | **Envoy credential injection** | Automatic when `authSecretRef` is set | `spec.agent.{gateway,sessionSink}.authSecretRef`, `AgenticRunnerMCPServer.spec.authSecretRef` | Moves bearer tokens out of `agent` into Envoy `:10001` SDS `credential_injector` | Tokenless endpoints stay byte-identical; keeps external auth setups unopinionated |
+| **GitHub API & git broker (`gh-broker`)** | Off (opt-in) | `--gh-broker`, `spec.agent.githubBroker: true` | Drops `/tokens/token` from `agent`; routes `gh`, `GhPoster`, and `git` smart-HTTP through policy-gated `gh-broker` (`127.0.0.1:8585`) in `github-auth` | Requires repo-level `spec.runner.githubConfigUrl` (`owner/repo`); compatible with `1B-Gate`; verified by `agentrunner-doctor --gh-broker` |
 | **Centralized ALS egress audit logs** | Off (stdout JSON always on) | `--egress-sink-address`, `--egress-sink-namespace` | Streams Envoy `AccessLogService` (gRPC/h2c) records to `addons/egress-sink` or any ALS collector | Fail-open (sink outage never blocks egress); per-deployment attribution (tamper-proof per-pod attribution rides `egress-gate`) |
 | **Preflight security audit** | Manual / CI | `agentrunner-doctor --repo <org>/<repo> --strict` | Verifies GitHub rulesets, separation of powers, `NetworkPolicy`, CNI, proctor CA, and `egress-gate` posture | Pass mirror controller flags (`--egress-gate-*`, `--egress-proctor-*`, `--egress-sink-*`) |
 
@@ -108,7 +112,7 @@ An autonomous runner pod runs untrusted, prompt-driven LLM tool execution (`pi`)
 
 | Gap | Severity | Current Reality | Planned Mitigation / Workaround |
 |---|---|---|---|
-| **GitHub token in `agent` & direct `gh` CLI (`EGR-14b`, `EGR-15b`)** | **Medium–High** | `agent` mounts `/tokens/token` (`GH_TOKEN`) read-only; `pi` (same UID 1000 as `agentrunnerd`) can read it and invoke `gh api` directly, bypassing `GhPoster`'s Camo sanitization (`EGR-15a`). | **In progress:** Move GitHub API + git smart-HTTP proxying into a policy-gated loopback broker (`cmd/gh-broker`) inside `github-auth`, enforcing repo pinning, `GH_BROKER_MODE`, and server-side `EGR-15a`/`EGR-17` sanitization, then drop `/tokens` from `agent`. *(Same-container UID separation is impossible under `EGR-09`/Autopilot.)* |
+| **GitHub token in `agent` when `--gh-broker` is off (default) & same-pod loopback broker reach (`EGR-14b`/`EGR-15b` residual)** | **Medium** *(off)* / **Low** *(on)* | With `--gh-broker` off (current default for rollout safety), `agent` still mounts `/tokens/token` (`GH_TOKEN`). With `--gh-broker` on, `agent` never sees raw token bytes, though `127.0.0.1:8585` is reachable by all containers in the pod `netns` (including `pi` on write deployments). | Enable `--gh-broker` / `spec.agent.githubBroker: true` on repo-scoped deployments. When enabled, `gh-broker` enforces repo pinning, `GH_BROKER_MODE` (`read-only` blocks pushes/PR creation), and server-side `EGR-15a`/`EGR-17` sanitization; GitHub branch rulesets and App permission ceilings (`workflows: none`, no self-approval) remain the hard backstop. |
 | **Allowlisted multi-tenant "living off the land" (`EGR-12`)** | **High** | Unconditional `CONNECT :443` to multi-tenant hosts (`github.com`, `api.github.com`, `storage.googleapis.com`) allows a prompt-injected agent to push/POST to attacker-owned repos, Gists, or buckets using attacker-supplied credentials. | Optional TLS-terminating / API-aware L7 proxy scoping repo paths, restricting package buckets to `GET`/`HEAD`, and overriding caller `Authorization` headers. |
 | **Same-UID `.git/` writes during `write-branch` runs (`EGR-13b` residual)** | **Medium** | `EGR-13a` protects post-run `runner` steps and `EGR-13b` hardens `agentrunnerd`'s `gitops` invocations, but `pi` and `agentrunnerd` share UID `1000` so `.git/` cannot be mode-separated between them. | Keep `isForbiddenChangedPath` + GitHub branch rulesets + App permission ceilings (`workflows: none`) as the hard backstop; attacker-repo pushes on `github.com` are tracked under `EGR-12`. |
 | **Org-level runner scale-set token scoping (`EGR-16b`)** | **Medium** | When `githubConfigUrl` targets an entire GitHub organization, static `GITHUB_REPO_NAME` at pod boot cannot scope tokens per job. | Prefer repo-scoped `AgenticRunnerDeployment`s today (`agentrunner-doctor` warns on org-level URLs); per-job token minting via `github-auth` IPC is open. |
