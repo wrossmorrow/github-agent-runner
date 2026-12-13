@@ -63,9 +63,40 @@ spec:
                       description: Absolute directory path on the Kubernetes node
                       type: string
                     type:
+                      description: Kubernetes hostPath volume type
                       type: string
                       enum: [Directory, DirectoryOrCreate]
                       default: DirectoryOrCreate
+                remote:
+                  description: Optional platform-injected remote object cache (may be used standalone or alongside a volume backend for hybrid caching)
+                  type: object
+                  properties:
+                    http:
+                      description: HTTP CAS/AC remote cache (bazel-remote compatible, injected into Go via GOCACHEPROG)
+                      type: object
+                      required: [endpoint]
+                      properties:
+                        endpoint:
+                          description: Base HTTP(S) URL of the remote cache (e.g. http://bazel-remote.infra.svc:8080)
+                          type: string
+                        prefix:
+                          description: Optional key namespace prefix mixed into remote action IDs
+                          type: string
+                        authSecretRef:
+                          description: Optional Secret in the same namespace holding the write/auth credential (mounted into Envoy only on read-write deployments; omitted on read-only deployments)
+                          type: object
+                          required: [name]
+                          properties:
+                            name:
+                              type: string
+                            key:
+                              type: string
+                              default: token
+                        authScheme:
+                          description: Authorization header scheme injected by Envoy credential_injector when authSecretRef is set (bearer -> 'Bearer ', basic -> 'Basic ', raw -> no prefix)
+                          type: string
+                          enum: [bearer, basic, raw]
+                          default: bearer
                 subPath:
                   description: Optional relative subPath within the volume mounted at /home/runner/_work/_cache
                   type: string

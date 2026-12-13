@@ -115,12 +115,44 @@ type AgenticRunnerBuildCache struct {
 	Spec     AgenticRunnerBuildCacheSpec `json:"spec"`
 }
 
-// AgenticRunnerBuildCacheSpec configures the volume backend for a shared build cache.
+// AgenticRunnerBuildCacheSpec configures the volume and/or remote HTTP backend
+// for a shared build cache. At least one of PersistentVolumeClaim, HostPath, or
+// Remote.HTTP must be set; PersistentVolumeClaim and HostPath remain mutually
+// exclusive, while Remote.HTTP may be used standalone (pure remote) or alongside
+// a volume backend (hybrid: PVC/hostPath for GOMODCACHE/CARGO_HOME, remote HTTP
+// for GOCACHEPROG).
 type AgenticRunnerBuildCacheSpec struct {
 	PersistentVolumeClaim *PVCBuildCacheSpec      `json:"persistentVolumeClaim,omitempty"`
 	HostPath              *HostPathBuildCacheSpec `json:"hostPath,omitempty"`
+	Remote                *RemoteBuildCacheSpec   `json:"remote,omitempty"`
 	SubPath               string                  `json:"subPath,omitempty"`
 	ReadOnly              bool                    `json:"readOnly,omitempty"`
+}
+
+// RemoteBuildCacheSpec configures opt-in platform-injected remote object caching
+// (e.g. Go GOCACHEPROG against bazel-remote).
+type RemoteBuildCacheSpec struct {
+	HTTP *RemoteHTTPBuildCacheSpec `json:"http,omitempty"`
+}
+
+// RemoteHTTPBuildCacheSpec configures an HTTP CAS/AC remote cache (bazel-remote
+// compatible: GET/PUT /cas/<sha256> and /ac/<sha256>).
+type RemoteHTTPBuildCacheSpec struct {
+	// Endpoint is the base HTTP(S) URL of the remote cache (e.g.
+	// http://bazel-remote.infra.svc:8080).
+	Endpoint string `json:"endpoint"`
+	// Prefix optionally namespaces remote action keys.
+	Prefix string `json:"prefix,omitempty"`
+	// AuthSecretRef optionally references a Secret in the same namespace
+	// holding the write/auth credential (key defaults to "token"). On
+	// read-write deployments the Secret mounts into the Envoy sidecar only and
+	// is injected via the :10001 credential proxy; on read-only deployments the
+	// Secret is omitted so reviewers never hold write credentials.
+	AuthSecretRef *SecretRef `json:"authSecretRef,omitempty"`
+	// AuthScheme selects the Authorization header prefix injected by Envoy when
+	// AuthSecretRef is set: "bearer" (default, "Bearer "), "basic" ("Basic ",
+	// for bazel-remote --htpasswd_file), or "raw" (no prefix).
+	AuthScheme string `json:"authScheme,omitempty"`
 }
 
 // PVCBuildCacheSpec configures either an existing PVC (ClaimName) or a
@@ -457,8 +489,16 @@ func (c *AgenticRunnerBuildCache) Validate() error {
 	}
 	hasPVC := c.Spec.PersistentVolumeClaim != nil
 	hasHost := c.Spec.HostPath != nil
-	if hasPVC == hasHost {
-		errs = append(errs, errors.New("spec must set exactly one of persistentVolumeClaim or hostPath"))
+	hasRemote := c.Spec.Remote != nil
+	hasRemoteHTTP := hasRemote && c.Spec.Remote.HTTP != nil
+	if hasPVC && hasHost {
+		errs = append(errs, errors.New("spec must not set both persistentVolumeClaim and hostPath"))
+	}
+	if !hasPVC && !hasHost && !hasRemoteHTTP {
+		errs = append(errs, errors.New("spec must set at least one of persistentVolumeClaim, hostPath, or remote.http"))
+	}
+	if hasRemote && !hasRemoteHTTP {
+		errs = append(errs, errors.New("spec.remote must set http"))
 	}
 	if hasPVC {
 		pvc := c.Spec.PersistentVolumeClaim
@@ -504,6 +544,45 @@ func (c *AgenticRunnerBuildCache) Validate() error {
 		case "", "Directory", "DirectoryOrCreate":
 		default:
 			errs = append(errs, fmt.Errorf("invalid spec.hostPath.type %q (supported: Directory, DirectoryOrCreate)", hp.Type))
+		}
+	}
+	if hasRemoteHTTP {
+		rh := c.Spec.Remote.HTTP
+		if strings.ContainsAny(rh.Endpoint, " \t\n\r") {
+			errs = append(errs, errors.New("spec.remote.http.endpoint must not contain whitespace"))
+		} else if err := validateURL(rh.Endpoint, "spec.remote.http.endpoint"); err != nil {
+			errs = append(errs, err)
+		} else {
+			if u, err := url.Parse(rh.Endpoint); err == nil {
+				if u.Hostname() == "" {
+					errs = append(errs, fmt.Errorf("spec.remote.http.endpoint must include a hostname: %q", rh.Endpoint))
+				}
+				if u.User != nil {
+					errs = append(errs, errors.New("spec.remote.http.endpoint must not contain userinfo (use authSecretRef instead)"))
+				}
+				if u.RawQuery != "" || u.Fragment != "" || u.RawFragment != "" {
+					errs = append(errs, errors.New("spec.remote.http.endpoint must not contain a query string or fragment"))
+				}
+			}
+		}
+		if err := validateRelativeSubPath("spec.remote.http.prefix", rh.Prefix); err != nil {
+			errs = append(errs, err)
+		}
+		if rh.AuthSecretRef != nil {
+			if !isDNS1123Subdomain(rh.AuthSecretRef.Name) {
+				errs = append(errs, fmt.Errorf("invalid spec.remote.http.authSecretRef.name %q: must be a lowercase RFC 1123 subdomain", rh.AuthSecretRef.Name))
+			}
+			if rh.AuthSecretRef.Key != "" && strings.ContainsAny(rh.AuthSecretRef.Key, " \t\n\r/") {
+				errs = append(errs, fmt.Errorf("invalid spec.remote.http.authSecretRef.key %q: must not contain whitespace or '/'", rh.AuthSecretRef.Key))
+			}
+		}
+		switch rh.AuthScheme {
+		case "", "bearer", "basic", "raw":
+			if rh.AuthScheme != "" && rh.AuthSecretRef == nil {
+				errs = append(errs, errors.New("spec.remote.http.authScheme requires spec.remote.http.authSecretRef"))
+			}
+		default:
+			errs = append(errs, fmt.Errorf("unsupported spec.remote.http.authScheme %q (supported: bearer, basic, raw)", rh.AuthScheme))
 		}
 	}
 	if err := validateRelativeSubPath("spec.subPath", c.Spec.SubPath); err != nil {

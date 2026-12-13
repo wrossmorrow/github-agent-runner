@@ -117,6 +117,25 @@ type CredentialProxyEndpoint struct {
 	// forbids IP SNIs and Envoy rejects them) while verification still
 	// applies via the CA bundle.
 	SNI string
+	// AuthScheme controls the Authorization header_value_prefix injected by
+	// credential_injector: "" or "bearer" -> "Bearer " (default), "basic" ->
+	// "Basic " (e.g. bazel-remote --htpasswd_file), "raw" -> omit prefix.
+	AuthScheme string
+}
+
+// headerValuePrefix resolves AuthScheme into the Envoy credential_injector
+// header_value_prefix value (and whether to emit the field at all).
+func (e CredentialProxyEndpoint) headerValuePrefix() (string, bool, error) {
+	switch strings.ToLower(strings.TrimSpace(e.AuthScheme)) {
+	case "", "bearer":
+		return "Bearer ", true, nil
+	case "basic":
+		return "Basic ", true, nil
+	case "raw":
+		return "", false, nil
+	default:
+		return "", false, fmt.Errorf("credential proxy endpoint %q: unsupported authScheme %q (want bearer, basic, or raw)", e.Slug, e.AuthScheme)
+	}
 }
 
 // upstreamClusterName returns the upstream cluster name for the endpoint.
@@ -219,6 +238,11 @@ func (o CredentialProxyOptions) upstreamCAFile() string {
 func InjectCredentialProxy(payload string, o CredentialProxyOptions) (string, error) {
 	if !o.Enabled() {
 		return payload, nil
+	}
+	for _, ep := range o.Endpoints {
+		if _, _, err := ep.headerValuePrefix(); err != nil {
+			return "", err
+		}
 	}
 	var bootstrap map[string]any
 	if err := yaml.Unmarshal([]byte(payload), &bootstrap); err != nil {
@@ -359,29 +383,32 @@ func (o CredentialProxyOptions) credentialHopCluster(ep CredentialProxyEndpoint)
 // same-directory symlink swap still triggers the reload (EGR-01 rotation
 // invariant).
 func (o CredentialProxyOptions) credentialInjectorFilter(ep CredentialProxyEndpoint) map[string]any {
+	generic := map[string]any{
+		"@type":  "type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic",
+		"header": "Authorization",
+		"credential": map[string]any{
+			"name": ep.sdsSecretName(),
+			"sds_config": map[string]any{
+				"path_config_source": map[string]any{
+					"path": o.sdsDir() + "/" + ep.sdsFile(),
+					"watched_directory": map[string]any{
+						"path": o.sdsDir(),
+					},
+				},
+			},
+		},
+	}
+	if prefix, ok, _ := ep.headerValuePrefix(); ok {
+		generic["header_value_prefix"] = prefix
+	}
 	return map[string]any{
 		"name": "envoy.filters.http.credential_injector",
 		"typed_config": map[string]any{
 			"@type":     "type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector",
 			"overwrite": true,
 			"credential": map[string]any{
-				"name": "envoy.http.injected_credentials.generic",
-				"typed_config": map[string]any{
-					"@type":               "type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic",
-					"header":              "Authorization",
-					"header_value_prefix": "Bearer ",
-					"credential": map[string]any{
-						"name": ep.sdsSecretName(),
-						"sds_config": map[string]any{
-							"path_config_source": map[string]any{
-								"path": o.sdsDir() + "/" + ep.sdsFile(),
-								"watched_directory": map[string]any{
-									"path": o.sdsDir(),
-								},
-							},
-						},
-					},
-				},
+				"name":         "envoy.http.injected_credentials.generic",
+				"typed_config": generic,
 			},
 		},
 	}
