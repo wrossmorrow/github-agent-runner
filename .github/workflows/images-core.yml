@@ -14,7 +14,11 @@ on:
       - 'pkg/egresswire/**'
       - 'pkg/render/**'
       - 'pkg/controller/**'
+      - 'pkg/review/**'
+      - 'pkg/pirpc/**'
+      - 'pkg/telemetry/**'
       - 'cmd/agentrunner-controller/**'
+      - 'cmd/gh-broker/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/images-core.yml'
@@ -116,7 +120,7 @@ jobs:
                 if printf '%s\n' "$changed" | grep -Eq '^(images/controller|api|pkg/egresswire|pkg/render|pkg/controller|cmd/agentrunner-controller)/|^go\.(mod|sum)$'; then
                   build_controller=true
                 fi
-                if printf '%s\n' "$changed" | grep -Eq '^images/github-auth/'; then
+                if printf '%s\n' "$changed" | grep -Eq '^(images/github-auth|cmd/gh-broker|pkg/review|pkg/pirpc|pkg/telemetry|api|pkg/egresswire)/|^go\.(mod|sum)$'; then
                   build_github_auth=true
                 fi
               fi
@@ -207,7 +211,7 @@ jobs:
         name: Build GitHub Auth (${{ matrix.arch }})
         uses: docker/build-push-action@v7
         with:
-          context: images/github-auth
+          context: .
           file: images/github-auth/Dockerfile
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
