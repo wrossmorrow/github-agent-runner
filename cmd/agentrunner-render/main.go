@@ -68,6 +68,7 @@ func main() {
 	flag.Var(&egressGateDNSServers, "egress-gate-dns-servers", "Comma-separated cluster DNS resolver IPs (e.g. the kube-dns/CoreDNS Service ClusterIP and/or the GKE NodeLocal DNSCache link-local address 169.254.20.10) pinned as dnsConfig.nameservers on gated runner pods (EGR-03). Required when egress gating is enabled.")
 	egressSinkAddress := flag.String("egress-sink-address", "", "host:port of the optional Envoy ALS (AccessLogService) egress sink (docs/notes/future-addons.md §3.4). Empty disables the sink (default off). Fail-open: Envoy drops ALS logs when the sink is unreachable; egress is never blocked by sink health.")
 	egressSinkNamespace := flag.String("egress-sink-namespace", render.DefaultEgressSinkNamespace, "Namespace hosting the egress-sink, used for the NetworkPolicy sink egress rule. A namespace embedded in a cluster-scoped --egress-sink-address (<svc>.<ns>.svc) wins over this flag.")
+	ghBroker := flag.Bool("gh-broker", false, "Opt the render into the EGR-15b GitHub broker rewiring (issue #352): drops the agent container's gh-token mount, points the agent at the in-pod gh-broker loopback URL (AGENTRUNNER_GH_BROKER_URL), and wires GH_BROKER_MODE into the github-auth sidecar. Off by default: broker-off renders stay byte-identical. Deployments can also opt in individually via spec.agent.githubBroker.")
 	flag.Parse()
 
 	var tc *v1alpha1.AgenticRunnerToolchain
@@ -150,6 +151,7 @@ func main() {
 		EgressGateDNSServers:        egressGateDNSServers,
 		EgressSinkAddress:           *egressSinkAddress,
 		EgressSinkNamespace:         *egressSinkNamespace,
+		GitHubBroker:                *ghBroker,
 	}
 
 	bundle, err := render.Render(dep, tc, opts)

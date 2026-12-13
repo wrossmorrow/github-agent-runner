@@ -1,0 +1,380 @@
+package review
+
+// EGR-15b (issue #352): tests for the in-pod gh-broker client and the
+// broker-mode dispatch in GhPoster / the read-only pre-fetches. Every test
+// here pins the broker-on behavior; the legacy broker-off behavior is
+// pinned by the existing fake-gh tests in poster_test.go/threads_test.go.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func newTestBroker(t *testing.T, handler http.HandlerFunc) (*GHBrokerClient, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	c, err := NewGHBrokerClient(srv.URL)
+	if err != nil {
+		t.Fatalf("NewGHBrokerClient(%q): %v", srv.URL, err)
+	}
+	return c, srv
+}
+
+func TestNewGHBrokerClientValidation(t *testing.T) {
+	for _, bad := range []string{
+		"",
+		"https://127.0.0.1:8585",     // plain HTTP only (pod netns boundary)
+		"http://10.0.0.5:8585",       // non-loopback host
+		"http://127.0.0.1:8585/base", // no path
+		"http://127.0.0.1:8585/?x=1", // no query
+		"ht.tp://127.0.0.1:8585",     // unparseable-ish scheme
+		"http://127.0.0.1:8585#frag", // no fragment
+	} {
+		if _, err := NewGHBrokerClient(bad); err == nil {
+			t.Errorf("NewGHBrokerClient(%q): expected error", bad)
+		}
+	}
+	c, err := NewGHBrokerClient("http://127.0.0.1:8585")
+	if err != nil {
+		t.Fatalf("valid URL rejected: %v", err)
+	}
+	if got := c.GitBase(); got != "http://127.0.0.1:8585/git" {
+		t.Fatalf("GitBase() = %q", got)
+	}
+}
+
+func TestGHBrokerClientRESTErrorMapping(t *testing.T) {
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"message": "Broker policy denies"}`, http.StatusForbidden)
+	})
+	_, err := c.REST(context.Background(), "GET", "repos/o/r/issues/1/comments", nil)
+	if err == nil {
+		t.Fatal("expected denial error")
+	}
+	if !strings.Contains(err.Error(), "gh-broker GET repos/o/r/issues/1/comments") ||
+		!strings.Contains(err.Error(), "403") ||
+		!strings.Contains(err.Error(), "Broker policy denies") {
+		t.Fatalf("unexpected error shape: %v", err)
+	}
+}
+
+func TestGhPosterIssueCommentViaBroker(t *testing.T) {
+	var gotPath, gotMethod string
+	var gotBody map[string]any
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"html_url": "https://github.com/o/r/issues/5#issuecomment-1"}`))
+	})
+	// No TokenFile and no gh bin: broker mode must not touch either.
+	poster := &GhPoster{Broker: c}
+	res := &Result{Verdict: "COMMENT", Summary: "looks good", Body: "details"}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:        "o/r",
+		IssueNumber: 5,
+		Output:      OutputIssueComment,
+	}, res)
+	if err != nil {
+		t.Fatalf("PostReview: %v", err)
+	}
+	if gotMethod != "POST" || gotPath != "/repos/o/r/issues/5/comments" {
+		t.Fatalf("broker call = %s %s", gotMethod, gotPath)
+	}
+	body, _ := gotBody["body"].(string)
+	if !strings.Contains(body, "looks good") {
+		t.Fatalf("body missing summary: %q", body)
+	}
+}
+
+func TestGhPosterPRReviewViaBroker(t *testing.T) {
+	var gotPath, gotMethod string
+	var gotBody map[string]any
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"html_url": "https://github.com/o/r/pull/7#pullrequestreview-1"}`))
+	})
+	poster := &GhPoster{Broker: c}
+	res := &Result{Verdict: "COMMENT", Summary: "s", Body: "b"}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:     "o/r",
+		PRNumber: 7,
+		Output:   OutputPRReview,
+	}, res)
+	if err != nil {
+		t.Fatalf("PostReview: %v", err)
+	}
+	if gotMethod != "POST" || gotPath != "/repos/o/r/pulls/7/reviews" {
+		t.Fatalf("broker call = %s %s", gotMethod, gotPath)
+	}
+	if gotBody["event"] != "COMMENT" {
+		t.Fatalf("event = %v", gotBody["event"])
+	}
+}
+
+func TestFetchUnresolvedBotThreadsViaBroker(t *testing.T) {
+	var gotVars map[string]any
+	canned := `{
+	  "data": {
+	    "viewer": {"login": "review-bot"},
+	    "repository": {
+	      "pullRequest": {
+	        "reviewThreads": {
+	          "pageInfo": {"hasNextPage": false, "endCursor": null},
+	          "nodes": [
+	            {"id": "t1", "isResolved": false, "path": "a.go", "line": 3,
+	             "comments": {"nodes": [{"author": {"login": "review-bot"}, "body": "fix"}]}}
+	          ]
+	        }
+	      }
+	    }
+	  }
+	}`
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/graphql" {
+			http.Error(w, "denied", http.StatusForbidden)
+			return
+		}
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &req)
+		gotVars = req.Variables
+		if !strings.Contains(req.Query, "reviewThreads") {
+			http.Error(w, "denied", http.StatusForbidden)
+			return
+		}
+		_, _ = io.WriteString(w, canned)
+	})
+	threads, err := fetchUnresolvedBotThreadsBroker(context.Background(), c, "o/r", 7)
+	if err != nil {
+		t.Fatalf("fetchUnresolvedBotThreadsBroker: %v", err)
+	}
+	if len(threads) != 1 || threads[0].ID != "t1" || threads[0].Path != "a.go" {
+		t.Fatalf("threads = %+v", threads)
+	}
+	if gotVars["owner"] != "o" || gotVars["name"] != "r" || gotVars["number"] != float64(7) {
+		t.Fatalf("variables = %+v", gotVars)
+	}
+}
+
+func TestFetchLatestReviewCommentIDsViaBroker(t *testing.T) {
+	var paths []string
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/reviews") && strings.Contains(r.URL.RawQuery, "per_page"):
+			_, _ = w.Write([]byte(`[{"id": 11, "state": "CHANGES_REQUESTED"}]`))
+		case strings.HasSuffix(r.URL.Path, "/comments") && strings.Contains(r.URL.RawQuery, "per_page"):
+			_, _ = w.Write([]byte(`[{"id": 101}, {"id": 102}]`))
+		default:
+			http.Error(w, "denied", http.StatusForbidden)
+		}
+	})
+	ids, err := fetchLatestReviewCommentIDsBroker(context.Background(), c, "o/r", 7)
+	if err != nil {
+		t.Fatalf("fetchLatestReviewCommentIDsBroker: %v", err)
+	}
+	if len(ids) != 2 || ids[0] != "101" || ids[1] != "102" {
+		t.Fatalf("ids = %+v", ids)
+	}
+	if len(paths) != 2 {
+		t.Fatalf("expected 2 broker GETs, got %v", paths)
+	}
+}
+
+func TestResolveReviewThreadViaBroker(t *testing.T) {
+	var gotPath string
+	var gotVars map[string]any
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.Unmarshal(body, &req)
+		gotVars = req.Variables
+		_, _ = w.Write([]byte(`{"data": {"resolveReviewThread": {"thread": {"id": "T1", "isResolved": true}}}}`))
+	})
+	if err := resolveReviewThread(context.Background(), c, "T1"); err != nil {
+		t.Fatalf("resolveReviewThread: %v", err)
+	}
+	if gotPath != "/graphql" || gotVars["id"] != "T1" {
+		t.Fatalf("call = %s vars=%+v", gotPath, gotVars)
+	}
+}
+
+func TestFindOpenPRNumberForViaBroker(t *testing.T) {
+	var gotQuery string
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		_, _ = w.Write([]byte(`[{"number": 42}]`))
+	})
+	poster := &GhPoster{Broker: c}
+	n, err := poster.findOpenPRNumberFor(context.Background(), "gh", "", "o/r", "bot/branch")
+	if err != nil {
+		t.Fatalf("findOpenPRNumberFor: %v", err)
+	}
+	if n != 42 {
+		t.Fatalf("n = %d", n)
+	}
+	if !strings.Contains(gotQuery, "head=o:bot%2Fbranch") && !strings.Contains(gotQuery, "head=o:bot/branch") {
+		t.Fatalf("query = %q", gotQuery)
+	}
+}
+
+func TestGhPosterMaybeCreatePRViaBroker(t *testing.T) {
+	var method, path string
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		method, path = r.Method, r.URL.Path
+		if r.Method == "GET" {
+			// open-PR lookup: none exists
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var got map[string]any
+		_ = json.Unmarshal(body, &got)
+		if got["title"] != "T" || got["base"] != "main" || got["head"] != "bot/x" {
+			http.Error(w, "bad payload", http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"number": 9, "html_url": "https://github.com/o/r/pull/9"}`))
+	})
+	poster := &GhPoster{Broker: c}
+	res := &Result{Summary: "s"}
+	err := poster.maybeCreatePR(context.Background(), "gh", "", Request{
+		Repo:   "o/r",
+		OpenPR: true,
+	}, res, "bot/x", "T")
+	if err != nil {
+		t.Fatalf("maybeCreatePR: %v", err)
+	}
+	if method != "POST" || path != "/repos/o/r/pulls" {
+		t.Fatalf("call = %s %s", method, path)
+	}
+	if res.OpenedPRNumber != 9 {
+		t.Fatalf("OpenedPRNumber = %d", res.OpenedPRNumber)
+	}
+}
+
+// TestRunGitBrokerInjectsInsteadOfOnly pins the EGR-15b git transport: the
+// hardened env plus exactly one GIT_CONFIG triple rewriting
+// https://github.com/ onto the broker's smart-HTTP base — and no
+// credential-bearing extraHeader injection (runGit's broker-off shape).
+func TestRunGitBrokerInjectsInsteadOfOnly(t *testing.T) {
+	dir := t.TempDir()
+	envLog := filepath.Join(dir, "env.txt")
+	fakeGit := filepath.Join(dir, "git")
+	script := "#!/bin/sh\nprintenv | sort > " + envLog + "\nprintf 'fake-git %s\\n' \"$*\"\n"
+	if err := os.WriteFile(fakeGit, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+
+	out, err := runGitBroker(context.Background(), dir, "http://127.0.0.1:8585/git", "push", "origin", "HEAD:refs/heads/b")
+	if err != nil {
+		t.Fatalf("runGitBroker: %v", err)
+	}
+	if !strings.Contains(string(out), "push origin HEAD:refs/heads/b") {
+		t.Fatalf("fake git output = %q", out)
+	}
+	envRaw, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := string(envRaw)
+	if !strings.Contains(env, "GIT_CONFIG_COUNT=1") {
+		t.Errorf("missing GIT_CONFIG_COUNT=1:\n%s", env)
+	}
+	if !strings.Contains(env, "GIT_CONFIG_KEY_0=url.http://127.0.0.1:8585/git/.insteadOf") {
+		t.Errorf("missing insteadOf key:\n%s", env)
+	}
+	if !strings.Contains(env, "GIT_CONFIG_VALUE_0=https://github.com/") {
+		t.Errorf("missing insteadOf value:\n%s", env)
+	}
+	if strings.Contains(env, "extraHeader") || strings.Contains(env, "Authorization") {
+		t.Errorf("client-side credential injection leaked into broker mode:\n%s", env)
+	}
+	if !strings.Contains(env, "GIT_TERMINAL_PROMPT=0") {
+		t.Errorf("hardened env lost GIT_TERMINAL_PROMPT=0:\n%s", env)
+	}
+}
+
+func TestRunGitRemoteDispatchesToLegacyWhenNoBroker(t *testing.T) {
+	dir := t.TempDir()
+	envLog := filepath.Join(dir, "env.txt")
+	fakeGit := filepath.Join(dir, "git")
+	script := "#!/bin/sh\nprintenv | sort > " + envLog + "\necho ok\n"
+	if err := os.WriteFile(fakeGit, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+
+	poster := &GhPoster{} // no Broker
+	if _, err := poster.runGitRemote(context.Background(), dir, "ghs_token", "push", "origin", "HEAD:refs/heads/b"); err != nil {
+		t.Fatalf("runGitRemote: %v", err)
+	}
+	envRaw, _ := os.ReadFile(envLog)
+	env := string(envRaw)
+	if !strings.Contains(env, "GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader") {
+		t.Errorf("legacy credential injection missing (broker-off behavior changed):\n%s", env)
+	}
+	if strings.Contains(env, "insteadOf") {
+		t.Errorf("legacy path unexpectedly rewrote insteadOf:\n%s", env)
+	}
+}
+
+func TestGhPosterReleaseDraftViaBroker(t *testing.T) {
+	var calls []string
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == "GET":
+			// Existing draft release.
+			_, _ = w.Write([]byte(`{"id": 77, "draft": true}`))
+		case r.Method == "PATCH":
+			body, _ := io.ReadAll(r.Body)
+			var got map[string]any
+			_ = json.Unmarshal(body, &got)
+			if got["draft"] != true {
+				http.Error(w, "republish attempt denied", http.StatusForbidden)
+				return
+			}
+			_, _ = w.Write([]byte(`{"id": 77, "draft": true}`))
+		default:
+			http.Error(w, "denied", http.StatusForbidden)
+		}
+	})
+	poster := &GhPoster{Broker: c}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:   "o/r",
+		Tag:    "v1.2.3",
+		Output: OutputReleaseDraft,
+	}, &Result{Title: "v1.2.3", Summary: "notes", Body: "body"})
+	if err != nil {
+		t.Fatalf("PostReview release draft: %v", err)
+	}
+	if len(calls) != 2 || calls[0] != "GET /repos/o/r/releases/tags/v1.2.3" || calls[1] != "PATCH /repos/o/r/releases/77" {
+		t.Fatalf("calls = %v", calls)
+	}
+	_ = fmt.Sprint() // keep fmt import stable if assertions above change
+}

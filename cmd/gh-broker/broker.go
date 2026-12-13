@@ -301,6 +301,12 @@ func (b *Broker) policyREST(method string, rest []string) (restKind, bool) {
 		case len(rest) == 5 && rest[0] == "pulls" && isNumberSegment(rest[1]) &&
 			rest[2] == "reviews" && isNumberSegment(rest[3]) && rest[4] == "comments":
 			return restKind{sanitize: true}, true
+		case len(rest) == 5 && rest[0] == "pulls" && isNumberSegment(rest[1]) &&
+			rest[2] == "comments" && isNumberSegment(rest[3]) && rest[4] == "replies":
+			// POST /repos/<repo>/pulls/<n>/comments/<id>/replies — reply into an
+			// existing review thread (agentrunnerd postThreadReplies), sanitization
+			// only; allowed in every mode like the comment endpoints.
+			return restKind{sanitize: true}, true
 		}
 	}
 	if method == http.MethodPatch {
@@ -500,46 +506,14 @@ func (b *Broker) releaseIsDraft(ctx context.Context, token, id string) bool {
 // GraphQL policy
 // ---------------------------------------------------------------------------
 
-// The allowlisted GraphQL shapes exactly mirror the queries
-// pkg/review/threads.go issues via gh (whitespace-normalized before
-// comparison), so the broker accepts the review-thread fetch in every mode
-// and the thread-resolution mutation only in write/release.
-const graphqlThreadQuery = `query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
-  viewer {
-    login
-  }
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      reviewThreads(first: 100, after: $cursor) {
-        pageInfo { hasNextPage endCursor }
-        nodes {
-          id
-          isResolved
-          path
-          line
-          comments(first: 1) {
-            nodes {
-              author {
-                __typename
-                login
-              }
-              body
-            }
-          }
-        }
-      }
-    }
-  }
-}`
+// The allowlisted GraphQL shapes are the exported constants in pkg/review
+// (threads.go) so the client and the broker can never drift; they are
+// whitespace-normalized before comparison, so the broker accepts the
+// review-thread fetch in every mode and the thread-resolution mutation only
+// in write/release.
+const graphqlThreadQuery = review.GraphQLReviewThreadsQuery
 
-const graphqlResolveMutation = `mutation($id: ID!) {
-  resolveReviewThread(input: {threadId: $id}) {
-    thread {
-      id
-      isResolved
-    }
-  }
-}`
+const graphqlResolveMutation = review.GraphQLResolveThreadMutation
 
 // graphqlThreadRepoQuery is the broker-internal repo-pinning lookup for the
 // resolveReviewThread mutation. Thread node IDs are global cross-repo

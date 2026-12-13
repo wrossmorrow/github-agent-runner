@@ -640,6 +640,36 @@ the egress-gate flags on either) — it is not tied to gating.
 > `just containerize-egress-sink tag=<tag>` and pin `image.tag` (see
 > `charts/egress-sink/README.md`).
 
+### Optional: In-pod GitHub broker (`--gh-broker`, EGR-15b 2b)
+
+An opt-in rewiring that removes the direct `gh`/`git` credential path from the
+`agent` container: instead of mounting `/tokens/token`, the agent gets
+`AGENTRUNNER_GH_BROKER_URL=http://127.0.0.1:8585` and every `gh`/`git`
+credential use goes through the in-pod gh-broker (`cmd/gh-broker`, wired into
+the `github-auth` sidecar via `GH_BROKER_MODE` + `GITHUB_REPO_NAME`). The
+broker enforces a repo-pinned, method/mode-gated allowlist and re-sanitizes
+outbound bodies server-side; `gh-shim.sh` in the toolchain image becomes a
+thin client of that surface. See the `EGR-15b`/`EGR-14b` rows and the Pitfall
+#6 decision record in [SECURITY.md](SECURITY.md).
+
+- Enable per-deployment with `spec.agent.githubBroker: true` on the
+  `AgenticRunnerDeployment` (CRD field `githubBroker`), or mirror it
+  controller/doctor-wide with `--gh-broker` (chart:
+  `controller.ghBroker`) — mirroring the egress-gate flag pattern. Renders
+  stay byte-identical for broker-off deployments.
+- The broker requires a **repo-level** `spec.runner.githubConfigUrl`
+  (`https://github.com/<owner>/<repo>`); render and doctor fail closed on an
+  org-level URL because the broker pins its allowlist to one repo.
+- The `github-auth` sidecar must run a broker-capable image; doctor's
+  `k8s.gh_broker.<deployment>` checks FAIL a broker-on deployment whose
+  `agent` container still mounts `gh-token`, lacks
+  `AGENTRUNNER_GH_BROKER_URL`, or whose `github-auth` container lacks
+  `GH_BROKER_MODE` wiring.
+- The broker listens on plain HTTP loopback: it is reachable by every
+  container in the pod netns by design (the pod is the trust boundary and the
+  broker's own allowlist is the enforcement surface — EGR-15a/15b rows in
+  SECURITY.md). Do not expose the port outside the pod.
+
 ## 7. Verify with agentrunner-doctor
 
 Run after the Apps are wired and the CRDs are applied:

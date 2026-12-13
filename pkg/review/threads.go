@@ -22,6 +22,50 @@ type ReviewThread struct {
 // into the GraphQL query.
 var repoNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
 
+// GraphQLReviewThreadsQuery and GraphQLResolveThreadMutation are the two
+// allowlisted GraphQL shapes used by the pre-fetch/resolve plumbing. They
+// are exported so cmd/gh-broker's allowlist constants stay byte-identical
+// to the client-side queries (the broker normalizes whitespace before
+// comparing, but drift here would silently deny legitimate calls).
+const (
+	GraphQLReviewThreadsQuery = `query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  viewer {
+    login
+  }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isResolved
+          path
+          line
+          comments(first: 1) {
+            nodes {
+              author {
+                __typename
+                login
+              }
+              body
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+	GraphQLResolveThreadMutation = `mutation($id: ID!) {
+  resolveReviewThread(input: {threadId: $id}) {
+    thread {
+      id
+      isResolved
+    }
+  }
+}`
+)
+
 // maxThreadBodyRunes bounds the body text included in the review prompt.
 const maxThreadBodyRunes = 240
 
@@ -55,55 +99,39 @@ type reviewThreadNode struct {
 // current authenticated viewer (the bot). Human threads are never included,
 // and therefore can never be auto-resolved. Results are collected across all
 // pages of reviewThreads (100 per page) via cursor pagination.
+//
+// Legacy transport: the gh CLI + GH_TOKEN. EGR-15b broker mode uses
+// fetchUnresolvedBotThreadsBroker instead.
 func fetchUnresolvedBotThreads(ctx context.Context, ghBin, token, repo string, prNumber int) ([]ReviewThread, error) {
+	return fetchUnresolvedBotThreadsVia(ctx, ghCLIAPI{ghBin: ghBin, token: token}, repo, prNumber)
+}
+
+// fetchUnresolvedBotThreadsBroker is the EGR-15b broker-mode variant of
+// fetchUnresolvedBotThreads: the same paginated query rides the in-pod
+// gh-broker's allowlisted /graphql endpoint instead of the gh CLI.
+func fetchUnresolvedBotThreadsBroker(ctx context.Context, broker *GHBrokerClient, repo string, prNumber int) ([]ReviewThread, error) {
+	return fetchUnresolvedBotThreadsVia(ctx, broker, repo, prNumber)
+}
+
+func fetchUnresolvedBotThreadsVia(ctx context.Context, api ghAPI, repo string, prNumber int) ([]ReviewThread, error) {
 	if !repoNamePattern.MatchString(repo) {
 		return nil, fmt.Errorf("invalid repo %q", repo)
 	}
 	owner, name, _ := strings.Cut(repo, "/")
 
-	query := `query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
-  viewer {
-    login
-  }
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      reviewThreads(first: 100, after: $cursor) {
-        pageInfo { hasNextPage endCursor }
-        nodes {
-          id
-          isResolved
-          path
-          line
-          comments(first: 1) {
-            nodes {
-              author {
-                __typename
-                login
-              }
-              body
-            }
-          }
-        }
-      }
-    }
-  }
-}`
-
 	var viewer string
 	var threads []ReviewThread
 	cursor := ""
 	for page := 0; page < maxReviewThreadPages; page++ {
-		args := []string{
-			"api", "graphql",
-			"-f", "query=" + query,
-			"-f", "owner=" + owner,
-			"-f", "name=" + name,
-			"-F", fmt.Sprintf("number=%d", prNumber),
+		variables := map[string]any{
+			"owner":  owner,
+			"name":   name,
+			"number": prNumber,
 		}
 		if cursor != "" {
-			args = append(args, "-f", "cursor="+cursor)
+			variables["cursor"] = cursor
 		}
-		out, err := runGH(ctx, ghBin, token, args, nil)
+		out, err := api.GraphQL(ctx, GraphQLReviewThreadsQuery, variables)
 		if err != nil {
 			return nil, err
 		}
@@ -173,6 +201,16 @@ const reviewPageCommentSize = 100
 // reviews (and any other states) never enter the allowlist, so replies cannot
 // target comments from a stale, long-resolved round.
 func fetchLatestReviewCommentIDs(ctx context.Context, ghBin, token, repo string, prNumber int) ([]string, error) {
+	return fetchLatestReviewCommentIDsVia(ctx, ghCLIAPI{ghBin: ghBin, token: token}, repo, prNumber)
+}
+
+// fetchLatestReviewCommentIDsBroker is the EGR-15b broker-mode variant:
+// the same read-only REST GETs ride the in-pod gh-broker.
+func fetchLatestReviewCommentIDsBroker(ctx context.Context, broker *GHBrokerClient, repo string, prNumber int) ([]string, error) {
+	return fetchLatestReviewCommentIDsVia(ctx, broker, repo, prNumber)
+}
+
+func fetchLatestReviewCommentIDsVia(ctx context.Context, api ghAPI, repo string, prNumber int) ([]string, error) {
 	if !repoNamePattern.MatchString(repo) {
 		return nil, fmt.Errorf("invalid repo %q", repo)
 	}
@@ -180,10 +218,8 @@ func fetchLatestReviewCommentIDs(ctx context.Context, ghBin, token, repo string,
 		ID    int64  `json:"id"`
 		State string `json:"state"`
 	}
-	reviewsOut, err := runGH(ctx, ghBin, token, []string{
-		"api",
-		fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=%d", repo, prNumber, reviewPageCommentSize),
-	}, nil)
+	reviewsOut, err := api.REST(ctx, "GET",
+		fmt.Sprintf("repos/%s/pulls/%d/reviews?per_page=%d", repo, prNumber, reviewPageCommentSize), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -207,10 +243,8 @@ func fetchLatestReviewCommentIDs(ctx context.Context, ghBin, token, repo string,
 	type reviewComment struct {
 		ID int64 `json:"id"`
 	}
-	commentsOut, err := runGH(ctx, ghBin, token, []string{
-		"api",
-		fmt.Sprintf("repos/%s/pulls/%d/reviews/%d/comments?per_page=%d", repo, prNumber, latestID, reviewPageCommentSize),
-	}, nil)
+	commentsOut, err := api.REST(ctx, "GET",
+		fmt.Sprintf("repos/%s/pulls/%d/reviews/%d/comments?per_page=%d", repo, prNumber, latestID, reviewPageCommentSize), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -271,25 +305,13 @@ func truncateThreadBody(s string) string {
 }
 
 // resolveReviewThread calls GraphQL resolveReviewThread for a single thread.
-func resolveReviewThread(ctx context.Context, ghBin, token, threadID string) error {
+// api is the transport dispatch (gh CLI legacy / EGR-15b broker).
+func resolveReviewThread(ctx context.Context, api ghAPI, threadID string) error {
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" {
 		return fmt.Errorf("thread id is empty")
 	}
-	query := `mutation($id: ID!) {
-  resolveReviewThread(input: {threadId: $id}) {
-    thread {
-      id
-      isResolved
-    }
-  }
-}`
-	args := []string{
-		"api", "graphql",
-		"-f", "query=" + query,
-		"-f", "id=" + threadID,
-	}
-	out, err := runGH(ctx, ghBin, token, args, nil)
+	out, err := api.GraphQL(ctx, GraphQLResolveThreadMutation, map[string]any{"id": threadID})
 	if err != nil {
 		return err
 	}

@@ -179,6 +179,9 @@
         "egressSinkNamespace": {
           "type": "string"
         },
+        "ghBroker": {
+          "type": "boolean"
+        },
         "metricsBindAddress": {
           "type": "string",
           "minLength": 1

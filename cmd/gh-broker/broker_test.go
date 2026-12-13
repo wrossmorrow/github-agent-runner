@@ -194,6 +194,7 @@ var matrixCases = []matrixCase{
 	{"post pr line comment", http.MethodPost, "/repos/octo/cats/pulls/3/comments", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
 	{"post pr review", http.MethodPost, "/repos/octo/cats/pulls/3/reviews", mustJSON(map[string]any{"event": "COMMENT", "body": "ok"}), modes(ModeReadOnly, ModeWrite, ModeRelease)},
 	{"post pending review comment", http.MethodPost, "/repos/octo/cats/pulls/3/reviews/77/comments", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
+	{"post thread reply", http.MethodPost, "/repos/octo/cats/pulls/3/comments/55/replies", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
 	{"patch pr review", http.MethodPatch, "/repos/octo/cats/pulls/3/reviews/77", safeBody, modes(ModeReadOnly, ModeWrite, ModeRelease)},
 
 	// PR creation: write/release only.

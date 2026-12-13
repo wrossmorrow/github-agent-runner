@@ -659,7 +659,7 @@ func (p *GhPoster) pushBranch(ctx context.Context, workspace, token, branch stri
 		args = append(args, "--force-with-lease")
 	}
 	args = append(args, "origin", "HEAD:refs/heads/"+branch)
-	_, err := runGit(ctx, workspace, token, args...)
+	_, err := p.runGitRemote(ctx, workspace, token, args...)
 	if err == nil {
 		return nil
 	}
@@ -687,7 +687,7 @@ func (p *GhPoster) rebaseAndRetryPush(ctx context.Context, workspace, token, bra
 	if req.LogOut != nil {
 		_, _ = fmt.Fprintf(req.LogOut, "agentrunner: remote branch %s advanced; fetching and rebasing before push retry\n", branch)
 	}
-	if _, err := runGit(ctx, workspace, token, "fetch", "origin", branch); err != nil {
+	if _, err := p.runGitRemote(ctx, workspace, token, "fetch", "origin", branch); err != nil {
 		return fmt.Errorf("fetching remote branch %q after non-fast-forward push rejection: %w: %w", branch, pushErr, err)
 	}
 	// Set the committer identity inline (mirroring the bot commit) so the
@@ -700,7 +700,7 @@ func (p *GhPoster) rebaseAndRetryPush(ctx context.Context, workspace, token, bra
 		_, _ = runGit(ctx, workspace, "", "rebase", "--abort")
 		return fmt.Errorf("%w (rebase conflicted; original push error: %w): %w", diverged, pushErr, err)
 	}
-	if _, err := runGit(ctx, workspace, token, "push", "origin", "HEAD:refs/heads/"+branch); err != nil {
+	if _, err := p.runGitRemote(ctx, workspace, token, "push", "origin", "HEAD:refs/heads/"+branch); err != nil {
 		// The rebase itself completed, but the retry was rejected again; abort
 		// is a harmless no-op safeguard here.
 		_, _ = runGit(ctx, workspace, "", "rebase", "--abort")
@@ -713,7 +713,7 @@ func (p *GhPoster) maybeCreatePR(ctx context.Context, ghBin, token string, req R
 	if req.Output != OutputRevertPR && !req.OpenPR {
 		return nil
 	}
-	existingPR, err := findOpenPRNumber(ctx, ghBin, token, req.Repo, branch)
+	existingPR, err := p.findOpenPRNumberFor(ctx, ghBin, token, req.Repo, branch)
 	if err != nil {
 		return err
 	}
@@ -730,6 +730,29 @@ func (p *GhPoster) maybeCreatePR(ctx context.Context, ghBin, token string, req R
 	// gets the same secret redaction: a token short enough to fit the 120-rune
 	// title cap would otherwise slip past the body scrub.
 	title = p.redactBody(title)
+	if p.brokerEnabled() {
+		payload, merr := json.Marshal(map[string]any{
+			"title": title,
+			"head":  branch,
+			"base":  base,
+			"body":  prBody,
+		})
+		if merr != nil {
+			return merr
+		}
+		out, err := p.Broker.REST(ctx, "POST", fmt.Sprintf("repos/%s/pulls", req.Repo), payload)
+		if err != nil {
+			return err
+		}
+		var created struct {
+			Number int `json:"number"`
+		}
+		if jerr := json.Unmarshal(out, &created); jerr != nil {
+			return fmt.Errorf("parsing broker created-PR response for %s: %w", branch, jerr)
+		}
+		res.OpenedPRNumber = created.Number
+		return nil
+	}
 	args := []string{
 		"pr", "create",
 		"--repo", req.Repo,
@@ -968,6 +991,89 @@ func findOpenPRNumber(ctx context.Context, ghBin, token, repo, headBranch string
 		return 0, nil
 	}
 	return prs[0].Number, nil
+}
+
+// findOpenPRNumberFor is the transport dispatch for the open-PR lookup:
+// legacy `gh pr list`, or in EGR-15b broker mode the broker's repo-pinned
+// REST GET allowlist (repos/{o}/{r}/pulls with query params).
+func (p *GhPoster) findOpenPRNumberFor(ctx context.Context, ghBin, token, repo, headBranch string) (int, error) {
+	if p.brokerEnabled() {
+		owner, _, _ := strings.Cut(repo, "/")
+		out, err := p.Broker.REST(ctx, "GET",
+			fmt.Sprintf("repos/%s/pulls?state=open&head=%s:%s&per_page=1", repo, owner, headBranch), nil)
+		if err != nil {
+			return 0, err
+		}
+		trimmed := strings.TrimSpace(string(out))
+		if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+			return 0, nil
+		}
+		var prs []struct {
+			Number int `json:"number"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &prs); err != nil {
+			return 0, fmt.Errorf("parsing broker PR list response: %w", err)
+		}
+		if len(prs) == 0 || prs[0].Number <= 0 {
+			return 0, nil
+		}
+		return prs[0].Number, nil
+	}
+	return findOpenPRNumber(ctx, ghBin, token, repo, headBranch)
+}
+
+// runGitRemote runs a remote-touching git operation (fetch/push): legacy
+// credential-injecting runGit, or in EGR-15b broker mode runGitBroker, which
+// rewrites the remote through the broker's smart-HTTP proxy over loopback
+// with no client-side credential injection (the broker authenticates
+// upstream-only).
+func (p *GhPoster) runGitRemote(ctx context.Context, workspace, token string, args ...string) ([]byte, error) {
+	if p.brokerEnabled() {
+		return runGitBroker(ctx, workspace, p.Broker.GitBase(), args...)
+	}
+	return runGit(ctx, workspace, token, args...)
+}
+
+// runGitBroker is the EGR-15b broker-mode git transport. It hardens the
+// environment exactly like runGit, then insteadOf-maps https://github.com/
+// onto the broker's smart-HTTP base (url.<broker-base>.insteadOf) so
+// fetch/push ride the broker, which injects its credentials upstream-only.
+// The receive-pack half of the proxy is gated by GH_BROKER_MODE
+// (allowsReceivePack), so a read-only broker rejects pushes at the proxy
+// even though the client carries no token either way.
+func runGitBroker(ctx context.Context, workspace, gitBase string, args ...string) ([]byte, error) {
+	fullArgs := buildGitArgs(workspace, args)
+
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	env := hardenedGitEnv()
+	if readOnlyGitSubcommands[gitSubcommand(args)] {
+		env = append(env, "GIT_OPTIONAL_LOCKS=0")
+	}
+	// insteadOf rewrite only: unlike runGit, nothing credential-bearing is
+	// injected client-side. EGR-13b still audits .git/config for planted
+	// insteadOf/extraHeader keys (fail-closed), and this env-injected rewrite
+	// lives only for this one command.
+	env = append(env,
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=url."+gitBase+"/.insteadOf",
+		"GIT_CONFIG_VALUE_0=https://github.com/",
+	)
+	cmd.Env = env
+	cmd.Dir = workspace
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail != "" {
+			return nil, fmt.Errorf("git %s failed: %s", strings.Join(args, " "), detail)
+		}
+		return nil, fmt.Errorf("git %s failed: %w", strings.Join(args, " "), err)
+	}
+	return stdout.Bytes(), nil
 }
 
 func runGit(ctx context.Context, workspace, githubToken string, args ...string) ([]byte, error) {

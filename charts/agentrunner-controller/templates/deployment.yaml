@@ -89,6 +89,9 @@ spec:
             {{- if .Values.controller.egressSinkNamespace }}
             - --egress-sink-namespace={{ .Values.controller.egressSinkNamespace }}
             {{- end }}
+            {{- if .Values.controller.ghBroker }}
+            - --gh-broker
+            {{- end }}
             {{- if .Values.controller.leaderElect }}
             - --leader-elect
             {{- end }}

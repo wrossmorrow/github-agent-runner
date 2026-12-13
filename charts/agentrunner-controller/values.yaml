@@ -111,6 +111,14 @@ controller:
   # is inside the RFC1918 range the strict private block excludes.
   egressSinkAddress: ""
   egressSinkNamespace: ""
+  # Opt every rendered deployment into the EGR-15b GitHub broker rewiring
+  # (issue #352): the agent container's gh-token mount is dropped, the agent
+  # is pointed at the in-pod gh-broker loopback URL
+  # (AGENTRUNNER_GH_BROKER_URL=http://127.0.0.1:8585), and GH_BROKER_MODE
+  # is wired into the github-auth sidecar. Off by default: broker-off
+  # renders stay byte-identical. Deployments can also opt in individually
+  # via spec.agent.githubBroker: true.
+  ghBroker: false
 
 podAnnotations: {}
 

@@ -289,6 +289,7 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 	checkEgressGateCredentialedEndpoints(kc, matching, opts, report)
 	checkEgressGateNetpol(kc, opts, report)
 	checkEgressGateDNSLockdown(kc, matching, opts, report)
+	checkGHBroker(kc, matching, opts, report)
 	checkEnvoyEgress(kc, matching, opts, report)
 }
 
@@ -1475,6 +1476,173 @@ func checkEgressGateDNSLockdown(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDep
 			// ARS absence is already FAIL/WARNed by the runner-presence checks.
 			continue
 		}
+	}
+}
+
+// checkGHBroker verifies the EGR-15b broker rewiring (issue #352) on
+// broker-opted deployments: the live AutoscalingRunnerSet pod template must
+// carry the broker-on render shape — the `agent` container must NOT mount
+// gh-token (the minted token stays behind in github-auth) and must expose
+// AGENTRUNNER_GH_BROKER_URL, and the `github-auth` sidecar must carry
+// GH_BROKER_MODE (the broker-capable image wiring) plus the repo-pinned
+// GITHUB_REPO_NAME the broker allowlists. A deployment is broker-opted when
+// it carries spec.agent.githubBroker: true or the --gh-broker mirror flag is
+// set. Broker-off deployments are never inspected (their render keeps the
+// legacy gh-token mount byte-identically). Silent (no checks emitted) when
+// no deployment is broker-opted.
+func checkGHBroker(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, opts Options, report *Report) {
+	type containerSpec struct {
+		Name         string `json:"name"`
+		Image        string `json:"image"`
+		VolumeMounts []struct {
+			Name string `json:"name"`
+		} `json:"volumeMounts"`
+		Env []struct {
+			Name  string `json:"name"`
+			Value string `json:"value"`
+		} `json:"env"`
+	}
+	type arsSpec struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					InitContainers []containerSpec `json:"initContainers"`
+					Containers     []containerSpec `json:"containers"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+
+	for _, dep := range deps {
+		if !dep.Spec.Agent.GitHubBrokerEnabled() && !opts.GitHubBroker {
+			continue
+		}
+		checkID := "k8s.gh_broker." + dep.Metadata.Name
+		ns := dep.Metadata.Namespace
+		if ns == "" {
+			ns = "default"
+		}
+		// The broker pins its REST/git allowlist to one repository
+		// (GITHUB_REPO_NAME); an org-level githubConfigUrl cannot be pinned.
+		// Repo-level means the URL path is exactly <owner>/<repo>.
+		cfgURL := strings.TrimSpace(dep.Spec.Runner.GitHubConfigURL)
+		u, uerr := url.Parse(cfgURL)
+		urlParts := []string{}
+		if uerr == nil {
+			urlParts = strings.Split(strings.Trim(u.Path, "/"), "/")
+		}
+		if uerr != nil || len(urlParts) != 2 || urlParts[0] == "" || urlParts[1] == "" {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       checkID,
+				Status:   StatusFail,
+				Message:  fmt.Sprintf("deployment %s/%s opts into the GitHub broker but spec.runner.githubConfigUrl is not repo-level (owner/repo): gh-broker cannot pin its allowlist", dep.Metadata.Namespace, dep.Metadata.Name),
+				Hint:     "Point spec.runner.githubConfigUrl at the repository (https://github.com/<owner>/<repo>) and re-render: gh-broker denies every endpoint that does not target the pinned repo.",
+			})
+			continue
+		}
+		out, stderr, err := kc.kubectl("get", "autoscalingrunnersets", dep.Spec.Runner.RunnerScaleSetName, "-n", ns, "-o", "json")
+		if err != nil {
+			msg := strings.TrimSpace(string(stderr))
+			if msg == "" {
+				msg = err.Error()
+			}
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       checkID,
+				Status:   StatusWarn,
+				Message:  fmt.Sprintf("could not inspect AutoscalingRunnerSet %s/%s to verify the EGR-15b broker rewiring: %s", ns, dep.Spec.Runner.RunnerScaleSetName, msg),
+				Hint:     "Manually verify: kubectl get autoscalingrunnersets " + dep.Spec.Runner.RunnerScaleSetName + " -n " + ns + " -o json (agent container: no gh-token volumeMount, AGENTRUNNER_GH_BROKER_URL set; github-auth: GH_BROKER_MODE set).",
+			})
+			continue
+		}
+		var ars arsSpec
+		if err := json.Unmarshal(out, &ars); err != nil {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       checkID,
+				Status:   StatusWarn,
+				Message:  fmt.Sprintf("could not parse the AutoscalingRunnerSet %s/%s while verifying the EGR-15b broker rewiring: %v", ns, dep.Spec.Runner.RunnerScaleSetName, err),
+				Hint:     "Manually verify: kubectl get autoscalingrunnersets " + dep.Spec.Runner.RunnerScaleSetName + " -n " + ns + " -o json.",
+			})
+			continue
+		}
+
+		var agent, ghAuth *containerSpec
+		for i := range ars.Spec.Template.Spec.InitContainers {
+			c := &ars.Spec.Template.Spec.InitContainers[i]
+			switch c.Name {
+			case "agent":
+				agent = c
+			case "github-auth":
+				ghAuth = c
+			}
+		}
+		for i := range ars.Spec.Template.Spec.Containers {
+			if c := &ars.Spec.Template.Spec.Containers[i]; c.Name == "github-auth" {
+				ghAuth = c
+			}
+		}
+		if agent == nil || ghAuth == nil {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       checkID,
+				Status:   StatusWarn,
+				Message:  fmt.Sprintf("AutoscalingRunnerSet %s/%s does not carry the expected agent/github-auth sidecars; cannot verify the EGR-15b broker rewiring", ns, dep.Spec.Runner.RunnerScaleSetName),
+				Hint:     "Manually verify the pod template carries the agent and github-auth sidecars with the broker-on render shape.",
+			})
+			continue
+		}
+
+		var missing []string
+		for _, m := range agent.VolumeMounts {
+			if m.Name == "gh-token" {
+				missing = append(missing, "agent container still mounts the gh-token volume (the minted token would leak back into the agent container)")
+				break
+			}
+		}
+		haveBrokerURL := false
+		for _, e := range agent.Env {
+			if e.Name == "AGENTRUNNER_GH_BROKER_URL" && strings.TrimSpace(e.Value) != "" {
+				haveBrokerURL = true
+				break
+			}
+		}
+		if !haveBrokerURL {
+			missing = append(missing, "agent container lacks AGENTRUNNER_GH_BROKER_URL (gh-shim/agentrunnerd would fall back to a token-less gh)")
+		}
+		haveMode, haveRepo := false, false
+		for _, e := range ghAuth.Env {
+			switch e.Name {
+			case "GH_BROKER_MODE":
+				haveMode = strings.TrimSpace(e.Value) != ""
+			case "GITHUB_REPO_NAME":
+				haveRepo = strings.TrimSpace(e.Value) != ""
+			}
+		}
+		if !haveMode {
+			missing = append(missing, "github-auth container lacks GH_BROKER_MODE (the deployed github-auth image is not wired for the broker: use a broker-capable image from the maintainer images-core build)")
+		}
+		if !haveRepo {
+			missing = append(missing, "github-auth container lacks GITHUB_REPO_NAME (the broker cannot pin its repo allowlist)")
+		}
+
+		if len(missing) > 0 {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       checkID,
+				Status:   StatusFail,
+				Message:  fmt.Sprintf("AutoscalingRunnerSet %s/%s opts into the GitHub broker but its render is stale (%s)", ns, dep.Spec.Runner.RunnerScaleSetName, strings.Join(missing, "; ")),
+				Hint:     "Re-render with the broker flags (--gh-broker or spec.agent.githubBroker: true) and let the controller reconcile the AutoscalingRunnerSet.",
+			})
+			continue
+		}
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       checkID,
+			Status:   StatusPass,
+			Message:  fmt.Sprintf("AutoscalingRunnerSet %s/%s carries the EGR-15b broker rewiring (agent: no gh-token mount + AGENTRUNNER_GH_BROKER_URL; github-auth: GH_BROKER_MODE + GITHUB_REPO_NAME)", ns, dep.Spec.Runner.RunnerScaleSetName),
+		})
 	}
 }
 

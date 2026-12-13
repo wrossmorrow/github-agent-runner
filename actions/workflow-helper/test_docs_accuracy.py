@@ -40,6 +40,7 @@ CRD_FIELDS = {
         "contextWindow", "protectedBranches", "mcpServerRefs", "mcpServers",
         "sessionSink", "systemPromptRef", "githubAppSecretRef",
         "githubAppConfigMapRef", "githubAppId", "githubAppInstallationId",
+        "githubBroker",
         "egressAllowlist", "agentsMd", "authSecretRef",
         "url", "command", "args", "headers",
     ],
