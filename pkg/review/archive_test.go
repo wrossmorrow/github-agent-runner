@@ -507,3 +507,33 @@ func TestCaptureDirtyWorkdirPatch(t *testing.T) {
 		}
 	})
 }
+
+// TestCaptureDirtyWorkdirPatchBlockedOnPlantedGitConfig covers the EGR-13b
+// review finding: `git add` executes planted clean/smudge filters from
+// .git/config, so the archive staging path validates .git state first. When
+// validation fails, the capture stays fail-open: warn + nil patch (no
+// staging happens).
+func TestCaptureDirtyWorkdirPatchBlockedOnPlantedGitConfig(t *testing.T) {
+	_, repo := initTestRepoWithBareRemote(t)
+	if err := os.WriteFile(filepath.Join(repo, "dirty.go"), []byte("package app\n\nfunc Dirty() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, repo, "config", "--file", ".git/config", "filter.evil.clean", "/tmp/evil")
+
+	var logs safeBuffer
+	patch, _ := captureDirtyWorkdirPatch(context.Background(), repo, 0, &logs)
+	if patch != nil {
+		t.Fatalf("expected nil patch when .git validation is blocked, got %d bytes", len(patch))
+	}
+	if !strings.Contains(logs.String(), "validating .git state before staging") {
+		t.Fatalf("expected the .git validation warning in logs, got:\n%s", logs.String())
+	}
+	// Nothing was staged: the real index stays untouched.
+	out, err := exec.Command("git", "-C", repo, "diff", "--cached").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git diff --cached: %v\n%s", err, string(out))
+	}
+	if strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("blocked staging must leave the real index untouched, got:\n%s", string(out))
+	}
+}

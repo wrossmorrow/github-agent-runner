@@ -572,7 +572,8 @@ func loadPRDiffLines(ctx context.Context, workspace, baseRef string) map[string]
 		return nil
 	}
 	for _, ref := range []string{"origin/" + baseRef + "...HEAD", baseRef + "...HEAD"} {
-		cmd := exec.CommandContext(ctx, "git", "-C", workspace, "diff", "--no-color", "-U3", ref)
+		cmd := exec.CommandContext(ctx, "git", buildGitArgs(workspace, []string{"diff", "--no-color", "-U3", ref})...)
+		cmd.Env = hardenedGitEnv("GIT_OPTIONAL_LOCKS=0")
 		if out, err := cmd.Output(); err == nil {
 			return parseDiffLines(string(out))
 		}

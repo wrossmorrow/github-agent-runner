@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,6 +18,428 @@ import (
 
 // DefaultProtectedBranches lists branch names rejected by default unless overridden on GhPoster.ProtectedBranches.
 var DefaultProtectedBranches = []string{"main", "master", "HEAD"}
+
+// neutralGitConfigArgs returns the global `-c` option prefix every agentrunnerd
+// git invocation carries (EGR-13b). During a write-branch run `pi` shares
+// agentrunnerd's UID and can plant `.git/config` entries (core.fsmonitor,
+// core.hooksPath, filter.* clean/smudge, credential.helper, ...) that git
+// would otherwise execute or load from these invocations. The options below
+// neutralize the dangerous ones; they mirror the SANDBOX_GIT_FLAGS posture of
+// actions/workflow-helper/save_dirty_workdir.py and must stay centralized
+// here so gitops.go, runner.go, poster.go, and archive.go share one flag set.
+func neutralGitConfigArgs(workspace string) []string {
+	args := make([]string, 0, 15)
+	if workspace != "" {
+		args = append(args, "-c", "safe.directory="+workspace)
+	}
+	return append(args,
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "core.pager=cat",
+		"-c", "core.editor=true",
+		"-c", "core.askpass=",
+		"-c", "credential.helper=",
+		"-c", "protocol.ext.allow=never",
+	)
+}
+
+// gitHardenedEnv is the sanitized base environment every agentrunnerd git
+// subprocess (and any ssh it spawns) runs with (EGR-13b review). pi shares
+// agentrunnerd's UID and HOME, so the agent can plant entries in the
+// global/system git config (~/.gitconfig, $XDG_CONFIG_HOME/git/config,
+// /etc/gitconfig) or in ~/.ssh/config that validateGitDirConfig never sees:
+// core.sshCommand, url.<x>.insteadOf (re-aiming a push), http.proxy /
+// http.ssl* (MITM of the token-bearing https push), or include.path
+// smuggling otherwise-blocked keys. The flags below make git ignore the
+// global and system config files entirely, and pin GIT_SSH_COMMAND so git's
+// ssh transport never reads ~/.ssh/config (whose ProxyCommand would execute
+// inside this token-bearing process). GIT_CONFIG_GLOBAL/GIT_CONFIG_NOSYSTEM
+// suppress the XDG and /etc/gitconfig sources; $GIT_CONFIG_SYSTEM is honored
+// by git regardless, so GIT_CONFIG_NOSYSTEM=1 covers it.
+var gitHardenedEnv = []string{
+	"GIT_TERMINAL_PROMPT=0",
+	"GIT_CONFIG_GLOBAL=/dev/null",
+	"GIT_CONFIG_NOSYSTEM=1",
+	"GIT_SSH_COMMAND=ssh -F /dev/null",
+}
+
+// gitConfigEnvKeys are the git-config/ssh/TLS/repo-redirect environment
+// variables stripped from the inherited environment before gitHardenedEnv is
+// appended, so a value planted upstream (even a duplicate key) can never win
+// over the hardened settings. The GIT_SSL_*/GIT_PROXY_SSL_* families are
+// stripped by prefix: GIT_SSL_NO_VERIFY overrides http.sslVerify per
+// git-config(1) and the rest rewrite TLS for the token-bearing transport,
+// the same env-injection class the GIT_CONFIG_* stripping exists to prevent.
+// GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/GIT_OBJECT_DIRECTORY/
+// GIT_ALTERNATE_OBJECT_DIRECTORIES/GIT_NAMESPACE redirect every repo
+// operation (an inherited GIT_INDEX_FILE would also silently beat the value
+// archive.go passes via extraEnv), and GIT_EXEC_PATH/GIT_PROXY_COMMAND
+// redirect where git finds subcommands and the git:// proxy helper, i.e.
+// code execution inside the git process. GIT_CONFIG_PARAMETERS is the
+// env-channel twin of GIT_CONFIG_COUNT/KEY/VALUE: contrary to a prior
+// assumption, 'key'='value' pairs need no NUL separators (git 2.39.5
+// accepts space- or newline-separated pairs), so a planted value could
+// override keys the command-line -c neutral flags do not cover (e.g.
+// http.sslVerify, url.*.insteadOf) and must be stripped. GIT_ASKPASS/
+// SSH_ASKPASS are executed (not just read): on a 401 challenge git spawns
+// $GIT_ASKPASS even with GIT_TERMINAL_PROMPT=0, and ssh invokes
+// $SSH_ASKPASS for passphrase/confirmation prompts on the scp-style
+// remotes this code permits. GIT_EXTERNAL_DIFF keeps the no-external-diff
+// guarantee independent of call-site discipline (git diff honors it
+// otherwise). Note that the credential-bearing
+// GIT_CONFIG_COUNT/KEY/VALUE entries set by runGit are appended after this
+// filtering.
+func isGitConfigEnvKey(key string) bool {
+	switch key {
+	case "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+		"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_SSH", "GIT_SSH_COMMAND",
+		"GIT_TERMINAL_PROMPT",
+		"GIT_PROXY_COMMAND",
+		"GIT_ASKPASS", "SSH_ASKPASS", "GIT_EXTERNAL_DIFF",
+		"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_EXEC_PATH":
+		return true
+	}
+	return strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_") ||
+		strings.HasPrefix(key, "GIT_SSL_") || strings.HasPrefix(key, "GIT_PROXY_SSL_")
+}
+
+// hardenedGitEnv returns the environment for an agentrunnerd git spawn:
+// the inherited environment with the git-config/ssh override variables
+// stripped, followed by the hardened defaults, followed by extra (caller
+// overrides that must win, e.g. GIT_OPTIONAL_LOCKS or token credentials).
+func hardenedGitEnv(extra ...string) []string {
+	env := make([]string, 0, len(os.Environ())+len(gitHardenedEnv)+len(extra))
+	for _, e := range os.Environ() {
+		key := e
+		if i := strings.IndexByte(e, '='); i >= 0 {
+			key = e[:i]
+		}
+		if isGitConfigEnvKey(key) {
+			continue
+		}
+		env = append(env, e)
+	}
+	env = append(env, gitHardenedEnv...)
+	return append(env, extra...)
+}
+
+// noExtDiffArgs disables external diff drivers and textconv filters (which a
+// planted diff.external / filter.<driver> entry could point at attacker code)
+// on every diff-family invocation.
+var noExtDiffArgs = []string{"--no-ext-diff", "--no-textconv"}
+
+// gitOptionTakesValue reports whether a git option consumes a separate value
+// argument (the way git itself parses `-c <value>`, `-C <dir>`, ...). Both
+// gitSubcommand and the buildGitArgs splice loop must skip the option's value
+// so it is never mistaken for the subcommand token (EGR-13b review: a future
+// caller passing `-C <dir>`/`--git-dir`/`--work-tree`/`--namespace` before the
+// subcommand would otherwise silently disable the --no-ext-diff splice and the
+// GIT_OPTIONAL_LOCKS classification).
+func gitOptionTakesValue(a string) bool {
+	switch a {
+	case "-c", "--config-env", "-C", "--git-dir", "--work-tree", "--namespace":
+		return true
+	}
+	return false
+}
+
+// gitSubcommand returns the first argument that is not an option (the
+// subcommand), skipping option/value pairs the way git itself does. It
+// returns "" when no subcommand is present.
+func gitSubcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !strings.HasPrefix(a, "-") {
+			return a
+		}
+		// The option takes a separate value argument; skip it.
+		if gitOptionTakesValue(a) {
+			i++
+		}
+	}
+	return ""
+}
+
+// readOnlyGitSubcommands lists subcommands agentrunnerd only ever uses to
+// inspect a repository. For these, GIT_OPTIONAL_LOCKS=0 is set so a read-only
+// `.git` cannot make the call fail by blocking an optional index refresh lock
+// (defensive; today's runners keep the workspace writable).
+var readOnlyGitSubcommands = map[string]bool{
+	"status": true, "diff": true, "rev-parse": true, "log": true, "show": true,
+	"tag": true, "describe": true, "ls-files": true, "shortlog": true,
+	"blame": true, "cat-file": true, "config": true,
+}
+
+// buildGitArgs assembles the argv that follows the `git` binary: the
+// neutralizing global options, `-C <workspace>`, and the caller's arguments.
+// For diff-family subcommands, --no-ext-diff/--no-textconv are spliced in
+// immediately after the subcommand token, so a trailing `-- <pathspec>` can
+// never silently swallow the flags as pathspecs (EGR-13b).
+func buildGitArgs(workspace string, args []string) []string {
+	full := append(neutralGitConfigArgs(workspace), "-C", workspace)
+	if gitSubcommand(args) == "diff" {
+		spliced := make([]string, 0, len(args)+len(noExtDiffArgs))
+		splicedFlag := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			spliced = append(spliced, a)
+			if !splicedFlag && !strings.HasPrefix(a, "-") {
+				if a == "diff" {
+					spliced = append(spliced, noExtDiffArgs...)
+				}
+				splicedFlag = true
+			} else if gitOptionTakesValue(a) {
+				// The option takes a separate value argument: append it too so
+				// the caller's option/value pair survives intact (EGR-13b
+				// review). Note the residual corner: after the subcommand a
+				// `-c` token is git's diff combined flag taking a <rev>, not a
+				// config pair; appending the value keeps the argv valid either
+				// way (no current caller passes diff -c).
+				if i+1 < len(args) {
+					i++
+					spliced = append(spliced, args[i])
+				}
+			}
+		}
+		return append(full, spliced...)
+	}
+	return append(full, args...)
+}
+
+// githubHost is the only remote host agentrunnerd is allowed to push to or
+// fetch from. A prompt-injected agent that rewrites remote.origin.url to an
+// attacker-owned repository is confined by egress allowlisting to
+// github.com/api.github.com; attacker-owned repos on those hosts remain an
+// EGR-12 problem, but non-GitHub hosts are refused outright here.
+const githubHost = "github.com"
+
+var scpStyleRemoteRegex = regexp.MustCompile(`^(?:[^/:@\s]+@)?([A-Za-z0-9._-]+):`)
+
+// remoteURLHost extracts the lowercase hostname a remote URL would dial.
+// It returns ("", false) for hostless URLs (local filesystem paths and
+// file:// URLs), which cannot egress the pod and are therefore allowed.
+func remoteURLHost(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	if i := strings.Index(raw, "://"); i >= 0 {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", true // unparseable URL: fail closed
+		}
+		return strings.ToLower(u.Hostname()), u.Hostname() != ""
+	}
+	// scp-style syntax: [user@]host:path
+	if m := scpStyleRemoteRegex.FindStringSubmatch(raw); m != nil {
+		return strings.ToLower(m[1]), true
+	}
+	// Plain local filesystem path: no host, no egress.
+	return "", false
+}
+
+// validateGitDirConfig fail-closed validates the workspace `.git` directory
+// before agentrunnerd performs any index/branch/commit/push mutation (EGR-13b).
+// A prompt-injected agent can write `.git/config` during a write-branch run;
+// this refuses to run mutations when the config plants executables or hooks
+// (include.path/includeif.*, core.fsmonitor, core.hooksPath != /dev/null,
+// core.pager/editor/askpass/shell/worktree/sshCommand/sshProxy/gitProxy,
+// diff.external, diff.tool, diff.*.textconv, gpg programs, commit.gpgsign,
+// tag.gpgsign, filter.* clean/smudge/process, merge.*.driver/required,
+// credential.helper, url.*.insteadOf/pushInsteadOf, protocol.ext.*), when a
+// remote url/pushurl dials a non-github.com host, http.proxy /
+// remote.*.proxy / http.ssl* override the transport, truthy or not
+// extensions.worktreeConfig (which activates .git/config.worktree as a second
+// source of effective-config entries, EGR-13b review), or `.git` itself is a
+// symlink or gitfile (mirroring the action.yml EGR-13a guard). `.git/config.worktree`
+// is additionally scanned with the same key rules whenever it exists, so
+// pre-existing worktree configs are covered too. All violations wrap
+// ErrBlocked so they surface as BLOCKED runs rather than crashes.
+func validateGitDirConfig(ctx context.Context, workspace string) error {
+	if strings.TrimSpace(workspace) == "" {
+		return fmt.Errorf("%w: workspace is required to validate .git state", ErrBlocked)
+	}
+	gitPath := filepath.Join(workspace, ".git")
+	st, err := os.Lstat(gitPath)
+	switch {
+	case os.IsNotExist(err):
+		return fmt.Errorf("%w: workspace has no .git directory; refusing to mutate git state", ErrBlocked)
+	case err != nil:
+		return fmt.Errorf("%w: inspecting %s: %w", ErrBlocked, gitPath, err)
+	case st.Mode()&os.ModeSymlink != 0:
+		return fmt.Errorf("%w: %s is a symlink; refusing to mutate git state", ErrBlocked, gitPath)
+	case !st.IsDir():
+		return fmt.Errorf("%w: %s is a gitfile (not a git directory); refusing to mutate git state", ErrBlocked, gitPath)
+	}
+
+	// git merges .git/config and (when extensions.worktreeConfig is set, or
+	// in newer git whenever the file exists) .git/config.worktree into the
+	// effective config; a planted entry in either file can execute code or
+	// redirect the push (EGR-13b review). validateGitConfigEntry rejects
+	// extensions.worktreeConfig outright, and config.worktree is scanned
+	// with the same key rules whenever it exists so pre-existing worktree
+	// configs never reach a mutation unvalidated.
+	for _, name := range []string{"config", "config.worktree"} {
+		configPath := filepath.Join(gitPath, name)
+		if _, err := os.Stat(configPath); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			// Any other stat failure (EACCES, ELOOP, ...) fails closed: an
+			// unreadable or unusable config cannot be validated, and the rest
+			// of this function is deliberately fail-closed (EGR-13b review).
+			return fmt.Errorf("%w: inspecting %s: %w", ErrBlocked, configPath, err)
+		}
+		if err := scanGitConfigFile(ctx, workspace, configPath, ".git/"+name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// scanGitConfigFile fail-closed validates a single git config file
+// (`.git/config` or `.git/config.worktree`) against the planted-key rules of
+// validateGitConfigEntry and the remote URL host rules; label is the config
+// file's workspace-relative path used in error messages.
+func scanGitConfigFile(ctx context.Context, workspace, configPath, label string) error {
+	out, err := runGit(ctx, workspace, "", "config", "--file", configPath, "--list")
+	if err != nil {
+		return fmt.Errorf("%w: reading %s: %w", ErrBlocked, configPath, err)
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		if why, bad := validateGitConfigEntry(key, strings.TrimSpace(value)); bad {
+			return fmt.Errorf("%w: %s sets %s (%s); refusing to mutate git state", ErrBlocked, label, key, why)
+		}
+	}
+
+	// Remote URL check. include.path/includeIf.* and url.*.insteadOf/
+	// pushInsteadOf entries were rejected above, so the configured remote
+	// URLs are exactly the destinations git would dial — no insteadOf or
+	// included-config resolution is needed. Both `url` and `pushurl` are
+	// checked: `git push` dials remote.<name>.pushurl when set and falls
+	// back to remote.<name>.url only otherwise (EGR-13b review).
+	for _, line := range strings.Split(string(out), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		var urlKind string
+		switch {
+		case strings.HasSuffix(key, ".url"):
+			urlKind = "url"
+		case strings.HasSuffix(key, ".pushurl"):
+			urlKind = "pushurl"
+		default:
+			continue
+		}
+		if !strings.HasPrefix(key, "remote.") {
+			continue
+		}
+		if host, hasHost := remoteURLHost(strings.TrimSpace(value)); hasHost && host != githubHost {
+			return fmt.Errorf("%w: remote %s %s %q in %s targets non-github.com host %q; refusing to mutate git state", ErrBlocked, strings.TrimSuffix(strings.TrimPrefix(key, "remote."), urlKind), urlKind, strings.TrimSpace(value), label, host)
+		}
+	}
+	return nil
+}
+
+// validateGitConfigEntry reports whether a single lowercased .git/config key
+// (and its value) is a planted entry agentrunnerd refuses, with a short
+// human-readable reason.
+func validateGitConfigEntry(key, value string) (string, bool) {
+	// `git config --file <path> --list` (used by validateGitDirConfig) does
+	// NOT expand [include]/[includeif] entries — git resolves them from the
+	// *effective* config the mutations run with. Any blocked key could simply
+	// be moved into an included file (verified on git 2.39.5: a planted
+	// core.hooksPath in an include passed validation and its hook fired), so
+	// includes are rejected outright and included config never reaches a run.
+	if key == "include.path" || strings.HasPrefix(key, "includeif.") {
+		return "include directives smuggle unvalidated config past this check", true
+	}
+	// extensions.worktreeConfig makes git read .git/config.worktree into the
+	// effective config too (EGR-13b review: a planted gpg.program, filter
+	// driver, or url.insteadOf there was verified to execute/redirect on the
+	// mutation paths). Rejected outright like include.*; config.worktree is
+	// additionally scanned with the same key rules whenever it exists, so
+	// pre-existing worktree configs are covered as well.
+	if key == "extensions.worktreeconfig" {
+		return "extensions.worktreeConfig activates a second config file merged into the effective config", true
+	}
+	switch key {
+	case "core.fsmonitor":
+		return "core.fsmonitor runs an external monitor on every git call", true
+	case "core.hookspath":
+		if value != "/dev/null" {
+			return "core.hooksPath redirects hook execution", true
+		}
+	case "core.worktree":
+		return "core.worktree redirects git operations outside the workspace", true
+	case "core.pager", "core.editor", "core.askpass", "core.shell",
+		"diff.external", "diff.tool", "credential.helper",
+		"core.sshcommand", "core.sshproxy", "core.gitproxy",
+		"gpg.program", "gpg.x509.program", "gpg.ssh.program",
+		"commit.gpgsign", "tag.gpgsign":
+		return key + " spawns an external process", true
+	}
+	if strings.HasPrefix(key, "credential.") && strings.HasSuffix(key, ".helper") {
+		return key + " spawns an external credential helper", true
+	}
+	if strings.HasPrefix(key, "filter.") {
+		for _, suffix := range []string{".clean", ".smudge", ".process"} {
+			if strings.HasSuffix(key, suffix) {
+				return key + " registers a content filter driver", true
+			}
+		}
+	}
+	// merge.<driver>.driver is executed by git during merges/rebases (the
+	// push-retry path runs `git rebase FETCH_HEAD`) when a .gitattributes
+	// entry sets merge=<driver>; diff.<driver>.textconv is the textconv
+	// analogue. Both are rejected as defense-in-depth even where neutral
+	// flags currently cover them.
+	if strings.HasPrefix(key, "merge.") &&
+		(strings.HasSuffix(key, ".driver") || strings.HasSuffix(key, ".required")) {
+		return key + " registers an external merge driver", true
+	}
+	if strings.HasPrefix(key, "diff.") && strings.HasSuffix(key, ".textconv") {
+		return key + " registers a textconv driver", true
+	}
+	if strings.HasPrefix(key, "url.") &&
+		(strings.HasSuffix(key, ".insteadof") || strings.HasSuffix(key, ".pushinsteadof")) {
+		return key + " rewrites remote URLs git dials", true
+	}
+	// Proxy and TLS-override knobs can reroute or MITM the credentialed
+	// fetch/push traffic that rides on the injected http.*.extraHeader
+	// (EGR-13b review). Egress allowlisting backstops non-github hosts, but
+	// these overrides are rejected here as defense-in-depth, the same class
+	// as the insteadOf gap above.
+	if strings.HasPrefix(key, "http.") && strings.HasSuffix(key, ".proxy") {
+		// Covers http.proxy and http.<url>.proxy.
+		return key + " routes git traffic through a proxy", true
+	}
+	if strings.HasPrefix(key, "remote.") && strings.HasSuffix(key, ".proxy") {
+		return key + " routes git traffic through a proxy", true
+	}
+	if strings.HasPrefix(key, "http.") &&
+		(strings.HasPrefix(key, "http.ssl") || strings.Contains(strings.TrimPrefix(key, "http."), ".ssl")) {
+		// http.sslverify=false, http.sslcainfo, http.sslcapath, ... plus the
+		// per-URL forms git honors via urlmatch (http.<base>.sslverify,
+		// http.<base>.sslcainfo, ...; verified: `git config --get-urlmatch
+		// http.sslverify https://github.com/` returns false for a planted
+		// [http "https://github.com/"] sslVerify entry): weakens or replaces
+		// TLS verification for the token-bearing transport.
+		return key + " overrides TLS verification settings", true
+	}
+	if strings.HasPrefix(key, "protocol.ext.") {
+		return key + " enables the external protocol", true
+	}
+	return "", false
+}
 
 // validateTargetBranch ensures the push target is a safe, non-protected branch ref name.
 func validateTargetBranch(branch string, protected []string) (string, error) {
@@ -225,6 +649,11 @@ func isNonFastForwardPushError(err error) bool {
 }
 
 func (p *GhPoster) pushBranch(ctx context.Context, workspace, token, branch string, forceWithLease bool, req Request) error {
+	// EGR-13b: fail closed before any remote mutation if the agent planted
+	// hostile .git state (this also gates the fetch/rebase retry path).
+	if err := validateGitDirConfig(ctx, workspace); err != nil {
+		return err
+	}
 	args := []string{"push"}
 	if forceWithLease {
 		args = append(args, "--force-with-lease")
@@ -322,6 +751,10 @@ func (p *GhPoster) maybeCreatePR(ctx context.Context, ghBin, token string, req R
 func (p *GhPoster) postBranchCommit(ctx context.Context, ghBin, token string, req Request, res *Result) error {
 	if strings.TrimSpace(req.Workspace) == "" {
 		return fmt.Errorf("workspace is required for output %q", req.Output)
+	}
+	// EGR-13b: validate .git state before any checkout/add/commit/push mutation.
+	if err := validateGitDirConfig(ctx, req.Workspace); err != nil {
+		return err
 	}
 
 	branchSpec := strings.TrimSpace(req.TargetBranch)
@@ -538,9 +971,14 @@ func findOpenPRNumber(ctx context.Context, ghBin, token, repo, headBranch string
 }
 
 func runGit(ctx context.Context, workspace, githubToken string, args ...string) ([]byte, error) {
-	fullArgs := append([]string{"-C", workspace}, args...)
+	fullArgs := buildGitArgs(workspace, args)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	env := hardenedGitEnv()
+	if readOnlyGitSubcommands[gitSubcommand(args)] {
+		// Read-only inspection must not fail on an optional-lock refresh
+		// (e.g. a read-only .git); mutations keep the default.
+		env = append(env, "GIT_OPTIONAL_LOCKS=0")
+	}
 	if githubToken != "" {
 		creds := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + githubToken))
 		env = append(env,

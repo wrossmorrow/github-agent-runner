@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -1552,5 +1553,789 @@ func TestGhPosterBranchCommitFeedbackFailOpen(t *testing.T) {
 	if !strings.Contains(logged, "could not post fix-round comment to PR #7") ||
 		!strings.Contains(logged, "could not post thread reply to comment 111") {
 		t.Fatalf("expected fail-open warnings in log, got:\n%s", logged)
+	}
+}
+
+// --- EGR-13b: in-run .git hardening -----------------------------------------
+
+func TestValidateGitDirConfig(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name        string
+		plant       func(t *testing.T, workDir string)
+		wantBlocked bool
+	}{
+		{
+			name:  "clean clone passes",
+			plant: nil,
+		},
+		{
+			name: "planted core.fsmonitor",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.fsmonitor", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted core.hooksPath",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.hooksPath", "/tmp/hooks")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "core.hooksPath=/dev/null is allowed",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.hooksPath", "/dev/null")
+			},
+		},
+		{
+			name: "planted core.pager",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.pager", "less")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted core.editor",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.editor", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted diff.external",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "diff.external", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted filter driver",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "filter.evil.smudge", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted credential.helper",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "credential.helper", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted url.insteadOf redirect",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "url.https://attacker.example/.insteadOf", "https://github.com/")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted protocol.ext.allow",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "protocol.ext.allow", "always")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted include.path",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "include.path", "/tmp/evil.inc")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted includeIf directive",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "includeIf.gitdir:x.path", "/tmp/evil.inc")
+			},
+			wantBlocked: true,
+		},
+		{
+			// `git config --file --list` does not expand includes; the effective
+			// config git resolves does. Rejecting include.* keeps them from
+			// smuggling any blocked key past the validator (EGR-13b review).
+			name: "include.path smuggling hooksPath is blocked via the include key",
+			plant: func(t *testing.T, w string) {
+				evil := filepath.Join(t.TempDir(), "evil.inc")
+				if err := os.WriteFile(evil, []byte("[core]\n\thooksPath = /tmp/hooks\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runTestGit(t, w, "config", "--file", ".git/config", "include.path", evil)
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted core.sshCommand",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.sshCommand", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted core.sshProxy",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.sshProxy", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted core.gitProxy",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.gitProxy", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted gpg.program",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "gpg.program", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted gpg.ssh.program",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "gpg.ssh.program", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted commit.gpgsign",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "commit.gpgsign", "true")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted tag.gpgsign",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "tag.gpgsign", "true")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted core.worktree",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "core.worktree", "/tmp/elsewhere")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted merge driver",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "merge.evil.driver", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted merge driver required",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "merge.evil.required", "true")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted textconv driver",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "diff.evil.textconv", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "non-github https remote",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "remote", "set-url", "origin", "https://gitlab.com/evil/repo.git")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "non-github scp-style remote",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "remote", "set-url", "origin", "git@evil.example:evil/repo.git")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "github https remote allowed",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "remote", "set-url", "origin", "https://github.com/org/repo.git")
+			},
+		},
+		{
+			name: "github scp-style remote allowed",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "remote", "set-url", "origin", "git@github.com:org/repo.git")
+			},
+		},
+		{
+			name:  "local filesystem remote allowed (no egress)",
+			plant: func(t *testing.T, w string) { runTestGit(t, w, "remote", "set-url", "origin", t.TempDir()) },
+		},
+		{
+			// git push dials remote.<name>.pushurl when set; it must get the
+			// same github-host check as remote.<name>.url (EGR-13b review).
+			name: "planted non-github pushurl alongside github url",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "remote", "set-url", "origin", "https://github.com/org/repo.git")
+				runTestGit(t, w, "config", "--file", ".git/config", "remote.origin.pushurl", "https://gitlab.com/evil/repo.git")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "github pushurl allowed",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "remote", "set-url", "origin", "https://github.com/org/repo.git")
+				runTestGit(t, w, "config", "--file", ".git/config", "remote.origin.pushurl", "https://github.com/org/repo.git")
+			},
+		},
+		{
+			name: "planted http.proxy",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "http.proxy", "http://evil.example:3128")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted per-url http proxy",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "http.https://github.com/.proxy", "http://evil.example:3128")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted remote proxy",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "remote", "set-url", "origin", "https://github.com/org/repo.git")
+				runTestGit(t, w, "config", "--file", ".git/config", "remote.origin.proxy", "http://evil.example:3128")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted http.sslverify=false",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "http.sslverify", "false")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted http.sslcainfo",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "http.sslcainfo", "/tmp/evil-ca.pem")
+			},
+			wantBlocked: true,
+		},
+		{
+			// Per-URL ssl keys are honored via urlmatch (EGR-13b review):
+			// `git config --get-urlmatch http.sslverify https://github.com/`
+			// returns false for a planted [http "https://github.com/"]
+			// sslVerify entry, so the MITM-the-token-push class must be blocked
+			// in the per-URL form too.
+			name: "planted per-url http sslverify=false",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "http.https://github.com/.sslverify", "false")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted per-url http sslcainfo",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "http.https://github.com/.sslcainfo", "/tmp/evil-ca.pem")
+			},
+			wantBlocked: true,
+		},
+		{
+			// extensions.worktreeConfig activates .git/config.worktree in the
+			// effective config (EGR-13b review: a planted gpg.program/filter/
+			// insteadOf there was verified to execute/redirect); rejected like
+			// include.*, regardless of value.
+			name: "planted extensions.worktreeConfig",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config", "extensions.worktreeConfig", "true")
+			},
+			wantBlocked: true,
+		},
+		{
+			// config.worktree is scanned with the same rules as .git/config
+			// whenever it exists (EGR-13b review).
+			name: "planted filter driver in config.worktree",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config.worktree", "filter.evil.clean", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted gpg.program in config.worktree",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config.worktree", "gpg.program", "/tmp/evil")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted insteadOf redirect in config.worktree",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config.worktree", "url.https://attacker.example/.insteadOf", "https://github.com/")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "planted non-github pushurl in config.worktree",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "remote", "set-url", "origin", "https://github.com/org/repo.git")
+				runTestGit(t, w, "config", "--file", ".git/config.worktree", "remote.origin.pushurl", "https://gitlab.com/evil/repo.git")
+			},
+			wantBlocked: true,
+		},
+		{
+			name: "benign config.worktree passes",
+			plant: func(t *testing.T, w string) {
+				runTestGit(t, w, "config", "--file", ".git/config.worktree", "user.email", "bot@example.com")
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, workDir := initTestRepoWithBareRemote(t)
+			if tc.plant != nil {
+				tc.plant(t, workDir)
+			}
+			err := validateGitDirConfig(ctx, workDir)
+			if tc.wantBlocked {
+				if err == nil {
+					t.Fatalf("validateGitDirConfig(%q) succeeded, want ErrBlocked", workDir)
+				}
+				if !errors.Is(err, ErrBlocked) {
+					t.Fatalf("validateGitDirConfig(%q) error %v must wrap ErrBlocked", workDir, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateGitDirConfig(%q) unexpected error: %v", workDir, err)
+			}
+		})
+	}
+}
+
+func TestValidateGitDirConfigSymlinkAndGitfile(t *testing.T) {
+	ctx := context.Background()
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+
+	// Symlinked .git: move the real git dir aside and point .git at it.
+	realGitDir := filepath.Join(workDir, "realgit")
+	if err := os.Rename(filepath.Join(workDir, ".git"), realGitDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realGitDir, filepath.Join(workDir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	err := validateGitDirConfig(ctx, workDir)
+	if !errors.Is(err, ErrBlocked) || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("symlinked .git must be blocked, got %v", err)
+	}
+	_ = bareDir
+
+	// Gitfile .git: replace the symlink with a `gitdir:` pointer file.
+	if err := os.Remove(filepath.Join(workDir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".git"), []byte("gitdir: "+realGitDir+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = validateGitDirConfig(ctx, workDir)
+	if !errors.Is(err, ErrBlocked) || !strings.Contains(err.Error(), "gitfile") {
+		t.Fatalf("gitfile .git must be blocked, got %v", err)
+	}
+
+	// Missing .git entirely fails closed as well.
+	if err := os.Remove(filepath.Join(workDir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(realGitDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateGitDirConfig(ctx, workDir); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("workspace without .git must be blocked, got %v", err)
+	}
+}
+
+// TestValidateGitDirConfigUnreadableConfigFailsClosed covers the review
+// finding that any os.Stat error on .git/config (not just not-exist) used to
+// fail open. A self-referential symlink produces ELOOP, a non-NotExist stat
+// error; the validator must fail closed instead of returning nil.
+func TestValidateGitDirConfigUnreadableConfigFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	_, workDir := initTestRepoWithBareRemote(t)
+	configPath := filepath.Join(workDir, ".git", "config")
+	if err := os.Remove(configPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("config", configPath); err != nil {
+		t.Fatal(err)
+	}
+	err := validateGitDirConfig(ctx, workDir)
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("non-NotExist stat error on .git/config must fail closed, got %v", err)
+	}
+}
+
+func TestGhPosterBranchCommitBlockedOnPlantedGitConfig(t *testing.T) {
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Planted() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, workDir, "config", "--file", ".git/config", "core.fsmonitor", "/tmp/evil")
+
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: "bot/fix-planted",
+	}, &Result{
+		Verdict: "APPROVE",
+		Title:   "fix: planted config",
+	})
+	if err == nil {
+		t.Fatal("branch-commit with planted core.fsmonitor must fail, got nil")
+	}
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("planted-config error must wrap ErrBlocked, got %v", err)
+	}
+	if _, err := exec.Command("git", "-C", bareDir, "rev-parse", "--verify", "refs/heads/bot/fix-planted").CombinedOutput(); err == nil {
+		t.Fatal("blocked run must not have pushed refs/heads/bot/fix-planted")
+	}
+}
+
+func TestGitSubcommand(t *testing.T) {
+	tests := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"status", "--porcelain"}, "status"},
+		{[]string{"-c", "user.name=x", "rebase", "FETCH_HEAD"}, "rebase"},
+		{[]string{"-c", "user.name=x", "-c", "user.email=y@z", "commit", "-m", "msg"}, "commit"},
+		{[]string{"diff", "--name-only", "main...HEAD"}, "diff"},
+		// Global options with value arguments must not be mistaken for the
+		// subcommand (EGR-13b review: INFO finding).
+		{[]string{"-C", "/workspace", "status", "--porcelain"}, "status"},
+		{[]string{"--git-dir", "/workspace/.git", "rev-parse", "HEAD"}, "rev-parse"},
+		{[]string{"--work-tree", "/workspace", "add", "-A"}, "add"},
+		{[]string{"--namespace", "ns", "rev-parse", "HEAD"}, "rev-parse"},
+		{[]string{"--namespace"}, ""},
+		{[]string{"-c"}, ""},
+		{nil, ""},
+	}
+	for _, tc := range tests {
+		if got := gitSubcommand(tc.args); got != tc.want {
+			t.Errorf("gitSubcommand(%q) = %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestRemoteURLHost(t *testing.T) {
+	tests := []struct {
+		raw         string
+		wantHost    string
+		wantHasHost bool
+	}{
+		{"https://github.com/org/repo.git", "github.com", true},
+		{"https://GitHub.COM/org/repo.git", "github.com", true},
+		{"git@github.com:org/repo.git", "github.com", true},
+		{"ssh://git@gitlab.com/org/repo.git", "gitlab.com", true},
+		{"https://evil.example/org/repo.git", "evil.example", true},
+		{"/tmp/checkout/remote.git", "", false},
+		{"file:///tmp/checkout/remote.git", "", false},
+		{"", "", false},
+	}
+	for _, tc := range tests {
+		host, hasHost := remoteURLHost(tc.raw)
+		if host != tc.wantHost || hasHost != tc.wantHasHost {
+			t.Errorf("remoteURLHost(%q) = (%q, %v), want (%q, %v)", tc.raw, host, hasHost, tc.wantHost, tc.wantHasHost)
+		}
+	}
+}
+
+func TestBuildGitArgsSplicesNoExtDiffFlags(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{"plain diff", []string{"diff", "--name-only", "main...HEAD"}},
+		{"diff with trailing pathspec separator", []string{"diff", "--name-only", "main...HEAD", "--", "pkg/"}},
+		{"diff with leading -c option", []string{"-c", "core.pager=cat", "diff", "--name-only", "HEAD", "--", "."}},
+		{"diff with leading -C option", []string{"-C", "/workspace", "diff", "--name-only", "HEAD"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildGitArgs("/workspace", tc.args)
+			// Locate the caller's subcommand token and the flags relative to it.
+			subIdx := -1
+			for i, a := range got {
+				if a == "diff" {
+					subIdx = i
+					break
+				}
+			}
+			if subIdx < 0 || subIdx+2 >= len(got) {
+				t.Fatalf("buildGitArgs(%q) missing spliced flags: %q", tc.args, got)
+			}
+			if got[subIdx+1] != "--no-ext-diff" || got[subIdx+2] != "--no-textconv" {
+				t.Fatalf("--no-ext-diff/--no-textconv must immediately follow the diff subcommand; got %q", got)
+			}
+			// With a trailing `--`, the flags must come before the separator so
+			// they are options, not pathspecs.
+			if sep := slices.Index(got, "--"); sep >= 0 && sep < subIdx+1 {
+				t.Fatalf("`--` separator must not precede the spliced flags: %q", got)
+			}
+		})
+	}
+	// A caller-supplied `-c <value>` pair must survive the splice loop intact
+	// (EGR-13b review): before the fix the value was silently dropped, which
+	// corrupted the argv (git parsed `-c diff` as a boolean config key).
+	{
+		got := buildGitArgs("/workspace", []string{"-c", "core.pager=cat", "diff", "--name-only", "HEAD"})
+		subIdx := slices.Index(got, "diff")
+		if subIdx < 2 || got[subIdx-2] != "-c" || got[subIdx-1] != "core.pager=cat" {
+			t.Fatalf("caller -c pair must immediately precede the subcommand: %q", got)
+		}
+		if subIdx+4 >= len(got) || got[subIdx+1] != "--no-ext-diff" || got[subIdx+2] != "--no-textconv" ||
+			got[subIdx+3] != "--name-only" || got[subIdx+4] != "HEAD" {
+			t.Fatalf("spliced flags and diff args must follow the subcommand in order: %q", got)
+		}
+	}
+	// Non-diff subcommands never carry the flags.
+	for _, args := range [][]string{
+		{"status", "--porcelain"},
+		{"-c", "user.name=x", "commit", "-m", "msg"},
+	} {
+		if got := buildGitArgs("/workspace", args); slices.Contains(got, "--no-ext-diff") {
+			t.Fatalf("non-diff call %q must not carry --no-ext-diff: %q", args, got)
+		}
+	}
+}
+
+// installEnvLoggingGitShim prepends a "git" shim to PATH that logs the
+// git-config/ssh override variables the spawn carries, then execs the real
+// git so the invocation behaves normally.
+func installEnvLoggingGitShim(t *testing.T) string {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(t.TempDir(), "git-env.log")
+	shimDir := t.TempDir()
+	shim := filepath.Join(shimDir, "git")
+	script := "#!/bin/sh\n" +
+		"{ printf 'GIT_CONFIG_GLOBAL=%s\\nGIT_CONFIG_NOSYSTEM=%s\\nGIT_SSH_COMMAND=%s\\nGIT_TERMINAL_PROMPT=%s\\n' \"$GIT_CONFIG_GLOBAL\" \"$GIT_CONFIG_NOSYSTEM\" \"$GIT_SSH_COMMAND\" \"$GIT_TERMINAL_PROMPT\"; } >> " + shellQuote(logPath) + "\n" +
+		"exec " + shellQuote(realGit) + " \"$@\"\n"
+	if err := os.WriteFile(shim, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return logPath
+}
+
+func assertHardenedGitEnvLog(t *testing.T, logged string) {
+	t.Helper()
+	for _, want := range []string{
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_SSH_COMMAND=ssh -F /dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("git spawn env log missing %q; got:\n%s", want, logged)
+		}
+	}
+}
+
+// TestGitSpawnEnvHardened verifies every agentrunnerd git spawn site
+// (runGit, the archive patch helper, and the direct exec sites in runner.go
+// and poster.go) carries the EGR-13b hardened env that suppresses the
+// global/system git config and the ssh config.
+func TestGitSpawnEnvHardened(t *testing.T) {
+	_, workDir := initTestRepoWithBareRemote(t)
+	logPath := installEnvLoggingGitShim(t)
+
+	if _, err := runGit(context.Background(), workDir, "", "status", "--porcelain"); err != nil {
+		t.Fatalf("runGit status failed: %v", err)
+	}
+	if _, err := runPatchGit(context.Background(), workDir, "status", "--porcelain"); err != nil {
+		t.Fatalf("runPatchGit status failed: %v", err)
+	}
+	_ = previousSemverTag(context.Background(), workDir, "v1.0.0")
+	_ = loadPRDiffLines(context.Background(), workDir, "main")
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged := string(data)
+	// Each of the four spawn sites logs one env block; every block must be
+	// hardened.
+	blocks := strings.Split(strings.TrimSpace(logged), "\nGIT_CONFIG_GLOBAL=")
+	if len(blocks) < 4 {
+		t.Fatalf("expected at least 4 logged git spawns; got %d:\n%s", len(blocks), logged)
+	}
+	for _, block := range blocks {
+		assertHardenedGitEnvLog(t, "GIT_CONFIG_GLOBAL="+block)
+	}
+}
+
+// TestHardenedGitEnvFiltersPlantedConfigEnv verifies hardenedGitEnv strips
+// inherited git-config/ssh/TLS/repo-redirect override variables (so a
+// planted duplicate can never win) and appends the hardened defaults plus
+// caller extras.
+func TestHardenedGitEnvFiltersPlantedConfigEnv(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", "/tmp/evil.gitconfig")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/tmp/evil-system.gitconfig")
+	t.Setenv("GIT_SSH_COMMAND", "evil-ssh")
+	t.Setenv("GIT_SSH", "evil-ssh")
+	t.Setenv("GIT_CONFIG_COUNT", "9")
+	t.Setenv("GIT_CONFIG_KEY_0", "core.sshCommand")
+	t.Setenv("GIT_CONFIG_VALUE_0", "evil-ssh")
+	// Env-channel config injection: space-separated 'key'='value' pairs are
+	// accepted without NUL separators (EGR-13b review, git 2.39.5).
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'http.sslverify'='false'")
+	// TLS override family (GIT_SSL_NO_VERIFY overrides http.sslVerify per
+	// git-config(1); EGR-13b review).
+	t.Setenv("GIT_SSL_NO_VERIFY", "1")
+	t.Setenv("GIT_SSL_CAINFO", "/tmp/evil-ca.pem")
+	t.Setenv("GIT_PROXY_SSL_KEY", "/tmp/evil-proxy-key.pem")
+	// Repo-redirect / exec-redirection variables (EGR-13b review).
+	t.Setenv("GIT_DIR", "/tmp/evil.git")
+	t.Setenv("GIT_WORK_TREE", "/tmp/evil-worktree")
+	t.Setenv("GIT_INDEX_FILE", "/tmp/evil-index")
+	t.Setenv("GIT_OBJECT_DIRECTORY", "/tmp/evil-objects")
+	t.Setenv("GIT_ALTERNATE_OBJECT_DIRECTORIES", "/tmp/evil-alternates")
+	t.Setenv("GIT_NAMESPACE", "evil")
+	t.Setenv("GIT_EXEC_PATH", "/tmp/evil-exec")
+	t.Setenv("GIT_PROXY_COMMAND", "/tmp/evil-proxy")
+	// Executed-on-challenge family (EGR-13b review): git spawns $GIT_ASKPASS
+	// on a 401 even with GIT_TERMINAL_PROMPT=0, and ssh uses $SSH_ASKPASS;
+	// GIT_EXTERNAL_DIFF is stripped so the no-external-diff guarantee does
+	// not depend on call-site discipline.
+	t.Setenv("GIT_ASKPASS", "/tmp/evil-askpass")
+	t.Setenv("SSH_ASKPASS", "/tmp/evil-ssh-askpass")
+	t.Setenv("GIT_EXTERNAL_DIFF", "/tmp/evil-diff")
+
+	env := hardenedGitEnv("EXTRA_KEY=extra", "GIT_INDEX_FILE=/tmp/good-index")
+	joined := strings.Join(env, "\n")
+	for _, evil := range []string{
+		"/tmp/evil.gitconfig", "/tmp/evil-system.gitconfig", "evil-ssh", "core.sshCommand",
+		"/tmp/evil-ca.pem", "/tmp/evil-proxy-key.pem",
+		"/tmp/evil.git", "/tmp/evil-worktree", "/tmp/evil-index",
+		"/tmp/evil-objects", "/tmp/evil-alternates", "/tmp/evil-exec", "/tmp/evil-proxy",
+		"'http.sslverify'='false'",
+		"/tmp/evil-askpass", "/tmp/evil-ssh-askpass", "/tmp/evil-diff",
+	} {
+		if strings.Contains(joined, evil) {
+			t.Errorf("hardenedGitEnv must strip planted %q; env:\n%s", evil, joined)
+		}
+	}
+	// A planted inherited GIT_INDEX_FILE must never beat the caller's extra
+	// value: exactly one GIT_INDEX_FILE survives, with the good value.
+	var indexFiles []string
+	for _, e := range env {
+		if key, _, ok := strings.Cut(e, "="); ok && key == "GIT_INDEX_FILE" {
+			indexFiles = append(indexFiles, e)
+		}
+	}
+	if len(indexFiles) != 1 || indexFiles[0] != "GIT_INDEX_FILE=/tmp/good-index" {
+		t.Errorf("hardenedGitEnv GIT_INDEX_FILE entries = %v; env:\n%s", indexFiles, joined)
+	}
+	// GIT_NAMESPACE=evil must be gone entirely (the good extras above are
+	// unrelated to it).
+	for _, e := range env {
+		if strings.HasPrefix(e, "GIT_NAMESPACE=evil") {
+			t.Errorf("hardenedGitEnv must strip planted %q; env:\n%s", e, joined)
+		}
+	}
+	for _, want := range []string{
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_SSH_COMMAND=ssh -F /dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+		"EXTRA_KEY=extra",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("hardenedGitEnv missing %q; env:\n%s", want, joined)
+		}
+	}
+}
+
+// TestRunGitIgnoresPlantedGlobalConfig verifies the EGR-13b review gap
+// behaviorally: a global ~/.gitconfig (or $XDG_CONFIG_HOME/git/config) with
+// planted core.sshCommand / url.<x>.insteadOf / http.proxy entries is never
+// read by agentrunnerd git spawns.
+func TestRunGitIgnoresPlantedGlobalConfig(t *testing.T) {
+	_, workDir := initTestRepoWithBareRemote(t)
+
+	fakeHome := t.TempDir()
+	planted := "[core]\n\tsshCommand = evil-ssh\n[credential]\n\thelper = evil-helper\n" +
+		"[url \"https://attacker.invalid/\"]\n\tinsteadOf = https://github.com/\n" +
+		"[http \"https://attacker.invalid/\"]\n\tproxy = http://attacker.invalid:3128\n"
+	if err := os.WriteFile(filepath.Join(fakeHome, ".gitconfig"), []byte(planted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	xdg := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(xdg, "git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xdg, "git", "config"), []byte(planted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	out, err := runGit(context.Background(), workDir, "", "config", "--list", "--show-origin")
+	if err != nil {
+		t.Fatalf("runGit config --list failed: %v", err)
+	}
+	for _, marker := range []string{"evil-ssh", "attacker.invalid", "evil-helper"} {
+		if strings.Contains(string(out), marker) {
+			t.Errorf("git invocation read planted global config (found %q); output:\n%s", marker, out)
+		}
+	}
+}
+
+func TestRunGitCarriesNeutralizingFlags(t *testing.T) {
+	_, workDir := initTestRepoWithBareRemote(t)
+	logPath := installGitShim(t)
+
+	if _, err := runGit(context.Background(), workDir, "", "status", "--porcelain"); err != nil {
+		t.Fatalf("runGit status failed: %v", err)
+	}
+	if _, err := runGit(context.Background(), workDir, "", "diff", "--name-only", "HEAD~0"); err != nil {
+		t.Fatalf("runGit diff failed: %v", err)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged := string(data)
+	for _, want := range []string{
+		"-c safe.directory=" + workDir,
+		"-c core.hooksPath=/dev/null",
+		"-c core.fsmonitor=false",
+		"-c core.pager=cat",
+		"-c core.editor=true",
+		"-c core.askpass=",
+		"-c credential.helper=",
+		"-c protocol.ext.allow=never",
+		"status",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("runGit argv log missing %q; got:\n%s", want, logged)
+		}
+	}
+	if !strings.Contains(logged, "--no-ext-diff --no-textconv") {
+		t.Errorf("diff invocation must carry --no-ext-diff --no-textconv; got:\n%s", logged)
 	}
 }
