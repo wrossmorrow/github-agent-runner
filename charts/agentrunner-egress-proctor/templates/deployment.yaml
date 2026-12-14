@@ -62,7 +62,7 @@ spec:
       {{- end }}
       containers:
         - name: proctor
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           # :8443 is a TLS gRPC-only escalation listener (EgressService);
           # probes and scraping ride the plain-HTTP :8080 health listener

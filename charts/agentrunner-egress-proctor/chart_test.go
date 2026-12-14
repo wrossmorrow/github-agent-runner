@@ -1,35 +1,24 @@
-// Structural tests for the envoyegress-proctor Helm chart (issue #106).
+// Structural tests for the agentrunner-egress-proctor Helm chart.
 //
-// The chart mirrors the settled reference manifests under deploy/ (see
-// charts/envoyegress-proctor/README.md); these tests guard the invariants
-// the chart must not regress:
+// These tests guard the invariants the chart must not regress:
 //
-//   - chart identity: name envoyegress-proctor, and NO crds/ directory (the
-//     CRD is applied with kubectl and documented — Helm crds/ never
-//     upgrades, and the v1alpha1 CEL schema churns),
-//   - values.yaml defaults reproduce the reference-manifest behavior
-//     (image pin, replicas, proctor tunables equal to the cmd/proctor
-//     binary defaults, the fail-closed unroutable API server CIDR
-//     placeholder, mandatory-auth defaults),
+//   - chart identity: name agentrunner-egress-proctor, shipping
+//     crds/egressgrants.yaml byte-identical to config/crd/egressgrants.yaml,
+//   - values.yaml defaults (image repo, empty tag falling back to
+//     Chart.AppVersion, proctor tunables equal to cmd/proctor binary defaults,
+//     fail-closed unroutable API server CIDR placeholder, mandatory auth),
 //   - template guards: the Deployment never offers a plaintext/auth-off
-//     mode (TLS + --auth-mode=required are mandatory since issue #93),
-//     the NetworkPolicy's :8080 ingress rule is gated behind
-//     healthIngress.enabled (default off — issue #95 posture) with
-//     fail-closed zero-peers/wildcard-CIDR guards (issue #124), the
-//     Service's named health-debug/:8080 port is gated behind
-//     service.healthDebugPort (issue #125), and the PKI is gated on
-//     pki.enabled,
-//   - rendered output (when helm is on PATH — not required in CI, see
-//     the chart README): default and minimal-values renders produce the
-//     reference Deployment/NetworkPolicy semantics (names, args, ports,
-//     securityContext, projected-volume trio; zero :8080 ingress in the
-//     default render), the healthIngress opt-in renders exactly one
-//     narrowed :8080 rule (and fails closed with no peers / wildcard
-//     CIDRs), and `helm package` ships no crds/ entry.
-//
-// deploy/manifests_test.go guards the deploy/ reference manifests and is
-// intentionally untouched by the chart draft (issue #45 decision: deploy/
-// stays operational until the chart proves successful usage).
+//     mode (TLS + --auth-mode=required are mandatory), the NetworkPolicy's
+//     :8080 ingress rule is gated behind healthIngress.enabled (default off)
+//     with fail-closed zero-peers/wildcard-CIDR guards, the Service's named
+//     health-debug/:8080 port is gated behind service.healthDebugPort, and
+//     the PKI is gated on pki.enabled,
+//   - rendered output (when helm is on PATH): default and minimal-values
+//     renders produce the expected Deployment/NetworkPolicy semantics (names,
+//     args, ports, securityContext, projected-volume trio; zero :8080 ingress
+//     in the default render), the healthIngress opt-in renders exactly one
+//     narrowed :8080 rule (and fails closed with no peers / wildcard CIDRs),
+//     and `helm package` includes crds/egressgrants.yaml.
 package envoyegressproctor
 
 import (
@@ -98,8 +87,8 @@ func TestValuesDefaults(t *testing.T) {
 	if image == nil || image["repository"] != "ghcr.io/wrossmorrow/agentrunner-egress-proctor" {
 		t.Errorf("image.repository default = %v, want ghcr.io/wrossmorrow/agentrunner-egress-proctor", image)
 	}
-	if image == nil || image["tag"] != "0.0.0" {
-		t.Errorf("image.tag default = %v, want the pinned 0.0.0 (release promotion moves the pin)", image["tag"])
+	if image == nil || image["tag"] != "" {
+		t.Errorf("image.tag default = %v, want empty string (falls back to Chart.AppVersion)", image["tag"])
 	}
 	// Proctor tunables must equal the cmd/proctor binary defaults so the
 	// default render is semantically identical to the reference manifest.

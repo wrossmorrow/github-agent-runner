@@ -17,9 +17,9 @@
 nameOverride: ""
 
 image:
-  # Pinned tag: release promotion moves this pin (never track latest).
   repository: ghcr.io/wrossmorrow/agentrunner-egress-proctor
-  tag: "0.0.0"
+  # Defaults to Chart.AppVersion (set to the release semver tag by chart.yml).
+  tag: ""
   pullPolicy: IfNotPresent
 
 # Reference manifests ship replicas: 2.
