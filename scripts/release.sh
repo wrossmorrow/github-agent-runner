@@ -88,6 +88,7 @@ if [[ ! "$VERSION" =~ ^v([0-9]+)\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)
 fi
 MAJOR="v${BASH_REMATCH[1]}"
 EGRESSWIRE_TAG="pkg/egresswire/${VERSION}"
+EGRESS_PROCTOR_TAG="addons/egress-proctor/${VERSION}"
 IS_PRERELEASE=false
 if [ -n "${BASH_REMATCH[2]:-}" ]; then
   IS_PRERELEASE=true
@@ -132,6 +133,14 @@ if git rev-parse -q --verify "refs/tags/${EGRESSWIRE_TAG}" >/dev/null; then
 fi
 if [ -n "$(git ls-remote --tags "$REMOTE" "refs/tags/${EGRESSWIRE_TAG}")" ]; then
   echo "error: tag ${EGRESSWIRE_TAG} already exists on ${REMOTE}" >&2
+  exit 1
+fi
+if git rev-parse -q --verify "refs/tags/${EGRESS_PROCTOR_TAG}" >/dev/null; then
+  echo "error: tag ${EGRESS_PROCTOR_TAG} already exists locally" >&2
+  exit 1
+fi
+if [ -n "$(git ls-remote --tags "$REMOTE" "refs/tags/${EGRESS_PROCTOR_TAG}")" ]; then
+  echo "error: tag ${EGRESS_PROCTOR_TAG} already exists on ${REMOTE}" >&2
   exit 1
 fi
 
@@ -211,6 +220,7 @@ if [ "$PUSH" != "true" ]; then
   echo "Release commit:    release: pin reusable workflow refs to ${VERSION} (detached)"
   echo "Immutable tag:     ${VERSION}"
   echo "Egresswire tag:    ${EGRESSWIRE_TAG}"
+  echo "Egress-proctor tag:${EGRESS_PROCTOR_TAG}"
   if [ "$UPDATE_MAJOR" = "true" ]; then
     echo "Floating major:    ${MAJOR} -> ${VERSION}"
   elif [ "$IS_PRERELEASE" = "true" ]; then
@@ -224,6 +234,8 @@ if [ "$PUSH" != "true" ]; then
   echo "  git push \"${REMOTE}\" \"refs/tags/${VERSION}\""
   echo "  git tag -a \"${EGRESSWIRE_TAG}\" <detached-release-sha> -m \"Release ${EGRESSWIRE_TAG}\""
   echo "  git push \"${REMOTE}\" \"refs/tags/${EGRESSWIRE_TAG}\""
+  echo "  git tag -a \"${EGRESS_PROCTOR_TAG}\" <detached-release-sha> -m \"Release ${EGRESS_PROCTOR_TAG}\""
+  echo "  git push \"${REMOTE}\" \"refs/tags/${EGRESS_PROCTOR_TAG}\""
   if [ "$UPDATE_MAJOR" = "true" ]; then
     echo "  git tag -f -a \"${MAJOR}\" <detached-release-sha> -m \"Floating major tag ${MAJOR} -> ${VERSION}\""
     echo "  git push -f \"${REMOTE}\" \"refs/tags/${MAJOR}\""
@@ -257,6 +269,17 @@ if ! git push "$REMOTE" "refs/tags/${EGRESSWIRE_TAG}"; then
   exit 1
 fi
 
+echo "==> Creating and pushing ${EGRESS_PROCTOR_TAG} (${RELEASE_SHA:0:12})..."
+git tag -a "$EGRESS_PROCTOR_TAG" "$RELEASE_SHA" -m "Release ${EGRESS_PROCTOR_TAG}"
+if ! git push "$REMOTE" "refs/tags/${EGRESS_PROCTOR_TAG}"; then
+  git tag -d "$EGRESS_PROCTOR_TAG" >/dev/null 2>&1 || true
+  echo "error: ${VERSION} is already pushed to ${REMOTE}, but pushing ${EGRESS_PROCTOR_TAG} failed (removed local tag ${EGRESS_PROCTOR_TAG})." >&2
+  echo "hint: do NOT re-run 'just release ${VERSION} --push'; retry pushing ${EGRESS_PROCTOR_TAG} manually with:" >&2
+  echo "  git tag -a \"${EGRESS_PROCTOR_TAG}\" \"${RELEASE_SHA}\" -m \"Release ${EGRESS_PROCTOR_TAG}\"" >&2
+  echo "  git push \"${REMOTE}\" \"refs/tags/${EGRESS_PROCTOR_TAG}\"" >&2
+  exit 1
+fi
+
 if [ "$UPDATE_MAJOR" = "true" ]; then
   echo "==> Updating floating major tag ${MAJOR} -> ${VERSION}..."
   git tag -f -a "$MAJOR" "$RELEASE_SHA" -m "Floating major tag ${MAJOR} -> ${VERSION}"
@@ -275,6 +298,7 @@ echo "=== Release ${VERSION} pushed (${RELEASE_SHA:0:12}) ==="
 echo "- main was NOT modified (still points to ${BASE_SHA:0:12})."
 echo "- Triggered by ${VERSION}: images-core.yml, images-addons.yml, images-toolchains.yml, chart.yml, release-binaries.yml, release-notes.yml."
 echo "- ${EGRESSWIRE_TAG} pushed to ${RELEASE_SHA:0:12} (Go nested-module tag; does not trigger v*.*.* workflows)."
+echo "- ${EGRESS_PROCTOR_TAG} pushed to ${RELEASE_SHA:0:12} (Go nested-module tag; does not trigger v*.*.* workflows)."
 if [ "$UPDATE_MAJOR" = "true" ]; then
   echo "- ${MAJOR} moved to ${RELEASE_SHA:0:12} (does not trigger v*.*.* workflows)."
 fi

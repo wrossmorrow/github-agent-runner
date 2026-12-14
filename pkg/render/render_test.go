@@ -2641,8 +2641,8 @@ func TestEnvoyImageDefaults(t *testing.T) {
 	if DefaultEnvoyImage != "envoyproxy/envoy:v1.40-latest" {
 		t.Fatalf("DefaultEnvoyImage = %q, want envoyproxy/envoy:v1.40-latest", DefaultEnvoyImage)
 	}
-	if !strings.HasPrefix(DefaultDecisionPointImage, "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:") {
-		t.Fatalf("DefaultDecisionPointImage = %q, want a ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point tag", DefaultDecisionPointImage)
+	if !strings.HasPrefix(DefaultDecisionPointImage, "ghcr.io/wrossmorrow/agentrunner-egress-decision-point:") {
+		t.Fatalf("DefaultDecisionPointImage = %q, want a ghcr.io/wrossmorrow/agentrunner-egress-decision-point tag", DefaultDecisionPointImage)
 	}
 	if strings.HasSuffix(DefaultDecisionPointImage, ":0.0.0") {
 		t.Fatalf("DefaultDecisionPointImage = %q is the upstream reference placeholder, not a published tag", DefaultDecisionPointImage)
@@ -3752,7 +3752,7 @@ func envoyNetPolicyRules(t *testing.T, bundle *Bundle) []K8sObject {
 // TestEnvoyDecisionPointRBAC covers the golden shape of the decision-point
 // RBAC trio: namespaced per-deployment ServiceAccount
 // "go-reviewer-decision-point", read-only Role with exactly get/list/watch on
-// egressgrants.egress.agentrunner.dev (never the proctor's cluster CRUD),
+// egressgrants.agentrunner.wrossmorrow.org (never the proctor's cluster CRUD),
 // RoleBinding binding them, and apply order (SA before RoleBinding before the
 // runner set). The static path emits none.
 func TestEnvoyDecisionPointRBAC(t *testing.T) {
@@ -3779,8 +3779,8 @@ func TestEnvoyDecisionPointRBAC(t *testing.T) {
 	if len(rules) != 1 {
 		t.Fatalf("expected exactly 1 Role rule, got %#v", rules)
 	}
-	if groups, _ := rules[0]["apiGroups"].([]string); len(groups) != 1 || groups[0] != "egress.agentrunner.dev" {
-		t.Fatalf("Role apiGroups = %#v, want [egress.agentrunner.dev]", rules[0]["apiGroups"])
+	if groups, _ := rules[0]["apiGroups"].([]string); len(groups) != 1 || groups[0] != "agentrunner.wrossmorrow.org" {
+		t.Fatalf("Role apiGroups = %#v, want [agentrunner.wrossmorrow.org]", rules[0]["apiGroups"])
 	}
 	if res, _ := rules[0]["resources"].([]string); len(res) != 1 || res[0] != "egressgrants" {
 		t.Fatalf("Role resources = %#v, want [egressgrants]", rules[0]["resources"])

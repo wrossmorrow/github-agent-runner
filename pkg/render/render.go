@@ -54,14 +54,14 @@ const (
 	// default).
 	DefaultEgressProctorTokenAudience = "agentrunner-egress-proctor"
 	DefaultEnvoyImage                 = "envoyproxy/envoy:v1.40-latest"
-	DefaultDecisionPointImage         = "ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest"
+	DefaultDecisionPointImage         = "ghcr.io/wrossmorrow/agentrunner-egress-decision-point:latest"
 	SharedWorkPath                    = "/home/runner/_work"
 	SharedCachePath                   = SharedWorkPath + "/_cache"
 	SharedFSGroup                     = 1001
 
 	// egressGrantAPIGroup is the API group of the EgressGrant CRD the
 	// decision-point watches in its own namespace.
-	egressGrantAPIGroup = "egress.agentrunner.dev"
+	egressGrantAPIGroup = "agentrunner.wrossmorrow.org"
 
 	// gkeNodeLocalDNSCacheCIDR is GKE's NodeLocal DNSCache link-local address,
 	// allowed alongside cluster DNS in the port-53 egress rule (EGR-02).
@@ -2532,7 +2532,7 @@ func extractRepoName(configURL string) string {
 // envoy-backend decision-point authenticates as: a per-deployment ServiceAccount
 // (all three names carry the deployment-name prefix so multiple envoy-backend
 // deployments can share a namespace), a read-only Role with exactly
-// get/list/watch on egressgrants.egress.agentrunner.dev (never the proctor's
+// get/list/watch on egressgrants.agentrunner.wrossmorrow.org (never the proctor's
 // cluster CRUD), and the RoleBinding binding them. The grant scope keys on
 // {namespace, serviceAccount}, so the grant-scope identity is per-deployment.
 // An explicit spec.runner.serviceAccountName wins on the pod, so the projected

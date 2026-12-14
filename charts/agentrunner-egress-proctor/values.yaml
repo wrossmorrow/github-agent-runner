@@ -1,0 +1,158 @@
+# Default values for envoyegress-proctor.
+#
+# Defaults reproduce the settled reference-manifest behavior under deploy/
+# (proctor-deployment.yaml, rbac.yaml, networkpolicy.yaml, proctor-service.yaml,
+# cert-manager.yaml) as of issue #106. deploy/ stays the operational source of
+# truth until this chart has proven successful usage (issue #45 decision);
+# this chart mirrors it.
+#
+# TLS + required caller auth are MANDATORY (issue #93 closing #33;
+# docs/PROCTOR-AUTH.md §4 Stage 6): the Deployment always renders
+# --tls-cert/--tls-key + --auth-mode=required with the Secret/proctor-tls
+# mount. There is no plaintext / auth-off mode to enable.
+
+# Base resource name. Defaults to the reference-manifest name
+# "agentrunner-envoyegress" so a default render reproduces the deploy/
+# manifests; override to install side-by-side variants.
+nameOverride: ""
+
+image:
+  repository: ghcr.io/wrossmorrow/agentrunner-egress-proctor
+  # Defaults to Chart.AppVersion (set to the release semver tag by chart.yml).
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Reference manifests ship replicas: 2.
+replicas: 2
+
+# Container resource bounds (mirrors deploy/proctor-deployment.yaml).
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 128Mi
+
+# Proctor tunables (cmd/proctor serve flags). Defaults equal the binary
+# defaults (intake.DefaultPendingTTL / reap interval / DefaultMaxConcurrentResolves
+# / DefaultApprovalWait) so the default render is semantically identical to
+# the reference manifest, which relies on the binary defaults. Set
+# reapInterval or approvalWait to "0s" to disable that behavior explicitly.
+pendingTTL: "24h"
+reapInterval: "1h"
+resolveConcurrency: 32
+approvalWait: "25s"
+
+# TokenReview audience callers' projected ServiceAccount tokens must carry
+# (decision-points present tokens with --audience agentrunner-egress-proctor;
+# see internal/auth.DefaultAudience). Set to "" to omit the flag (binary
+# default applies).
+authAudience: "agentrunner-egress-proctor"
+
+# Kubernetes API server reachability for the egress NetworkPolicy (grant
+# writes, TokenReview, SubjectAccessReview). MIRRORS the reference
+# networkpolicy.yaml: the default is an UNROUTABLE documentation placeholder
+# (192.0.2.1/32, RFC 5737 TEST-NET-1) that FAILS CLOSED — applied unedited
+# the proctor cannot reach the API at all. Set this to your cluster's actual
+# control-plane/API load-balancer CIDR (the installer auto-discovers it;
+# see deploy/install-proctor.sh API_SERVER_CIDR).
+apiServerCidr: "192.0.2.1/32"
+apiServerPort: 443
+
+# Opt-in NetworkPolicy ingress for the proctor's :8080 health/debug listener
+# (/healthz + /metrics) — issue #124, default CLOSED (issue #95: no
+# legitimate in-cluster client until the scrape source is pinned). The port
+# is hardcoded to 8080 (the Deployment runs --health-addr=:8080 /
+# containerPort 8080), so there is deliberately no port value. The rendered
+# rule always requires at least one peer:
+#   - namespaceSelector / podSelector are flat label maps wrapped in
+#     matchLabels: only when non-empty; setting both combines them into ONE
+#     peer (namespace AND pod must match). An empty selector object would
+#     mean "match all", so empty selectors are never emitted.
+#   - ipBlockCidrs: one ipBlock peer per CIDR; "" and any /0 spelling
+#     (e.g. "0.0.0.0/0", "::/0", "0.0.0.0/00") fail the render (an any-source
+#     :8080 rule is refused).
+healthIngress:
+  enabled: false
+  namespaceSelector: {}
+  podSelector: {}
+  ipBlockCidrs: []
+
+# Opt-in named :8080 Service port for ServiceMonitor / Service-DNS
+# scraping of the proctor's health/debug listener (/healthz + /metrics)
+# — issue #125, default OFF (the default render keeps exactly one Service
+# port, grpc-escalation/8443, reproducing deploy/proctor-service.yaml).
+# Like healthIngress, there is deliberately NO port value: the port is
+# hardcoded to 8080 so it cannot drift from --health-addr=:8080 /
+# containerPort 8080. The added port is named health-debug — Service-
+# Monitors select by port name, so the name is contract. The endpoint is
+# unauthenticated plain HTTP, so the Service must stay ClusterIP. This
+# knob is INDEPENDENT of healthIngress: enabling the port without a
+# healthIngress rule leaves pod-level :8080 ingress blocked by the default
+# NetworkPolicy (typical ServiceMonitor setups enable both, with
+# healthIngress.namespaceSelector matching the Prometheus namespace).
+service:
+  healthDebugPort: false
+
+# Namespaces that receive the proctor CA as ConfigMap/proctor-ca (ca.crt),
+# mirroring the installer's TLS_DISTRIBUTION_NAMESPACES: decision-point
+# callers dial the proctor with --proctor-ca pointing at that ConfigMap
+# mount. Requires pki.enabled (the post-install hook job reads
+# Secret/proctor-ca). Empty list = no distribution (distribute manually,
+# see charts README and deploy/cert-manager.yaml).
+tlsDistributionNamespaces: []
+
+# Pod template passthroughs.
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+
+serviceAccount:
+  # Grant-writer ServiceAccount for the proctor (bound to the proctor
+  # ClusterRole).
+  name: proctor
+  # Admin write-path ServiceAccount with the deliberately cluster-scoped
+  # get/list + create/update/patch role (deploy/rbac.yaml trust domains).
+  # Bind it only to human/automation identities holding admin credentials —
+  # never to "proctor" or "decision-point". Set to "" to skip the admin SA,
+  # ClusterRole, and ClusterRoleBinding.
+  adminName: egress-admin
+  # In-cluster approver ClusterRole (issue #91, mirrors deploy/rbac.yaml's
+  # agentrunner-envoyegress-approver): custom approve/deny verbs the
+  # proctor's Approve/Deny RPCs check via SubjectAccessReview. UNBOUND BY
+  # DEFAULT — no binding ships; bind it to approver apps (session-hub, bots)
+  # explicitly when you want in-cluster approvals.
+  approver: true
+
+# cert-manager PKI (deploy/cert-manager.yaml mirror): bootstrap Issuer ->
+# proctor-ca CA -> Certificate/proctor-tls (Secret/proctor-tls). MANDATORY
+# in practice: TLS on the escalation listener has no opt-out. Requires
+# cert-manager installed in the cluster (cluster prerequisite, matching
+# deploy/install-proctor.sh). Set to false only if you provide Secret/
+# proctor-tls out of band.
+pki:
+  enabled: true
+
+# Post-install/post-upgrade hook job that copies Secret/proctor-ca into
+# ConfigMap/proctor-ca in each tlsDistributionNamespaces namespace
+# (idempotent, mirrors install-proctor.sh's TLS_DISTRIBUTION_NAMESPACES
+# loop). Only runs when tlsDistributionNamespaces is non-empty.
+caDistribution:
+  # Needs kubectl + /bin/sh (the hook script waits for Secret/proctor-ca
+  # and copies it). The job runs with a token that can read Secret/proctor-ca
+  # (CA key material) and write ConfigMap/proctor-ca in every distribution
+  # namespace, so the image is pinned BY DIGEST: the digest is the content
+  # pin, the tag is human-readable only and never trusted at pull time.
+  # Bump tag+digest together (`crane digest dtzar/helm-kubectl:<tag>`), or
+  # swap for an in-house kubectl image if you do not want a third-party
+  # helper image.
+  image:
+    repository: dtzar/helm-kubectl
+    tag: "3.17"
+    # Multi-arch manifest-list digest; required — the template fails the
+    # render without it so a mutable-tag fallback cannot regress.
+    digest: "sha256:709f76a4b44bdbf7433f0e357e25d170a60f1230958c8da988bff1c045a06fba"
+  # How many times (5s apart) the job waits for Secret/proctor-ca to exist
+  # before failing (cert-manager issues it asynchronously).
+  readyRetries: 60

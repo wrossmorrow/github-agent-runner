@@ -20,7 +20,7 @@ rules:
   - apiGroups: ["agentrunner.wrossmorrow.org"]
     resources: ["agenticrunnerdeployments/status"]
     verbs: ["get", "patch", "update"]
-  - apiGroups: ["egress.agentrunner.dev"]
+  - apiGroups: ["agentrunner.wrossmorrow.org"]
     resources: ["egressgrants"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]

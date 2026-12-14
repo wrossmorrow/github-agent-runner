@@ -20,7 +20,7 @@ const minRecommendedAuthorMaxTokens = 16384
 // decision-point ext_proc sidecar's grant-watch informer needs. It ships with
 // the agentrunner-envoyegress proctor install; without it the informer fails
 // closed and dynamic egress grants never resolve.
-const egressGrantsCRD = "egressgrants.egress.agentrunner.dev"
+const egressGrantsCRD = "egressgrants.agentrunner.wrossmorrow.org"
 
 type deploymentList struct {
 	Items []v1alpha1.AgenticRunnerDeployment `json:"items"`
