@@ -126,21 +126,24 @@ Notice how `reconciler.go` + `render.go` already resolve `AgenticRunnerBuildCach
 
 ## 4. Comparison Matrix
 
-| Dimension | `actions/cache@v4` (Reverted) | `AgenticRunnerBuildCache` Volume (`v0.2.0`) | Platform-Injected Remote Blob Store (Future `spec.remote`) |
+| Dimension | `actions/cache@v4` (Reverted) | `AgenticRunnerBuildCache` Volume (`v0.2.0`) | Platform-Injected Remote Blob Store (`spec.remote.http` in `v0.7.0`, GCS/S3 future) |
 | :--- | :--- | :--- | :--- |
 | **Save / restore overhead** | ~1–2m gzip tar + WAN transfer | **0s** (direct POSIX mount) | **Sub-second** per compiled unit (lazy fetch + async put) |
 | **Multi-node `maxRunners > 1`** | Isolated per pod | Needs RWX PVC (NFS/Filestore/EFS) or single-node `hostPath` | **Native** (any node, ephemeral `emptyDir` only) |
-| **Rust `rustc` object cache** | Slow tar of `target/` | `CARGO_HOME` only (`CARGO_TARGET_DIR` pod-local) | **Full** via injected `sccache` (`RUSTC_WRAPPER`) |
-| **Go `-race` `GOCACHE`** | Slow tar/untar | Instant (local `hostPath`) or good (fast RWX) | **Fast & scalable** via Go 1.24+ `GOCACHEPROG` |
-| **GC / Retention** | 10 GB / 7-day GitHub eviction | Manual / external PVC lifecycle | Bucket lifecycle rules (e.g. GCS 14-day TTL) |
+| **Rust `rustc` object cache** | Slow tar of `target/` | `CARGO_HOME` only (`CARGO_TARGET_DIR` pod-local) | **Full** via injected `sccache` (`RUSTC_WRAPPER`, planned) |
+| **Go `-race` `GOCACHE`** | Slow tar/untar | Pod-local (`/home/runner/_work/_go_build`) | **Fast & scalable** via Go 1.24+ `GOCACHEPROG` (`cmd/gocacheprog` + `bazel-remote`, shipped in `v0.7.0`) |
+| **GC / Retention** | 10 GB / 7-day GitHub eviction | Manual / external PVC lifecycle | LRU `--max_size` (`bazel-remote`) or bucket lifecycle rules |
 | **Workflow & permission impact** | Needs workflow steps + `actions: write` | **Zero** (`actions: read` stays intact) | **Zero** (`actions: read` stays intact) |
-| **Cache poisoning defense** | Branch-scoped keys | `readOnly: true` mount for reviewers | Bucket IAM / RO proxy + `readOnly` token on reviewers |
+| **Cache poisoning defense** | Branch-scoped keys | `readOnly: true` mount for reviewers | Envoy `:10001` write-cred injection omitted on `readOnly: true` + `--read-only` client flag |
 
 ---
 
-## 5. Open Questions for Future `spec.remote` Work
+## 5. Settled Decisions & Remaining Future `spec.remote` Work
 
-1. **GCS / S3 access from allowlist-isolated `agent` pods:** Should toolchain cache clients (`gocacheprog`, `sccache`, Gradle) talk to GCS/S3 directly via the Envoy allowlist (`storage.googleapis.com` + mounted Secret), or talk over cluster-internal HTTP (`NO_PROXY`) to an in-cluster cache proxy/gateway (`http://build-cache.infra.svc`) that handles GCS/S3 auth and enforces read-only vs read-write by caller token/IP (avoiding putting cloud credentials inside untrusted `agent` pods)?
-2. **Go `GOCACHEPROG` binary choice:** Use an upstream small client (`gocacheprog` / `s3` / `gcs` / `http`) or ship a tiny ~150-line subcommand in `cmd/` inside the `golang` toolchain image?
-3. **Hybrid vs. strict XOR validation:** When `spec.remote` is added to `AgenticRunnerBuildCache`, should `spec.persistentVolumeClaim` / `spec.hostPath` become optional alongside `spec.remote` so operators can choose pure-remote OR hybrid (local/RWX deps + remote compiled objects)?
-4. **Per-repo namespace isolation:** Default cache key/prefix isolation via `spec.buildCacheRef.subPath` (already present in `v0.2.0`!) so sharing one bucket across multiple repos never leaks cross-repo build artifacts.
+- **Settled in `v0.7.0` (`#368`, `#369`):**
+  - **Go `GOCACHEPROG` binary:** shipped as a zero-dep pure-Go `cmd/gocacheprog` baked into the `golang` toolchain image (`/usr/local/bin/gocacheprog`), speaking `bazel-remote` HTTP CAS/AC with SHA-256 verification and fail-open semantics.
+  - **Hybrid vs. pure-remote validation:** `AgenticRunnerBuildCache` supports both pure-remote (`spec.remote.http` alone) and hybrid (PVC/`hostPath` + `spec.remote.http`).
+  - **Per-repo namespace isolation:** `--prefix` is derived from `spec.remote.http.prefix` + `spec.buildCacheRef.subPath` (falling back to the deployment's repo / `<ns>/<name>`).
+- **Remaining future work:**
+  1. **Direct GCS / S3 backends (`spec.remote.gcs` / `spec.remote.s3`):** Native cloud-bucket auth (Workload Identity / IRSA vs in-cluster cache proxy) without exposing cloud credentials to untrusted `agent` pods.
+  2. **Rust `sccache` & Gradle remote cache injection:** Reuse `spec.remote.http` (pointing `sccache` / Gradle `HttpBuildCache` at the same `bazel-remote` or compatible endpoint).

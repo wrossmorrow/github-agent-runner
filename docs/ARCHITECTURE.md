@@ -49,15 +49,15 @@ proxy that allowlists only the configured domains.
 | Component | Trust | Notes |
 |---|---|---|
 | `runner` (stock) | trusted-ish (runs thin `uses: ./action`) | Never holds agent credentials; `work` volume only; no mounted token files, except the optional `spec.agent.runAuthSecretRef` bearer token (`/etc/agentrunner/run-token`, read-only) when run-token auth is enabled. |
-| `agent` sidecar | less trusted (holds model + GitHub token) | Reads `/etc/agentrunner/config.json` (RO), token from tmpfs `/tokens` (RO), repo checkout from `work`; `NO_PROXY` scoped to in-cluster hosts only. |
-| `github-auth` sidecar | trusted (holds App key) | Runs only in the pod; mints short-lived repo-scoped tokens via `images/github-auth/github-token.sh`; never writes key material into the repo checkout or the stock runner. |
-| `envoy` sidecar | trusted (holds allowlist) | Holds the allowlist (static mode route config, or the static `--allow` base the decision-point evaluates on top of in dynamic mode); only the agent sidecar is proxied (HTTP_PROXY env) — the stock runner has no proxy configuration and never talks to it. |
+| `agent` sidecar | least trusted (runs LLM tool execution) | Reads `/etc/agentrunner/config.json` (RO), repo checkout from `work`, and (unless `--gh-broker` is enabled) tmpfs `/tokens` (RO); never mounts Gateway/SessionSink/MCP/remote-build-cache Secrets (injected by `envoy` `:10001`); `NO_PROXY` scoped to in-cluster hosts only. |
+| `github-auth` sidecar | trusted (holds App key) | Runs only in the pod; mints short-lived repo-scoped tokens via `images/github-auth/github-token.sh` and (with `--gh-broker`) serves the policy-gated `cmd/gh-broker` on `127.0.0.1:8585`; never writes key material into the repo checkout or the stock runner. |
+| `envoy` sidecar | trusted (holds allowlist & endpoint creds) | Enforces the egress allowlist + TLS SNI on `:10000` (static mode, or dynamic `decision-point` `ext_proc`) and injects `authSecretRef` credentials via file-backed SDS on `:10001`. Under default ungated renders only `agent` is proxied; under `1B-Gate` (`--egress-gate-address`), `runner` and `github-auth` also proxy through `:10000` -> `egress-gate`. |
 
 Isolation properties:
 
-- `gh-token` tmpfs is a `Memory` `emptyDir` mounted read-only into the `agent` sidecar; `agent` never mounts the stock runner's filesystem.
-- The stock runner container never opens a connection to the model gateway or the session sink — only the `agent` sidecar does (via the proxy).
-- `mcp.json` written into `$PI_CODING_AGENT_DIR` (0600) contains the MCP server URLs and the resolved `Authorization: Bearer <token>` headers (not just the per-server token env-var name) — it is writable only by the process that owns the agent sidecar.
+- `gh-token` tmpfs is a `Memory` `emptyDir` mounted read-only into `agent` by default — or **dropped from `agent` completely** when `--gh-broker` / `spec.agent.githubBroker: true` is enabled (`EGR-14b`/`EGR-15b`); `agent` never mounts the stock runner's filesystem.
+- The stock runner container never opens a connection to the model gateway or the session sink — only the `agent` sidecar does (via `envoy`).
+- Credentialed gateway, session-sink, MCP, and remote build-cache Secrets (`authSecretRef`) mount into `envoy` only (`EGR-14a`): `models.json` and `mcp.json` written into `$PI_CODING_AGENT_DIR` (`0600`) contain rewritten `http://127.0.0.1:10001/...` URLs with no bearer tokens.
 - The in-namespace `*-arc-manager` Role (rendered by the renderer for the ARC controller's service account) grants: pods create/delete/get, pods/status get, secrets create/delete/get/list/patch/update, serviceaccounts create/delete/get/patch/update, roles/rolebindings create/delete/get/list/patch/update/watch in the runner namespace.
 - The `agentrunner-controller` chart's ClusterRole grants the agentrunner controller: read on all four CRDs, status update, RW on configmaps/networkpolicies/roles/rolebindings/autoscalingrunnersets (create/delete/get/list/patch/update/watch), create/get/list/watch on persistentvolumeclaims (for controller-managed build caches), create/delete/get on pods (plus pods/status get), create/delete/get/list/patch/update on secrets, create/delete/get/patch/update on serviceaccounts, and read-only on Deployments.
 

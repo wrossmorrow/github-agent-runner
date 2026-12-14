@@ -26,6 +26,11 @@ helm upgrade --install agentrunner-controller \
   --create-namespace
 ```
 
+> **Upgrading across minor versions:** Helm does not update CRDs in `crds/` on `helm upgrade`. Refresh CRDs first when upgrading across minor versions:
+> ```bash
+> helm show crds oci://ghcr.io/wrossmorrow/charts/agentrunner-controller | kubectl apply --server-side --force-conflicts -f -
+> ```
+
 ## 3. GitHub Apps & Kubernetes Secrets
 
 Create a dedicated namespace for your runners (for example `actions-runners`) and provision separate GitHub App credentials per role so no runner can escalate privileges or self-approve:
