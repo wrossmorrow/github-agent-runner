@@ -43,6 +43,11 @@ helm upgrade --install agentrunner-controller \
 kubectl -n agentrunner-system rollout status deploy/agentrunner-controller
 ```
 
+> **Upgrading across minor versions:** Helm only installs CRDs from `crds/` on the initial install and does not update them on subsequent `helm upgrade` runs. When upgrading across minor versions (to pick up new CRD fields such as `githubBrokerMode` or `spec.remote.http`), refresh CRDs first:
+> ```bash
+> helm show crds oci://ghcr.io/wrossmorrow/charts/agentrunner-controller | kubectl apply --server-side --force-conflicts -f -
+> ```
+
 ---
 
 ## 4. Create the Runner Namespace & Shared Secrets

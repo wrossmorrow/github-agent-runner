@@ -14,7 +14,12 @@ Sharing Go's compiled build cache (`GOCACHE`) over NFS across concurrent runner 
 
 ### Step 1.1: Deploy `bazel-remote` in Your Cluster
 
-Deploy a single-replica `bazel-remote` StatefulSet backed by a fast **RWO SSD PVC** (no RWX/NFS required, and `--max_size` handles LRU eviction automatically):
+Deploy a single-replica, air-gapped `bazel-remote` StatefulSet backed by a fast **RWO SSD PVC** (no RWX/NFS required, and `--max_size` handles LRU eviction automatically).
+
+> **Three required flags/settings for Kubernetes + `GOCACHEPROG`:**
+> - `enableServiceLinks: false` on the PodSpec — without it, Kubernetes injects `BAZEL_REMOTE_PORT=tcp://<ip>:8080` for the `bazel-remote` Service, which collides with `bazel-remote`'s deprecated `[$BAZEL_REMOTE_PORT]` integer flag and causes an immediate `CrashLoopBackOff`.
+> - `--grpc_address=none` — disables the unused gRPC listener (there is no `--disable_grpc` flag).
+> - `--disable_http_ac_validation` — required so `bazel-remote` accepts `GOCACHEPROG`'s JSON `/ac/` action records rather than requiring Bazel protobuf `ActionResult` payloads.
 
 ```yaml
 # bazel-remote.yaml
@@ -36,6 +41,26 @@ spec:
       port: 8080
       targetPort: 8080
 ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bazel-remote
+  namespace: build-cache
+spec:
+  podSelector:
+    matchLabels:
+      app: bazel-remote
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: actions-runners
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress: []
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -52,16 +77,38 @@ spec:
       labels:
         app: bazel-remote
     spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: bazel-remote
-          image: buchgr/bazel-remote-cache:latest
+          image: buchgr/bazel-remote-cache:v2.6.4
           args:
             - --dir=/data
             - --max_size=20
             - --http_address=:8080
-            - --disable_grpc
+            - --grpc_address=none
+            - --disable_http_ac_validation
           ports:
             - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /status
+              port: 8080
+          readinessProbe:
+            httpGet:
+              path: /status
+              port: 8080
           resources:
             requests:
               cpu: 100m
@@ -91,7 +138,7 @@ kubectl -n build-cache rollout status statefulset/bazel-remote
 
 ### Step 1.2: Create an `AgenticRunnerBuildCache`
 
-You can run **pure-remote** (no PVC/NFS at all) or **hybrid** (keep a PVC for `GOMODCACHE`/`CARGO_HOME` downloads alongside `bazel-remote` for `GOCACHEPROG`):
+You can run **pure-remote** (no PVC/NFS at all) or **hybrid** (keep a PVC for `GOMODCACHE`/`CARGO_HOME` downloads alongside `bazel-remote` for `GOCACHEPROG` — if your hybrid PVC is backed by NFSv4, adding `nocto` and `actimeo=300` to the PV/StorageClass `mountOptions` avoids NFS attribute-revalidation drag on `GOMODCACHE`):
 
 ```yaml
 # build-cache-go.yaml
@@ -109,8 +156,11 @@ spec:
     http:
       endpoint: http://bazel-remote.build-cache.svc:8080
       prefix: go-v1
-      # Optional: if bazel-remote uses --htpasswd_file, store base64(user:pass)
-      # in a Secret and let Envoy inject "Basic " on read-write pods only:
+      # Optional: if bazel-remote uses --htpasswd_file, ALSO pass
+      # --allow_unauthenticated_reads to bazel-remote so readOnly: true
+      # review pods (which omit authSecretRef) do not receive 401 on GET.
+      # Store base64(user:pass) in a Secret and let Envoy inject "Basic " on
+      # read-write pods only:
       # authSecretRef:
       #   name: bazel-remote-rw
       #   key: basic

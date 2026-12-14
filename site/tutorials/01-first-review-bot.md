@@ -38,6 +38,13 @@ spec:
     - proxy.golang.org
     - sum.golang.org
     - storage.googleapis.com
+  # Recommended on GKE Autopilot (which defaults to 1Gi ephemeral storage):
+  # pod-local GOCACHE + repo checkout can exceed 1Gi during `go test -race`.
+  resources:
+    requests:
+      ephemeral-storage: 6Gi
+    limits:
+      ephemeral-storage: 6Gi
 ```
 
 Create one `read-only` `AgenticRunnerDeployment` for your repository (replace `owner/repo`, your Review Bot App IDs, and your model gateway endpoint/model):
@@ -97,7 +104,6 @@ on:
 permissions:
   contents: read
   pull-requests: write
-  issues: write
 
 jobs:
   review:
