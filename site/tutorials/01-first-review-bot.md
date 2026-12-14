@@ -93,8 +93,6 @@ name: Agent Review
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-  issue_comment:
-    types: [created]
 
 permissions:
   contents: read
@@ -106,10 +104,14 @@ jobs:
     uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-review.yml@v0
     with:
       runner: my-repo-review
-      verify-command: "go test ./..."
+      fail-on: error
+      output: pr-review
+      instructions: |
+        Review the PR diff against the base branch.
+        Deterministic checks (lint, tests) run separately in CI — focus on bugs, security/isolation boundaries, and edge cases.
 ```
 
-*(Swap `verify-command` for your repo's test command, e.g. `pytest`, `cargo test`, or `npm test` — or omit it if you only want static code review.)*
+*(You can also set `output: suggest` if you want inline diff suggestions rather than a formal PR review.)*
 
 ---
 
@@ -128,7 +130,7 @@ Check that Kubernetes runner status, `NetworkPolicy`, and GitHub repo checks are
 Open any small PR in `owner/repo`. Within a minute:
 
 1. ARC scales up an ephemeral `my-repo-review` pod in `actions-runners`.
-2. The `agent` container checks out the diff, runs `verify-command`, and posts a structured review (`APPROVE`, `COMMENT`, or `REQUEST_CHANGES`) with inline line comments as `your-review-bot[bot]`.
+2. The `agent` container checks out the diff, inspects the changes against your `instructions`, and posts a structured review (`APPROVE`, `COMMENT`, or `REQUEST_CHANGES`) with inline line comments as `your-review-bot[bot]`.
 3. Once the job finishes, the pod terminates back to `minRunners: 0`.
 
 ---

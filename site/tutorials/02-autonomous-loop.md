@@ -112,12 +112,13 @@ When the plan looks right, add `--apply --write-workflows-dir .`:
   --merge-bot-app-id "<MERGE_BOT_APP_ID>"
 ```
 
-This creates the core caller workflows and policy file:
-- `.github/workflows/agent-solve-issue.yml` (triggers on `/solve` comment or `solve` label)
+This creates the five core caller workflows and policy file:
+- `.github/workflows/agent-solve-issue.yml` (triggers on `/solve` comments or manual `workflow_dispatch`)
 - `.github/workflows/agent-review.yml` (reviews every PR)
 - `.github/workflows/agent-fix-pr.yml` (fixes `REQUEST_CHANGES` / `/fix` comments)
+- `.github/workflows/agent-sync-prs.yml` (rebases open bot PRs onto `main` when needed)
 - `.github/workflows/agent-automerge.yml` (merges only when policy + CI + review approval all pass)
-- `.github/automerge-policy.json` (starts in `"dryRun": false`, requires `bot/` branch prefix, `automerge` opt-in label, max changed files/lines, and blocks `.github/**`, `**/CODEOWNERS`, `**/go.mod`, etc.)
+- `.github/automerge-policy.json` (starts in `"dryRun": true` — flip it to `false` once you trust the loop; requires `bot/` branch prefix, `automerge` opt-in label, max changed files/lines, and blocks `.github/**` and `**/CODEOWNERS` — add stricter paths like `**/go.mod` to `blockedPaths` yourself if desired)
 
 Commit and push those files to `main`, then verify everything is green:
 
@@ -130,7 +131,7 @@ Commit and push those files to `main`, then verify everything is green:
 ## Step 4: Run Your First Autonomous Issue
 
 1. Open a small, well-scoped GitHub issue in `owner/repo` (for example, adding a unit test or fixing a small bug).
-2. Add the **`solve`** label (and optionally **`automerge`** if you want hands-off merge once approved), or comment `/solve` on the issue.
+2. Comment `/solve` on the issue (and optionally add the **`automerge`** label if you flipped `"dryRun": false` in `.github/automerge-policy.json` and want hands-off merge once approved).
 3. Watch the loop run end-to-end:
    - `agent-solve-issue.yml` runs on `my-repo-author`, pushes `bot/issue-<N>`, and opens a PR.
    - `agent-review.yml` runs on `my-repo-review` and posts a verdict.

@@ -74,18 +74,20 @@ Without `1B-Gate`, the pod's `NetworkPolicy` still allows TCP `443` to `0.0.0.0/
 
 ### Step 3.1: Install `charts/egress-gate`
 
-Install the stateless, policy-free `egress-gate` into its own namespace and label your runner namespace as a permitted peer:
+Install the stateless, policy-free `egress-gate` into its own namespace and label your runner namespace as a permitted peer.
+
+> **Prerequisites:** `charts/egress-gate` requires **`apiServerCidr`** (its `NetworkPolicy` defaults to the fail-closed placeholder `192.0.2.1/32` — without your real Kubernetes API server CIDR, `TokenReview` calls fail and all gated egress blackholes). By default `pki.enabled=true` uses **cert-manager** (and `trust-manager` / `tlsDistributionNamespaces` to distribute `egress-gate-ca` into runner namespaces); set `--set pki.enabled=false` if you manage TLS certificates manually (see [ONBOARDING.md](/docs/ONBOARDING)).
 
 ```bash
 helm upgrade --install egress-gate \
   oci://ghcr.io/wrossmorrow/charts/egress-gate \
   --namespace egress-gate \
-  --create-namespace
+  --create-namespace \
+  --set apiServerCidr=<YOUR_API_SERVER_CIDR>/32 \
+  --set 'tlsDistributionNamespaces={actions-runners}'
 
-kubectl label namespace actions-runners agentrunner.wrossmorrow.org/egress-gate-peer=true
+kubectl label namespace actions-runners agentrunner.io/egress-gate-peers=true
 ```
-
-Distribute the gate's CA certificate (`ca.crt`) into a ConfigMap (e.g. `egress-gate-ca`) in `actions-runners` (see [ONBOARDING.md](/docs/ONBOARDING) for cert-manager / manual CA distribution).
 
 ### Step 3.2: Find Your Cluster DNS IP
 
