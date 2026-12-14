@@ -1,0 +1,182 @@
+# Tutorial 4: Fast Builds & Telemetry
+
+**Goal:** Speed up builds across concurrent runner pods with `AgenticRunnerBuildCache`, and optionally add centralized egress access logs (`egress-sink`) and LLM token/cost telemetry (`usage-sink`).
+
+**Prerequisite:** Complete [Tutorial 1](/tutorials/01-first-review-bot) (and optionally Tutorials 2–3).
+
+> **Not just for Go:** `AgenticRunnerBuildCache` supports every built-in toolchain out of the box. Mounting a shared PVC or `hostPath` volume automatically caches dependency stores for **Python** (`PIP_CACHE_DIR`, `UV_CACHE_DIR`), **Node** (`npm_config_cache`, `PNPM_STORE_DIR`), **Java** (`GRADLE_USER_HOME`, `MAVEN_OPTS`), **Rust** (`CARGO_HOME`), and **Go** (`GOMODCACHE`) with zero repo changes. Part 1 below focuses on `spec.remote.http` (`bazel-remote` + `GOCACHEPROG`), which adds remote compiled-object caching for Go today (with Rust `sccache` and Gradle remote caching designed to share the same `spec.remote` surface).
+
+---
+
+## Part 1: Fast Concurrent Builds With `bazel-remote` (`GOCACHEPROG` for Go)
+
+Sharing Go's compiled build cache (`GOCACHE`) over NFS across concurrent runner pods causes heavy small-file metadata latency and contention. In `agentrunner`, `GOCACHE` and `GOLANGCI_LINT_CACHE` stay pod-local (`/home/runner/_work/_go_build`) while the `golang` toolchain image ships `/usr/local/bin/gocacheprog` — a zero-dependency, fail-open Go 1.24+ `GOCACHEPROG` client speaking `bazel-remote`'s HTTP CAS/AC API.
+
+### Step 1.1: Deploy `bazel-remote` in Your Cluster
+
+Deploy a single-replica `bazel-remote` StatefulSet backed by a fast **RWO SSD PVC** (no RWX/NFS required, and `--max_size` handles LRU eviction automatically):
+
+```yaml
+# bazel-remote.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: build-cache
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bazel-remote
+  namespace: build-cache
+spec:
+  selector:
+    app: bazel-remote
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: bazel-remote
+  namespace: build-cache
+spec:
+  serviceName: bazel-remote
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bazel-remote
+  template:
+    metadata:
+      labels:
+        app: bazel-remote
+    spec:
+      containers:
+        - name: bazel-remote
+          image: buchgr/bazel-remote-cache:latest
+          args:
+            - --dir=/data
+            - --max_size=20
+            - --http_address=:8080
+            - --disable_grpc
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 25Gi
+```
+
+Apply and wait for it to be ready:
+
+```bash
+kubectl apply -f bazel-remote.yaml
+kubectl -n build-cache rollout status statefulset/bazel-remote
+```
+
+### Step 1.2: Create an `AgenticRunnerBuildCache`
+
+You can run **pure-remote** (no PVC/NFS at all) or **hybrid** (keep a PVC for `GOMODCACHE`/`CARGO_HOME` downloads alongside `bazel-remote` for `GOCACHEPROG`):
+
+```yaml
+# build-cache-go.yaml
+apiVersion: agentrunner.wrossmorrow.org/v1alpha1
+kind: AgenticRunnerBuildCache
+metadata:
+  name: go-bazel-remote
+  namespace: actions-runners
+spec:
+  # Optional: keep a PVC for GOMODCACHE/CARGO_HOME (hybrid mode),
+  # or omit persistentVolumeClaim for pure remote caching.
+  # persistentVolumeClaim:
+  #   claimName: deps-cache-pvc
+  remote:
+    http:
+      endpoint: http://bazel-remote.build-cache.svc:8080
+      prefix: go-v1
+      # Optional: if bazel-remote uses --htpasswd_file, store base64(user:pass)
+      # in a Secret and let Envoy inject "Basic " on read-write pods only:
+      # authSecretRef:
+      #   name: bazel-remote-rw
+      #   key: basic
+      # authScheme: basic
+```
+
+Reference it from your `AgenticRunnerDeployment`s:
+- On **author (`write-branch`)** deployments (populates + reads cache):
+  ```yaml
+  spec:
+    buildCacheRef:
+      name: go-bazel-remote
+  ```
+- On **review (`read-only`)** deployments (reads cache, skips all `PUT`s, and never mounts `authSecretRef`):
+  ```yaml
+  spec:
+    buildCacheRef:
+      name: go-bazel-remote
+      readOnly: true
+  ```
+
+`agentrunner-controller` automatically adds the `NetworkPolicy` rule to `build-cache:8080`, adds `bazel-remote.build-cache.svc` to `NO_PROXY`, and injects `GOCACHEPROG` on `agent`.
+
+### Step 1.3: Check Cache Hit Rates
+
+Port-forward `:8080` and inspect `/status` after a couple of runs:
+
+```bash
+kubectl -n build-cache port-forward svc/bazel-remote 8080:8080
+curl -s http://127.0.0.1:8080/status | jq .
+```
+
+You should see warm Go builds hitting 85–90%+ on `/ac/` and `/cas/` with zero NFS contention.
+
+---
+
+## Part 2: Optional Centralized Egress Logs (`egress-sink`)
+
+Every runner pod already logs structured JSON Envoy access logs to `stdout` (which cloud logging agents pick up automatically). If you want a self-hosted Envoy `AccessLogService` (ALS) collector:
+
+```bash
+helm upgrade --install egress-sink \
+  oci://ghcr.io/wrossmorrow/charts/egress-sink \
+  --namespace egress-sink \
+  --create-namespace
+
+helm upgrade agentrunner-controller \
+  oci://ghcr.io/wrossmorrow/charts/agentrunner-controller \
+  --namespace agentrunner-system \
+  --reuse-values \
+  --set controller.egressSinkAddress=egress-sink.egress-sink.svc:50051
+```
+
+`egress-sink` is **fail-open** — if the sink is unavailable, Envoy drops log batches and never blocks runner egress.
+
+---
+
+## Part 3: Optional Token & Cost Telemetry (`usage-sink`)
+
+If you run an Envoy-based AI gateway (like [Agent Router](https://theagentrouter.ai/)) that emits usage headers/logs via Envoy ALS, you can also install `charts/usage-sink` to track per-deployment LLM token usage and cost (optionally flushing to DuckDB / MotherDuck):
+
+```bash
+helm upgrade --install usage-sink \
+  oci://ghcr.io/wrossmorrow/charts/usage-sink \
+  --namespace usage-sink \
+  --create-namespace
+```
+
+See [ONBOARDING.md](/docs/ONBOARDING) and [ARCHITECTURE.md](/docs/ARCHITECTURE) for full configuration tables and production tuning.

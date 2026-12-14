@@ -10,6 +10,9 @@ hero:
     alt: agentrunner logo
   actions:
     - theme: brand
+      text: Start Here (Tutorials)
+      link: /tutorials/00-prerequisites
+    - theme: alt
       text: Quickstart
       link: /guide/quickstart
     - theme: alt
