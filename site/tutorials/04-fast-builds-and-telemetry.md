@@ -10,7 +10,7 @@
 
 ## Part 1: Fast Concurrent Builds With `bazel-remote` (`GOCACHEPROG` for Go)
 
-Sharing Go's compiled build cache (`GOCACHE`) over NFS across concurrent runner pods causes heavy small-file metadata latency and contention. In `agentrunner`, `GOCACHE` and `GOLANGCI_LINT_CACHE` stay pod-local (`/home/runner/_work/_go_build`) while the `golang` toolchain image ships `/usr/local/bin/gocacheprog` — a zero-dependency, fail-open Go 1.24+ `GOCACHEPROG` client speaking `bazel-remote`'s HTTP CAS/AC API.
+Sharing Go's compiled build cache (`GOCACHE`) over NFS across concurrent runner pods causes heavy small-file metadata latency and contention. In `agentrunner`, `GOCACHE` (`/home/runner/_work/_go_build`) and `GOLANGCI_LINT_CACHE` (`/home/runner/_work/_golangci_lint`) stay pod-local while the `golang` toolchain image ships `/usr/local/bin/gocacheprog` — a zero-dependency, fail-open Go 1.24+ `GOCACHEPROG` client speaking `bazel-remote`'s HTTP CAS/AC API.
 
 ### Step 1.1: Deploy `bazel-remote` in Your Cluster
 

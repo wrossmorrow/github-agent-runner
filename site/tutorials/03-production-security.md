@@ -76,7 +76,7 @@ Without `1B-Gate`, the pod's `NetworkPolicy` still allows TCP `443` to `0.0.0.0/
 
 Install the stateless, policy-free `egress-gate` into its own namespace and label your runner namespace as a permitted peer.
 
-> **Prerequisites:** `charts/egress-gate` requires **`apiServerCidr`** (its `NetworkPolicy` defaults to the fail-closed placeholder `192.0.2.1/32` — without your real Kubernetes API server CIDR, `TokenReview` calls fail and all gated egress blackholes). By default `pki.enabled=true` uses **cert-manager** (and `trust-manager` / `tlsDistributionNamespaces` to distribute `egress-gate-ca` into runner namespaces); set `--set pki.enabled=false` if you manage TLS certificates manually (see [ONBOARDING.md](/docs/ONBOARDING)).
+> **Prerequisites:** `charts/egress-gate` requires **`apiServerCidr`** (its `NetworkPolicy` defaults to the fail-closed placeholder `192.0.2.1/32` — without your real Kubernetes API server CIDR, `TokenReview` calls fail and all gated egress blackholes). By default `pki.enabled=true` uses **cert-manager** (and the chart's built-in post-install/post-upgrade hook Job copies `egress-gate-ca` into every namespace listed in `tlsDistributionNamespaces`); set `--set pki.enabled=false` if you manage TLS certificates manually (see [ONBOARDING.md](/docs/ONBOARDING)).
 
 ```bash
 helm upgrade --install egress-gate \

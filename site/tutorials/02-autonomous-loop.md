@@ -13,8 +13,8 @@
 | Role | GitHub App Permissions | Where Credentials Live |
 | :--- | :--- | :--- |
 | **Review Bot** *(from Tutorial 1)* | `Contents: Read`, `Pull requests: Read & write` | K8s Secret (`review-app-pem`) |
-| **Author Bot** *(new)* | `Contents: Read & write`, `Pull requests: Read & write`, `Issues: Read & write` (**no** `Workflows: write`) | K8s Secret (`author-app-pem`) |
-| **Merge Bot** *(new)* | `Contents: Read & write`, `Pull requests: Read & write` | GitHub Actions (`MERGE_BOT_APP_ID` + `MERGE_BOT_PRIVATE_KEY`) |
+| **Author Bot** *(new)* | `Contents: Read & write`, `Pull requests: Read & write` (**no** `Workflows: write`, no `Issues: write`) | K8s Secret (`author-app-pem`) |
+| **Merge Bot** *(new)* | `Contents: Read & write`, `Pull requests: Read & write`, `Issues: Read & write` (so `Closes #N` is honored on automerge), `Actions: Read-only` (used by `agent-sync-prs.yml`) | GitHub Actions (`MERGE_BOT_APP_ID` + `MERGE_BOT_PRIVATE_KEY`) |
 
 Because `author-bot` cannot approve its own PRs, cannot touch `.github/workflows/**`, and cannot merge past your branch ruleset, no single compromised agent run can land unreviewed code on `main`.
 
