@@ -42,7 +42,7 @@ features:
     <div class="ag-card">
       <div>
         <h2>Pod Security &amp; Sidecar Boundary</h2>
-        <p class="ag-muted">Tokens stay isolated in <code>/tokens</code> (read-only to <code>agent</code>, never mounted in <code>runner</code>) and all outbound agent traffic traverses the Envoy egress proxy + <code>NetworkPolicy</code>.</p>
+        <p class="ag-muted">Gateway, session-sink, MCP, and remote build-cache Secrets mount into <code>envoy</code> only (<code>:10001</code>), opt-in <code>--gh-broker</code> removes <code>/tokens</code> from <code>agent</code> completely, and all outbound agent traffic traverses the Envoy egress proxy + <code>NetworkPolicy</code> (and optional <code>1B-Gate</code>).</p>
         <svg class="ag-diagram" viewBox="0 0 640 310" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="agentrunner pod sidecar isolation architecture">
           <rect x="8" y="8" width="624" height="222" rx="12" fill="var(--vp-c-bg)" stroke="var(--vp-c-divider)" stroke-width="1.5" />
           <text x="24" y="32" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="12" font-weight="600">Ephemeral ARC v2 Runner Pod (NetworkPolicy enforced)</text>
