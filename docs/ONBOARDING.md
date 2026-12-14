@@ -205,21 +205,26 @@ dependency. To opt a deployment into dynamic mode
 denial conventions, and topology in
 [ARCHITECTURE.md](ARCHITECTURE.md#egress-modes)), work through this checklist:
 
-- [ ] **Deploy the proctor first (≥ v0.2.0, TLS + required auth).** Dynamic mode
-  has an external
-  prerequisite: the `agentrunner-envoyegress` proctor **v0.2.0 or newer** and
-  the `EgressGrant`
-  CRD (`agentrunner.wrossmorrow.org/v1alpha1`) must be installed in the
-  `agentrunner-egress` namespace (see the sibling repo's
-  [`deploy/README.md`](https://github.com/wrossmorrow/agentrunner-envoyegress/blob/main/deploy/README.md)).
-  v0.2.0 runs the proctor with **TLS + `--auth-mode=required` (TokenReview),
-  no opt-out** — cert-manager-based PKI via `deploy/install-proctor.sh`, or the
-  `charts/envoyegress-proctor` Helm chart. In v0.2.0 the proctor's `:8443`
-  listener is **gRPC-only**: health/metrics moved to `--health-addr` (default
-  `:8080`), so update any proctor probes/scrapes that targeted `:8443`.
-  agentrunner never installs or reads `EgressGrant` itself — the decision-point
-  sidecar only watches the CR in its own namespace, and the decision-point's
-  grant-watch informer fails closed without the CRD.
+- [ ] **Deploy the proctor first (TLS + required auth).** Dynamic mode requires
+  the proctor + `EgressGrant`
+  CRD (`agentrunner.wrossmorrow.org/v1alpha1`) installed in the
+  `agentrunner-egress` namespace. The supported install path is the in-repo
+  [`charts/agentrunner-egress-proctor`](../charts/agentrunner-egress-proctor/README.md)
+  Helm chart: it ships the new-group CRD and runs the proctor with
+  **TLS + `--auth-mode=required` (TokenReview), no opt-out** — set
+  `apiServerCidr` and `tlsDistributionNamespaces` (see the chart README).
+  The sibling [`agentrunner-envoyegress`](https://github.com/wrossmorrow/agentrunner-envoyegress)
+  repo (proctor **v0.2.0 or newer**; cert-manager PKI via its
+  [`deploy/install-proctor.sh`](https://github.com/wrossmorrow/agentrunner-envoyegress/blob/main/deploy/README.md)
+  or its `charts/envoyegress-proctor` chart) remains a **legacy/external**
+  source — before migrating off it (or staying on it), check the
+  EgressGrant API-group upgrade note in [ARCHITECTURE.md](ARCHITECTURE.md)
+  (its own group migration is external to this repo). In v0.2.0 the proctor's
+  `:8443` listener is **gRPC-only**: health/metrics moved to `--health-addr`
+  (default `:8080`), so update any proctor probes/scrapes that targeted
+  `:8443`. agentrunner never installs or reads `EgressGrant` itself — the
+  decision-point sidecar only watches the CR in its own namespace, and the
+  decision-point's grant-watch informer fails closed without the CRD.
 - [ ] **Confirm the proctor CA ConfigMap is distributed.** Each runner
   namespace must carry `ConfigMap/proctor-ca` (key `ca.crt`): v0.2.0's
   decision-point dials the proctor over TLS with that CA pin
@@ -305,6 +310,16 @@ denial conventions, and topology in
   per-deployment SA. Find them with `kubectl get egressgrants -A` and inspect each grant's
   serviceAccount selector; re-issue any naming the old `decision-point` SA (e.g. via the
   `/egress-request` comment flow or `proctor approve`).
+- [ ] **Migrate pre-rename EgressGrants (v0.7.0-era installs only)**: if your
+  grants were created against the old EgressGrant API group (before the
+  controller/render/doctor switched to `agentrunner.wrossmorrow.org/v1alpha1`),
+  they stop matching on upgrade and dynamic hosts fail closed. Follow the
+  "EgressGrant API-group rename" upgrade note in [ARCHITECTURE.md](ARCHITECTURE.md):
+  detect the old-group CRDs, apply the in-repo
+  `charts/agentrunner-egress-proctor/crds/egressgrants.yaml` CRD, re-issue the
+  grants under the new `apiVersion`, roll the dynamic deployments, re-run
+  `agentrunner-doctor` (`k8s.egress_grant_crd` must pass), and only then delete
+  the old CRDs.
 - [ ] **Verify with `agentrunner-doctor`**: with dynamic-mode deployments
   present, the Kubernetes checks
   `k8s.egress_grant_crd` (CRD present — FAIL when missing),

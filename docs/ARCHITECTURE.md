@@ -116,8 +116,9 @@ Dynamic mode adds the **decision-point sidecar** to the Envoy sidecar pair
   `%REQUESTED_SERVER_NAME%` substitution to `-`, which the decision-point
   denies as `EGRESS_HOST_INVALID`. Because the tunnel destination is
   rewritten to `<SNI>:443`, the CONNECT target port is effectively unused.
-- The **decision-point** (the ext_proc server from the sibling
-  [`wrossmorrow/agentrunner-envoyegress`](https://github.com/wrossmorrow/agentrunner-envoyegress)
+- The **decision-point** (the ext_proc server, now maintained in-repo as
+  [`addons/egress-proctor`](../addons/egress-proctor/README.md), originally from
+  the sibling [`wrossmorrow/agentrunner-envoyegress`](https://github.com/wrossmorrow/agentrunner-envoyegress)
   repo) is the only host-policy evaluator: a static `--allow` allowlist plus an
   in-pod informer watch on `EgressGrant` CRs, scoped to the pod's
   `{namespace, serviceAccount}` identity. The render gives each deployment a
@@ -179,15 +180,72 @@ Dynamic mode adds the **decision-point sidecar** to the Envoy sidecar pair
 > legacy loopback TCP listener set
 > `spec.agent.egress.extProcUnixSocket: false` explicitly.
 
+> **Upgrade note (EgressGrant API-group rename)**: the dynamic-mode `EgressGrant`
+> CRD group changed from `egress.agentrunner.dev/v1alpha1` (the group shipped by
+> the external sibling `agentrunner-envoyegress` proctor with v0.7.0) to
+> `agentrunner.wrossmorrow.org/v1alpha1`. The controller, the doctor
+> `k8s.egress_grant_crd` check, the render package's grant-watch Role/RoleBinding,
+> and the in-repo proctor + decision-point (`addons/egress-proctor`,
+> `charts/agentrunner-egress-proctor`) all target **only** the new group now — the
+> old string appears nowhere in the code or templates. Kubernetes treats CRDs in
+> different API groups as distinct resource types (no conversion webhook), so any
+> deployment that followed the v0.7.0-era dynamic-mode docs (sibling-repo proctor
+> with `egress.agentrunner.dev/v1alpha1` EgressGrant CRs) **silently breaks on
+> upgrade**: the old-group CRD/grants stop matching, the decision-points' grant
+> watch sees zero grants, and covered hosts **fail closed**
+> (`EGRESS_HOST_NOT_ALLOWED` / `EGRESS_GRANT_SCOPE_MISMATCH` denials) until the
+> migration completes; `agentrunner doctor` FAILs `k8s.egress_grant_crd` (the
+> old-group CRD does not count). Migration steps:
+>
+> 1. **Detect** old-group resources: `kubectl get crd | grep egressgrants` — if
+>    `egressgrants.egress.agentrunner.dev` exists and
+>    `egressgrants.agentrunner.wrossmorrow.org` does not, migration is required.
+>    Inventory the old grants first: `kubectl get -A egressgrants.egress.agentrunner.dev -o yaml > egressgrants-inventory.yaml`.
+> 2. **Install the new-group CRD**:
+>    `kubectl apply -f charts/agentrunner-egress-proctor/crds/egressgrants.yaml`
+>    (byte-identical to `config/crd/egressgrants.yaml`), or via the
+>    `charts/agentrunner-egress-proctor` Helm install (which ships the same CRD).
+> 3. **Re-issue the grants** under the new group: recreate each inventoried
+>    `EgressGrant` with
+>    `apiVersion: agentrunner.wrossmorrow.org/v1alpha1` (or re-approve via the
+>    proctor escalation / `/egress-request` comment intake). Grant-scope semantics
+>    (`{namespace, serviceAccount}`) are unchanged, so the selectors carry over
+>    as-is — subject to the rc3 SA-prefix rename above if that migration is still
+>    pending.
+> 4. **Confirm the proctor + decision-point identities match the in-repo values**
+>    — group `agentrunner.wrossmorrow.org/v1alpha1` and decision-point image
+>    `ghcr.io/wrossmorrow/agentrunner-egress-decision-point` (the former
+>    sibling `agentrunner-envoyegress-decision-point` artifact). If you are still
+>    running the **sibling** `agentrunner-envoyegress` proctor, its own group
+>    migration is an external dependency this repo cannot verify: check its
+>    release notes and confirm it writes `agentrunner.wrossmorrow.org/v1alpha1`
+>    CRs and publishes the matching image names **before** upgrading, or move to
+>    the in-repo `charts/agentrunner-egress-proctor` so both sides are pinned in
+>    one place.
+> 5. **Roll the dynamic-mode deployments and re-verify**: `agentrunner doctor`
+>    passes `k8s.egress_grant_crd` and the decision-points resolve grants again
+>    (403s stop). Only then delete the old CRD
+>    `kubectl delete crd egressgrants.egress.agentrunner.dev` — that garbage-
+>    collects the stale old-group grants.
+
 ### External proctor prerequisite (dynamic mode only)
 
-The dynamic mode requires an external install of the sibling
-`agentrunner-envoyegress` system — the **proctor and the `EgressGrant` CRD
-(`agentrunner.wrossmorrow.org/v1alpha1`) deployed in the `agentrunner-egress`
-namespace** (see the sibling repo's `deploy/README.md`). The controller's
+Dynamic mode requires a deployed **proctor and the `EgressGrant` CRD
+(`agentrunner.wrossmorrow.org/v1alpha1`) in the `agentrunner-egress`
+namespace**. The supported install path is the in-repo chart
+[`charts/agentrunner-egress-proctor`](../charts/agentrunner-egress-proctor/README.md)
+(`oci://ghcr.io/wrossmorrow/charts/agentrunner-egress-proctor`): it ships the
+new-group CRD, the mandatory TLS + TokenReview configuration, and the CA
+distribution hook (`tlsDistributionNamespaces`). The sibling repo
+[`wrossmorrow/agentrunner-envoyegress`](https://github.com/wrossmorrow/agentrunner-envoyegress)
+remains a **legacy/external** source — its `deploy/README.md` /
+`deploy/install-proctor.sh` still works, but the sibling system's own
+`agentrunner.wrossmorrow.org` group migration is external to this repo (see the
+API-group upgrade note above), so prefer the in-repo chart for new installs and
+upgrade off the sibling path. Either way the controller's
 `--egress-proctor-address` (default
 `agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443`) must point
-at that proctor service. Division of labor:
+at the proctor Service. Division of labor:
 
 - The **decision-point** sidecar only *watches* `EgressGrant` CRs in its own
   namespace (fail closed when the CRD is missing or the grant source errors).
@@ -207,8 +265,9 @@ projected ServiceAccount bearer scoped to the audience
 `--auth-mode=required` on the proctor). Both flags are **required**: v0.2.0
 removed the plaintext fallback, and the decision-point fails at startup without
 the pair. The proctor install distributes the CA per caller namespace via
-`TLS_DISTRIBUTION_NAMESPACES` in `deploy/install-proctor.sh` (or a
-trust-manager Bundle) — every runner namespace must be in that list (the
+`tlsDistributionNamespaces` in `charts/agentrunner-egress-proctor` (or
+`TLS_DISTRIBUTION_NAMESPACES` in the legacy sibling repo's
+`deploy/install-proctor.sh`, or a trust-manager Bundle) — every runner namespace must be in that list (the
 doctor's `k8s.egress_proctor_ca` check FAILs otherwise).
 
 The two credential mounts (`proctor-ca`, `proctor-token`) exist **only** in
