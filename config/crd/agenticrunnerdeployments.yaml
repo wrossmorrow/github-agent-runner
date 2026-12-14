@@ -63,6 +63,18 @@ spec:
                       type: string
                     serviceAccountName:
                       type: string
+                    listenerResources:
+                      description: "Optional override of the resources block rendered on the AutoscalingRunnerSet's spec.listenerTemplate `listener` container (issue #376). Unset, the small fixed default from pkg/render applies (50m/200m CPU, 64Mi/128Mi memory, 64Mi ephemeral-storage). When set, requests/limits pass through verbatim as string maps (toolchain-pass-through style): no defaults are invented and a partially specified block renders as given (on GKE Autopilot the platform fills omitted keys)."
+                      type: object
+                      properties:
+                        requests:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        limits:
+                          type: object
+                          additionalProperties:
+                            type: string
                 toolchainRef:
                   type: object
                   required: [name]

@@ -179,6 +179,16 @@ type RunnerSpec struct {
 	MaxRunners         int    `json:"maxRunners,omitempty"`
 	RunnerImage        string `json:"runnerImage,omitempty"`
 	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+
+	// ListenerResources optionally overrides the resources block rendered on
+	// the ARC v2 AutoscalingRunnerSet's spec.listenerTemplate `listener`
+	// container (e.g. for clusters with different Autopilot machine-family
+	// constraints). Unset, the small fixed default from pkg/render applies.
+	// When set, requests/limits pass through verbatim as map[string]string
+	// (toolchain-pass-through style): no defaults are invented and a
+	// partially specified block renders as given (on GKE Autopilot the
+	// platform fills omitted keys).
+	ListenerResources *ResourceRequirements `json:"listenerResources,omitempty"`
 }
 
 // LocalRef references another resource by name.

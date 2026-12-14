@@ -460,6 +460,26 @@ func boolPtr(v bool) *bool { return &v }
 // which massively over-reserves per runner pod). The agent sidecar is
 // excluded: its resources pass through from the toolchain CRD.
 func TestRenderContainerResources(t *testing.T) {
+	// listenerContainer extracts the fixed `listener` container from the
+	// rendered spec.listenerTemplate (the ARC v2 listener Deployment's pod
+	// template; the injected container is named `listener`).
+	listenerContainer := func(t *testing.T, bundle *Bundle) K8sObject {
+		t.Helper()
+		lt, ok := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["listenerTemplate"].(K8sObject)
+		if !ok {
+			t.Fatalf("missing spec.listenerTemplate: %#v", bundle.AutoscalingRunnerSet["spec"].(K8sObject)["listenerTemplate"])
+		}
+		containers, ok := lt["spec"].(K8sObject)["containers"].([]K8sObject)
+		if !ok || len(containers) != 1 {
+			t.Fatalf("listenerTemplate.spec.containers: expected exactly one container, got %#v", lt["spec"].(K8sObject)["containers"])
+		}
+		c := containers[0]
+		if c["name"] != "listener" {
+			t.Fatalf("listenerTemplate container name = %v, want listener", c["name"])
+		}
+		return c
+	}
+
 	check := func(t *testing.T, name string, c K8sObject, wantReq, wantLim K8sObject) {
 		t.Helper()
 		res, ok := c["resources"].(K8sObject)
@@ -487,6 +507,8 @@ func TestRenderContainerResources(t *testing.T) {
 	wantRunnerLim := K8sObject{"cpu": "1", "memory": "2Gi", "ephemeral-storage": "1Gi"}
 	wantGhAuth := K8sObject{"cpu": "25m", "memory": "32Mi", "ephemeral-storage": "64Mi"}
 	wantGhAuthLim := K8sObject{"cpu": "100m", "memory": "128Mi", "ephemeral-storage": "64Mi"}
+	wantListener := K8sObject{"cpu": "50m", "memory": "64Mi", "ephemeral-storage": "64Mi"}
+	wantListenerLim := K8sObject{"cpu": "200m", "memory": "128Mi", "ephemeral-storage": "64Mi"}
 
 	t.Run("static-mode", func(t *testing.T) {
 		dep, tc := sampleInputs()
@@ -500,6 +522,7 @@ func TestRenderContainerResources(t *testing.T) {
 		check(t, "envoy", sidecarByName(t, podSpec, "envoy"), wantEnvoy, wantEnvoyLim)
 		check(t, "github-auth", sidecarByName(t, podSpec, "github-auth"), wantGhAuth, wantGhAuthLim)
 		check(t, "runner", podSpec["containers"].([]K8sObject)[0], wantRunner, wantRunnerLim)
+		check(t, "listener", listenerContainer(t, bundle), wantListener, wantListenerLim)
 
 		// agent sidecar resources come from the toolchain pass-through, not the
 		// small defaults (no ephemeral-storage in the toolchain spec here).
@@ -526,6 +549,37 @@ func TestRenderContainerResources(t *testing.T) {
 		check(t, "envoy", sidecarByName(t, podSpec, "envoy"), wantEnvoy, wantEnvoyLim)
 		check(t, "github-auth", sidecarByName(t, podSpec, "github-auth"), wantGhAuth, wantGhAuthLim)
 		check(t, "runner", podSpec["containers"].([]K8sObject)[0], wantRunner, wantRunnerLim)
+		check(t, "listener", listenerContainer(t, bundle), wantListener, wantListenerLim)
+	})
+
+	// Pin the per-deployment override (issue #376): spec.runner.listenerResources
+	// replaces the default listener resources block verbatim; each of
+	// requests/limits passes through as map[string]string with no invented
+	// defaults or key validation (toolchain-pass-through contract).
+	t.Run("listener-resources-override", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		dep.Spec.Runner.ListenerResources = &v1alpha1.ResourceRequirements{
+			Requests: map[string]string{"cpu": "100m", "memory": "256Mi"},
+		}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		c := listenerContainer(t, bundle)
+		res, ok := c["resources"].(K8sObject)
+		if !ok {
+			t.Fatalf("listener container missing resources block: %#v", c["resources"])
+		}
+		req, ok := res["requests"].(map[string]string)
+		if !ok || req["cpu"] != "100m" || req["memory"] != "256Mi" || len(req) != 2 {
+			t.Fatalf("listener requests should pass through verbatim, got %#v", res["requests"])
+		}
+		if _, has := res["limits"]; has {
+			t.Fatalf("unset limits must not render a block, got %#v", res["limits"])
+		}
+		if _, has := req["ephemeral-storage"]; has {
+			t.Fatalf("override must not inject the default ephemeral-storage key, got %#v", req)
+		}
 	})
 
 	// Pin the deliberate behavior when the (optional) toolchain resources are

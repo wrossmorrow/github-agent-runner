@@ -2376,6 +2376,36 @@ func buildAutoscalingRunnerSet(
 	// point keeps rest.InClusterConfig().
 	podSpec["enableServiceLinks"] = false
 
+	// ARC v2 natively supports spec.listenerTemplate (the listener
+	// Deployment's pod template; the injected container is named
+	// `listener`). Without an explicit resources block, GKE Autopilot
+	// defaults it to 500m CPU / 2Gi RAM per listener — across a scale-set
+	// of listener Deployments that dwarfs actual usage (measured in
+	// production: 0–1m CPU / 8–9 MiB per listener; see
+	// docs/ONBOARDING.md → "Resource & timeout sizing (GKE Autopilot)").
+	// Fixed and intentionally small (mirroring the runner container's note):
+	// 50m/64Mi satisfies Autopilot's general-purpose minimums and its
+	// 1:1–1:6.5 CPU:memory ratio, with burstable limits. The same block
+	// carries cpu/memory/ephemeral-storage keys as every other helper
+	// container (smallContainerResources).
+	listenerResources := smallContainerResources("50m", "64Mi", "64Mi", "200m", "128Mi", "64Mi")
+	// Per-deployment override (issue #376): spec.runner.listenerResources
+	// replaces the default block's resources verbatim (toolchain-pass-through
+	// style, like the agent sidecar): requests/limits pass through as-is, no
+	// invented defaults, no key validation. Only the resources block is
+	// overridden — the `listener` container name and the rest of the listener
+	// template stay fixed by the render.
+	if lr := dep.Spec.Runner.ListenerResources; lr != nil {
+		res := K8sObject{}
+		if len(lr.Requests) > 0 {
+			res["requests"] = lr.Requests
+		}
+		if len(lr.Limits) > 0 {
+			res["limits"] = lr.Limits
+		}
+		listenerResources = res
+	}
+
 	runnerSpec := K8sObject{
 		"githubConfigUrl":    dep.Spec.Runner.GitHubConfigURL,
 		"runnerScaleSetName": dep.Spec.Runner.RunnerScaleSetName,
@@ -2386,6 +2416,13 @@ func buildAutoscalingRunnerSet(
 				"labels": commonLabels(dep),
 			},
 			"spec": podSpec,
+		},
+		"listenerTemplate": K8sObject{
+			"spec": K8sObject{
+				"containers": []K8sObject{
+					{"name": "listener", "resources": listenerResources},
+				},
+			},
 		},
 	}
 	if dep.Spec.Runner.GitHubConfigSecret != "" {
