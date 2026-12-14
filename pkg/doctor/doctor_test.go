@@ -1057,8 +1057,8 @@ func envoyHealthyMockRunner() *mockRunner {
 			`"mode": "read-only",
           "egress": {"mode": "dynamic"},`, 1),
 	}
-	m.responses["kubectl get crd egressgrants.egress.agentrunner.dev -o name"] = mockResp{
-		stdout: "customresourcedefinition.apiextensions.k8s.io/egressgrants.egress.agentrunner.dev\n",
+	m.responses["kubectl get crd egressgrants.agentrunner.wrossmorrow.org -o name"] = mockResp{
+		stdout: "customresourcedefinition.apiextensions.k8s.io/egressgrants.agentrunner.wrossmorrow.org\n",
 	}
 	// v0.2.0 proctor-dial prerequisite: the proctor-ca ConfigMap with ca.crt
 	// distributed into the runner namespace (k8s.egress_proctor_ca).
@@ -1102,7 +1102,7 @@ func TestRunEnvoyEgressHealthy(t *testing.T) {
 
 func TestRunEnvoyEgressMissingCRDAndCIDRs(t *testing.T) {
 	m := envoyHealthyMockRunner()
-	delete(m.responses, "kubectl get crd egressgrants.egress.agentrunner.dev -o name")
+	delete(m.responses, "kubectl get crd egressgrants.agentrunner.wrossmorrow.org -o name")
 
 	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
 	if err != nil {

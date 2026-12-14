@@ -140,7 +140,7 @@ func TestCRDConvertRepoCRDs(t *testing.T) {
 			t.Errorf("%s: no schemas extracted", e.Name())
 		}
 		for _, s := range schemas {
-			if !strings.HasPrefix(s.Name, "agenticrunner") {
+			if !strings.HasPrefix(s.Name, "agenticrunner") && !strings.HasPrefix(s.Name, "egressgrant") {
 				t.Errorf("%s: unexpected schema name %q", e.Name(), s.Name)
 			}
 		}

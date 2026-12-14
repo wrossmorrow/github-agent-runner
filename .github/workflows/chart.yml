@@ -43,6 +43,7 @@ jobs:
           diff -u config/crd/agenticrunnertoolchains.yaml charts/agentrunner-controller/crds/agenticrunnertoolchains.yaml
           diff -u config/crd/agenticrunnermcpservers.yaml charts/agentrunner-controller/crds/agenticrunnermcpservers.yaml
           diff -u config/crd/agenticrunnerbuildcaches.yaml charts/agentrunner-controller/crds/agenticrunnerbuildcaches.yaml
+          diff -u config/crd/egressgrants.yaml charts/agentrunner-egress-proctor/crds/egressgrants.yaml
           if [ "$TARGET_CHART" = "all" ]; then
             for chart_yaml in charts/*/Chart.yaml; do
               chart_dir="$(dirname "$chart_yaml")"

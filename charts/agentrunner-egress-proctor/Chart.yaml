@@ -1,0 +1,23 @@
+# Chart for the central proctor (addons/egress-proctor/cmd/proctor) install.
+# The decision-point sidecar and Envoy bootstrap are rendered per runner pod
+# by agentrunner-controller when spec.agent.egress.mode is dynamic.
+apiVersion: v2
+name: agentrunner-egress-proctor
+description: >-
+  Central proctor control plane for dynamic agent egress: escalation intake
+  (EgressService/Resolve) as TLS gRPC on :8443 with mandatory TokenReview auth,
+  EgressGrant (agentrunner.wrossmorrow.org/v1alpha1) CR write path, cert-manager
+  PKI, and hardened pod posture. Ships crds/egressgrants.yaml (upgrade CRDs
+  across minor versions with helm show crds | kubectl apply --server-side -f -).
+type: application
+# Chart version. Bump on every chart change; the appVersion tracks the
+# pinned default image tag (release promotion moves image.tag).
+version: 0.1.0
+appVersion: "0.0.0"
+keywords:
+  - egress
+  - envoy
+  - networking
+  - security
+maintainers:
+  - name: wrossmorrow

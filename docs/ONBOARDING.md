@@ -209,7 +209,7 @@ denial conventions, and topology in
   has an external
   prerequisite: the `agentrunner-envoyegress` proctor **v0.2.0 or newer** and
   the `EgressGrant`
-  CRD (`egress.agentrunner.dev/v1alpha1`) must be installed in the
+  CRD (`agentrunner.wrossmorrow.org/v1alpha1`) must be installed in the
   `agentrunner-egress` namespace (see the sibling repo's
   [`deploy/README.md`](https://github.com/wrossmorrow/agentrunner-envoyegress/blob/main/deploy/README.md)).
   v0.2.0 runs the proctor with **TLS + `--auth-mode=required` (TokenReview),

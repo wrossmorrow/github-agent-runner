@@ -36,7 +36,7 @@ controller:
   # strict private block, EGR-05b).
   # Pinned to the smoke-tested v1.40 line (matches render.DefaultEnvoyImage).
   envoyImage: envoyproxy/envoy:v1.40-latest
-  decisionPointImage: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest
+  decisionPointImage: ghcr.io/wrossmorrow/agentrunner-egress-decision-point:latest
   egressProxyPort: 10000
   egressProctorAddress: agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
   # v0.2.0 authenticated decision-point -> proctor dial (--proctor-ca /

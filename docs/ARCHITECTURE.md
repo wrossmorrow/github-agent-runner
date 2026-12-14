@@ -122,7 +122,7 @@ Dynamic mode adds the **decision-point sidecar** to the Envoy sidecar pair
   in-pod informer watch on `EgressGrant` CRs, scoped to the pod's
   `{namespace, serviceAccount}` identity. The render gives each deployment a
   dedicated, deployment-name-prefixed ServiceAccount + namespaced read-only
-  Role/RoleBinding (`get/list/watch` on `egressgrants.egress.agentrunner.dev`)
+  Role/RoleBinding (`get/list/watch` on `egressgrants.agentrunner.wrossmorrow.org`)
   with the projected-token trio mounted only in the decision-point container,
   so multiple dynamic-mode deployments can coexist in one namespace — and the
   grant-scope identity `{namespace, serviceAccount}` is per deployment (each
@@ -183,7 +183,7 @@ Dynamic mode adds the **decision-point sidecar** to the Envoy sidecar pair
 
 The dynamic mode requires an external install of the sibling
 `agentrunner-envoyegress` system — the **proctor and the `EgressGrant` CRD
-(`egress.agentrunner.dev/v1alpha1`) deployed in the `agentrunner-egress`
+(`agentrunner.wrossmorrow.org/v1alpha1`) deployed in the `agentrunner-egress`
 namespace** (see the sibling repo's `deploy/README.md`). The controller's
 `--egress-proctor-address` (default
 `agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443`) must point

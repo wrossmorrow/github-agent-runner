@@ -9,7 +9,7 @@ import (
 )
 
 // The controller renders a namespace-scoped Role for the envoy decision point
-// granting get/list/watch on egressgrants.egress.agentrunner.dev
+// granting get/list/watch on egressgrants.agentrunner.wrossmorrow.org
 // (buildDecisionPointRBAC in pkg/render). Kubernetes' privilege-escalation
 // check rejects any Role whose permissions the creator lacks, so the
 // controller's own ClusterRole must hold the identical rule or every
@@ -22,7 +22,7 @@ type policyRule struct {
 
 func hasEgressGrantWatchRule(rules []policyRule) bool {
 	for _, r := range rules {
-		if len(r.APIGroups) == 1 && r.APIGroups[0] == "egress.agentrunner.dev" &&
+		if len(r.APIGroups) == 1 && r.APIGroups[0] == "agentrunner.wrossmorrow.org" &&
 			len(r.Resources) == 1 && r.Resources[0] == "egressgrants" &&
 			len(r.Verbs) == 3 && r.Verbs[0] == "get" && r.Verbs[1] == "list" && r.Verbs[2] == "watch" {
 			return true
@@ -54,7 +54,7 @@ func TestControllerClusterRoleGrantsEgressGrantWatch(t *testing.T) {
 		}
 		if !hasEgressGrantWatchRule(cr.Rules) {
 			t.Fatalf("config/controller/deployment.yaml ClusterRole lacks a " +
-				"get/list/watch rule on egressgrants.egress.agentrunner.dev; envoy-backend Role " +
+				"get/list/watch rule on egressgrants.agentrunner.wrossmorrow.org; envoy-backend Role " +
 				"creation would be rejected by the RBAC privilege-escalation check")
 		}
 		return
@@ -98,7 +98,7 @@ func TestChartClusterRoleGrantsEgressGrantWatch(t *testing.T) {
 	}
 	if !hasEgressGrantWatchRule(doc.Rules) {
 		t.Fatalf("chart ClusterRole lacks a get/list/watch rule on " +
-			"egressgrants.egress.agentrunner.dev; envoy-backend Role creation would be " +
+			"egressgrants.agentrunner.wrossmorrow.org; envoy-backend Role creation would be " +
 			"rejected by the RBAC privilege-escalation check")
 	}
 }

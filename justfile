@@ -112,16 +112,33 @@ containerize-egress-gate tag="latest":
         -t {{ image_repository }}/{{ image_name_prefix }}-egress-gate:{{ tag }} \
         addons/egress-gate
 
+# run formatting, static, build, and test checks for the optional egress-proctor add-on
+check-egress-proctor:
+    cd addons/egress-proctor && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
+
+# build the optional egress-proctor control-plane image
+containerize-egress-proctor tag="latest":
+    docker build -f addons/egress-proctor/Dockerfile --target proctor \
+        -t {{ image_repository }}/{{ image_name_prefix }}-egress-proctor:{{ tag }} \
+        addons/egress-proctor
+
+# build the optional egress-decision-point sidecar image
+containerize-egress-decision-point tag="latest":
+    docker build -f addons/egress-proctor/Dockerfile --target decision-point \
+        -t {{ image_repository }}/{{ image_name_prefix }}-egress-decision-point:{{ tag }} \
+        addons/egress-proctor
+
 # run formatting, static, build, and test checks for the vendored egresswire module (copied from agentrunner-envoyegress v0.2.2)
 check-egresswire:
     cd pkg/egresswire && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
 
-# copy canonical CRDs into the Helm chart crds/ directory
+# copy canonical CRDs into the Helm chart crds/ directories
 sync-chart-crds:
     cp config/crd/agenticrunnerdeployments.yaml charts/agentrunner-controller/crds/agenticrunnerdeployments.yaml
     cp config/crd/agenticrunnertoolchains.yaml charts/agentrunner-controller/crds/agenticrunnertoolchains.yaml
     cp config/crd/agenticrunnermcpservers.yaml charts/agentrunner-controller/crds/agenticrunnermcpservers.yaml
     cp config/crd/agenticrunnerbuildcaches.yaml charts/agentrunner-controller/crds/agenticrunnerbuildcaches.yaml
+    cp config/crd/egressgrants.yaml charts/agentrunner-egress-proctor/crds/egressgrants.yaml
 
 # cut a tagged release off main with pinned reusable-workflow refs (dry-run by default; pass --push to tag and push)
 release version *args="":
