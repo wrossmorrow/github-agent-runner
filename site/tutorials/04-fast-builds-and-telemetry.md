@@ -184,6 +184,10 @@ Reference it from your `AgenticRunnerDeployment`s:
 
 `agentrunner-controller` automatically adds the `NetworkPolicy` rule to `build-cache:8080`, adds `bazel-remote.build-cache.svc` to `NO_PROXY`, and injects `GOCACHEPROG` on `agent`.
 
+::: warning Restricting writes from untrusted PR code
+Without `--htpasswd_file`, `bazel-remote` accepts unauthenticated `PUT`s from any pod in `actions-runners` — including `readOnly: true` review pods executing untrusted PR code (`--read-only` on `gocacheprog` only stops the Go cache client itself from writing, not arbitrary code in the pod from sending a `PUT` directly to `bazel-remote` to poison action-cache entries). In production, enable `--htpasswd_file` together with `--allow_unauthenticated_reads` on `bazel-remote` and configure `authSecretRef` + `authScheme: basic` above: review pods keep unauthenticated `GET` access, while writes are confined to read-write author pods whose credentials are injected exclusively by Envoy (`:10001`).
+:::
+
 ### Step 1.3: Check Cache Hit Rates
 
 Port-forward `:8080` and inspect `/status` after a couple of runs:
