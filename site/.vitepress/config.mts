@@ -43,31 +43,31 @@ export default defineConfig({
     logo: '/logo.svg',
 
     nav: [
-      { text: 'Tutorials', link: '/tutorials/00-prerequisites' },
       { text: 'Quickstart', link: '/guide/quickstart' },
       { text: 'Deploy', link: '/guide/deploy' },
       { text: 'Autonomous Loop', link: '/guide/autonomous-loop' },
+      { text: 'Tutorials', link: '/tutorials/00-prerequisites' },
       { text: 'Docs', link: '/docs/REUSABLE_WORKFLOWS' },
       { text: 'GitHub', link: 'https://github.com/wrossmorrow/github-agent-runner' },
     ],
 
     sidebar: [
       {
-        text: 'Tutorials (Start Here)',
+        text: 'Guide',
+        items: [
+          { text: 'Quickstart', link: '/guide/quickstart' },
+          { text: 'Deploying to Kubernetes', link: '/guide/deploy' },
+          { text: 'Autonomous Loop', link: '/guide/autonomous-loop' },
+        ],
+      },
+      {
+        text: 'Tutorials',
         items: [
           { text: '0. Prerequisites & Cluster Setup', link: '/tutorials/00-prerequisites' },
           { text: '1. Your First PR Review Bot', link: '/tutorials/01-first-review-bot' },
           { text: '2. Turn On the Autonomous Loop', link: '/tutorials/02-autonomous-loop' },
           { text: '3. Production Security Hardening', link: '/tutorials/03-production-security' },
           { text: '4. Fast Builds & Telemetry', link: '/tutorials/04-fast-builds-and-telemetry' },
-        ],
-      },
-      {
-        text: 'Guide',
-        items: [
-          { text: 'Quickstart', link: '/guide/quickstart' },
-          { text: 'Deploying to Kubernetes', link: '/guide/deploy' },
-          { text: 'Autonomous Loop', link: '/guide/autonomous-loop' },
         ],
       },
       {
