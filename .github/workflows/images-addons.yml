@@ -136,6 +136,7 @@ jobs:
               build_egress_gate=true
               build_egress_proctor=true
               build_egress_decision_point=true
+              build_mcp_gateway=true
               build_egress_sink=true
               build_config_validator_mcp=true
             fi
