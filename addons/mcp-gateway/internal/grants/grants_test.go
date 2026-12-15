@@ -2,16 +2,19 @@ package grants
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 var testNow = time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
@@ -364,24 +367,170 @@ func TestEnsurePending(t *testing.T) {
 		}
 	})
 
-	t.Run("approved CRs are not reused", func(t *testing.T) {
-		// A pending escalation with the same deterministic name is already
-		// in a terminal (approved) state: Create collides with the
-		// existing CR, which must be returned as-is rather than duplicated.
+	// The reopen/terminal cases pin the Escalator clock to testNow so the
+	// lapse decision is deterministic regardless of wall time.
+	fixedNow := func(dyn2 *dynamicfake.FakeDynamicClient) *Escalator {
+		esc2 := NewEscalator(dyn2, time.Hour, nil)
+		esc2.now = func() time.Time { return testNow }
+		return esc2
+	}
+
+	t.Run("lapsed approved CR at the deterministic name is reopened", func(t *testing.T) {
+		// A request→approve→expire cycle must not wedge the tuple: the
+		// lapsed approved CR (terminal, un-approvable again) is deleted and
+		// a fresh pending CR is committed under the same name.
 		existingName := pendingCRName(req.Tool, "runners", "arc-runner")
-		approved := testGrantObj(t, "runners", "approved-one", nil)
+		lapsed := testGrantObj(t, "runners", "lapsed", func(o map[string]any) {
+			specMap(o)["approvedAt"] = testNow.Add(-5 * time.Hour).Format(time.RFC3339)
+			specMap(o)["ttl"] = "4h" // expiry = approvedAt+4h < testNow
+		})
+		lapsed.SetName(existingName)
+		dyn2 := newFakeDyn(t, lapsed)
+		ref, created, err := fixedNow(dyn2).EnsurePending(context.Background(), req)
+		if err != nil {
+			t.Fatalf("EnsurePending: %v", err)
+		}
+		if !created {
+			t.Fatal("a lapsed approved CR must be reopened with a fresh pending CR")
+		}
+		if ref != "runners/"+existingName {
+			t.Errorf("ref = %q, want the reopened CR at the deterministic name", ref)
+		}
+		got, err := dyn2.Resource(toolGrantGVR).Namespace("runners").Get(context.Background(), existingName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("Get reopened CR: %v", err)
+		}
+		state, _, _ := unstructured.NestedString(got.Object, "spec", "state")
+		if state != "" && state != "pending" {
+			t.Errorf("reopened CR state = %q, want pending", state)
+		}
+	})
+
+	t.Run("denied CR at the deterministic name is terminal: never reused or recreated", func(t *testing.T) {
+		// Denial is terminal: the request fails closed instead of reporting
+		// the denied CR as a pending approval target (which could never be
+		// approved) or delete-and-recreating the denial.
+		existingName := pendingCRName(req.Tool, "runners", "arc-runner")
+		denied := testGrantObj(t, "runners", "denied", func(o map[string]any) {
+			spec := specMap(o)
+			delete(spec, "approvedBy")
+			delete(spec, "approvedAt")
+			spec["state"] = "denied"
+		})
+		denied.SetName(existingName)
+		dyn2 := newFakeDyn(t, denied)
+		ref, created, err := fixedNow(dyn2).EnsurePending(context.Background(), req)
+		if err == nil {
+			t.Fatal("a denied CR must fail the request closed, never be reused as pending")
+		}
+		if created || ref != "" {
+			t.Errorf("created=%v ref=%q, want no create and no ref", created, ref)
+		}
+		list, err := dyn2.Resource(toolGrantGVR).Namespace("runners").List(context.Background(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list.Items) != 1 || list.Items[0].GetName() != existingName {
+			t.Fatalf("denied CR must not be deleted or fanned out: %+v", list.Items)
+		}
+		state, _, _ := unstructured.NestedString(list.Items[0].Object, "spec", "state")
+		if state != "denied" {
+			t.Errorf("state = %q, want denied (denials are terminal)", state)
+		}
+	})
+
+	t.Run("in-TTL approved CR at the deterministic name is never reported as pending", func(t *testing.T) {
+		// An active approved grant is terminal: it must not be deleted and
+		// must not be handed back as the pending approval target.
+		existingName := pendingCRName(req.Tool, "runners", "arc-runner")
+		approved := testGrantObj(t, "runners", "approved-one", nil) // approvedAt -1h, ttl 4h: in TTL at testNow
 		approved.SetName(existingName)
 		dyn2 := newFakeDyn(t, approved)
-		esc2 := NewEscalator(dyn2, time.Hour, nil)
-		ref, created, err := esc2.EnsurePending(context.Background(), req)
+		ref, created, err := fixedNow(dyn2).EnsurePending(context.Background(), req)
+		if err == nil {
+			t.Fatal("an approved CR must never be handed back as the pending approval target")
+		}
+		if created || ref != "" {
+			t.Errorf("created=%v ref=%q, want no create and no ref", created, ref)
+		}
+		// The active grant must survive untouched.
+		if _, err := dyn2.Resource(toolGrantGVR).Namespace("runners").Get(context.Background(), existingName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("active approved CR must not be deleted: %v", err)
+		}
+	})
+
+	t.Run("reopen delete conflict fails closed", func(t *testing.T) {
+		// A concurrent mutation makes the lapse decision stale: never
+		// destroy the changed state; fail the request instead of
+		// reporting a terminal CR as pending.
+		existingName := pendingCRName(req.Tool, "runners", "arc-runner")
+		lapsed := testGrantObj(t, "runners", "lapsed", func(o map[string]any) {
+			specMap(o)["approvedAt"] = testNow.Add(-5 * time.Hour).Format(time.RFC3339)
+			specMap(o)["ttl"] = "4h"
+		})
+		lapsed.SetName(existingName)
+		dyn2 := newFakeDyn(t, lapsed)
+		dyn2.PrependReactor("delete", "toolgrants", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewConflict(toolGrantGVR.GroupResource(), existingName, errors.New("concurrent mutation"))
+		})
+		ref, created, err := fixedNow(dyn2).EnsurePending(context.Background(), req)
+		if err == nil {
+			t.Fatal("a conflicting reopen must fail closed")
+		}
+		if created || ref != "" {
+			t.Errorf("created=%v ref=%q, want no create and no ref", created, ref)
+		}
+	})
+
+	t.Run("create race with a concurrent pending CR reuses the winner", func(t *testing.T) {
+		// Deterministic-name race: a concurrent identical request wins the
+		// create first; the pending winner is reused, not re-created.
+		existingName := pendingCRName(req.Tool, "runners", "arc-runner")
+		dyn2 := newFakeDyn(t)
+		winner := pendingCR(req, "arc-runner", []string{req.Tool}, time.Hour)
+		dyn2.PrependReactor("create", "toolgrants", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if err := dyn2.Tracker().Create(toolGrantGVR, winner, "runners"); err != nil {
+				return true, nil, err
+			}
+			return false, nil, nil // let the outer Create collide with the winner
+		})
+		ref, created, err := fixedNow(dyn2).EnsurePending(context.Background(), req)
 		if err != nil {
 			t.Fatalf("EnsurePending: %v", err)
 		}
 		if created {
-			t.Error("must not create over an existing CR with the same name")
+			t.Fatal("the racing winner must be reused, not reported as created")
 		}
 		if ref != "runners/"+existingName {
-			t.Errorf("ref = %q, want the existing CR ref", ref)
+			t.Errorf("ref = %q, want the winner's ref", ref)
+		}
+	})
+
+	t.Run("create race with a terminal CR never hands it back as pending", func(t *testing.T) {
+		// An operator's denial lands in the create race window: the
+		// AlreadyExists branch must not hand the terminal CR back as the
+		// approvable request.
+		existingName := pendingCRName(req.Tool, "runners", "arc-runner")
+		dyn2 := newFakeDyn(t)
+		terminal := testGrantObj(t, "runners", "terminal", func(o map[string]any) {
+			spec := specMap(o)
+			delete(spec, "approvedBy")
+			delete(spec, "approvedAt")
+			spec["state"] = "denied"
+		})
+		terminal.SetName(existingName)
+		dyn2.PrependReactor("create", "toolgrants", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if err := dyn2.Tracker().Create(toolGrantGVR, terminal, "runners"); err != nil {
+				return true, nil, err
+			}
+			return false, nil, nil
+		})
+		ref, created, err := fixedNow(dyn2).EnsurePending(context.Background(), req)
+		if err == nil {
+			t.Fatal("a terminal CR that wins the race must never be reported as pending")
+		}
+		if created || ref != "" {
+			t.Errorf("created=%v ref=%q, want no create and no ref", created, ref)
 		}
 	})
 
@@ -506,6 +655,11 @@ func TestGateAllowAndDeny(t *testing.T) {
 		d := g.Check(context.Background(), "runners", "arc-runner", "pod-1", "config-validator__validate")
 		if d.Allowed || d.GrantRef != "" {
 			t.Fatalf("decision = %+v, want bare denial", d)
+		}
+		// The wire reason must not leak internal client-go error details
+		// (they go to the server log only).
+		if strings.Contains(d.Reason, "DeadlineExceeded") || strings.Contains(d.Reason, "context deadline exceeded") {
+			t.Errorf("denial reason leaks internal error details: %q", d.Reason)
 		}
 	})
 }

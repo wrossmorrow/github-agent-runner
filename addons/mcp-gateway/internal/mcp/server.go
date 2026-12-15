@@ -7,8 +7,11 @@
 // Enforcement model (all fail closed):
 //   - tools/list shows only the aggregated tools matching the caller's
 //     verified (namespace, serviceAccount) ACL globs, minus any tool
-//     gated behind requireGrantTools (dynamic grants land in a later
-//     issue; until then such tools are neither listed nor callable).
+//     gated behind requireGrantTools: grant-gated tools are
+//     deliberately never listed (their availability depends on live
+//     approval state, which listing cannot reflect); callers discover
+//     them through tools/call, whose structured denial names the pending
+//     ToolGrant CR.
 //   - tools/call re-checks the ACL statically, enforces the
 //     requireGrantTools gate through the configured GrantGate (an
 //     approved, in-TTL ToolGrant CR allows the call; otherwise the
@@ -311,7 +314,8 @@ func (s *Server) handleToolsList(w http.ResponseWriter, ctx context.Context, req
 // no tools (fail-open per upstream, never inventing tools) instead of
 // failing the aggregate. Tools are namespaced "<server>__<tool>",
 // filtered to the caller's ACL globs, and grant-gated tools are
-// excluded until dynamic grants land.
+// deliberately excluded (see the package doc: listing cannot reflect
+// live approval state, so callers discover them via tools/call).
 func (s *Server) aggregateTools(ctx context.Context, caller Caller) []toolDef {
 	type result struct {
 		tools []toolDef

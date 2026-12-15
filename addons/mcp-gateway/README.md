@@ -93,8 +93,12 @@ loading, and health/metrics plumbing (issues #382, #383, #385).
   watch errors, malformed CRs, pending/denied/expired/deleted grants all
   deny — the cache is never an authority. Denied grant-gated calls are
   recorded as pending `ToolGrant` CRs (create-or-reuse per
-  {namespace, serviceAccount, tools}), and with `--approval-wait` the
-  denial blocks (polling the cache) until an approver flips the CR.
+  {namespace, serviceAccount, tools}; a lapsed approved CR is reopened,
+  a denial is terminal), and with `--approval-wait` the denial blocks
+  (polling the cache) until an approver flips the CR. Note: grant-gated
+  tools are deliberately never shown in `tools/list` — even after
+  approval — because listing cannot reflect live approval state;
+  callers discover them through `tools/call`.
 - **`internal/healthz`**: plain-HTTP operational listener serving
   `/healthz` and Prometheus `/metrics`, fully separate from the
   authenticated MCP listener.

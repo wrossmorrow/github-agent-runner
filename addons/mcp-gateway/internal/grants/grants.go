@@ -21,7 +21,11 @@
 //     cache cannot honor a revoked grant for a moment.
 //   - The pending-CR write path is create-or-reuse: a denied call records
 //     (or reuses) one pending ToolGrant per {namespace, serviceAccount,
-//     tools} so repeat denials do not fan out CRs.
+//     tools} so repeat denials do not fan out CRs. Terminal CRs are never
+//     misreported as the pending approval target: a lapsed approved CR is
+//     reopened (resourceVersion-preconditioned delete + fresh commit,
+//     mirroring egress-proctor's intake), while a denial is terminal and
+//     is never delete-and-recreated.
 //
 // The watched objects are read as unstructured (no generated typeset): the
 // dynamic informer keeps the diff small, and the conversion re-validates
@@ -329,6 +333,8 @@ type Escalator struct {
 	dyn        dynamic.Interface
 	logger     *slog.Logger
 	pendingTTL time.Duration
+	// now supplies the clock the lapse check runs against (tests pin it).
+	now func() time.Time
 }
 
 // NewEscalator builds an Escalator over a dynamic client. pendingTTL is
@@ -341,17 +347,25 @@ func NewEscalator(dyn dynamic.Interface, pendingTTL time.Duration, logger *slog.
 	if pendingTTL <= 0 || pendingTTL > maxTTL {
 		pendingTTL = DefaultPendingTTL
 	}
-	return &Escalator{dyn: dyn, logger: logger, pendingTTL: pendingTTL}
+	return &Escalator{dyn: dyn, logger: logger, pendingTTL: pendingTTL, now: time.Now}
 }
 
 // EnsurePending creates (or reuses) a pending ToolGrant CR for req and
 // returns its reference ("namespace/name") and whether it was created.
 // Reuse semantics: an existing pending CR in the same namespace with the
 // same scope.serviceAccount and an identical spec.tools list is returned
-// as-is, so repeat denials for the same tool never fan out CRs. The
-// created CR carries the caller's provenance: requestedBy
-// "system:serviceaccount:<ns>:<sa>" (plus the pod), the reason, and the
-// single denied tool name.
+// as-is, so repeat denials for the same tool never fan out CRs.
+//
+// A CR holding the deterministic name is only ever handed back while it
+// is actually pending — a terminal CR (denied, or approved) must never be
+// misreported as the pending approval target, which would wedge the
+// escalation lifecycle for the tuple (Gate would wait on a transition
+// that cannot happen). Mirroring egress-proctor's intake, a lapsed
+// approved CR is reopened (resourceVersion-preconditioned delete followed
+// by a fresh pending commit), while a denied CR is terminal and is never
+// delete-and-recreated. The created CR carries the caller's provenance:
+// requestedBy "system:serviceaccount:<ns>:<sa>" (plus the pod), the
+// reason, and the single denied tool name.
 func (e *Escalator) EnsurePending(ctx context.Context, req PendingRequest) (string, bool, error) {
 	if strings.TrimSpace(req.Namespace) == "" || strings.TrimSpace(req.Tool) == "" {
 		return "", false, errors.New("grants: namespace and tool are required to record a grant request")
@@ -370,12 +384,29 @@ func (e *Escalator) EnsurePending(ctx context.Context, req PendingRequest) (stri
 		}
 	}
 
+	// Clear the deterministic-name slot first: a lapsed approved CR is
+	// reopened, a denial is terminal, and an in-TTL approved CR is never
+	// deleted or misreported.
+	name := pendingCRName(req.Tool, req.Namespace, sa)
+	reuseRef, proceed, err := e.reclaimSlot(ctx, req.Namespace, name)
+	if err != nil {
+		return "", false, err
+	}
+	if !proceed {
+		return reuseRef, false, nil
+	}
+
 	obj := pendingCR(req, sa, tools, e.pendingTTL)
 	if _, err := e.dyn.Resource(toolGrantGVR).Namespace(req.Namespace).Create(ctx, obj, metav1.CreateOptions{}); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			// Deterministic-name race with a concurrent identical request:
-			// reuse the existing CR rather than failing the denial path.
+			// reuse the existing CR only while it is actually pending.
+			// A terminal CR (denied, or approved but lapsed) must never be
+			// handed back as the approvable request.
 			if existing, getErr := e.dyn.Resource(toolGrantGVR).Namespace(req.Namespace).Get(ctx, obj.GetName(), metav1.GetOptions{}); getErr == nil {
+				if !isPending(existing) {
+					return "", false, fmt.Errorf("grants: ToolGrant %s already exists in terminal state; delete it to re-request", Ref(existing))
+				}
 				return Ref(existing), false, nil
 			}
 			return "", false, fmt.Errorf("grants: creating pending ToolGrant %s/%s: %w (and re-reading the existing CR failed)", req.Namespace, obj.GetName(), err)
@@ -383,6 +414,102 @@ func (e *Escalator) EnsurePending(ctx context.Context, req PendingRequest) (stri
 		return "", false, fmt.Errorf("grants: creating pending ToolGrant: %w", err)
 	}
 	return Ref(obj), true, nil
+}
+
+// reclaimSlot inspects the CR holding the deterministic name and decides
+// whether a fresh pending CR may be committed there. It returns
+// (reuseRef, proceed, err): proceed=true means the caller should commit a
+// fresh pending CR; otherwise reuseRef names the CR to report (only ever
+// a pending one). On error the escalation path is failed closed — no CR
+// is created and no terminal CR is ever reported as the pending approval
+// target.
+func (e *Escalator) reclaimSlot(ctx context.Context, ns, name string) (reuseRef string, proceed bool, err error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		existing, gerr := e.dyn.Resource(toolGrantGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+		if gerr != nil {
+			if apierrors.IsNotFound(gerr) {
+				return "", true, nil
+			}
+			return "", false, fmt.Errorf("grants: reading ToolGrant %s/%s: %w", ns, name, gerr)
+		}
+		switch {
+		case isPending(existing):
+			return Ref(existing), false, nil
+		case isDenied(existing):
+			// Terminal denied state: this tuple's escalation was explicitly
+			// rejected — it is NOT a lapse and must never be
+			// delete-and-recreated (that would re-open the escalation path
+			// forever). Only an approver creating a fresh grant can re-open it.
+			return "", false, fmt.Errorf("grants: ToolGrant %s was denied: denials are terminal and are never reopened by a re-request", Ref(existing))
+		}
+		lapsed, decidable := e.grantLapsed(existing)
+		switch {
+		case !decidable:
+			// Fail safe: never delete an approved record whose lapse cannot
+			// be established, and never reuse it as the pending request.
+			return "", false, fmt.Errorf("grants: ToolGrant %s is approved but its expiry is undecidable; refusing to delete or reuse it as a pending request", Ref(existing))
+		case !lapsed:
+			// A live approved grant: deleting it would destroy an active
+			// grant, and reporting it as pending approval would be a lie.
+			return "", false, fmt.Errorf("grants: ToolGrant %s is an active approved grant, not a pending request; delete it to re-request", Ref(existing))
+		}
+		// Approved but lapsed: enforcement denies and no one will approve
+		// this record again, so reusing it would permanently wedge
+		// re-escalation for this tuple. Delete it (resourceVersion
+		// precondition: a concurrent mutation — e.g. a re-approval — makes
+		// the lapse decision stale, so re-read instead of destroying the
+		// changed state) and commit a fresh pending escalation.
+		e.logger.Info("deleting lapsed approved ToolGrant to re-open escalation path",
+			slog.String("ref", Ref(existing)))
+		if derr := e.deleteWithResourceVersion(ctx, ns, name, existing.GetResourceVersion()); derr != nil {
+			if apierrors.IsConflict(derr) {
+				continue // the CR changed under us; re-read and re-decide
+			}
+			return "", false, fmt.Errorf("grants: deleting lapsed approved ToolGrant %s: %w", Ref(existing), derr)
+		}
+		return "", true, nil
+	}
+	return "", false, fmt.Errorf("grants: ToolGrant %s/%s changed concurrently while re-opening; retry", ns, name)
+}
+
+// deleteWithResourceVersion deletes the CR only if its resourceVersion
+// still matches what was observed (an empty observed RV deletes without a
+// precondition: there is nothing to guard).
+func (e *Escalator) deleteWithResourceVersion(ctx context.Context, ns, name, resourceVersion string) error {
+	opts := metav1.DeleteOptions{}
+	if resourceVersion != "" {
+		opts.Preconditions = &metav1.Preconditions{ResourceVersion: &resourceVersion}
+	}
+	err := e.dyn.Resource(toolGrantGVR).Namespace(ns).Delete(ctx, name, opts)
+	if err != nil && apierrors.IsNotFound(err) {
+		return nil // already gone: the slot is free
+	}
+	return err
+}
+
+// grantLapsed reports whether an approved CR's grant has lapsed
+// (now >= approvedAt + spec.ttl). The second result is false when the
+// expiry cannot be established (missing or malformed approvedAt/ttl): an
+// undecidable lapse must never trigger a delete (fail safe — never destroy
+// a record whose lapse cannot be established).
+func (e *Escalator) grantLapsed(u *unstructured.Unstructured) (lapsed, decidable bool) {
+	ttlRaw, found, err := unstructured.NestedString(u.Object, "spec", "ttl")
+	if err != nil || !found {
+		return false, false
+	}
+	ttl, err := time.ParseDuration(ttlRaw)
+	if err != nil || ttl <= 0 {
+		return false, false
+	}
+	approvedAtRaw, _, err := unstructured.NestedString(u.Object, "spec", "approvedAt")
+	if err != nil {
+		return false, false
+	}
+	approvedAt, err := time.Parse(time.RFC3339, approvedAtRaw)
+	if err != nil {
+		return false, false
+	}
+	return !e.now().Before(approvedAt.Add(ttl)), true
 }
 
 // Ref returns the canonical CR reference "namespace/name" used in
@@ -443,6 +570,17 @@ func isPending(u *unstructured.Unstructured) bool {
 		return false
 	}
 	return state == "" || state == "pending"
+}
+
+// isDenied reports whether the CR has been explicitly denied
+// (spec.state == "denied"). Denial is terminal and is never reopened by a
+// re-request.
+func isDenied(u *unstructured.Unstructured) bool {
+	state, _, err := unstructured.NestedString(u.Object, "spec", "state")
+	if err != nil {
+		return false
+	}
+	return state == "denied"
 }
 
 // sameScope reports whether the CR's scope.serviceAccount matches the
@@ -565,9 +703,12 @@ func (g *Gate) Check(ctx context.Context, namespace, serviceAccount, pod, tool s
 		Tool:           tool,
 	})
 	if err != nil {
+		// Detailed cause (API resource names, gateway identity, RBAC
+		// messages) goes to the server log only; callers get a generic
+		// reason, matching the gateway's convention elsewhere.
 		g.logger.Warn("grant request could not be recorded",
 			slog.String("namespace", namespace), slog.String("tool", tool), slog.String("error", err.Error()))
-		return Decision{Reason: "tool call denied: the pending grant request could not be recorded (" + err.Error() + ")"}
+		return Decision{Reason: "tool call denied: the pending grant request could not be recorded"}
 	}
 	if !created {
 		g.logger.Info("reused pending ToolGrant for denied call",
