@@ -69,8 +69,10 @@ kubectl apply -f addons/config-validator-mcp/deploy/mcpserver.yaml
 | `validateTimeout` | `5s` | `--validate-timeout`: per-invocation validator timeout. `""` omits the flag. |
 | `envoyBinDir` | `/usr/local/bin` | `CONFIG_VALIDATOR_ENVOY_BIN_DIR`: directory of baked versioned envoy binaries. |
 | `envoyBin` | `""` | Optional `ENVOY_BIN` override forcing every envoy validation onto one binary. |
-| `peerNamespaceLabelKey` | `agentrunner.io/config-validator-peers` | Namespace label admitting runner pods (NetworkPolicy ingress `namespaceSelector`). Required. |
-| `peerNamespaceLabelValue` | `"true"` | Namespace label value. Required. |
+| `peerNamespaceLabelKey` | `agentrunner.io/config-validator-peers` | Namespace label admitting runner pods (NetworkPolicy ingress `namespaceSelector`). Required unless `gatewayIngress` selects the gateway-exclusive shape. |
+| `peerNamespaceLabelValue` | `"true"` | Namespace label value. Required unless `gatewayIngress` selects the gateway-exclusive shape. |
+| `gatewayIngress.namespaceSelector` | `{}` | Optional: namespace label selector of the mcp-gateway namespace (e.g. `kubernetes.io/metadata.name: mcp-gateway`). With `gatewayIngress.podSelector` both non-empty, :8080 ingress is restricted EXCLUSIVELY to those gateway pods (the default runner-pod peer rule is replaced). Setting only one of the two fails the render; unset (default) = unchanged behavior. |
+| `gatewayIngress.podSelector` | `{}` | Optional: pod label selector of the mcp-gateway pods (e.g. `app.kubernetes.io/name: mcp-gateway`). See `gatewayIngress.namespaceSelector`. |
 | `authToken.existingSecret` | `""` | **Existing** Secret holding the bearer token for `/mcp` (mounted at `/etc/config-validator-mcp/auth/token`, wired to `--auth-token-file`). The kubelet writes Secret files root:root; the pod's `fsGroup: 65532` plus `defaultMode: 0440` makes the token group-readable by the nonroot container user. Never inline the token in values. `""` = no auth (default). |
 | `authToken.key` | `token` | Secret key holding the token (matches `AgenticRunnerMCPServer.spec.authSecretRef` semantics). |
 | `podAnnotations` / `nodeSelector` / `tolerations` | `{}` / `{}` / `[]` | Pod template passthroughs. |
@@ -89,7 +91,9 @@ kubectl apply -f addons/config-validator-mcp/deploy/mcpserver.yaml
   `app.kubernetes.io/managed-by: agentrunner` podSelector with the
   peer-namespace `namespaceSelector`; `egress: []` — strictly zero egress
   (not parameterized; the workload never needs DNS, the API, or the
-  internet).
+  internet). With `gatewayIngress` set (both selectors), the ingress rule
+  instead admits exclusively the mcp-gateway pods and replaces the default
+  runner-pod rule (issue #387); `egress: []` is unchanged either way.
 
 ## Verifying locally
 

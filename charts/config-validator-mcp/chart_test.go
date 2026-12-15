@@ -129,6 +129,19 @@ func TestValuesDefaults(t *testing.T) {
 	if auth == nil {
 		t.Fatal("values.yaml missing authToken block")
 	}
+	// Optional gateway-exclusive ingress selector defaults to empty maps:
+	// the default render is unchanged (issue #387).
+	gwIngress, _ := v["gatewayIngress"].(map[string]any)
+	if gwIngress == nil {
+		t.Fatal("values.yaml missing gatewayIngress block")
+	}
+	for _, key := range []string{"namespaceSelector", "podSelector"} {
+		if got, ok := gwIngress[key]; !ok {
+			t.Errorf("values.yaml missing gatewayIngress.%s", key)
+		} else if m, ok := got.(map[string]any); !ok || len(m) != 0 {
+			t.Errorf("gatewayIngress.%s default = %v, want empty map", key, got)
+		}
+	}
 	if s := toString(auth["existingSecret"]); s != "" {
 		t.Errorf("authToken.existingSecret default = %q, want empty (auth off by default)", s)
 	}
@@ -166,6 +179,8 @@ func TestTemplateGuards(t *testing.T) {
 		"namespaceSelector:",
 		".Values.peerNamespaceLabelKey",
 		".Values.peerNamespaceLabelValue",
+		".Values.gatewayIngress.namespaceSelector",
+		".Values.gatewayIngress.podSelector",
 		`include "config-validator-mcp.mcpPort"`,
 		"egress: []",
 	} {
@@ -539,6 +554,77 @@ func TestRenderAuthToken(t *testing.T) {
 // were free-form values while ports/probes/Service/NetworkPolicy were
 // hardcoded: the whole port wiring must follow the addr values so a
 // non-default port cannot silently blackhole.
+// TestRenderGatewayIngress guards the issue-#387 optional ingress peer
+// selector: with gatewayIngress.namespaceSelector AND podSelector both set,
+// the NetworkPolicy admits :8080 exclusively from the mcp-gateway pods
+// (the default runner-pod peer rule is replaced) and the render does NOT
+// require the peer-namespace label pair. Unset keeps the default render
+// byte-identical; a half-configured selector fails the render.
+func TestRenderGatewayIngress(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	docs := renderDocs(t,
+		"--set-json", `gatewayIngress.namespaceSelector={"kubernetes.io/metadata.name":"mcp-gateway"}`,
+		"--set-json", `gatewayIngress.podSelector={"app.kubernetes.io/name":"mcp-gateway"}`,
+		// The peer-namespace pair is emptied too: gateway-exclusive mode must
+		// not require it (no fail when the default rule is not rendered).
+		"--set", "peerNamespaceLabelKey=", "--set", "peerNamespaceLabelValue=")
+
+	np, ok := docs["NetworkPolicy/config-validator-mcp"]
+	if !ok {
+		t.Fatal("missing NetworkPolicy/config-validator-mcp")
+	}
+	spec := np["spec"].(map[string]any)
+	ingress, _ := spec["ingress"].([]any)
+	if len(ingress) != 1 {
+		t.Fatalf("gateway-exclusive networkpolicy must have exactly one ingress rule, got %d", len(ingress))
+	}
+	rule := ingress[0].(map[string]any)
+	if rulePorts := rule["ports"].([]any); len(rulePorts) != 1 ||
+		rulePorts[0].(map[string]any)["port"] != float64(8080) {
+		t.Errorf("ingress ports = %v, want [8080/TCP] (still follows listenAddr)", rule["ports"])
+	}
+	from := rule["from"].([]any)
+	if len(from) != 1 {
+		t.Fatalf("gateway-exclusive ingress must admit exactly one peer, got %d", len(from))
+	}
+	peer := from[0].(map[string]any)
+	podSel, _ := peer["podSelector"].(map[string]any)["matchLabels"].(map[string]any)
+	if podSel == nil || podSel["app.kubernetes.io/name"] != "mcp-gateway" || len(podSel) != 1 {
+		t.Errorf("podSelector matchLabels = %v, want app.kubernetes.io/name: mcp-gateway only", podSel)
+	}
+	nsSel, _ := peer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)
+	if nsSel == nil || nsSel["kubernetes.io/metadata.name"] != "mcp-gateway" || len(nsSel) != 1 {
+		t.Errorf("namespaceSelector matchLabels = %v, want kubernetes.io/metadata.name: mcp-gateway only", nsSel)
+	}
+	// The default runner-pod rule must be gone (exclusive = replace).
+	if strings.Contains(netpolBody(np), "app.kubernetes.io/managed-by: agentrunner") {
+		t.Error("gateway-exclusive render must not keep the default runner-pod rule")
+	}
+	// Zero egress is unchanged.
+	if egress, ok := spec["egress"].([]any); !ok || len(egress) != 0 {
+		t.Errorf("networkpolicy egress = %v, want [] (strictly zero egress)", spec["egress"])
+	}
+
+	// Half-configured selector fails the render (namespaceSelector without
+	// podSelector).
+	cmd := exec.Command("helm", "template", "test-release", chartDir,
+		"--namespace", "config-validator-mcp",
+		"--set-json", `gatewayIngress.namespaceSelector={"kubernetes.io/metadata.name":"mcp-gateway"}`)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatal("helm template must fail when only one of gatewayIngress.{namespaceSelector,podSelector} is set")
+	}
+}
+
+// netpolBody re-marshals a rendered NetworkPolicy to text for substring checks.
+func netpolBody(np map[string]any) string {
+	b, _ := yaml.Marshal(np["spec"])
+	return string(b)
+}
+
 func TestRenderCustomPorts(t *testing.T) {
 	if !helmPresent() {
 		t.Skip("helm not on PATH (run locally per chart README)")

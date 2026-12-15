@@ -42,11 +42,13 @@ CRD_FIELDS = {
         "githubAppConfigMapRef", "githubAppId", "githubAppInstallationId",
         "githubBroker",
         "egressAllowlist", "agentsMd", "authSecretRef",
+        "projectedToken", "audience", "expirationSeconds",
         "url", "command", "args", "headers",
     ],
     "agenticrunnermcpservers.yaml": [
         "url", "command", "args", "headers", "authSecretRef",
         "egressAllowlist", "agentsMd",
+        "projectedToken", "audience", "expirationSeconds",
     ],
     "agenticrunnerbuildcaches.yaml": [
         "persistentVolumeClaim", "claimName", "storageClassName", "size",
@@ -79,6 +81,10 @@ REFERENCED_PATHS = [
     "scripts/release.sh",
     "justfile",
     "addons/usage-sink/README.md",
+    "addons/mcp-gateway/README.md",
+    "charts/agentrunner-mcp-gateway/README.md",
+    "charts/config-validator-mcp/README.md",
+    "config/crd/toolgrants.yaml",
     "charts/agentrunner-controller/crds",
     "config/crd",
     ".github/workflows/reusable-review.yml",
@@ -191,6 +197,13 @@ class DocsAccuracyTest(unittest.TestCase):
         for wf in ("agent-review", "agent-solve-issue", "agent-fix-pr", "agent-automerge"):
             self.assertIn(wf, onboarding)
         self.assertIn(".github/automerge-policy.json", onboarding)
+        # the MCP gateway architecture + projectedToken docs (issue #387)
+        self.assertIn("MCP Gateway", architecture)
+        self.assertIn("ToolGrant", architecture)
+        self.assertIn("TokenReview", architecture)
+        self.assertIn("projectedToken", architecture)
+        self.assertIn("mcp-gateway", onboarding)
+        self.assertIn("projectedToken", onboarding)
 
     def test_onboarding_example_agent_review_grants_write_permissions(self) -> None:
         with open(ONBOARDING, encoding="utf-8") as fh:

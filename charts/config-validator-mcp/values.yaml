@@ -66,6 +66,25 @@ envoyBin: ""
 peerNamespaceLabelKey: agentrunner.io/config-validator-peers
 peerNamespaceLabelValue: "true"
 
+# Optional gateway-exclusive ingress restriction for operators running the
+# in-cluster MCP gateway (addons/mcp-gateway): when BOTH maps are non-empty,
+# the NetworkPolicy admits :8080 ingress EXCLUSIVELY from the pods selected by
+# podSelector in the namespaces selected by namespaceSelector — the default
+# runner-pod peer rule is replaced. Example (mcp-gateway installed in its own
+# namespace):
+#   gatewayIngress:
+#     namespaceSelector:
+#       kubernetes.io/metadata.name: mcp-gateway
+#     podSelector:
+#       app.kubernetes.io/name: mcp-gateway
+# Both values default to empty ⇒ the default render is unchanged (backwards
+# compatible: no required/fail guard when unset). Setting only one of the two
+# fails the render. When this option is set, the peer-namespace label pair is
+# not consulted.
+gatewayIngress:
+  namespaceSelector: {}
+  podSelector: {}
+
 # Optional bearer-token auth for /mcp via an EXISTING Secret only (never
 # inline the token in values): the referenced Secret key is mounted at
 # /etc/config-validator-mcp/auth/token and wired to --auth-token-file.
