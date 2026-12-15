@@ -13,8 +13,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +31,15 @@ func TestHelperPiReview(t *testing.T) {
 	mode := os.Getenv("HELPER_MODE")
 	sc := bufio.NewScanner(os.Stdin)
 	enc := json.NewEncoder(os.Stdout)
+	// encMu serializes stdout writes: the live_progress mode drives its
+	// prompt sequence from a goroutine while the main loop answers
+	// get_session_stats concurrently.
+	var encMu sync.Mutex
+	encode := func(v any) {
+		encMu.Lock()
+		_ = enc.Encode(v)
+		encMu.Unlock()
+	}
 	promptCount := 0
 	for sc.Scan() {
 		var cmd map[string]any
@@ -36,11 +47,15 @@ func TestHelperPiReview(t *testing.T) {
 			continue
 		}
 		if cmd["type"] == "get_session_stats" {
-			_ = enc.Encode(map[string]any{
+			encode(map[string]any{
 				"type":    "response",
 				"id":      cmd["id"],
 				"success": true,
-				"data":    map[string]any{"totalTokens": 42},
+				"data": map[string]any{
+					"totalTokens": 42,
+					"tokens":      map[string]any{"input": 1000, "output": 200, "total": 1200},
+					"toolCalls":   3,
+				},
 			})
 			continue
 		}
@@ -67,6 +82,41 @@ func TestHelperPiReview(t *testing.T) {
 					},
 				},
 			})
+			continue
+		}
+		if mode == "live_progress" {
+			// Simulate a multi-turn run: emit turn_start events spread over
+			// ~600ms with transcript growth between them, so the active
+			// flusher captures intermediate turn counts and stats while the
+			// stream is still open (issue #379). Runs on a goroutine so the
+			// main loop keeps answering get_session_stats during the sleeps.
+			appendLine := func(s string) {
+				if sf := os.Getenv("AGENTRUNNER_SESSION_FILE"); sf != "" {
+					if f, err := os.OpenFile(sf, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+						_, _ = fmt.Fprintln(f, s)
+						_ = f.Close()
+					}
+				}
+			}
+			go func() {
+				encode(map[string]any{"type": "response", "id": cmd["id"], "success": true})
+				encode(map[string]any{"type": "turn_start"})
+				appendLine(`{"type":"event","turn":1}`)
+				time.Sleep(300 * time.Millisecond)
+				appendLine(`{"type":"event","turn":1}`)
+				encode(map[string]any{"type": "turn_start"})
+				appendLine(`{"type":"event","turn":2}`)
+				time.Sleep(300 * time.Millisecond)
+				encode(map[string]any{
+					"type": "agent_end",
+					"messages": []any{
+						map[string]any{
+							"role":    "assistant",
+							"content": `{"verdict":"APPROVE","summary":"Ran with live progress","comments":[]}`,
+						},
+					},
+				})
+			}()
 			continue
 		}
 		if mode == "write_transcript" || mode == "write_transcript_slow" {
@@ -2110,6 +2160,126 @@ func TestRunnerStreamsIncrementalActiveUploads(t *testing.T) {
 	}
 }
 
+// TestRunnerActiveUploadsCarryLiveTurnsAndStats verifies issue #379: during a
+// multi-turn run, status="active" archive uploads carry the live turn count
+// and non-zero stats.tokens/stats.toolCalls before the run closes, and the
+// final closed upload's turn total is not doubled by post-stream
+// reconciliation.
+func TestRunnerActiveUploadsCarryLiveTurnsAndStats(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "live_progress")
+
+	var mu sync.Mutex
+	var activeMetas []SessionArchiveMetadata
+	var closedMetas []SessionArchiveMetadata
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var meta SessionArchiveMetadata
+		if mr, err := r.MultipartReader(); err == nil {
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				if part.FormName() == "metadata" {
+					raw, _ := io.ReadAll(part)
+					_ = json.Unmarshal(raw, &meta)
+				}
+			}
+		}
+		mu.Lock()
+		switch meta.Status {
+		case "active":
+			activeMetas = append(activeMetas, meta)
+		case "closed":
+			closedMetas = append(closedMetas, meta)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               exe,
+			PiArgs:              []string{"-test.run=TestHelperPiReview"},
+			SessionSinkEndpoint: server.URL,
+		},
+		SessionSinkFlushInterval: 25 * time.Millisecond,
+	}
+
+	outcome, err := runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+		SessionID:    "test-session-live-progress",
+	}, nil)
+	if err != nil {
+		t.Fatalf("Runner.Run failed: %v", err)
+	}
+	if outcome == nil {
+		t.Fatal("expected an outcome")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	// Live turns: some active upload must carry the intermediate count while
+	// the stream was still open.
+	sawLiveTurn := false
+	for _, am := range activeMetas {
+		if am.Turns == 1 {
+			sawLiveTurn = true
+			break
+		}
+	}
+	if !sawLiveTurn {
+		turnsSeen := make([]int, 0, len(activeMetas))
+		for _, am := range activeMetas {
+			turnsSeen = append(turnsSeen, am.Turns)
+		}
+		t.Fatalf("expected an active upload with live turns=1 during the stream, saw turns %v", turnsSeen)
+	}
+
+	// Live stats: the same active upload must carry non-zero
+	// stats.tokens/stats.toolCalls from the cached pi session stats.
+	sawLiveStats := false
+	for _, am := range activeMetas {
+		tokens, ok := am.Stats["tokens"].(map[string]any)
+		if !ok || tokens["total"] == nil {
+			continue
+		}
+		if tc, ok := am.Stats["toolCalls"].(float64); ok && tc > 0 {
+			sawLiveStats = true
+			break
+		}
+	}
+	if !sawLiveStats {
+		t.Fatalf("expected an active upload with non-zero stats.tokens/stats.toolCalls, got %d active uploads", len(activeMetas))
+	}
+
+	// No double-count: the helper emits exactly two turn_start events, so the
+	// closed total must be 2 (not 4 from a post-stream Add on top of the
+	// in-loop increments), and the outcome must agree.
+	if len(closedMetas) == 0 {
+		t.Fatal("expected a final status=\"closed\" upload")
+	}
+	closed := closedMetas[len(closedMetas)-1]
+	if closed.Turns != 2 {
+		t.Fatalf("closed upload turns = %d, want 2 (no double-count)", closed.Turns)
+	}
+	if outcome.Turns != 2 {
+		t.Fatalf("outcome turns = %d, want 2", outcome.Turns)
+	}
+	if closed.Stats == nil {
+		t.Fatal("closed upload must carry the final session stats")
+	}
+}
+
 func TestRunnerLiveMetricsUploadDuringActiveRun(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -2971,12 +3141,159 @@ func TestStreamUntilEndReportsConfiguredMaxTurns(t *testing.T) {
 	// fire on the budget but report the configured total. Stop is nil-safe on
 	// a client that was never started.
 	client := pirpc.NewClient("true", nil, "", nil)
-	_, turns, err := streamUntilEnd(context.Background(), events, 1, 5, client, io.Discard)
+	_, turns, err := streamUntilEnd(context.Background(), events, 1, 5, client, io.Discard, nil, nil)
 	if err == nil || err.Error() != "exceeded maxTurns (5)" {
 		t.Fatalf("streamUntilEnd error = %v, want %q", err, "exceeded maxTurns (5)")
 	}
 	if turns != 2 {
 		t.Fatalf("turns = %d, want 2", turns)
+	}
+}
+
+// TestStreamUntilEndAccumulatesTurnsLive feeds turn_start events incrementally
+// and asserts the shared live counter is incremented inside the streaming
+// loop (before agent_end arrives), not only after streamUntilEnd returns
+// (issue #379). The unbuffered channel guarantees the assertion below only
+// succeeds if the increment happened while the stream was still open.
+func TestStreamUntilEndAccumulatesTurnsLive(t *testing.T) {
+	client := pirpc.NewClient("true", nil, "", nil)
+	events := make(chan pirpc.Event)
+	var liveTurns atomic.Int64
+	result := make(chan int, 1)
+	go func() {
+		text, turns, err := streamUntilEnd(context.Background(), events, 0, 0, client, io.Discard, &liveTurns, nil)
+		if err != nil || text != "done" {
+			result <- -1
+			return
+		}
+		result <- turns
+	}()
+
+	// Unbuffered sends: each send only completes once streamUntilEnd has
+	// received the previous event, so liveTurns must reflect turn 1 while
+	// the stream is still open here.
+	events <- map[string]any{"type": "turn_start"}
+	deadline := time.Now().Add(2 * time.Second)
+	for liveTurns.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := liveTurns.Load(); got != 1 {
+		t.Fatalf("liveTurns = %d during stream, want 1 (turns must accumulate inside the loop)", got)
+	}
+
+	events <- map[string]any{"type": "turn_start"}
+	events <- map[string]any{
+		"type": "agent_end",
+		"messages": []any{map[string]any{
+			"role":    "assistant",
+			"content": "done",
+		}},
+	}
+
+	if got := <-result; got != 2 {
+		t.Fatalf("streamUntilEnd attempt turns = %d, want 2", got)
+	}
+	if got := liveTurns.Load(); got != 2 {
+		t.Fatalf("liveTurns = %d after stream, want 2 (no double-count)", got)
+	}
+}
+
+// TestLiveStatsCollectorRefresh verifies the collector caches pi's
+// get_session_stats snapshot (tokens/toolCalls) and rate-limits refreshes to
+// the configured interval (issue #379).
+func TestLiveStatsCollectorRefresh(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+
+	client := pirpc.NewClient(exe, []string{"-test.run=TestHelperPiReview"}, "", nil)
+	if err := client.Start(); err != nil {
+		t.Fatalf("starting helper pi: %v", err)
+	}
+	defer func() {
+		_ = client.CloseStdin()
+		_ = client.Stop()
+	}()
+
+	collector := newLiveStatsCollector(time.Hour)
+	collector.refreshAsync(client)
+	deadline := time.Now().Add(5 * time.Second)
+	for collector.snapshot() == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	snapshot := collector.snapshot()
+	if snapshot == nil {
+		t.Fatal("liveStatsCollector never captured a stats snapshot")
+	}
+	tokens, ok := snapshot["tokens"].(map[string]any)
+	if !ok || tokens["input"] == nil || tokens["output"] == nil || tokens["total"] == nil {
+		t.Fatalf("snapshot tokens shape = %#v, want numeric input/output/total object", snapshot["tokens"])
+	}
+	if snapshot["toolCalls"] == nil {
+		t.Fatalf("snapshot missing toolCalls: %#v", snapshot)
+	}
+
+	// A second refresh is rate-limited (lastFetch is fresh, interval is an
+	// hour): it must be skipped, leaving the cached map pointer unchanged.
+	before := collector.snapshot()
+	collector.refreshAsync(client)
+	time.Sleep(100 * time.Millisecond)
+	after := collector.snapshot()
+	if reflect.ValueOf(before).Pointer() != reflect.ValueOf(after).Pointer() {
+		t.Fatal("rate-limited refresh unexpectedly re-fetched the snapshot")
+	}
+}
+
+// TestWaitForBackoffTurnStartRefreshesStats verifies that a turn_start
+// consumed during retry backoff keeps the live stats cache in step with the
+// shared turn counter (issue #379 review follow-up): both increment and the
+// background stats refresh must fire, so the active snapshot does not lag a
+// turn behind.
+func TestWaitForBackoffTurnStartRefreshesStats(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+
+	client := pirpc.NewClient(exe, []string{"-test.run=TestHelperPiReview"}, "", nil)
+	if err := client.Start(); err != nil {
+		t.Fatalf("starting helper pi: %v", err)
+	}
+	defer func() {
+		_ = client.CloseStdin()
+		_ = client.Stop()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var turns atomic.Int64
+	liveStats := newLiveStatsCollector(time.Hour)
+	events := make(chan pirpc.Event)
+	go func() {
+		events <- map[string]any{"type": "turn_start"}
+	}()
+
+	logOut := io.Discard
+	piActive, err := waitForBackoffOrActiveTurn(ctx, events, time.Hour, &turns, client, liveStats, logOut)
+	if err != nil {
+		t.Fatalf("waitForBackoffOrActiveTurn: %v", err)
+	}
+	if !piActive {
+		t.Fatal("piActive = false, want true after turn_start during backoff")
+	}
+	if got := turns.Load(); got != 1 {
+		t.Fatalf("turns = %d, want 1 after turn_start during backoff", got)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for liveStats.snapshot() == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if liveStats.snapshot() == nil {
+		t.Fatal("turn_start during backoff did not trigger a live stats refresh")
 	}
 }
 
