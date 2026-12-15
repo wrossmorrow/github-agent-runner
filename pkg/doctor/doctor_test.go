@@ -2471,6 +2471,34 @@ func TestRunProjectedTokenSharedSAWarns(t *testing.T) {
 	}
 }
 
+// TestRunProjectedTokenDynamicModeDecisionPointSA: in dynamic egress mode a
+// deployment with an unset spec.runner.serviceAccountName runs as the
+// per-deployment decision-point ServiceAccount (<name>-decision-point, the
+// pkg/render decisionPointServiceAccountName contract), so its projected
+// token is NOT shared across deployments and the shared-SA warning must not
+// fire (false positive fixed per review).
+func TestRunProjectedTokenDynamicModeDecisionPointSA(t *testing.T) {
+	m := healthyMockRunner()
+	key := "kubectl get agenticrunnerdeployments -A -o json"
+	stdout := strings.ReplaceAll(m.responses[key].stdout,
+		`"authSecretRef": {"name": "gateway-auth"}`,
+		`"projectedToken": {"audience": "agent-gateway"}`)
+	stdout = strings.Replace(stdout,
+		`"mode": "read-only",`,
+		`"mode": "read-only", "egress": {"mode": "dynamic"},`, 1)
+	stdout = strings.Replace(stdout,
+		`"mode": "write-branch",`,
+		`"mode": "write-branch", "egress": {"mode": "dynamic"},`, 1)
+	m.responses[key] = mockResp{stdout: stdout}
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if warns := checksWithID(report, "k8s.projected_token.shared_service_account"); len(warns) != 0 {
+		t.Fatalf("dynamic-mode deployments ride per-deployment decision-point SAs and must not warn, got %+v", warns)
+	}
+}
+
 // TestRunProjectedTokenNoneSilent: deployments without projectedToken never
 // trip the shared-SA warning (authSecretRef and tokenless endpoints are
 // unaffected).

@@ -136,6 +136,13 @@ spec:
                           description: Optional kubelet-projected ServiceAccount token authentication (mutually exclusive with authSecretRef; requires endpoint).
                           type: object
                           required: [audience]
+                          # Closes the [1, 599] gap between the min/max bounds and the Go
+                          # validation (validateProjectedTokenAuth): expirationSeconds must
+                          # be 0 (defaults to 3600) or >= 600, so the API server rejects it
+                          # at admission instead of the object failing later at render time.
+                          x-kubernetes-validations:
+                            - rule: "!has(self.expirationSeconds) || self.expirationSeconds == 0 || self.expirationSeconds >= 600"
+                              message: expirationSeconds must be 0 (default 3600) or between 600 and 86400
                           properties:
                             audience:
                               type: string
@@ -214,6 +221,13 @@ spec:
                           description: Optional kubelet-projected ServiceAccount token authentication (mutually exclusive with authSecretRef; requires endpoint).
                           type: object
                           required: [audience]
+                          # Closes the [1, 599] gap between the min/max bounds and the Go
+                          # validation (validateProjectedTokenAuth): expirationSeconds must
+                          # be 0 (defaults to 3600) or >= 600, so the API server rejects it
+                          # at admission instead of the object failing later at render time.
+                          x-kubernetes-validations:
+                            - rule: "!has(self.expirationSeconds) || self.expirationSeconds == 0 || self.expirationSeconds >= 600"
+                              message: expirationSeconds must be 0 (default 3600) or between 600 and 86400
                           properties:
                             audience:
                               type: string
@@ -261,6 +275,13 @@ spec:
                             description: Optional kubelet-projected ServiceAccount token authentication (mutually exclusive with authSecretRef; requires url).
                             type: object
                             required: [audience]
+                            # Closes the [1, 599] gap between the min/max bounds and the Go
+                            # validation (validateProjectedTokenAuth): expirationSeconds must
+                            # be 0 (defaults to 3600) or >= 600, so the API server rejects it
+                            # at admission instead of the object failing later at render time.
+                            x-kubernetes-validations:
+                              - rule: "!has(self.expirationSeconds) || self.expirationSeconds == 0 || self.expirationSeconds >= 600"
+                                message: expirationSeconds must be 0 (default 3600) or between 600 and 86400
                             properties:
                               audience:
                                 type: string

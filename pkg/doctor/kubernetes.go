@@ -1301,7 +1301,9 @@ const projectedTokenSharedSAWarningCheckID = "k8s.projected_token.shared_service
 // tokens identify the pod's ServiceAccount, so deployments sharing the
 // default SA are indistinguishable to audience-verifying upstreams and
 // per-deployment identity/ACL (audit, rate limits, allowlists) collapses to
-// one shared principal.
+// one shared principal. In dynamic egress mode an empty serviceAccountName
+// is exempt: the pod runs as the per-deployment decision-point SA
+// (<name>-decision-point), which is already a distinct identity.
 func checkProjectedTokenSharedServiceAccount(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, report *Report) {
 	for _, dep := range deps {
 		usesProjectedToken := dep.Spec.Agent.Gateway.ProjectedToken != nil
@@ -1340,6 +1342,14 @@ func checkProjectedTokenSharedServiceAccount(kc *k8sChecker, deps []v1alpha1.Age
 			continue
 		}
 		sa := strings.TrimSpace(dep.Spec.Runner.ServiceAccountName)
+		if sa == "" && dep.Spec.Agent.EgressMode() == v1alpha1.EgressModeDynamic {
+			// Dynamic mode: the pod runs as the per-deployment decision-point
+			// ServiceAccount (pkg/render's decisionPointServiceAccountName
+			// naming contract: <name>-decision-point), so the projected token
+			// carries a distinct per-deployment identity — not the shared
+			// default SA — and the shared-SA caveat does not apply.
+			sa = dep.Metadata.Name + "-decision-point"
+		}
 		if sa != "" && sa != "default" {
 			continue
 		}

@@ -249,6 +249,24 @@ func TestProjectedTokenCRDSchemaParity(t *testing.T) {
 		if exp["minimum"] != float64(0) || exp["maximum"] != float64(86400) {
 			t.Errorf("projectedToken at %v: expirationSeconds bounds = %v..%v, want 0..86400", trail, exp["minimum"], exp["maximum"])
 		}
+		// CEL rule closing the [1, 599] gap that minimum/maximum alone admit
+		// but validateProjectedTokenAuth rejects (admission-time failure
+		// instead of a perpetual reconcile error).
+		vals, _ := ptMap["x-kubernetes-validations"].([]any)
+		if len(vals) != 1 {
+			t.Fatalf("projectedToken at %v: x-kubernetes-validations = %#v, want exactly one rule", trail, ptMap["x-kubernetes-validations"])
+		}
+		rule, ok := vals[0].(map[string]any)
+		if !ok {
+			t.Fatalf("projectedToken at %v: first validation rule is not a map: %#v", trail, vals[0])
+		}
+		wantRule := "!has(self.expirationSeconds) || self.expirationSeconds == 0 || self.expirationSeconds >= 600"
+		if rule["rule"] != wantRule {
+			t.Errorf("projectedToken at %v: rule = %v, want %q", trail, rule["rule"], wantRule)
+		}
+		if msg, _ := rule["message"].(string); !strings.Contains(msg, "600 and 86400") {
+			t.Errorf("projectedToken at %v: rule message = %v, want it to mention the 600 and 86400 bounds", trail, rule["message"])
+		}
 	}
 
 	for _, path := range crdPaths {
