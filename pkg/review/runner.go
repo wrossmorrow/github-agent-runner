@@ -47,6 +47,9 @@ Do not run any more tools. Respond with ONLY a single valid JSON object matching
 	defaultSessionSinkFlushInterval = 5 * time.Second // fallback when env unset/unparseable
 	sessionSinkActiveTimeout        = 5 * time.Second
 
+	liveStatsRefreshInterval = 30 * time.Second // minimum gap between live get_session_stats refreshes
+	liveStatsTimeout         = 2 * time.Second  // per-refresh RPC budget
+
 	formatWriteBranchContinuePrompt = `You have not made any workspace edits yet.
 Use your file and bash tools to implement the requested changes in the workspace, run the repository's validation/test commands, and then end your final response with a single valid JSON object matching:
 {"status":"COMPLETED"|"NOOP","title":"concise commit/PR title","summary":"concise summary of edits made and checks run","comments":[]}
@@ -253,6 +256,10 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 		telemetryCollector.Start(ctx)
 	}
 	var turns atomic.Int64
+	// liveStats caches pi's cumulative get_session_stats snapshot (tokens /
+	// toolCalls) so active archive uploads surface live token and tool-call
+	// usage while the run is in flight (issue #379).
+	liveStats := newLiveStatsCollector(liveStatsRefreshInterval)
 	var sinkWg sync.WaitGroup
 	var sinkCancel context.CancelFunc
 	baseMeta := SessionArchiveMetadata{
@@ -290,6 +297,7 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 		}
 		meta := baseMeta
 		meta.Turns = int(turns.Load())
+		meta.Stats = liveStats.snapshot()
 		var snapshot []telemetry.Record
 		if telemetryCollector != nil {
 			snapshot = telemetryCollector.Snapshot()
@@ -495,7 +503,7 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 	}
 
 	finalText, err := sendPromptWithTransportRetries(
-		ctx, client, events, userPrompt, transientRetryPrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
+		ctx, client, events, userPrompt, transientRetryPrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, liveStats, logOut,
 	)
 	if err != nil {
 		return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, err
@@ -525,7 +533,7 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 						_, _ = fmt.Fprintln(logOut, "agentrunner: write-branch reported COMPLETED but workspace has no edits; nudging to make the edits or report NOOP...")
 					}
 					contText, contErr := sendPromptWithTransportRetries(
-						ctx, client, events, formatWriteBranchContinuePrompt, formatWriteBranchContinuePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
+						ctx, client, events, formatWriteBranchContinuePrompt, formatWriteBranchContinuePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, liveStats, logOut,
 					)
 					if contErr != nil {
 						return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, contErr
@@ -542,7 +550,7 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 			nudgePrompt := formatNudgeWithParseError(selectFormatNudgePrompt(r.Config.Mode, req.Output), err, IsWriteOutput(req.Output))
 			_, _ = fmt.Fprintln(logOut, "agentrunner: assistant output missing valid final JSON; nudging once in-session...")
 			nudgeText, nudgeErr := sendPromptWithTransportRetries(
-				ctx, client, events, nudgePrompt, nudgePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
+				ctx, client, events, nudgePrompt, nudgePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, liveStats, logOut,
 			)
 			if nudgeErr != nil {
 				return &Outcome{SessionID: sessionID, PRNumber: req.PRNumber, Turns: int(turns.Load())}, nudgeErr
@@ -582,7 +590,7 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 			nudgePrompt := fmt.Sprintf(formatWriteBranchForbiddenPathsNudgePrompt, pathsList)
 			_, _ = fmt.Fprintf(logOut, "agentrunner: forbidden path(s) modified (%s); nudging once to revert...\n", pathsList)
 			nudgeText, nudgeErr := sendPromptWithTransportRetries(
-				ctx, client, events, nudgePrompt, nudgePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, logOut,
+				ctx, client, events, nudgePrompt, nudgePrompt, agentsMD, maxRetries, backoff, r.Config.Limits.MaxTurns, &turns, liveStats, logOut,
 			)
 			if nudgeErr != nil {
 				_, _ = fmt.Fprintf(logOut, "agentrunner: forbidden path nudge did not complete (%v); falling through to commit attempt\n", nudgeErr)
@@ -842,6 +850,7 @@ func sendPromptWithTransportRetries(
 	backoff time.Duration,
 	maxTurns int,
 	turns *atomic.Int64,
+	liveStats *liveStatsCollector,
 	logOut io.Writer,
 ) (string, error) {
 	skipSend := false
@@ -889,8 +898,10 @@ func sendPromptWithTransportRetries(
 			}
 		}
 
-		attemptText, attemptTurns, err := streamUntilEnd(ctx, events, remainingTurns, maxTurns, client, logOut)
-		turns.Add(int64(attemptTurns))
+		// streamUntilEnd accumulates turns into the shared counter live as each
+		// turn_start arrives, so the counter is already current when the attempt
+		// returns: no post-stream Add here (that would double-count; issue #379).
+		attemptText, _, err := streamUntilEnd(ctx, events, remainingTurns, maxTurns, client, logOut, turns, liveStats)
 		if err == nil {
 			return attemptText, nil
 		}
@@ -953,6 +964,10 @@ func waitForBackoffOrActiveTurn(
 // remainingTurns is the per-attempt turn budget (leftover of the configured
 // total); configuredMaxTurns is the configured total, used only for reporting
 // so mid-run attempts quote the configured limit, not the leftover budget.
+// liveTurns (optional) accumulates the run's total turn count as each
+// turn_start arrives, so the session hub sees progress live; liveStats
+// (optional) caches pi's cumulative token/tool-call stats alongside the turn
+// increments for the active archive uploads (issue #379).
 func streamUntilEnd(
 	ctx context.Context,
 	events <-chan pirpc.Event,
@@ -960,6 +975,8 @@ func streamUntilEnd(
 	configuredMaxTurns int,
 	client *pirpc.Client,
 	logOut io.Writer,
+	liveTurns *atomic.Int64,
+	liveStats *liveStatsCollector,
 ) (string, int, error) {
 	turns := 0
 	var lastAssistantText string
@@ -985,6 +1002,12 @@ func streamUntilEnd(
 			switch evType {
 			case "turn_start":
 				turns++
+				if liveTurns != nil {
+					liveTurns.Add(1)
+				}
+				if liveStats != nil {
+					liveStats.refreshAsync(client)
+				}
 				if remainingTurns > 0 && turns > remainingTurns {
 					_ = client.Stop()
 					reportedMax := configuredMaxTurns
