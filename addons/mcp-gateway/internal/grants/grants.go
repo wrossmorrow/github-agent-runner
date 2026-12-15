@@ -25,7 +25,9 @@
 //     misreported as the pending approval target: a lapsed approved CR is
 //     reopened (resourceVersion-preconditioned delete + fresh commit,
 //     mirroring egress-proctor's intake), while a denial is terminal and
-//     is never delete-and-recreated.
+//     is never delete-and-recreated — under ANY name in the caller's
+//     namespace (mirroring egress-proctor's findDeniedCovering scan), so a
+//     retry can never re-notify approvers for an explicitly denied tuple.
 //
 // The watched objects are read as unstructured (no generated typeset): the
 // dynamic informer keeps the diff small, and the conversion re-validates
@@ -356,13 +358,20 @@ func NewEscalator(dyn dynamic.Interface, pendingTTL time.Duration, logger *slog.
 // same scope.serviceAccount and an identical spec.tools list is returned
 // as-is, so repeat denials for the same tool never fan out CRs.
 //
+// Denials are terminal under any name: before a fresh CR is committed the
+// namespace is scanned for a denied CR whose scope and tool globs cover
+// the request (mirroring egress-proctor's findDeniedCovering), and such a
+// denial fails the escalation closed instead of re-notifying approvers.
+//
 // A CR holding the deterministic name is only ever handed back while it
-// is actually pending — a terminal CR (denied, or approved) must never be
-// misreported as the pending approval target, which would wedge the
-// escalation lifecycle for the tuple (Gate would wait on a transition
-// that cannot happen). Mirroring egress-proctor's intake, a lapsed
-// approved CR is reopened (resourceVersion-preconditioned delete followed
-// by a fresh pending commit), while a denied CR is terminal and is never
+// is actually pending AND still covers the requested tool/scope — a
+// terminal CR (denied, or approved) must never be misreported as the
+// pending approval target, and an edited pending CR (spec.tools is
+// mutable) whose approval would never authorize this call must never be
+// returned as the target either; both fail closed. Mirroring
+// egress-proctor's intake, a lapsed approved CR is reopened
+// (resourceVersion-preconditioned delete followed by a fresh pending
+// commit), while a denied CR is terminal and is never
 // delete-and-recreated. The created CR carries the caller's provenance:
 // requestedBy "system:serviceaccount:<ns>:<sa>" (plus the pod), the
 // reason, and the single denied tool name.
@@ -384,11 +393,26 @@ func (e *Escalator) EnsurePending(ctx context.Context, req PendingRequest) (stri
 		}
 	}
 
+	// Cross-door denied scan (mirrors egress-proctor's
+	// findDeniedCovering): a terminal denial blocks this tuple under ANY
+	// name — most notably an operator-written denied CR with a wildcard
+	// entry (e.g. "hub__*") scoped to the caller — so a retry must not
+	// commit a fresh pending CR (and a fresh approver notification) for
+	// an explicitly rejected tuple. The deterministic-name check in
+	// reclaimSlot stays as the race-window fast path. Like egress-proctor
+	// this scan is best-effort pre-commit, not transactional.
+	for i := range list.Items {
+		item := &list.Items[i]
+		if isDenied(item) && coversRequest(item, sa, req.Tool) {
+			return "", false, fmt.Errorf("grants: ToolGrant %s denies tool %q: denials are terminal and are never reopened by a re-request", Ref(item), req.Tool)
+		}
+	}
+
 	// Clear the deterministic-name slot first: a lapsed approved CR is
 	// reopened, a denial is terminal, and an in-TTL approved CR is never
 	// deleted or misreported.
 	name := pendingCRName(req.Tool, req.Namespace, sa)
-	reuseRef, proceed, err := e.reclaimSlot(ctx, req.Namespace, name)
+	reuseRef, proceed, err := e.reclaimSlot(ctx, req, name)
 	if err != nil {
 		return "", false, err
 	}
@@ -407,6 +431,9 @@ func (e *Escalator) EnsurePending(ctx context.Context, req PendingRequest) (stri
 				if !isPending(existing) {
 					return "", false, fmt.Errorf("grants: ToolGrant %s already exists in terminal state; delete it to re-request", Ref(existing))
 				}
+				if !coversRequest(existing, sa, req.Tool) {
+					return "", false, fmt.Errorf("grants: pending ToolGrant %s no longer covers tool %q for the caller's scope (it was edited after creation); delete it to re-request", Ref(existing), req.Tool)
+				}
 				return Ref(existing), false, nil
 			}
 			return "", false, fmt.Errorf("grants: creating pending ToolGrant %s/%s: %w (and re-reading the existing CR failed)", req.Namespace, obj.GetName(), err)
@@ -420,10 +447,12 @@ func (e *Escalator) EnsurePending(ctx context.Context, req PendingRequest) (stri
 // whether a fresh pending CR may be committed there. It returns
 // (reuseRef, proceed, err): proceed=true means the caller should commit a
 // fresh pending CR; otherwise reuseRef names the CR to report (only ever
-// a pending one). On error the escalation path is failed closed — no CR
-// is created and no terminal CR is ever reported as the pending approval
-// target.
-func (e *Escalator) reclaimSlot(ctx context.Context, ns, name string) (reuseRef string, proceed bool, err error) {
+// a pending one that still covers the request). On error the escalation
+// path is failed closed — no CR is created and no terminal CR is ever
+// reported as the pending approval target.
+func (e *Escalator) reclaimSlot(ctx context.Context, req PendingRequest, name string) (reuseRef string, proceed bool, err error) {
+	ns := req.Namespace
+	sa := strings.TrimSpace(req.ServiceAccount)
 	for attempt := 0; attempt < 3; attempt++ {
 		existing, gerr := e.dyn.Resource(toolGrantGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 		if gerr != nil {
@@ -434,6 +463,16 @@ func (e *Escalator) reclaimSlot(ctx context.Context, ns, name string) (reuseRef 
 		}
 		switch {
 		case isPending(existing):
+			// The pending CR is only a valid approval target while it still
+			// covers this tuple: spec.tools (and spec.scope.serviceAccount)
+			// are mutable, so a CR edited after creation — narrowed,
+			// rewritten, or re-scoped so its approval would never authorize
+			// this call — must never be handed back as the target (the
+			// caller would wait forever on a misleading grant ref). Fail
+			// closed instead.
+			if !coversRequest(existing, sa, req.Tool) {
+				return "", false, fmt.Errorf("grants: pending ToolGrant %s no longer covers tool %q for the caller's scope (it was edited after creation); delete it to re-request", Ref(existing), req.Tool)
+			}
 			return Ref(existing), false, nil
 		case isDenied(existing):
 			// Terminal denied state: this tuple's escalation was explicitly
@@ -616,6 +655,32 @@ func sameTools(u *unstructured.Unstructured, tools []string) bool {
 		}
 	}
 	return true
+}
+
+// coversRequest reports whether the CR's scope and spec.tools globs cover
+// the caller: spec.scope.serviceAccount either equals the caller's
+// serviceAccount or is empty (whole-namespace scope), and at least one
+// spec.tools glob matches the tool. Invalid globs never match (fail
+// closed, mirroring ToolGrant.Covers). It backs the cross-door denied
+// scan and the pending-CR edit guard.
+func coversRequest(u *unstructured.Unstructured, sa, tool string) bool {
+	scopedSA, _, err := unstructured.NestedString(u.Object, "spec", "scope", "serviceAccount")
+	if err != nil {
+		return false
+	}
+	if scopedSA != "" && scopedSA != sa {
+		return false
+	}
+	tools, _, err := unstructured.NestedStringSlice(u.Object, "spec", "tools")
+	if err != nil {
+		return false
+	}
+	for _, glob := range tools {
+		if ok, err := path.Match(glob, tool); err == nil && ok {
+			return true
+		}
+	}
+	return false
 }
 
 func toAnySlice(in []string) []any {

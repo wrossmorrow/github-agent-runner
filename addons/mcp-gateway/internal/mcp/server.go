@@ -12,11 +12,13 @@
 //     approval state, which listing cannot reflect); callers discover
 //     them through tools/call, whose structured denial names the pending
 //     ToolGrant CR.
-//   - tools/call re-checks the ACL statically, enforces the
-//     requireGrantTools gate through the configured GrantGate (an
-//     approved, in-TTL ToolGrant CR allows the call; otherwise the
-//     denial is recorded as a pending ToolGrant CR and the structured
-//     error names it), verifies the tool exists upstream,
+//   - tools/call re-checks the ACL statically, verifies the tool exists
+//     upstream, and only then enforces the requireGrantTools gate through
+//     the configured GrantGate (an approved, in-TTL ToolGrant CR allows
+//     the call; otherwise the denial is recorded as a pending ToolGrant
+//     CR and the structured error names it — the gate runs after the
+//     existence check so a call to a tool that may not exist upstream
+//     never records an escalation CR), then
 //     rewrites the name back to the bare upstream tool name, and
 //     forwards with no caller credentials (the caller's Authorization
 //     header is never copied onto the upstream request).
@@ -385,10 +387,27 @@ func (s *Server) handleToolsCall(w http.ResponseWriter, r *http.Request, req rpc
 		return
 	}
 
-	// Fail closed at every step: ACL, grant gate, upstream existence.
+	// Fail closed at every step: ACL, upstream existence, grant gate. The
+	// grant gate runs last so a denied call never records or reuses a
+	// pending ToolGrant CR for a tool that upstream does not list.
 	if !callerAllowed(s.acl, caller, params.Name) {
 		s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionDeny, start, http.StatusForbidden)
 		deny(w, req, &DeniedError{Tool: params.Name}, CodeAccessDenied)
+		return
+	}
+	ok, err := up.hasTool(r.Context(), toolName)
+	if err != nil {
+		// Detailed cause (upstream names, dial errors) goes to the
+		// server log only; callers get a generic message so internal
+		// hostnames/ports are never disclosed over the wire.
+		slog.Error("tool verification against upstream failed", "server", serverName, "tool", params.Name, "err", err)
+		s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionUpstreamError, start, http.StatusOK)
+		writeError(w, http.StatusOK, req.ID, CodeInternalError, "cannot verify tool availability upstream")
+		return
+	}
+	if !ok {
+		s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionDeny, start, http.StatusOK)
+		writeError(w, http.StatusOK, req.ID, CodeInvalidParams, "unknown tool "+params.Name)
 		return
 	}
 	if grantRequired(up.cfg, params.Name) {
@@ -410,21 +429,6 @@ func (s *Server) handleToolsCall(w http.ResponseWriter, r *http.Request, req rpc
 			}, CodeGrantRequired)
 			return
 		}
-	}
-	ok, err := up.hasTool(r.Context(), toolName)
-	if err != nil {
-		// Detailed cause (upstream names, dial errors) goes to the
-		// server log only; callers get a generic message so internal
-		// hostnames/ports are never disclosed over the wire.
-		slog.Error("tool verification against upstream failed", "server", serverName, "tool", params.Name, "err", err)
-		s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionUpstreamError, start, http.StatusOK)
-		writeError(w, http.StatusOK, req.ID, CodeInternalError, "cannot verify tool availability upstream")
-		return
-	}
-	if !ok {
-		s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionDeny, start, http.StatusOK)
-		writeError(w, http.StatusOK, req.ID, CodeInvalidParams, "unknown tool "+params.Name)
-		return
 	}
 	// toolName is now validated to exist upstream: it (not the raw
 	// caller string) is a safe metrics label. The pre-fetch metricTool

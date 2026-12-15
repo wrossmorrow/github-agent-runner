@@ -534,6 +534,134 @@ func TestEnsurePending(t *testing.T) {
 		}
 	})
 
+	t.Run("operator-denied CR under another name blocks re-escalation", func(t *testing.T) {
+		// Cross-door denied scan (mirrors egress-proctor's
+		// findDeniedCovering): a terminal denial under ANY name — here an
+		// operator-written denied CR with a wildcard entry covering the
+		// tool — must block a fresh pending CR (and a fresh approver
+		// notification), even though the denial sits outside the
+		// deterministic-name slot.
+		denied := testGrantObj(t, "runners", "operator-denial", func(o map[string]any) {
+			spec := specMap(o)
+			delete(spec, "approvedBy")
+			delete(spec, "approvedAt")
+			spec["state"] = "denied"
+			spec["tools"] = []any{"config-validator__*"}
+		})
+		dyn2 := newFakeDyn(t, denied)
+		ref, created, err := fixedNow(dyn2).EnsurePending(context.Background(), req)
+		if err == nil {
+			t.Fatal("a covering denial under another name must fail the request closed")
+		}
+		if created || ref != "" {
+			t.Errorf("created=%v ref=%q, want no create and no ref", created, ref)
+		}
+		if !strings.Contains(err.Error(), "runners/operator-denial") {
+			t.Errorf("error must name the covering denial, got %q", err)
+		}
+		list, err := dyn2.Resource(toolGrantGVR).Namespace("runners").List(context.Background(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list.Items) != 1 || list.Items[0].GetName() != "operator-denial" {
+			t.Fatalf("denied CR must not be fanned out or deleted: %+v", list.Items)
+		}
+	})
+
+	t.Run("denied CRs outside the slot that do not cover the request do not block", func(t *testing.T) {
+		// Only denials whose scope AND tool globs cover the caller block
+		// re-escalation: a denial scoped to another ServiceAccount, or
+		// with globs that miss the tool, must not wedge this tuple.
+		nonMatching := []struct {
+			name   string
+			mutate func(o map[string]any)
+		}{
+			{"other serviceAccount", func(o map[string]any) {
+				spec := specMap(o)
+				delete(spec, "approvedBy")
+				delete(spec, "approvedAt")
+				spec["state"] = "denied"
+				spec["scope"] = map[string]any{"serviceAccount": "someone-else"}
+				spec["tools"] = []any{"config-validator__validate"}
+			}},
+			{"non-covering globs", func(o map[string]any) {
+				spec := specMap(o)
+				delete(spec, "approvedBy")
+				delete(spec, "approvedAt")
+				spec["state"] = "denied"
+				spec["tools"] = []any{"other__*"}
+			}},
+		}
+		for _, tc := range nonMatching {
+			t.Run(tc.name, func(t *testing.T) {
+				denied := testGrantObj(t, "runners", "unrelated-denial", tc.mutate)
+				dyn2 := newFakeDyn(t, denied)
+				ref, created, err := fixedNow(dyn2).EnsurePending(context.Background(), req)
+				if err != nil {
+					t.Fatalf("non-covering denial must not block re-escalation: %v", err)
+				}
+				if !created || ref == "" {
+					t.Fatalf("created=%v ref=%q, want a fresh pending CR", created, ref)
+				}
+			})
+		}
+	})
+
+	t.Run("edited pending CR in the deterministic slot is not an approval target", func(t *testing.T) {
+		// spec.tools on a pending CR is mutable: if the CR in the
+		// deterministic slot was edited so its approval would never
+		// authorize this call, it must not be handed back as the pending
+		// approval target (the caller would wait on a misleading ref).
+		existingName := pendingCRName(req.Tool, "runners", "arc-runner")
+		edited := testGrantObj(t, "runners", "edited", func(o map[string]any) {
+			spec := specMap(o)
+			delete(spec, "approvedBy")
+			delete(spec, "approvedAt")
+			spec["state"] = "pending"
+			spec["tools"] = []any{"some-other__tool"}
+		})
+		edited.SetName(existingName)
+		dyn2 := newFakeDyn(t, edited)
+		ref, created, err := fixedNow(dyn2).EnsurePending(context.Background(), req)
+		if err == nil {
+			t.Fatal("an edited pending CR must not be returned as the approval target")
+		}
+		if created || ref != "" {
+			t.Errorf("created=%v ref=%q, want no create and no ref", created, ref)
+		}
+		// The edited CR must survive untouched (delete it to re-request).
+		got, err := dyn2.Resource(toolGrantGVR).Namespace("runners").Get(context.Background(), existingName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("edited pending CR must not be deleted: %v", err)
+		}
+		if !isPending(got) {
+			t.Error("edited pending CR state changed; it must survive untouched")
+		}
+	})
+
+	t.Run("pending CR in the deterministic slot whose globs still cover the tool is reused", func(t *testing.T) {
+		// A pending CR edited to a wildcard that still covers the
+		// requested tool remains a valid approval target: its approval
+		// would authorize this call.
+		existingName := pendingCRName(req.Tool, "runners", "arc-runner")
+		widened := testGrantObj(t, "runners", "widened", func(o map[string]any) {
+			spec := specMap(o)
+			delete(spec, "approvedBy")
+			delete(spec, "approvedAt")
+			spec["state"] = "pending"
+			spec["tools"] = []any{"config-validator__*"}
+		})
+		widened.SetName(existingName)
+		dyn2 := newFakeDyn(t, widened)
+		ref, created, err := fixedNow(dyn2).EnsurePending(context.Background(), req)
+		if err != nil {
+			t.Fatalf("a covering pending CR must be reusable: %v", err)
+		}
+		if created || ref != "runners/"+existingName {
+			t.Fatalf("created=%v ref=%q, want reuse of the covering pending CR", created, ref)
+		}
+	})
+
 	t.Run("missing namespace or tool fails closed", func(t *testing.T) {
 		if _, _, err := esc.EnsurePending(context.Background(), PendingRequest{Tool: "x"}); err == nil {
 			t.Error("missing namespace must error")

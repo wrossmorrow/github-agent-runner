@@ -461,6 +461,28 @@ func TestGrantGatedCallWithGate(t *testing.T) {
 			t.Fatalf("want access-denied error, got %+v", resp.Error)
 		}
 	})
+
+	t.Run("unknown tool never reaches the gate", func(t *testing.T) {
+		// The gate must run after the upstream existence check: a call to a
+		// tool upstream does not list must be an invalid-params denial
+		// without ever consulting the gate (which would record/reuse a
+		// pending ToolGrant CR and notify approvers for a phantom tool).
+		gate.mu.Lock()
+		callsBefore := len(gate.tools)
+		gate.mu.Unlock()
+
+		w := postJSONRPC(t, s, runnerCaller(),
+			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hub__ghost"}}`)
+		resp := decodeResponse(t, w)
+		if resp.Error == nil || resp.Error.Code != CodeInvalidParams {
+			t.Fatalf("want invalid-params error for unknown tool, got %+v", resp.Error)
+		}
+		gate.mu.Lock()
+		defer gate.mu.Unlock()
+		if len(gate.tools) != callsBefore {
+			t.Fatalf("gate consulted for an unlisted tool: %v", gate.tools[callsBefore:])
+		}
+	})
 }
 
 func TestMalformedUnknownAndOversizedRequests(t *testing.T) {
