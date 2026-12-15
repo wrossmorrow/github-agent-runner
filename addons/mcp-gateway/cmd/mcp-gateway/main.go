@@ -118,9 +118,15 @@ func serve(ctx context.Context, opts runOptions) error {
 	// MCP listener: every request must carry a verified bearer token;
 	// authenticated requests are then routed by the JSON-RPC/ACL
 	// server built from the same config.
+	mcpSrv0 := mcp.NewServer(cfg)
+	// Audit trail: every tools/call (allowed and denied) emits one
+	// structured JSON audit record on stderr; the Prometheus metrics
+	// (registered on the default registry) are served at /metrics on
+	// the operational listener.
+	mcpSrv0.SetAuditLogger(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	mcpSrv := &http.Server{
 		Addr:              opts.addr,
-		Handler:           mcpHandler(authn, mcp.NewServer(cfg)),
+		Handler:           mcpHandler(authn, mcpSrv0),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	errCh := make(chan error, 1)
@@ -183,7 +189,7 @@ func mcpHandler(authn *auth.Authenticator, router *mcp.Server) http.Handler {
 			"service_account", caller.ServiceAccount,
 			"pod", caller.PodName,
 			"path", r.URL.Path)
-		router.ServeJSONRPC(w, r, mcp.Caller{Namespace: caller.Namespace, ServiceAccount: caller.ServiceAccount})
+		router.ServeJSONRPC(w, r, mcp.Caller{Namespace: caller.Namespace, ServiceAccount: caller.ServiceAccount, Pod: caller.PodName})
 	})
 }
 

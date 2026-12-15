@@ -33,6 +33,15 @@ import (
 	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/config"
 )
 
+// Audit decisions recorded for every tools/call (both allowed and
+// denied) in the structured audit log and mcp_tool_calls_total.
+const (
+	auditDecisionAllow         = "allow"
+	auditDecisionDeny          = "deny"
+	auditDecisionGrantRequired = "grant_required"
+	auditDecisionUpstreamError = "upstream_error"
+)
+
 const (
 	// ProtocolVersionLatest is the MCP protocol version the gateway
 	// speaks. Per the Streamable HTTP transport, initialize answers
@@ -80,6 +89,10 @@ const (
 type Caller struct {
 	Namespace      string
 	ServiceAccount string
+	// Pod is the bound pod name from the projected token's extra
+	// claims (audit trail); empty when the token was not issued with
+	// pod binding.
+	Pod string
 }
 
 // toolDef is one upstream tool description, passed through to clients
@@ -127,7 +140,17 @@ type Server struct {
 	acl       []config.ACLRule
 	upstreams []*upstreamRouter
 	byName    map[string]*upstreamRouter
+	// audit receives one structured log record per tools/call
+	// (allowed and denied); nil disables audit logging (metrics are
+	// still recorded). Production wiring sets a JSON handler via
+	// SetAuditLogger.
+	audit *slog.Logger
 }
+
+// SetAuditLogger installs the logger used for the per-tools/call
+// structured audit trail. Pass a logger with a JSON handler for the
+// machine-readable audit stream (cmd/mcp-gateway does).
+func (s *Server) SetAuditLogger(l *slog.Logger) { s.audit = l }
 
 // NewServer builds a Server from validated gateway configuration using
 // the default tools/list cache TTL.
@@ -141,16 +164,6 @@ func NewServer(cfg *config.Config) *Server {
 func NewServerWithTTL(cfg *config.Config, ttl time.Duration) *Server {
 	s := &Server{acl: cfg.ACL, byName: map[string]*upstreamRouter{}}
 	for _, u := range cfg.Upstreams {
-		// Upstream credentials are validated at load time but not yet
-		// applied to outbound requests: warn loudly so an operator who
-		// configures authFile/authScheme is never left believing the
-		// upstream is being authenticated against. (Application lands
-		// in a later issue; until then the upstream sees anonymous
-		// calls.)
-		if u.AuthScheme != config.AuthSchemeNone {
-			slog.Warn("upstream credentials configured but not yet applied; upstream will be called with no Authorization header (upstream auth lands in a later issue)",
-				"server", u.Name, "authScheme", u.AuthScheme)
-		}
 		r := newUpstreamRouter(u, ttl, nil)
 		s.upstreams = append(s.upstreams, r)
 		s.byName[u.Name] = r
@@ -222,7 +235,7 @@ func (s *Server) ServeJSONRPC(w http.ResponseWriter, r *http.Request, caller Cal
 		s.handleToolsList(w, r.Context(), req, caller)
 		return
 	case methodToolsCall:
-		s.handleToolsCall(w, r.Context(), req, caller)
+		s.handleToolsCall(w, r, req, caller)
 		return
 	default:
 		if req.isNotification() {
@@ -303,7 +316,8 @@ func (s *Server) aggregateTools(ctx context.Context, caller Caller) []toolDef {
 	return out
 }
 
-func (s *Server) handleToolsCall(w http.ResponseWriter, ctx context.Context, req rpcRequest, caller Caller) {
+func (s *Server) handleToolsCall(w http.ResponseWriter, r *http.Request, req rpcRequest, caller Caller) {
+	start := time.Now()
 	var params callParams
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &params); err != nil {
@@ -314,44 +328,104 @@ func (s *Server) handleToolsCall(w http.ResponseWriter, ctx context.Context, req
 	serverName, toolName, found := strings.Cut(params.Name, nameSeparator)
 	up := s.byName[serverName]
 	if !found || up == nil {
+		s.auditToolCall(caller, serverName, params.Name, auditDecisionDeny, start, http.StatusOK)
 		writeError(w, http.StatusOK, req.ID, CodeInvalidParams, "unknown tool "+params.Name)
 		return
 	}
 
 	// Fail closed at every step: ACL, grant gate, upstream existence.
 	if !callerAllowed(s.acl, caller, params.Name) {
+		s.auditToolCall(caller, serverName, params.Name, auditDecisionDeny, start, http.StatusForbidden)
 		deny(w, req, &DeniedError{Tool: params.Name}, CodeAccessDenied)
 		return
 	}
 	if grantRequired(up.cfg, params.Name) {
+		s.auditToolCall(caller, serverName, params.Name, auditDecisionGrantRequired, start, http.StatusForbidden)
 		deny(w, req, &GrantRequiredError{Tool: params.Name}, CodeGrantRequired)
 		return
 	}
-	ok, err := up.hasTool(ctx, toolName)
+	ok, err := up.hasTool(r.Context(), toolName)
 	if err != nil {
 		// Detailed cause (upstream names, dial errors) goes to the
 		// server log only; callers get a generic message so internal
 		// hostnames/ports are never disclosed over the wire.
 		slog.Error("tool verification against upstream failed", "server", serverName, "tool", params.Name, "err", err)
+		s.auditToolCall(caller, serverName, params.Name, auditDecisionUpstreamError, start, http.StatusOK)
 		writeError(w, http.StatusOK, req.ID, CodeInternalError, "cannot verify tool availability upstream")
 		return
 	}
 	if !ok {
+		s.auditToolCall(caller, serverName, params.Name, auditDecisionDeny, start, http.StatusOK)
 		writeError(w, http.StatusOK, req.ID, CodeInvalidParams, "unknown tool "+params.Name)
 		return
 	}
 
-	body, contentType, err := up.callTool(ctx, req, toolName, params.Arguments)
+	res, err := up.callTool(r.Context(), req, toolName, params.Arguments, r.Header.Get(headerMCPSessionID))
 	if err != nil {
 		slog.Error("upstream tools/call failed", "server", serverName, "tool", params.Name, "err", err)
+		s.auditToolCall(caller, serverName, params.Name, auditDecisionUpstreamError, start, http.StatusBadGateway)
 		writeError(w, http.StatusBadGateway, req.ID, CodeInternalError, "upstream call failed")
 		return
 	}
-	// Proxy the upstream response verbatim (same JSON-RPC id, so the
-	// client correlates the result with its request).
-	w.Header().Set("Content-Type", contentType)
+	s.auditToolCall(caller, serverName, params.Name, auditDecisionAllow, start, http.StatusOK)
+	// Echo the upstream's Mcp-Session-Id (if any) back to the caller so
+	// the caller's session with this upstream stays coherent.
+	if res.sessionID != "" {
+		w.Header().Set(headerMCPSessionID, res.sessionID)
+	}
+	if res.stream != nil {
+		// SSE passthrough: stream the text/event-stream reply through
+		// untouched (no full-body buffering); flush per chunk so
+		// long-lived streams reach the caller incrementally, and stop
+		// with the stream on upstream EOF or caller disconnect (the
+		// request context cancellation propagates to the upstream body).
+		defer func() { _ = res.stream.Close() }()
+		w.Header().Set("Content-Type", res.contentType)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.Copy(&flushingWriter{w: w}, res.stream)
+		return
+	}
+	// Proxy the buffered upstream response verbatim (same JSON-RPC id,
+	// so the client correlates the result with its request).
+	w.Header().Set("Content-Type", res.contentType)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	_, _ = w.Write(res.body)
+}
+
+// auditToolCall records one structured audit entry (allow, deny,
+// grant_required, or upstream_error) plus the Prometheus tool-call
+// metrics. Token values never appear here — only identity, tool name,
+// decision, timing, and status.
+func (s *Server) auditToolCall(caller Caller, serverName, tool, decision string, start time.Time, status int) {
+	elapsed := time.Since(start)
+	if s.audit != nil {
+		s.audit.Info("mcp tools/call",
+			"ts", start.UTC().Format(time.RFC3339Nano),
+			"namespace", caller.Namespace,
+			"serviceAccount", caller.ServiceAccount,
+			"pod", caller.Pod,
+			"server", serverName,
+			"tool", tool,
+			"decision", decision,
+			"duration_ms", float64(elapsed.Microseconds())/1000,
+			"status", status,
+		)
+	}
+	toolCallsTotal.WithLabelValues(serverName, tool, decision).Inc()
+	toolCallDurationSeconds.WithLabelValues(serverName, tool).Observe(elapsed.Seconds())
+}
+
+// flushingWriter flushes the underlying ResponseWriter after every
+// Write so streamed SSE chunks reach the caller incrementally (net/http
+// otherwise buffers until the handler returns or the buffer fills).
+type flushingWriter struct{ w http.ResponseWriter }
+
+func (f *flushingWriter) Write(p []byte) (int, error) {
+	n, err := f.w.Write(p)
+	if flushErr := http.NewResponseController(f.w).Flush(); flushErr != nil && err == nil {
+		err = flushErr
+	}
+	return n, err
 }
 
 // deny writes a structured ACL/grant denial: HTTP 403 with a JSON-RPC
