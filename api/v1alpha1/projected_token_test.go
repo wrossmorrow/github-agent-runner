@@ -243,10 +243,18 @@ func TestProjectedTokenCRDSchemaParity(t *testing.T) {
 		if !ok || aud["type"] != "string" {
 			t.Errorf("projectedToken at %v: audience schema = %#v, want type: string", trail, props["audience"])
 		}
-		// minLength closes the admission-vs-Go gap for audience: "" is
-		// rejected at admission instead of failing later at reconcile.
+		// minLength + maxLength + OpenAPI pattern close the admission-vs-Go
+		// gap for audience without consuming CEL cost budget (a CEL regex
+		// inside an unbounded array trips the API server's 100x CEL cost
+		// estimator rejection).
 		if aud["minLength"] != float64(1) {
 			t.Errorf("projectedToken at %v: audience minLength = %v, want 1", trail, aud["minLength"])
+		}
+		if aud["maxLength"] != float64(256) {
+			t.Errorf("projectedToken at %v: audience maxLength = %v, want 256", trail, aud["maxLength"])
+		}
+		if aud["pattern"] != `^[^ \t\n\r]+$` {
+			t.Errorf("projectedToken at %v: audience pattern = %q, want %q", trail, aud["pattern"], `^[^ \t\n\r]+$`)
 		}
 		exp, ok := props["expirationSeconds"].(map[string]any)
 		if !ok || exp["type"] != "integer" {
@@ -255,38 +263,21 @@ func TestProjectedTokenCRDSchemaParity(t *testing.T) {
 		if exp["minimum"] != float64(0) || exp["maximum"] != float64(86400) {
 			t.Errorf("projectedToken at %v: expirationSeconds bounds = %v..%v, want 0..86400", trail, exp["minimum"], exp["maximum"])
 		}
-		// CEL rules closing the admission-vs-Go-validation gaps that the
-		// structural schema alone admits but validateProjectedTokenAuth
-		// rejects (admission-time failure instead of a perpetual reconcile
-		// error): the expirationSeconds [1, 599] gap and the audience
-		// empty/whitespace gap.
+		// CEL rule closing the expirationSeconds [1, 599] gap between the
+		// structural schema bounds and validateProjectedTokenAuth.
 		vals, _ := ptMap["x-kubernetes-validations"].([]any)
-		if len(vals) != 2 {
-			t.Fatalf("projectedToken at %v: x-kubernetes-validations = %#v, want exactly two rules", trail, ptMap["x-kubernetes-validations"])
+		if len(vals) != 1 {
+			t.Fatalf("projectedToken at %v: x-kubernetes-validations = %#v, want exactly one rule (audience uses OpenAPI pattern, not CEL)", trail, ptMap["x-kubernetes-validations"])
 		}
-		rules := make(map[string]map[string]any, len(vals))
-		for i, v := range vals {
-			rule, ok := v.(map[string]any)
-			if !ok {
-				t.Fatalf("projectedToken at %v: validation rule %d is not a map: %#v", trail, i, v)
-			}
-			ruleStr, _ := rule["rule"].(string)
-			rules[ruleStr] = rule
+		expRule, ok := vals[0].(map[string]any)
+		if !ok {
+			t.Fatalf("projectedToken at %v: validation rule is not a map: %#v", trail, vals[0])
 		}
 		wantRule := "!has(self.expirationSeconds) || self.expirationSeconds == 0 || self.expirationSeconds >= 600"
-		expRule, ok := rules[wantRule]
-		if !ok {
-			t.Errorf("projectedToken at %v: missing expirationSeconds rule %q (got %v)", trail, wantRule, rules)
+		if expRule["rule"] != wantRule {
+			t.Errorf("projectedToken at %v: expirationSeconds rule = %q, want %q", trail, expRule["rule"], wantRule)
 		} else if msg, _ := expRule["message"].(string); !strings.Contains(msg, "600 and 86400") {
 			t.Errorf("projectedToken at %v: rule message = %v, want it to mention the 600 and 86400 bounds", trail, expRule["message"])
-		}
-		// The rule must evaluate TRUE for a clean audience: an
-		// x-kubernetes-validations rule that evaluates false is an
-		// admission failure, so the matches() check must NOT be negated
-		// (TestProjectedTokenAudienceRuleSemantics pins the polarity).
-		wantAudRule := "self.audience.matches('^[^ \\t\\n\\r]+$')"
-		if _, ok := rules[wantAudRule]; !ok {
-			t.Errorf("projectedToken at %v: missing audience rule %q (got %v)", trail, wantAudRule, rules)
 		}
 	}
 
@@ -336,19 +327,19 @@ func TestProjectedTokenCRDSchemaParity(t *testing.T) {
 				checkMutualExclusion(t, dig(agent, "gateway"), "agent.gateway")
 				checkMutualExclusion(t, dig(agent, "sessionSink"), "agent.sessionSink")
 				checkMutualExclusion(t, dig(agent, "mcpServers", "items"), "agent.mcpServers items")
+				// Bound mcpServers array so CEL rules inside items stay well within
+				// the Kubernetes API server's CEL cost budget.
+				if maxItems := dig(agent, "mcpServers", "maxItems"); maxItems != float64(64) {
+					t.Errorf("agent.mcpServers maxItems = %v, want 64", maxItems)
+				}
 			}
 		})
 	}
 }
 
-// TestProjectedTokenAudienceRuleSemantics pins the polarity of the audience
-// CEL rule in the CRDs: x-kubernetes-validations rules must evaluate TRUE for
-// the object to be admitted, so the matches() check must NOT be negated. An
-// inverted "!self.audience.matches(...)" rule rejects every clean audience
-// and admits whitespace-bearing ones. This test extracts the rule text from
-// the CRD schema, mirrors CEL's matches() with Go's regexp engine, and
-// asserts that clean audiences satisfy the rule's regex while
-// whitespace-bearing (or empty) audiences fail it.
+// TestProjectedTokenAudienceRuleSemantics pins the OpenAPI pattern on
+// projectedToken.audience in the CRDs, asserting that clean audiences match
+// while whitespace-bearing or empty audiences are rejected.
 func TestProjectedTokenAudienceRuleSemantics(t *testing.T) {
 	data, err := os.ReadFile("../../config/crd/agenticrunnerdeployments.yaml")
 	if err != nil {
@@ -359,31 +350,16 @@ func TestProjectedTokenAudienceRuleSemantics(t *testing.T) {
 		t.Fatalf("unmarshal CRD: %v", err)
 	}
 	ver := crd["spec"].(map[string]any)["versions"].([]any)[0].(map[string]any)
-	pt, ok := dig(ver["schema"], "openAPIV3Schema", "properties", "spec", "properties", "agent", "properties", "gateway", "properties", "projectedToken").(map[string]any)
+	aud, ok := dig(ver["schema"], "openAPIV3Schema", "properties", "spec", "properties", "agent", "properties", "gateway", "properties", "projectedToken", "properties", "audience").(map[string]any)
 	if !ok {
-		t.Fatal("CRD missing projectedToken schema under agent.gateway")
+		t.Fatal("CRD missing projectedToken.audience schema under agent.gateway")
 	}
-	rules, _ := pt["x-kubernetes-validations"].([]any)
-	var ruleStr string
-	for _, v := range rules {
-		rule, _ := v.(map[string]any)
-		rs, _ := rule["rule"].(string)
-		if strings.Contains(rs, "matches(") {
-			ruleStr = rs
-		}
+	pattern, _ := aud["pattern"].(string)
+	want := `^[^ \t\n\r]+$`
+	if pattern != want {
+		t.Fatalf("audience pattern = %q, want %q", pattern, want)
 	}
-	// A negated rule here would admit exactly the wrong audiences.
-	want := "self.audience.matches('^[^ \\t\\n\\r]+$')"
-	if ruleStr != want {
-		t.Fatalf("audience rule = %q, want %q (rule must not be negated: CEL rules admit when true)", ruleStr, want)
-	}
-	const prefix = "matches('"
-	idx := strings.Index(ruleStr, prefix)
-	if idx < 0 {
-		t.Fatalf("rule %q has no matches() call", ruleStr)
-	}
-	// CEL matches() semantics == Go regexp semantics for this pattern.
-	re, err := regexp.Compile(ruleStr[idx+len(prefix) : len(ruleStr)-2])
+	re, err := regexp.Compile(pattern)
 	if err != nil {
 		t.Fatalf("compile audience regex: %v", err)
 	}
