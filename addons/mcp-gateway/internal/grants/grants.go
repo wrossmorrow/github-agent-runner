@@ -358,10 +358,12 @@ func NewEscalator(dyn dynamic.Interface, pendingTTL time.Duration, logger *slog.
 // same scope.serviceAccount and an identical spec.tools list is returned
 // as-is, so repeat denials for the same tool never fan out CRs.
 //
-// Denials are terminal under any name: before a fresh CR is committed the
-// namespace is scanned for a denied CR whose scope and tool globs cover
-// the request (mirroring egress-proctor's findDeniedCovering), and such a
-// denial fails the escalation closed instead of re-notifying approvers.
+// Denials are terminal under any name: before ANY pending CR is reused or
+// a fresh CR is committed the namespace is scanned for a denied CR whose
+// scope and tool globs cover the request (mirroring egress-proctor's
+// findDeniedCovering), and such a denial fails the escalation closed
+// instead of re-notifying approvers or handing back a pending CR whose
+// approval would authorize precisely the denied tuple.
 //
 // A CR holding the deterministic name is only ever handed back while it
 // is actually pending AND still covers the requested tool/scope — a
@@ -386,25 +388,30 @@ func (e *Escalator) EnsurePending(ctx context.Context, req PendingRequest) (stri
 	if err != nil {
 		return "", false, fmt.Errorf("grants: listing ToolGrant CRs for reuse: %w", err)
 	}
-	for i := range list.Items {
-		item := &list.Items[i]
-		if isPending(item) && sameScope(item, sa) && sameTools(item, tools) {
-			return Ref(item), false, nil
-		}
-	}
-
 	// Cross-door denied scan (mirrors egress-proctor's
 	// findDeniedCovering): a terminal denial blocks this tuple under ANY
 	// name — most notably an operator-written denied CR with a wildcard
 	// entry (e.g. "hub__*") scoped to the caller — so a retry must not
 	// commit a fresh pending CR (and a fresh approver notification) for
-	// an explicitly rejected tuple. The deterministic-name check in
-	// reclaimSlot stays as the race-window fast path. Like egress-proctor
-	// this scan is best-effort pre-commit, not transactional.
+	// an explicitly rejected tuple. This scan runs BEFORE the pending
+	// reuse loop below: a covering denial must also block reuse of a
+	// pre-denial pending CR for this tuple, otherwise approving that
+	// pending CR would authorize precisely the denied tuple and the
+	// denial would be silently non-binding. The deterministic-name check
+	// in reclaimSlot stays as the race-window fast path. Like
+	// egress-proctor this scan is best-effort pre-commit, not
+	// transactional.
 	for i := range list.Items {
 		item := &list.Items[i]
 		if isDenied(item) && coversRequest(item, sa, req.Tool) {
 			return "", false, fmt.Errorf("grants: ToolGrant %s denies tool %q: denials are terminal and are never reopened by a re-request", Ref(item), req.Tool)
+		}
+	}
+
+	for i := range list.Items {
+		item := &list.Items[i]
+		if isPending(item) && sameScope(item, sa) && sameTools(item, tools) {
+			return Ref(item), false, nil
 		}
 	}
 

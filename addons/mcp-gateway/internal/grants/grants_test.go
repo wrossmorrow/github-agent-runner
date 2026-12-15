@@ -568,6 +568,49 @@ func TestEnsurePending(t *testing.T) {
 		}
 	})
 
+	t.Run("covering denial also blocks reuse of an identical pending CR", func(t *testing.T) {
+		// The denied scan must run BEFORE the pending reuse loop: if an
+		// operator recorded a covering denial under any other name while an
+		// identical pending CR for this tuple already exists, the pending
+		// CR must not be handed back as the approval target — approving it
+		// would authorize precisely the denied tuple, silently voiding the
+		// terminal denial.
+		denied := testGrantObj(t, "runners", "operator-denial", func(o map[string]any) {
+			spec := specMap(o)
+			delete(spec, "approvedBy")
+			delete(spec, "approvedAt")
+			spec["state"] = "denied"
+			spec["tools"] = []any{"config-validator__*"}
+		})
+		pending := testGrantObj(t, "runners", "pre-denial-pending", func(o map[string]any) {
+			spec := specMap(o)
+			delete(spec, "approvedBy")
+			delete(spec, "approvedAt")
+			spec["state"] = "pending"
+			spec["scope"] = map[string]any{"serviceAccount": "arc-runner"}
+		})
+		dyn2 := newFakeDyn(t, denied, pending)
+		ref, created, err := fixedNow(dyn2).EnsurePending(context.Background(), req)
+		if err == nil {
+			t.Fatal("a covering denial must block pending-CR reuse too, not just fresh creates")
+		}
+		if created || ref != "" {
+			t.Errorf("created=%v ref=%q, want no create and no ref (denial is terminal)", created, ref)
+		}
+		if !strings.Contains(err.Error(), "runners/operator-denial") {
+			t.Errorf("error must name the covering denial, got %q", err)
+		}
+		// Both CRs must survive untouched: the denial stays terminal, and
+		// the pre-denial pending CR is not deleted or repurposed.
+		list, err := dyn2.Resource(toolGrantGVR).Namespace("runners").List(context.Background(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(list.Items) != 2 {
+			t.Fatalf("both CRs must survive untouched: %+v", list.Items)
+		}
+	})
+
 	t.Run("denied CRs outside the slot that do not cover the request do not block", func(t *testing.T) {
 		// Only denials whose scope AND tool globs cover the caller block
 		// re-escalation: a denial scoped to another ServiceAccount, or
