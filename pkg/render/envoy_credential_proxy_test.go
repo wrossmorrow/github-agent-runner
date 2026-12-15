@@ -754,3 +754,196 @@ func TestCredentialSDSOneResourcePerCredential(t *testing.T) {
 		}
 	}
 }
+
+// TestCredentialProxyProjectedToken is the issue #381 invariant test:
+// projectedToken endpoints (gateway, sessionSink, inline MCP) ride the same
+// :10001 credential proxy as authSecretRef endpoints, but the egress-creds
+// projected volume carries kubelet serviceAccountToken sources instead of
+// SecretProjections — still envoy-only, still in the shared SDS directory
+// (same-directory rotation invariant), still 0444, with expirationSeconds
+// defaulting 0 -> 3600.
+func TestCredentialProxyProjectedToken(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Gateway.Endpoint = "https://agent-gateway.actions-runners.svc.cluster.local:8443/v1"
+	dep.Spec.Agent.Gateway.ProjectedToken = &v1alpha1.ProjectedTokenSpec{Audience: "agent-gateway"}
+	dep.Spec.Agent.SessionSink = &v1alpha1.SessionSinkSpec{
+		Endpoint:       "http://hub.session-system.svc.cluster.local:8090/internal/archive",
+		ProjectedToken: &v1alpha1.ProjectedTokenSpec{Audience: "session-sink", ExpirationSeconds: 7200},
+	}
+	dep.Spec.Agent.MCPServers = []v1alpha1.InlineMCPServerSpec{
+		{
+			Name: "internal-docs",
+			AgenticRunnerMCPServerSpec: v1alpha1.AgenticRunnerMCPServerSpec{
+				URL:            "http://docs-mcp.platform.svc.cluster.local:8080/mcp",
+				ProjectedToken: &v1alpha1.ProjectedTokenSpec{Audience: "docs-mcp"},
+			},
+		},
+	}
+
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	rs := bundle.AutoscalingRunnerSet
+
+	// (a) Envoy-only mount: envoy carries the read-only egress-creds mount;
+	// agent, runner, and github-auth never do.
+	envoy := credContainer(t, rs, "envoy")
+	found := false
+	for _, m := range envoy["volumeMounts"].([]K8sObject) {
+		if m["name"] != credentialVolumeName {
+			continue
+		}
+		found = true
+		if m["mountPath"] != credentialSDSDir || m["readOnly"] != true {
+			t.Fatalf("envoy credential mount must be read-only at %s, got %#v", credentialSDSDir, m)
+		}
+	}
+	if !found {
+		t.Fatal("envoy container missing the egress-creds volumeMount")
+	}
+	for _, other := range []string{"agent", "github-auth", "runner", "decision-point"} {
+		c, ok := findContainer(t, rs, other)
+		if !ok {
+			continue // static renders have no decision-point container
+		}
+		for _, m := range c["volumeMounts"].([]K8sObject) {
+			if m["name"] == credentialVolumeName {
+				t.Fatalf("%s container must never mount the credential volume (projected tokens included)", other)
+			}
+		}
+	}
+
+	// (b) Volume sources: one serviceAccountToken source per projected
+	// endpoint (audience, expirationSeconds with 0 -> 3600 defaulting, path
+	// <slug>-token, mode 0444) plus the ConfigMapProjection of the SDS
+	// documents; NO SecretProjection anywhere.
+	vol := credVolume(rs, credentialVolumeName)
+	if vol == nil {
+		t.Fatal("pod missing the egress-creds projected volume")
+	}
+	sources := vol["projected"].(K8sObject)["sources"].([]K8sObject)
+	if len(sources) != 4 {
+		t.Fatalf("expected 3 serviceAccountToken sources + 1 configMap source, got %d: %#v", len(sources), sources)
+	}
+	wantSAToken := map[string]struct {
+		audience string
+		expiry   int64
+		path     string
+	}{
+		"gateway-token":           {"agent-gateway", 3600, "gateway-token"},
+		"session-sink-token":      {"session-sink", 7200, "session-sink-token"},
+		"mcp-internal-docs-token": {"docs-mcp", 3600, "mcp-internal-docs-token"},
+	}
+	for _, src := range sources[:3] {
+		sat, ok := src["serviceAccountToken"].(K8sObject)
+		if !ok {
+			t.Fatalf("projectedToken endpoints must render serviceAccountToken sources, got %#v (secret sources must be absent)", src)
+		}
+		path, _ := sat["path"].(string)
+		want, ok := wantSAToken[path]
+		if !ok {
+			t.Fatalf("unexpected serviceAccountToken path %q in %#v", path, sat)
+		}
+		if sat["audience"] != want.audience {
+			t.Fatalf("serviceAccountToken %s audience = %v, want %q", path, sat["audience"], want.audience)
+		}
+		var expiryGot int64
+		switch v := sat["expirationSeconds"].(type) {
+		case int32:
+			expiryGot = int64(v)
+		case int64:
+			expiryGot = v
+		}
+		if expiryGot != want.expiry {
+			t.Fatalf("serviceAccountToken %s expirationSeconds = %v, want %d (0 defaults to 3600)", path, sat["expirationSeconds"], want.expiry)
+		}
+		if sat["defaultMode"] != 0o444 {
+			t.Fatalf("serviceAccountToken %s defaultMode = %v, want 0444 (envoy runs as uid 101)", path, sat["defaultMode"])
+		}
+		delete(wantSAToken, path)
+	}
+	if len(wantSAToken) != 0 {
+		t.Fatalf("missing serviceAccountToken sources %v", wantSAToken)
+	}
+	cmSrc := sources[3]["configMap"].(K8sObject)
+	cmItems := cmSrc["items"].([]K8sObject)
+	if len(cmItems) != 3 {
+		t.Fatalf("expected one configMap item per SDS document, got %d: %#v", len(cmItems), cmItems)
+	}
+
+	// (c) Same-directory rotation invariant: every sds-<slug>.yaml
+	// DiscoveryResponse references its projected token file in the shared
+	// directory.
+	data := bundle.EnvoyBootstrapConfigMap["data"].(map[string]string)
+	for _, slug := range []string{"gateway", "session-sink", "mcp-internal-docs"} {
+		doc, ok := data["sds-"+slug+".yaml"]
+		if !ok {
+			t.Fatalf("bootstrap ConfigMap missing sds-%s.yaml (keys: %v)", slug, bootstrapKeys(t, data))
+		}
+		if want := "filename: " + credentialSDSDir + "/" + slug + "-token"; !strings.Contains(doc, want) {
+			t.Fatalf("sds-%s.yaml missing %q:\n%s", slug, want, doc)
+		}
+	}
+
+	// (d) config.json rewrites like authSecretRef endpoints: base paths
+	// preserved, no token env vars on agent.
+	var rtCfg AgentRuntimeConfig
+	if err := json.Unmarshal([]byte(bundle.AgentConfigMap["data"].(map[string]string)["config.json"]), &rtCfg); err != nil {
+		t.Fatalf("unmarshal config.json: %v", err)
+	}
+	if rtCfg.GatewayEndpoint != "http://127.0.0.1:10001/gateway/v1" {
+		t.Fatalf("gatewayEndpoint = %q, want the loopback credential-proxy URL", rtCfg.GatewayEndpoint)
+	}
+	if rtCfg.SessionSinkEndpoint != "http://127.0.0.1:10001/session-sink/internal/archive" {
+		t.Fatalf("sessionSinkEndpoint = %q, want the loopback credential-proxy URL", rtCfg.SessionSinkEndpoint)
+	}
+	for _, mcp := range rtCfg.MCPServers {
+		if mcp.Name == "internal-docs" && mcp.URL != "http://127.0.0.1:10001/mcp/internal-docs/mcp" {
+			t.Fatalf("mcp internal-docs URL = %q, want the loopback credential-proxy URL", mcp.URL)
+		}
+	}
+	agent := credContainer(t, rs, "agent")
+	for _, n := range credEnvNames(agent) {
+		if strings.HasPrefix(n, "AGENTRUNNER_MCP_TOKEN_") || n == "AGENT_GATEWAY_TOKEN" || n == "SESSION_SINK_TOKEN" {
+			t.Fatalf("projectedToken render must not place token env on agent: %s", n)
+		}
+	}
+
+	// (e) The gating reachability guard applies identically to projected
+	// endpoints: an external projectedToken gateway hard-fails under gating.
+	gatedOpts := Options{
+		EgressGateAddress:     "egress-gate.egress-gate.svc:8443",
+		EgressGateCAConfigMap: "egress-gate-ca",
+		EgressGateDNSServers:  []string{"10.96.0.10"},
+	}
+	dep.Spec.Agent.Gateway.Endpoint = "https://agent-gateway.external.example/v1"
+	if _, err := Render(dep, tc, gatedOpts); err == nil || !strings.Contains(err.Error(), "credential proxy") {
+		t.Fatalf("gated + external projectedToken gateway must fail loudly, got: %v", err)
+	}
+}
+
+// TestCredentialProxyProjectedTokenStrictNoOp pins the strict no-op property:
+// with projectedToken absent everywhere, an authSecretRef render is
+// byte-identical to the Secret-only shape and a tokenless render adds no
+// serviceAccountToken source (covered by the tokenless golden above; this
+// test pins that an authSecretRef render produces no serviceAccountToken
+// source at all).
+func TestCredentialProxyProjectedTokenStrictNoOp(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.Agent.Gateway.AuthSecretRef = &v1alpha1.SecretRef{Name: "gateway-secret"}
+	dep.Spec.Agent.Gateway.Endpoint = "https://agent-gateway.actions-runners.svc.cluster.local:8443/v1"
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	vol := credVolume(bundle.AutoscalingRunnerSet, credentialVolumeName)
+	if vol == nil {
+		t.Fatal("pod missing the egress-creds projected volume")
+	}
+	for _, src := range vol["projected"].(K8sObject)["sources"].([]K8sObject) {
+		if _, ok := src["serviceAccountToken"]; ok {
+			t.Fatalf("authSecretRef-only render must not emit serviceAccountToken sources: %#v", src)
+		}
+	}
+}

@@ -44,6 +44,17 @@ spec:
                       type: string
                     key:
                       type: string
+                projectedToken:
+                  description: Optional kubelet-projected ServiceAccount token authentication (mutually exclusive with authSecretRef; requires url).
+                  type: object
+                  required: [audience]
+                  properties:
+                    audience:
+                      type: string
+                    expirationSeconds:
+                      type: integer
+                      minimum: 0
+                      maximum: 86400
                 egressAllowlist:
                   type: array
                   items:

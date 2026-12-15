@@ -72,12 +72,15 @@ const (
 type credentialedEndpoint struct {
 	// slug identifies the endpoint for Envoy names, token file names, and
 	// secret names: "gateway", "session-sink", or "mcp-<name>".
-	slug       string
-	prefix     string
-	endpoint   string
-	secretName string
-	secretKey  string
-	authScheme string
+	// secretName/secretKey name the Secret source when this endpoint rides a
+	// static Secret; both are empty for projectedToken endpoints (issue #381).
+	slug           string
+	prefix         string
+	endpoint       string
+	secretName     string
+	secretKey      string
+	authScheme     string
+	projectedToken *v1alpha1.ProjectedTokenSpec
 
 	// hostHeader is the endpoint's original u.Host spelling (host or
 	// host:port) and becomes the inner routes' host_rewrite_literal
@@ -96,8 +99,23 @@ type credentialedEndpoint struct {
 	basePath string
 }
 
-// credentialedEndpointTokenFile is the projected filename the Secret key
-// lands at inside the shared egress-creds volume; the endpoint's
+// defaultProjectedTokenExpirationSeconds is the token lifetime rendered when
+// ProjectedTokenSpec.ExpirationSeconds is 0 (issue #381): the kubelet
+// ServiceAccountTokenRequest default shape.
+const defaultProjectedTokenExpirationSeconds int32 = 3600
+
+// projectedTokenExpirationSeconds resolves the rendered expirationSeconds for
+// a projected-token endpoint: 0 defaults to 3600 (issue #381).
+func projectedTokenExpirationSeconds(pt *v1alpha1.ProjectedTokenSpec) int32 {
+	if pt == nil || pt.ExpirationSeconds == 0 {
+		return defaultProjectedTokenExpirationSeconds
+	}
+	return pt.ExpirationSeconds
+}
+
+// credentialedEndpointTokenFile is the projected filename the Secret key (or
+// the kubelet-projected ServiceAccount token for projectedToken endpoints,
+// issue #381) lands at inside the shared egress-creds volume; the endpoint's
 // sds-<slug>.yaml DiscoveryResponse references it by the same name in the
 // same directory (same-directory rotation invariant).
 func credentialedEndpointTokenFile(ep credentialedEndpoint) string {
@@ -153,7 +171,7 @@ func RedactEndpoint(endpoint string) string {
 func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []resolvedMCPServer, buildCache *v1alpha1.AgenticRunnerBuildCache) ([]credentialedEndpoint, error) {
 	var out []credentialedEndpoint
 	seenSlug := map[string]struct{}{}
-	add := func(slug, prefix, endpoint string, ref *v1alpha1.SecretRef, authScheme string) error {
+	add := func(slug, prefix, endpoint string, ref *v1alpha1.SecretRef, pt *v1alpha1.ProjectedTokenSpec, authScheme string) error {
 		if _, dup := seenSlug[slug]; dup {
 			return fmt.Errorf("credentialed endpoint %q is declared twice", slug)
 		}
@@ -162,7 +180,7 @@ func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []
 		// empty — also fails loudly instead of rendering an upstream cluster
 		// with an empty socket_address that Envoy rejects at bootstrap load.
 		if err != nil || u.Hostname() == "" {
-			return fmt.Errorf("credentialed endpoint %q (%s): endpoint URL is empty or unparseable; authSecretRef requires a usable http(s):// endpoint", slug, redactEndpoint(endpoint))
+			return fmt.Errorf("credentialed endpoint %q (%s): endpoint URL is empty or unparseable; authSecretRef/projectedToken requires a usable http(s):// endpoint", slug, redactEndpoint(endpoint))
 		}
 		if u.Scheme != "http" && u.Scheme != "https" {
 			return fmt.Errorf("credentialed endpoint %q (%s): unsupported scheme %q (want http or https)", slug, redactEndpoint(endpoint), u.Scheme)
@@ -195,36 +213,45 @@ func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []
 		}
 		seenSlug[slug] = struct{}{}
 		out = append(out, credentialedEndpoint{
-			slug:       slug,
-			prefix:     prefix,
-			endpoint:   strings.TrimSpace(endpoint),
-			secretName: ref.Name,
-			secretKey:  secretRefKeyOrDefault(ref),
-			authScheme: authScheme,
-			hostHeader: u.Host,
-			address:    u.Hostname(),
-			port:       port,
-			useTLS:     u.Scheme == "https",
-			basePath:   base,
+			slug:           slug,
+			prefix:         prefix,
+			endpoint:       strings.TrimSpace(endpoint),
+			secretName:     refName(ref),
+			secretKey:      secretRefKeyOrDefault(ref),
+			authScheme:     authScheme,
+			projectedToken: pt,
+			hostHeader:     u.Host,
+			address:        u.Hostname(),
+			port:           port,
+			useTLS:         u.Scheme == "https",
+			basePath:       base,
 		})
 		return nil
 	}
 	if ref := dep.Spec.Agent.Gateway.AuthSecretRef; ref != nil {
-		if err := add("gateway", "/gateway", dep.Spec.Agent.Gateway.Endpoint, ref, ""); err != nil {
+		if err := add("gateway", "/gateway", dep.Spec.Agent.Gateway.Endpoint, ref, nil, ""); err != nil {
+			return nil, err
+		}
+	} else if pt := dep.Spec.Agent.Gateway.ProjectedToken; pt != nil {
+		if err := add("gateway", "/gateway", dep.Spec.Agent.Gateway.Endpoint, nil, pt, ""); err != nil {
 			return nil, err
 		}
 	}
 	if ss := dep.Spec.Agent.SessionSink; ss != nil && ss.AuthSecretRef != nil {
-		if err := add("session-sink", "/session-sink", ss.Endpoint, ss.AuthSecretRef, ""); err != nil {
+		if err := add("session-sink", "/session-sink", ss.Endpoint, ss.AuthSecretRef, nil, ""); err != nil {
+			return nil, err
+		}
+	} else if ss := dep.Spec.Agent.SessionSink; ss != nil && ss.ProjectedToken != nil {
+		if err := add("session-sink", "/session-sink", ss.Endpoint, nil, ss.ProjectedToken, ""); err != nil {
 			return nil, err
 		}
 	}
 	for _, m := range mcps {
-		if m.authSecretRef == nil {
+		if m.authSecretRef == nil && m.projectedToken == nil {
 			continue
 		}
 		slug := "mcp-" + m.runtime.Name
-		if err := add(slug, "/mcp/"+m.runtime.Name, m.runtime.URL, m.authSecretRef, ""); err != nil {
+		if err := add(slug, "/mcp/"+m.runtime.Name, m.runtime.URL, m.authSecretRef, m.projectedToken, ""); err != nil {
 			return nil, err
 		}
 	}
@@ -235,7 +262,7 @@ func resolveCredentialedEndpoints(dep *v1alpha1.AgenticRunnerDeployment, mcps []
 	if dep.Spec.BuildCacheRef != nil && buildCache != nil && buildCache.Spec.Remote != nil && buildCache.Spec.Remote.HTTP != nil {
 		rh := buildCache.Spec.Remote.HTTP
 		if rh.AuthSecretRef != nil && !effectiveBuildCacheReadOnly(dep, buildCache) {
-			if err := add("build-cache", "/build-cache", rh.Endpoint, rh.AuthSecretRef, rh.AuthScheme); err != nil {
+			if err := add("build-cache", "/build-cache", rh.Endpoint, rh.AuthSecretRef, nil, rh.AuthScheme); err != nil {
 				return nil, err
 			}
 		}
@@ -251,6 +278,15 @@ func secretRefKeyOrDefault(ref *v1alpha1.SecretRef) string {
 		return key
 	}
 	return "token"
+}
+
+// refName returns the Secret name for a possibly-nil SecretRef (projected
+// token endpoints carry no Secret at all).
+func refName(ref *v1alpha1.SecretRef) string {
+	if ref == nil {
+		return ""
+	}
+	return ref.Name
 }
 
 func credentialedEndpointBySlug(creds []credentialedEndpoint, slug string) (credentialedEndpoint, bool) {
@@ -317,14 +353,35 @@ func credentialSDSDocuments(creds []credentialedEndpoint) (map[string]string, er
 
 // credentialProxyVolume renders the one projected volume every credentialed
 // endpoint's bearer token rides into `envoy` (uid 101, never into agent,
-// runner, github-auth, or decision-point): one SecretProjection per endpoint
-// (key -> <slug>-token) plus the ConfigMapProjection listing one item per
-// per-credential sds-<slug>.yaml SDS DiscoveryResponse (issue #347), all in
-// one directory so kubelet's symlink swap and Envoy's watched_directory
-// reload stay in lockstep.
+// runner, github-auth, or decision-point): one SecretProjection per
+// authSecretRef endpoint (key -> <slug>-token) or one serviceAccountToken
+// projected source per projectedToken endpoint (issue #381: kubelet writes
+// the audience-bound SA token to the same shared directory), plus the
+// ConfigMapProjection listing one item per per-credential
+// sds-<slug>.yaml SDS DiscoveryResponse (issue #347), all in one directory
+// so kubelet's symlink swap and Envoy's watched_directory reload stay in
+// lockstep.
 func credentialProxyVolume(bootstrapCMName string, creds []credentialedEndpoint) K8sObject {
 	sources := make([]K8sObject, 0, len(creds)+1)
 	for _, ep := range creds {
+		if ep.projectedToken != nil {
+			// Issue #381: kubelet projects the ServiceAccount token at the
+			// same per-endpoint filename the SDS DiscoveryResponse
+			// references, inside the same directory as the Secret-token and
+			// sds-<slug>.yaml files (same-directory rotation invariant).
+			// 0444: envoy runs as uid 101, which is neither the token file
+			// owner's UID nor the pod fsGroup — world-readable is the only
+			// permission every reader can share.
+			sources = append(sources, K8sObject{
+				"serviceAccountToken": K8sObject{
+					"audience":          ep.projectedToken.Audience,
+					"expirationSeconds": projectedTokenExpirationSeconds(ep.projectedToken),
+					"path":              credentialedEndpointTokenFile(ep),
+					"defaultMode":       0o444,
+				},
+			})
+			continue
+		}
 		sources = append(sources, K8sObject{
 			"secret": K8sObject{
 				"name": ep.secretName,

@@ -287,6 +287,7 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 	checkEgressGate(kc, matching, opts, report)
 	checkEgressGateExternalEndpoints(kc, matching, opts, report)
 	checkEgressGateCredentialedEndpoints(kc, matching, opts, report)
+	checkProjectedTokenSharedServiceAccount(kc, matching, report)
 	checkEgressGateNetpol(kc, opts, report)
 	checkEgressGateDNSLockdown(kc, matching, opts, report)
 	checkGHBroker(kc, matching, opts, report)
@@ -1207,10 +1208,10 @@ func checkEgressGateCredentialedEndpoints(kc *k8sChecker, deps []v1alpha1.Agenti
 		ns := dep.Metadata.Namespace
 		type credEndpoint struct{ label, endpoint string }
 		var endpoints []credEndpoint
-		if dep.Spec.Agent.Gateway.AuthSecretRef != nil {
+		if dep.Spec.Agent.Gateway.AuthSecretRef != nil || dep.Spec.Agent.Gateway.ProjectedToken != nil {
 			endpoints = append(endpoints, credEndpoint{"spec.agent.gateway.endpoint", dep.Spec.Agent.Gateway.Endpoint})
 		}
-		if ss := dep.Spec.Agent.SessionSink; ss != nil && ss.AuthSecretRef != nil {
+		if ss := dep.Spec.Agent.SessionSink; ss != nil && (ss.AuthSecretRef != nil || ss.ProjectedToken != nil) {
 			endpoints = append(endpoints, credEndpoint{"spec.agent.sessionSink.endpoint", ss.Endpoint})
 		}
 		inlineNames := make(map[string]struct{}, len(dep.Spec.Agent.MCPServers))
@@ -1218,7 +1219,7 @@ func checkEgressGateCredentialedEndpoints(kc *k8sChecker, deps []v1alpha1.Agenti
 			if name := strings.TrimSpace(mcp.Name); name != "" {
 				inlineNames[name] = struct{}{}
 			}
-			if mcp.AuthSecretRef != nil {
+			if mcp.AuthSecretRef != nil || mcp.ProjectedToken != nil {
 				endpoints = append(endpoints, credEndpoint{fmt.Sprintf("spec.agent.mcpServers[%d].url", i), mcp.URL})
 			}
 		}
@@ -1241,7 +1242,7 @@ func checkEgressGateCredentialedEndpoints(kc *k8sChecker, deps []v1alpha1.Agenti
 			if json.Unmarshal(out, &mcp) != nil {
 				continue
 			}
-			if mcp.Spec.AuthSecretRef == nil {
+			if mcp.Spec.AuthSecretRef == nil && mcp.Spec.ProjectedToken == nil {
 				continue
 			}
 			endpoints = append(endpoints, credEndpoint{fmt.Sprintf("mcpServerRefs[%s].url", name), mcp.Spec.URL})
@@ -1280,9 +1281,80 @@ func checkEgressGateCredentialedEndpoints(kc *k8sChecker, deps []v1alpha1.Agenti
 				// output is pasted into issues, so it must never leak them.
 				Message: fmt.Sprintf("deployment %s/%s credentialed endpoint %s=%q is external (not a loopback address or in-cluster Service FQDN): with --egress-gate-address set, pkg/render hard-fails this deployment's render — the EGR-14a credential proxy dials its upstream directly from envoy, gating replaces the 0.0.0.0/0 NetworkPolicy rule with the gate-only rule, and the gate cannot carry the request instead because it tunnels only raw CONNECT bytes, which cannot carry the per-request Authorization header Envoy injects (issue #329)",
 					dep.Metadata.Namespace, dep.Metadata.Name, ep.label, render.RedactEndpoint(ep.endpoint)),
-				Hint: "Move the endpoint to a cluster service DNS name (or loopback) so the EGR-06 namespaceSelector NetworkPolicy rule covers its dial, or keep the deployment ungated; tokenless endpoints (no authSecretRef) are unaffected.",
+				Hint: "Move the endpoint to a cluster service DNS name (or loopback) so the EGR-06 namespaceSelector NetworkPolicy rule covers its dial, or keep the deployment ungated; tokenless endpoints (no authSecretRef/projectedToken) are unaffected.",
 			})
 		}
+	}
+}
+
+// projectedTokenSharedSAWarningCheckID is the check ID of the WARN for
+// deployments whose projectedToken endpoints (issue #381) ride the pod's
+// shared or default ServiceAccount: projected tokens identify the SA, so
+// every deployment sharing `default` is indistinguishable to the upstream
+// and per-deployment identity/ACL collapses.
+const projectedTokenSharedSAWarningCheckID = "k8s.projected_token.shared_service_account"
+
+// checkProjectedTokenSharedServiceAccount warns (issue #381) when a
+// deployment uses projectedToken auth (gateway, sessionSink, inline
+// mcpServers, or a referenced AgenticRunnerMCPServer) while
+// spec.runner.serviceAccountName is empty or "default": kubelet projected
+// tokens identify the pod's ServiceAccount, so deployments sharing the
+// default SA are indistinguishable to audience-verifying upstreams and
+// per-deployment identity/ACL (audit, rate limits, allowlists) collapses to
+// one shared principal.
+func checkProjectedTokenSharedServiceAccount(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, report *Report) {
+	for _, dep := range deps {
+		usesProjectedToken := dep.Spec.Agent.Gateway.ProjectedToken != nil
+		if ss := dep.Spec.Agent.SessionSink; ss != nil && ss.ProjectedToken != nil {
+			usesProjectedToken = true
+		}
+		for _, mcp := range dep.Spec.Agent.MCPServers {
+			if mcp.ProjectedToken != nil {
+				usesProjectedToken = true
+			}
+		}
+		if !usesProjectedToken {
+			// Referenced MCP servers may carry projectedToken too; resolve
+			// them best-effort (unqueryable refs are skipped —
+			// checkDeploymentRefs already reports missing refs).
+			for _, ref := range dep.Spec.Agent.MCPServerRefs {
+				name := strings.TrimSpace(ref.Name)
+				if name == "" {
+					continue
+				}
+				out, _, err := kc.kubectl("get", "agenticrunnermcpserver", name, "-n", dep.Metadata.Namespace, "-o", "json")
+				if err != nil {
+					continue
+				}
+				var mcp v1alpha1.AgenticRunnerMCPServer
+				if json.Unmarshal(out, &mcp) != nil {
+					continue
+				}
+				if mcp.Spec.ProjectedToken != nil {
+					usesProjectedToken = true
+					break
+				}
+			}
+		}
+		if !usesProjectedToken {
+			continue
+		}
+		sa := strings.TrimSpace(dep.Spec.Runner.ServiceAccountName)
+		if sa != "" && sa != "default" {
+			continue
+		}
+		reported := sa
+		if reported == "" {
+			reported = "(unset)"
+		}
+		report.Add(Check{
+			Category: CategoryKubernetes,
+			ID:       projectedTokenSharedSAWarningCheckID,
+			Status:   StatusWarn,
+			Message: fmt.Sprintf("deployment %s/%s uses projectedToken auth with ServiceAccount %s: kubelet projected tokens identify the ServiceAccount, so every deployment sharing it is indistinguishable to the upstream and per-deployment identity/ACL collapses",
+				dep.Metadata.Namespace, dep.Metadata.Name, reported),
+			Hint: "Set spec.runner.serviceAccountName to a dedicated ServiceAccount per deployment so projected tokens carry a distinct identity for upstream ACLs, audit, and rate limits.",
+		})
 	}
 }
 
