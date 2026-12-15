@@ -327,13 +327,18 @@ type AgenticRunnerMCPServer struct {
 // AgenticRunnerMCPServerSpec configures either a remote HTTP MCP server (preferred)
 // or a stdio subprocess command pre-baked into the toolchain image.
 type AgenticRunnerMCPServerSpec struct {
-	URL             string            `json:"url,omitempty"`
-	Command         string            `json:"command,omitempty"`
-	Args            []string          `json:"args,omitempty"`
-	Headers         map[string]string `json:"headers,omitempty"`
-	AuthSecretRef   *SecretRef        `json:"authSecretRef,omitempty"`
-	EgressAllowlist []string          `json:"egressAllowlist,omitempty"`
-	AgentsMD        string            `json:"agentsMd,omitempty"`
+	URL           string            `json:"url,omitempty"`
+	Command       string            `json:"command,omitempty"`
+	Args          []string          `json:"args,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	AuthSecretRef *SecretRef        `json:"authSecretRef,omitempty"`
+	// ProjectedToken optionally authenticates the MCP endpoint with a kubelet
+	// projected ServiceAccount token (short-lived, audience-bound) instead of
+	// a static Secret. Mutually exclusive with AuthSecretRef; only valid when
+	// url is set (issue #381).
+	ProjectedToken  *ProjectedTokenSpec `json:"projectedToken,omitempty"`
+	EgressAllowlist []string            `json:"egressAllowlist,omitempty"`
+	AgentsMD        string              `json:"agentsMd,omitempty"`
 }
 
 // InlineMCPServerSpec embeds a named MCP server configuration directly inside AgentSpec.
@@ -346,12 +351,22 @@ type InlineMCPServerSpec struct {
 type GatewaySpec struct {
 	Endpoint      string     `json:"endpoint"`
 	AuthSecretRef *SecretRef `json:"authSecretRef,omitempty"`
+	// ProjectedToken optionally authenticates the endpoint with a kubelet
+	// projected ServiceAccount token (short-lived, audience-bound) instead of
+	// a static Secret. Mutually exclusive with AuthSecretRef; the token rides
+	// the :10001 credential proxy exactly like an authSecretRef bearer
+	// (issue #381).
+	ProjectedToken *ProjectedTokenSpec `json:"projectedToken,omitempty"`
 }
 
 // SessionSinkSpec configures an optional HTTP endpoint for fail-open session transcript archival.
 type SessionSinkSpec struct {
 	Endpoint      string     `json:"endpoint"`
 	AuthSecretRef *SecretRef `json:"authSecretRef,omitempty"`
+	// ProjectedToken optionally authenticates the endpoint with a kubelet
+	// projected ServiceAccount token (short-lived, audience-bound) instead of
+	// a static Secret. Mutually exclusive with AuthSecretRef (issue #381).
+	ProjectedToken *ProjectedTokenSpec `json:"projectedToken,omitempty"`
 	// AttachDirtyPatch opts in to attaching a gzipped dirty-workdir patch to
 	// the status="closed" upload on failed write-branch runs. Default false.
 	AttachDirtyPatch bool `json:"attachDirtyPatch,omitempty"`
@@ -369,6 +384,22 @@ type SessionSinkSpec struct {
 type SecretRef struct {
 	Name string `json:"name"`
 	Key  string `json:"key,omitempty"`
+}
+
+// ProjectedTokenSpec configures kubelet-projected ServiceAccount token
+// authentication (issue #381) for a credentialed endpoint: the Envoy :10001
+// credential proxy injects a short-lived, audience-bound projected token
+// instead of a static Secret bearer. Projected tokens identify the pod's
+// ServiceAccount, so deployments sharing a ServiceAccount are indistinguishable
+// to the upstream (agentrunner-doctor warns on the shared "default" SA).
+type ProjectedTokenSpec struct {
+	// Audience is the JWT audience the projected token is bound to (the
+	// token's expected `aud` claim). Must be non-empty and free of whitespace.
+	Audience string `json:"audience"`
+	// ExpirationSeconds is the requested token lifetime in seconds. 0 selects
+	// the 3600s default at render time; any nonzero value must be within
+	// [600, 86400] (the kubelet-bound ServiceAccountTokenRequest shape).
+	ExpirationSeconds int32 `json:"expirationSeconds,omitempty"`
 }
 
 // ConfigMapKeyRef references a ConfigMap containing base prompt files.
@@ -634,7 +665,45 @@ func validateMCPServerSpec(field string, spec AgenticRunnerMCPServerSpec) []erro
 			errs = append(errs, fmt.Errorf("%s.authSecretRef is only valid when url is set", field))
 		}
 	}
+	errs = append(errs, validateProjectedTokenAuth(field, spec.AuthSecretRef != nil, hasURL, "url", spec.ProjectedToken)...)
 	errs = append(errs, validateEgressAllowlist(field+".egressAllowlist", spec.EgressAllowlist)...)
+	return errs
+}
+
+// validateProjectedTokenAuth validates a ProjectedTokenSpec on a credentialed
+// endpoint (MCP server, gateway, or session sink; issue #381). It enforces the
+// shared invariants:
+//   - projectedToken is mutually exclusive with authSecretRef on the same spec,
+//   - projectedToken requires the endpoint to be set (mirrors the
+//     "authSecretRef is only valid when url is set" pattern),
+//   - audience is non-empty and free of whitespace,
+//   - expirationSeconds is 0 (defaults to 3600 at render time) or within
+//     [600, 86400].
+//
+// hasEndpoint must be true when the endpoint (url/endpoint) is set on the
+// owning spec; endpointLabel is the spec's field name ("url" for MCP servers,
+// "endpoint" for gateways/session sinks) interpolated into the
+// "only valid when <label> is set" message, mirroring the authSecretRef
+// pattern.
+func validateProjectedTokenAuth(field string, hasAuthSecretRef, hasEndpoint bool, endpointLabel string, pt *ProjectedTokenSpec) []error {
+	if pt == nil {
+		return nil
+	}
+	var errs []error
+	if hasAuthSecretRef {
+		errs = append(errs, fmt.Errorf("%s: authSecretRef and projectedToken are mutually exclusive", field))
+	}
+	if !hasEndpoint {
+		errs = append(errs, fmt.Errorf("%s.projectedToken is only valid when %s is set", field, endpointLabel))
+	}
+	if strings.TrimSpace(pt.Audience) == "" {
+		errs = append(errs, fmt.Errorf("%s.projectedToken.audience is required", field))
+	} else if strings.ContainsAny(pt.Audience, " \t\n\r") {
+		errs = append(errs, fmt.Errorf("invalid %s.projectedToken.audience %q: must not contain whitespace", field, pt.Audience))
+	}
+	if exp := pt.ExpirationSeconds; exp != 0 && (exp < 600 || exp > 86400) {
+		errs = append(errs, fmt.Errorf("invalid %s.projectedToken.expirationSeconds %d: must be 0 (default 3600) or between 600 and 86400", field, exp))
+	}
 	return errs
 }
 
@@ -740,10 +809,20 @@ func (d *AgenticRunnerDeployment) Validate() error {
 	if err := validateURL(d.Spec.Agent.Gateway.Endpoint, "spec.agent.gateway.endpoint"); err != nil {
 		errs = append(errs, err)
 	}
+	errs = append(errs, validateProjectedTokenAuth("spec.agent.gateway",
+		d.Spec.Agent.Gateway.AuthSecretRef != nil,
+		strings.TrimSpace(d.Spec.Agent.Gateway.Endpoint) != "",
+		"endpoint",
+		d.Spec.Agent.Gateway.ProjectedToken)...)
 	if d.Spec.Agent.SessionSink != nil {
 		if err := validateURL(d.Spec.Agent.SessionSink.Endpoint, "spec.agent.sessionSink.endpoint"); err != nil {
 			errs = append(errs, err)
 		}
+		errs = append(errs, validateProjectedTokenAuth("spec.agent.sessionSink",
+			d.Spec.Agent.SessionSink.AuthSecretRef != nil,
+			strings.TrimSpace(d.Spec.Agent.SessionSink.Endpoint) != "",
+			"endpoint",
+			d.Spec.Agent.SessionSink.ProjectedToken)...)
 		if d.Spec.Agent.SessionSink.MaxPatchBytes < 0 {
 			errs = append(errs, errors.New("spec.agent.sessionSink.maxPatchBytes must be >= 0"))
 		}

@@ -23,6 +23,12 @@ spec:
           properties:
             spec:
               type: object
+              # Admission parity with validateProjectedTokenAuth: an object
+              # carrying both authSecretRef and projectedToken is rejected
+              # here instead of failing later at reconcile/render time.
+              x-kubernetes-validations:
+                - rule: "!(has(self.authSecretRef) && has(self.projectedToken))"
+                  message: authSecretRef and projectedToken are mutually exclusive
               properties:
                 url:
                   type: string
@@ -44,6 +50,30 @@ spec:
                       type: string
                     key:
                       type: string
+                projectedToken:
+                  description: Optional kubelet-projected ServiceAccount token authentication (mutually exclusive with authSecretRef; requires url).
+                  type: object
+                  required: [audience]
+                  # Closes the [1, 599] gap between the min/max bounds and the Go
+                  # validation (validateProjectedTokenAuth): expirationSeconds must
+                  # be 0 (defaults to 3600) or >= 600, so the API server rejects it
+                  # at admission instead of the object failing later at render time.
+                  x-kubernetes-validations:
+                    - rule: "!has(self.expirationSeconds) || self.expirationSeconds == 0 || self.expirationSeconds >= 600"
+                      message: expirationSeconds must be 0 (default 3600) or between 600 and 86400
+                    # The audience rule closes the admission-vs-Go-validation gap for
+                    # audience: minLength: 1 below rejects "" and this rule rejects any
+                    # embedded whitespace, mirroring validateProjectedTokenAuth.
+                    - rule: "self.audience.matches('^[^ \\t\\n\\r]+$')"
+                      message: audience must be non-empty and must not contain whitespace
+                  properties:
+                    audience:
+                      type: string
+                      minLength: 1
+                    expirationSeconds:
+                      type: integer
+                      minimum: 0
+                      maximum: 86400
                 egressAllowlist:
                   type: array
                   items:

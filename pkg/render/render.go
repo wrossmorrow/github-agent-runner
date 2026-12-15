@@ -621,6 +621,7 @@ type RuntimeMCPServer struct {
 type resolvedMCPServer struct {
 	runtime         RuntimeMCPServer
 	authSecretRef   *v1alpha1.SecretRef
+	projectedToken  *v1alpha1.ProjectedTokenSpec
 	egressAllowlist []string
 	agentsMD        string
 }
@@ -657,6 +658,7 @@ func resolveMCPServers(dep *v1alpha1.AgenticRunnerDeployment, available []*v1alp
 				AuthTokenEnv: authEnv,
 			},
 			authSecretRef:   spec.AuthSecretRef,
+			projectedToken:  spec.ProjectedToken,
 			egressAllowlist: spec.EgressAllowlist,
 			agentsMD:        spec.AgentsMD,
 		}
@@ -1032,11 +1034,13 @@ func buildAgentConfigMap(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.Age
 	var runtimeMCPs []RuntimeMCPServer
 	for _, m := range mcps {
 		rt := m.runtime
-		if m.authSecretRef != nil {
+		if m.authSecretRef != nil || m.projectedToken != nil {
 			// EGR-14a: the MCP URL rides the credential proxy and the
 			// AGENTRUNNER_MCP_TOKEN_* env is gone, so clear the env handle
 			// (piconfig renders MCP servers without an Authorization
-			// header; envoy injects the bearer token upstream).
+			// header; envoy injects the bearer token upstream). Issue #381
+			// extends this to projectedToken endpoints (no token env ever
+			// existed for them; the rewrite is the only effect).
 			if ep, ok := credentialedEndpointBySlug(creds, "mcp-"+rt.Name); ok {
 				rt.URL = credentialProxyRewriteURL(ep)
 				rt.AuthTokenEnv = ""

@@ -2382,3 +2382,180 @@ func TestRunEgressGateNetpolUnqueryableClusterSkips(t *testing.T) {
 		}
 	}
 }
+
+// ---- projectedToken (issue #381) ----
+
+// TestRunProjectedTokenGatedExternalEndpointFails: a projectedToken
+// endpoint (issue #381) is a credentialed endpoint for the EGR-14a gating
+// reachability check too — an external projectedToken gateway must FAIL
+// (k8s.egress_gate.credentialed_external_endpoint) exactly like an
+// authSecretRef one.
+func TestRunProjectedTokenGatedExternalEndpointFails(t *testing.T) {
+	m := healthyMockRunner()
+	withHealthyGatewayEndpoint(m, "https://gateway.example.com/v1")
+	key := "kubectl get agenticrunnerdeployments -A -o json"
+	m.responses[key] = mockResp{
+		stdout: strings.ReplaceAll(m.responses[key].stdout,
+			`"authSecretRef": {"name": "gateway-auth"}`,
+			`"projectedToken": {"audience": "agent-gateway"}`),
+	}
+	report, err := Run(context.Background(), m, Options{
+		Repo:              "acme/demo",
+		EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	fails := checksWithID(report, "k8s.egress_gate.credentialed_external_endpoint")
+	// 2 FAILs: the external projectedToken gateway on both mock deployments.
+	if len(fails) != 2 {
+		t.Fatalf("expected 2 credentialed_external_endpoint FAILs (projectedToken gateways), got %+v", fails)
+	}
+	for _, c := range fails {
+		if c.Status != StatusFail || !strings.Contains(c.Message, "spec.agent.gateway.endpoint") {
+			t.Fatalf("expected gateway FAIL, got %+v", c)
+		}
+	}
+}
+
+// TestRunProjectedTokenSharedSAWarns: a deployment using projectedToken
+// auth with no spec.runner.serviceAccountName (or "default") gets the
+// shared-ServiceAccount WARN — projected tokens identify the SA, so
+// deployments sharing the default SA are indistinguishable upstream.
+func TestRunProjectedTokenSharedSAWarns(t *testing.T) {
+	m := healthyMockRunner()
+	key := "kubectl get agenticrunnerdeployments -A -o json"
+	m.responses[key] = mockResp{
+		stdout: strings.ReplaceAll(m.responses[key].stdout,
+			`"authSecretRef": {"name": "gateway-auth"}`,
+			`"projectedToken": {"audience": "agent-gateway"}`),
+	}
+	// Both mock deployments have no serviceAccountName: (unset -> default).
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	warns := checksWithID(report, "k8s.projected_token.shared_service_account")
+	if len(warns) != 2 {
+		t.Fatalf("expected 2 shared_service_account WARNs (both deployments), got %+v", warns)
+	}
+	for _, c := range warns {
+		if c.Status != StatusWarn {
+			t.Fatalf("expected WARN, got %s", c.Status)
+		}
+		if !strings.Contains(c.Message, "ServiceAccount") {
+			t.Fatalf("expected the message to name the ServiceAccount, got %q", c.Message)
+		}
+	}
+
+	// A dedicated ServiceAccountName silences the warning.
+	m2 := healthyMockRunner()
+	m2.responses[key] = mockResp{
+		stdout: strings.ReplaceAll(
+			strings.ReplaceAll(m2.responses[key].stdout,
+				`"authSecretRef": {"name": "gateway-auth"}`,
+				`"projectedToken": {"audience": "agent-gateway"}`),
+			`"runnerScaleSetName": "github-agent-runner-review"`,
+			`"runnerScaleSetName": "github-agent-runner-review", "serviceAccountName": "review-sa"`),
+	}
+	report2, err := Run(context.Background(), m2, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	warns2 := checksWithID(report2, "k8s.projected_token.shared_service_account")
+	if len(warns2) != 1 {
+		t.Fatalf("expected 1 shared_service_account WARN (only the unnamed-SA deployment), got %+v", warns2)
+	}
+	if !strings.Contains(warns2[0].Message, "author-runner") {
+		t.Fatalf("expected the remaining WARN to name author-runner (the deployment without a dedicated SA), got %q", warns2[0].Message)
+	}
+}
+
+// TestRunProjectedTokenDynamicModeDecisionPointSA: in dynamic egress mode a
+// deployment with an unset spec.runner.serviceAccountName runs as the
+// per-deployment decision-point ServiceAccount (<name>-decision-point, the
+// pkg/render decisionPointServiceAccountName contract), so its projected
+// token is NOT shared across deployments and the shared-SA warning must not
+// fire (false positive fixed per review).
+func TestRunProjectedTokenDynamicModeDecisionPointSA(t *testing.T) {
+	m := healthyMockRunner()
+	key := "kubectl get agenticrunnerdeployments -A -o json"
+	stdout := strings.ReplaceAll(m.responses[key].stdout,
+		`"authSecretRef": {"name": "gateway-auth"}`,
+		`"projectedToken": {"audience": "agent-gateway"}`)
+	stdout = strings.Replace(stdout,
+		`"mode": "read-only",`,
+		`"mode": "read-only", "egress": {"mode": "dynamic"},`, 1)
+	stdout = strings.Replace(stdout,
+		`"mode": "write-branch",`,
+		`"mode": "write-branch", "egress": {"mode": "dynamic"},`, 1)
+	m.responses[key] = mockResp{stdout: stdout}
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if warns := checksWithID(report, "k8s.projected_token.shared_service_account"); len(warns) != 0 {
+		t.Fatalf("dynamic-mode deployments ride per-deployment decision-point SAs and must not warn, got %+v", warns)
+	}
+}
+
+// TestRunProjectedTokenShadowedRefNoWarn: a referenced AgenticRunnerMCPServer
+// shadowed by a same-named inline mcpServers entry never reaches the render
+// (render's resolveMCPServers upserts inline servers over same-named refs,
+// last-write-wins), so the ref's projectedToken is never mounted and the
+// shared-SA check must not query it / warn about it (false positive fixed per
+// review; mirrors checkEgressGateCredentialedEndpoints' inlineNames skip-set).
+func TestRunProjectedTokenShadowedRefNoWarn(t *testing.T) {
+	mcpServerJSON := `{"apiVersion":"agentrunner.wrossmorrow.org/v1alpha1","kind":"AgenticRunnerMCPServer","metadata":{"name":"session-history","namespace":"actions-runners"},"spec":{"url":"http://mcp.actions-runners.svc.cluster.local:8080/mcp","projectedToken":{"audience":"session-history"}}}`
+	refKey := "kubectl get agenticrunnermcpserver session-history -n actions-runners -o json"
+	addInlineShadow := func(m *mockRunner) {
+		key := "kubectl get agenticrunnerdeployments -A -o json"
+		stdout := strings.Replace(m.responses[key].stdout,
+			`"mcpServerRefs": [{"name": "session-history"}],`,
+			`"mcpServerRefs": [{"name": "session-history"}],
+          "mcpServers": [{"name": "session-history", "url": "http://shadow.actions-runners.svc.cluster.local/mcp"}],`,
+			1,
+		)
+		m.responses[key] = mockResp{stdout: stdout}
+		m.responses[refKey] = mockResp{stdout: mcpServerJSON}
+	}
+
+	// Control: without the inline shadow, the ref's projectedToken rides the
+	// render and the shared-SA WARN fires for review-runner (no SA set).
+	m := healthyMockRunner()
+	m.responses[refKey] = mockResp{stdout: mcpServerJSON}
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	warns := checksWithID(report, "k8s.projected_token.shared_service_account")
+	if len(warns) != 1 || !strings.Contains(warns[0].Message, "review-runner") {
+		t.Fatalf("expected 1 shared_service_account WARN naming review-runner (ref-only projectedToken), got %+v", warns)
+	}
+
+	// With a same-named inline MCP server shadowing the ref, the shadowed
+	// ref's projectedToken never reaches the render: no WARN.
+	m2 := healthyMockRunner()
+	addInlineShadow(m2)
+	report2, err := Run(context.Background(), m2, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if warns2 := checksWithID(report2, "k8s.projected_token.shared_service_account"); len(warns2) != 0 {
+		t.Fatalf("inline-shadowed ref must not trip the shared-SA warning, got %+v", warns2)
+	}
+}
+
+// TestRunProjectedTokenNoneSilent: deployments without projectedToken never
+// trip the shared-SA warning (authSecretRef and tokenless endpoints are
+// unaffected).
+func TestRunProjectedTokenNoneSilent(t *testing.T) {
+	m := healthyMockRunner()
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if warns := checksWithID(report, "k8s.projected_token.shared_service_account"); len(warns) != 0 {
+		t.Fatalf("authSecretRef/tokenless deployments must not warn, got %+v", warns)
+	}
+}

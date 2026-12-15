@@ -182,7 +182,7 @@ Create the toolchain and deployment manifests (namespaced):
   - `spec.runner.minRunners: 0`, `maxRunners`: 5
   - `spec.toolchainRef.name`: `go-1.26` (or your toolchain)
   - `spec.agent.harness: pi`, `provider: <your-gateway-provider>`, `model: <model-id>`
-  - `spec.agent.gateway.endpoint`: `https://<your-gateway>/v1` + `authSecretRef`
+  - `spec.agent.gateway.endpoint`: `https://<your-gateway>/v1` + `authSecretRef` (or `projectedToken: {audience}` to mount a kubelet ServiceAccount token instead of a static Secret — see [SECURITY.md](SECURITY.md); give each deployment its own `spec.runner.serviceAccountName` or doctor WARNs on the shared-SA caveat)
   - `spec.agent.limits.maxTurns: 25`, `maxDuration: 10m` (review) or 15m (write-branch), `maxTokens: 32768` (author), `maxCostUsd: 2.00`
   - `spec.agent.protectedBranches: [main, master, HEAD]` (default)
   - `spec.agent.githubAppSecretRef.name: review-bot-app-key` (review) or `author-bot-app-key` (write-branch)
@@ -193,7 +193,7 @@ Create the toolchain and deployment manifests (namespaced):
   - [ ] **Read-only reviewer** (this checklist's default) — `mode: read-only` (suggest)
   - [ ] **Write-branch author** — `mode: write-branch`, `model: <reasoning-model>`, `limits.maxTokens: 32768`, `limits.maxDuration: 15m`
   - [ ] (Optional) **MCP-bot** — `spec.agent.mcpServerRefs: [name-of-armcp]`
-  - [ ] (Optional) **Session-sink** — `spec.agent.sessionSink: {endpoint, authSecretRef}`
+  - [ ] (Optional) **Session-sink** — `spec.agent.sessionSink: {endpoint, authSecretRef}` (or `projectedToken: {audience}`)
   - [ ] (Optional) **Shared build cache** — create an `AgenticRunnerBuildCache` (examples: [build-cache-pvc.yaml](../examples/build-cache-pvc.yaml) for controller-managed or BYO RWX PVC, [build-cache-hostpath.yaml](../examples/build-cache-hostpath.yaml) for dedicated single-tenant/kind node pools) and set `spec.buildCacheRef.name` on your `AgenticRunnerDeployment` to persist `/home/runner/_work/_cache` across ephemeral runner pods (without any GitHub Actions cache API calls or `actions: write` grants; controller-managed PVCs are created once — resize/recreate the PVC directly if growing storage, and avoid `hostPath` in shared multi-tenant clusters).
 
 ## 6a. Dynamic egress mode (optional)
@@ -532,8 +532,9 @@ Rollout order (each step must land before the next):
   `--allowed-ports`, or keep the deployment in static, ungated mode until
   then.
 - [ ] **Check external *credentialed* endpoints before flipping the flags:**
-  endpoints carrying an `authSecretRef` (gateway, session-sink, MCP) route
-  their bearer token through the in-pod `:10001` credential proxy, which
+  endpoints carrying an `authSecretRef` or `projectedToken` (gateway,
+  session-sink, MCP) route their bearer token through the in-pod `:10001`
+  credential proxy, which
   dials the upstream directly from envoy — under gating the `0.0.0.0/0`
   rule is gone, and the gate cannot be the path instead: it tunnels only
   raw CONNECT bytes, which cannot carry the `Authorization` header Envoy
