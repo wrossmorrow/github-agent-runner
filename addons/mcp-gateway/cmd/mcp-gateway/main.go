@@ -1,12 +1,13 @@
-// Command mcp-gateway is the in-cluster MCP gateway skeleton: it routes
+// Command mcp-gateway is the in-cluster MCP gateway: it routes
 // all runner MCP traffic (actions-runners and interactive sandboxes) to
 // upstream MCP servers, authenticating callers via projected
 // ServiceAccount tokens (audience "agentrunner-mcp-gateway") verified
-// with TokenReview.
+// with TokenReview, and enforcing per-tool ACLs on tools/list and
+// tools/call (issue #383).
 //
-// This first cut (issue #382) wires authentication, configuration
-// loading, health/metrics, and graceful shutdown; the tool router and
-// per-tool ACL enforcement land in a follow-up issue.
+// Wiring (issue #382) covers authentication, configuration
+// loading, health/metrics, and graceful shutdown; the JSON-RPC router
+// and ACL enforcement (issue #383) live in internal/mcp.
 //
 // Usage:
 //
@@ -38,6 +39,7 @@ import (
 	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/auth"
 	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/config"
 	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/healthz"
+	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/mcp"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -114,11 +116,11 @@ func serve(ctx context.Context, opts runOptions) error {
 	slog.Info("health listener", "addr", healthLn.String())
 
 	// MCP listener: every request must carry a verified bearer token;
-	// the router/ACL surface itself lands in a follow-up issue, so
-	// authenticated requests get 501 until then.
+	// authenticated requests are then routed by the JSON-RPC/ACL
+	// server built from the same config.
 	mcpSrv := &http.Server{
 		Addr:              opts.addr,
-		Handler:           mcpHandler(authn),
+		Handler:           mcpHandler(authn, mcp.NewServer(cfg)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	errCh := make(chan error, 1)
@@ -155,12 +157,12 @@ func serve(ctx context.Context, opts runOptions) error {
 	return serveErr
 }
 
-// mcpHandler is the authenticated MCP surface. Until the router lands,
-// it verifies the caller and then reports 501: an authenticated caller
-// gets an honest "not implemented", and every unauthenticated or
-// unverifiable caller is rejected (401 for token-level failures, 503 for
-// TokenReview outages) — it never proceeds unauthenticated.
-func mcpHandler(authn *auth.Authenticator) http.Handler {
+// mcpHandler is the authenticated MCP surface: it verifies the caller
+// via TokenReview, then routes the verified request through the JSON-RPC
+// server. Every unauthenticated or unverifiable caller is rejected
+// (401 for token-level failures, 503 for TokenReview outages) — the
+// router never runs for an unauthenticated request.
+func mcpHandler(authn *auth.Authenticator, router *mcp.Server) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token, ok := bearerToken(r)
 		if !ok {
@@ -181,7 +183,7 @@ func mcpHandler(authn *auth.Authenticator) http.Handler {
 			"service_account", caller.ServiceAccount,
 			"pod", caller.PodName,
 			"path", r.URL.Path)
-		http.Error(w, "mcp routing not implemented yet", http.StatusNotImplemented)
+		router.ServeJSONRPC(w, r, mcp.Caller{Namespace: caller.Namespace, ServiceAccount: caller.ServiceAccount})
 	})
 }
 

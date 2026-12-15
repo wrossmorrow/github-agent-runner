@@ -16,6 +16,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/auth"
+	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/config"
+	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/mcp"
 )
 
 type fakeReviewer struct {
@@ -175,19 +177,24 @@ func TestMCPHandlerFailsClosed(t *testing.T) {
 	tests := []struct {
 		name   string
 		authz  string
+		body   string
 		review *fakeReviewer
 		want   int
 	}{
-		{"no token", "", &fakeReviewer{resp: valid}, http.StatusUnauthorized},
-		{"denied token", "Bearer bad", &fakeReviewer{resp: &authenticationv1.TokenReview{Status: authenticationv1.TokenReviewStatus{Authenticated: false}}}, http.StatusUnauthorized},
-		{"apiserver error", "Bearer tok", &fakeReviewer{err: errors.New("down")}, http.StatusServiceUnavailable},
-		{"verified token (router lands later)", "Bearer tok", &fakeReviewer{resp: valid}, http.StatusNotImplemented},
+		{"no token", "", "", &fakeReviewer{resp: valid}, http.StatusUnauthorized},
+		{"denied token", "Bearer bad", "", &fakeReviewer{resp: &authenticationv1.TokenReview{Status: authenticationv1.TokenReviewStatus{Authenticated: false}}}, http.StatusUnauthorized},
+		{"apiserver error", "Bearer tok", "", &fakeReviewer{err: errors.New("down")}, http.StatusServiceUnavailable},
+		{"verified token routes initialize", "Bearer tok", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`, &fakeReviewer{resp: valid}, http.StatusOK},
+	}
+	cfg, err := config.Parse([]byte("upstreams:\n  - name: hub\n    url: http://hub.invalid/mcp\nacl: []\n"))
+	if err != nil {
+		t.Fatal(err)
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			authn := auth.NewAuthenticator(tt.review, auth.DefaultAudience, time.Minute)
-			h := mcpHandler(authn)
-			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			h := mcpHandler(authn, mcp.NewServer(cfg))
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(tt.body))
 			if tt.authz != "" {
 				req.Header.Set("Authorization", tt.authz)
 			}
@@ -195,6 +202,9 @@ func TestMCPHandlerFailsClosed(t *testing.T) {
 			h.ServeHTTP(w, req)
 			if w.Code != tt.want {
 				t.Fatalf("status = %d, want %d (body %q)", w.Code, tt.want, w.Body.String())
+			}
+			if tt.want == http.StatusOK && !strings.Contains(w.Body.String(), mcp.ProtocolVersionLatest) {
+				t.Fatalf("verified initialize response missing protocolVersion (body %q)", w.Body.String())
 			}
 		})
 	}

@@ -5,9 +5,9 @@ traffic (actions-runners and interactive sandboxes) routes through this
 single gateway, which authenticates callers via projected ServiceAccount
 JWTs and enforces per-tool ACLs with zero static credentials.
 
-This standalone Go module currently ships the skeleton — authentication,
-configuration loading, and health/metrics plumbing (issue #382); the tool
-router and ACL enforcement land in a follow-up issue.
+This standalone Go module ships the gateway's authentication, routing,
+per-tool ACL enforcement, configuration loading, and health/metrics
+plumbing (issues #382, #383).
 
 - **`cmd/mcp-gateway`**: the gateway binary. Callers present a projected
   `serviceAccountToken` (audience `agentrunner-mcp-gateway`); every
@@ -30,6 +30,21 @@ router and ACL enforcement land in a follow-up issue.
   globs match those prefixes), http(s) URLs only, no userinfo in URLs,
   `authScheme` and `authFile` must be set together, and valid glob syntax
   only.
+- **`internal/mcp`**: the JSON-RPC 2.0 / MCP Streamable HTTP router.
+  `initialize`, `notifications/initialized`, `ping`, `tools/list`, and
+  `tools/call` are handled; anything else is a JSON-RPC
+  method-not-found error, and oversized or malformed bodies are
+  rejected. Tools from all upstreams are aggregated and namespaced
+  `<server>__<tool>` (per-upstream bounded-TTL cache; one unhealthy
+  upstream degrades its own tools to absent — the aggregate never
+  fails and never invents tools). `tools/list` shows only tools
+  matching the caller's verified `(namespace, serviceAccount)` ACL
+  globs (fail closed: no matching rule ⇒ empty list); `tools/call`
+  re-checks the ACL, denies `requireGrantTools`-gated tools with a
+  structured grant-required error (dynamic `ToolGrant` enforcement
+  lands in a later issue), rewrites the name back to the bare upstream
+  tool, and forwards with the caller's `Authorization` header stripped
+  — the gateway never leaks caller tokens upstream.
 - **`internal/healthz`**: plain-HTTP operational listener serving
   `/healthz` and Prometheus `/metrics`, fully separate from the
   authenticated MCP listener.

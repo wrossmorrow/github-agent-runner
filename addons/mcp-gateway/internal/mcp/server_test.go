@@ -1,0 +1,467 @@
+package mcp
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/config"
+)
+
+// fakeUpstream is a stand-in MCP server for tests: it answers
+// tools/list and records (and answers) tools/call, so tests can assert
+// what the gateway forwarded — including that the caller's
+// Authorization header never reaches the upstream.
+type fakeUpstream struct {
+	srv *httptest.Server
+
+	mu       sync.Mutex
+	tools    []toolDef
+	calls    []string // bare tool names received by tools/call
+	authz    []string // Authorization header values seen per call
+	failNext bool     // make the next request fail (status 500)
+	response string   // canned tools/call result JSON
+}
+
+func newFakeUpstream(t *testing.T, tools ...toolDef) *fakeUpstream {
+	t.Helper()
+	f := &fakeUpstream{tools: tools, response: `{"content":[{"type":"text","text":"ok"}]}`}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeUpstream) url() string { return f.srv.URL + "/mcp" }
+
+func (f *fakeUpstream) handle(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	if f.failNext {
+		f.failNext = false
+		f.mu.Unlock()
+		http.Error(w, "boom", http.StatusInternalServerError)
+		return
+	}
+	authz := r.Header.Get("Authorization")
+	var req rpcRequest
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	tools := f.tools
+	f.mu.Unlock()
+
+	var result any
+	switch req.Method {
+	case methodToolsList:
+		result = map[string]any{"tools": tools}
+	case methodToolsCall:
+		var params callParams
+		_ = json.Unmarshal(req.Params, &params)
+		f.mu.Lock()
+		f.calls = append(f.calls, params.Name)
+		f.authz = append(f.authz, authz)
+		f.mu.Unlock()
+		var raw any
+		if err := json.Unmarshal([]byte(f.response), &raw); err != nil {
+			http.Error(w, "bad canned response", http.StatusInternalServerError)
+			return
+		}
+		result = raw
+	default:
+		errBody, _ := json.Marshal(rpcResponse{
+			JSONRPC: jsonRPCVersion,
+			ID:      req.ID,
+			Error:   &rpcError{Code: CodeMethodNotFound, Message: "unknown method " + req.Method},
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(errBody)
+		return
+	}
+	body, _ := json.Marshal(rpcResponse{JSONRPC: jsonRPCVersion, ID: req.ID, Result: mustMarshal(result)})
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
+}
+
+func (f *fakeUpstream) kill() {
+	f.srv.Close()
+}
+
+func (f *fakeUpstream) seenCalls() (calls, authzs []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...), append([]string(nil), f.authz...)
+}
+
+// newTestServer builds a Server from a validated config whose
+// upstreams point at the given URLs.
+func newTestServer(t *testing.T, ttl time.Duration, upstreamsYAML string, aclYAML string) *Server {
+	t.Helper()
+	yamlSrc := "upstreams:\n" + upstreamsYAML + "acl:\n" + aclYAML
+	cfg, err := config.Parse([]byte(yamlSrc))
+	if err != nil {
+		t.Fatalf("parse test config: %v", err)
+	}
+	return NewServerWithTTL(cfg, ttl)
+}
+
+func postJSONRPC(t *testing.T, s *Server, caller Caller, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer caller-secret-token")
+	w := httptest.NewRecorder()
+	s.ServeJSONRPC(w, req, caller)
+	return w
+}
+
+func runnerCaller() Caller { return Caller{Namespace: "runners", ServiceAccount: "arc-runner"} }
+
+const oneMinute = time.Minute
+
+func decodeResponse(t *testing.T, w *httptest.ResponseRecorder) rpcResponse {
+	t.Helper()
+	var resp rpcResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response %q: %v", w.Body.String(), err)
+	}
+	return resp
+}
+
+func TestInitializePingInitialized(t *testing.T) {
+	s := newTestServer(t, oneMinute,
+		"  - name: hub\n    url: http://hub.invalid/mcp\n", "  []\n")
+
+	t.Run("initialize", func(t *testing.T) {
+		w := postJSONRPC(t, s, runnerCaller(),
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body %q)", w.Code, w.Body.String())
+		}
+		resp := decodeResponse(t, w)
+		if resp.Error != nil {
+			t.Fatalf("unexpected error: %+v", resp.Error)
+		}
+		var result struct {
+			ProtocolVersion string `json:"protocolVersion"`
+			Capabilities    any    `json:"capabilities"`
+			ServerInfo      struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"serverInfo"`
+		}
+		if err := json.Unmarshal(resp.Result, &result); err != nil {
+			t.Fatalf("decode result: %v", err)
+		}
+		if result.ProtocolVersion != ProtocolVersionLatest {
+			t.Errorf("protocolVersion = %q, want %q", result.ProtocolVersion, ProtocolVersionLatest)
+		}
+		if result.Capabilities == nil || result.ServerInfo.Name == "" {
+			t.Errorf("missing capabilities/serverInfo: %+v", result)
+		}
+	})
+
+	t.Run("notifications/initialized", func(t *testing.T) {
+		w := postJSONRPC(t, s, runnerCaller(),
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("status = %d, want 202", w.Code)
+		}
+		if w.Body.Len() != 0 {
+			t.Errorf("notification must have an empty body, got %q", w.Body.String())
+		}
+	})
+
+	t.Run("ping", func(t *testing.T) {
+		w := postJSONRPC(t, s, runnerCaller(), `{"jsonrpc":"2.0","id":"p1","method":"ping"}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		resp := decodeResponse(t, w)
+		if resp.Error != nil {
+			t.Fatalf("ping errored: %+v", resp.Error)
+		}
+		if strings.TrimSpace(string(resp.Result)) != "{}" {
+			t.Errorf("ping result = %s, want {}", resp.Result)
+		}
+	})
+}
+
+func TestToolsListFiltering(t *testing.T) {
+	hub := newFakeUpstream(t,
+		toolDef{Name: "list_tools", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		toolDef{Name: "call_tool"},
+	)
+	other := newFakeUpstream(t, toolDef{Name: "secret_tool"})
+	s := newTestServer(t, oneMinute,
+		fmt.Sprintf("  - name: hub\n    url: %s/mcp\n  - name: other\n    url: %s/mcp\n", hub.url(), other.url()),
+		"  - namespace: runners\n    serviceAccount: arc-runner\n    tools: [\"hub__*\"]\n",
+	)
+
+	t.Run("filtered to caller's globs", func(t *testing.T) {
+		w := postJSONRPC(t, s, runnerCaller(), `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		resp := decodeResponse(t, w)
+		var result struct {
+			Tools []toolDef `json:"tools"`
+		}
+		if err := json.Unmarshal(resp.Result, &result); err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, tool := range result.Tools {
+			names = append(names, tool.Name)
+		}
+		want := []string{"hub__list_tools", "hub__call_tool"}
+		if strings.Join(names, ",") != strings.Join(want, ",") {
+			t.Errorf("tools = %v, want %v", names, want)
+		}
+	})
+
+	t.Run("no matching rule yields empty list", func(t *testing.T) {
+		w := postJSONRPC(t, s, Caller{Namespace: "runners", ServiceAccount: "someone-else"},
+			`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+		resp := decodeResponse(t, w)
+		if resp.Error != nil {
+			t.Fatalf("unexpected error: %+v", resp.Error)
+		}
+		if strings.Contains(string(resp.Result), "hub__") || strings.Contains(string(resp.Result), "other__") {
+			t.Errorf("unruled caller saw tools: %s", resp.Result)
+		}
+	})
+}
+
+func TestToolsCallAllowedDeniedAndRewrite(t *testing.T) {
+	up := newFakeUpstream(t, toolDef{Name: "echo"})
+	s := newTestServer(t, oneMinute,
+		fmt.Sprintf("  - name: hub\n    url: %s/mcp\n", up.url()),
+		"  - namespace: runners\n    serviceAccount: arc-runner\n    tools: [\"hub__*\"]\n",
+	)
+
+	t.Run("allowed call rewrites name and strips Authorization", func(t *testing.T) {
+		w := postJSONRPC(t, s, runnerCaller(),
+			`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"hub__echo","arguments":{"q":"hi"}}}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body %q)", w.Code, w.Body.String())
+		}
+		resp := decodeResponse(t, w)
+		if resp.Error != nil {
+			t.Fatalf("unexpected error: %+v", resp.Error)
+		}
+		if !strings.Contains(string(resp.Result), "ok") {
+			t.Errorf("upstream result not proxied: %s", resp.Result)
+		}
+		if string(resp.ID) != "7" {
+			t.Errorf("response id = %s, want 7 (echoed)", resp.ID)
+		}
+		calls, authzs := up.seenCalls()
+		if len(calls) != 1 || calls[0] != "echo" {
+			t.Fatalf("upstream saw calls %v, want [echo] (bare name after rewrite)", calls)
+		}
+		if authzs[0] != "" {
+			t.Errorf("caller Authorization header leaked upstream: %q", authzs[0])
+		}
+	})
+
+	t.Run("denied for unruled caller", func(t *testing.T) {
+		w := postJSONRPC(t, s, Caller{Namespace: "runners", ServiceAccount: "mallory"},
+			`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"hub__echo"}}`)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", w.Code)
+		}
+		resp := decodeResponse(t, w)
+		if resp.Error == nil || resp.Error.Code != CodeAccessDenied {
+			t.Fatalf("want access-denied JSON-RPC error, got %+v", resp.Error)
+		}
+		calls, _ := up.seenCalls()
+		if len(calls) != 1 {
+			t.Errorf("denied call reached upstream (%v calls)", len(calls))
+		}
+	})
+
+	t.Run("unknown server", func(t *testing.T) {
+		w := postJSONRPC(t, s, runnerCaller(),
+			`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"nope__echo"}}`)
+		resp := decodeResponse(t, w)
+		if resp.Error == nil || resp.Error.Code != CodeInvalidParams {
+			t.Fatalf("want invalid-params error for unknown server, got %+v", resp.Error)
+		}
+	})
+
+	t.Run("unknown tool on known server", func(t *testing.T) {
+		w := postJSONRPC(t, s, runnerCaller(),
+			`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"hub__ghost"}}`)
+		resp := decodeResponse(t, w)
+		if resp.Error == nil || resp.Error.Code != CodeInvalidParams {
+			t.Fatalf("want invalid-params error for unknown tool, got %+v", resp.Error)
+		}
+	})
+
+	t.Run("missing separator", func(t *testing.T) {
+		w := postJSONRPC(t, s, runnerCaller(),
+			`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"echo"}}`)
+		resp := decodeResponse(t, w)
+		if resp.Error == nil || resp.Error.Code != CodeInvalidParams {
+			t.Fatalf("want invalid-params error for unnamespaced tool, got %+v", resp.Error)
+		}
+	})
+}
+
+func TestGrantRequiredDenial(t *testing.T) {
+	up := newFakeUpstream(t, toolDef{Name: "approve_merge"})
+	s := newTestServer(t, oneMinute,
+		fmt.Sprintf("  - name: hub\n    url: %s/mcp\n    requireGrantTools: [\"hub__approve_*\"]\n", up.url()),
+		"  - namespace: runners\n    serviceAccount: arc-runner\n    tools: [\"hub__*\"]\n",
+	)
+
+	t.Run("static ACL grants nothing for gated tools", func(t *testing.T) {
+		w := postJSONRPC(t, s, runnerCaller(),
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hub__approve_merge"}}`)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", w.Code)
+		}
+		resp := decodeResponse(t, w)
+		if resp.Error == nil || resp.Error.Code != CodeGrantRequired {
+			t.Fatalf("want grant-required error, got %+v", resp.Error)
+		}
+		var data struct {
+			Tool string `json:"tool"`
+		}
+		if err := json.Unmarshal(resp.Error.Data, &data); err != nil || data.Tool != "hub__approve_merge" {
+			t.Fatalf("grant-required data = %s (err %v)", resp.Error.Data, err)
+		}
+	})
+
+	t.Run("gated tools are not listed", func(t *testing.T) {
+		w := postJSONRPC(t, s, runnerCaller(), `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+		resp := decodeResponse(t, w)
+		if strings.Contains(string(resp.Result), "approve_merge") {
+			t.Errorf("grant-gated tool listed: %s", resp.Result)
+		}
+	})
+}
+
+func TestMalformedUnknownAndOversizedRequests(t *testing.T) {
+	s := newTestServer(t, oneMinute,
+		"  - name: hub\n    url: http://hub.invalid/mcp\n", "  []\n")
+
+	t.Run("malformed JSON", func(t *testing.T) {
+		w := postJSONRPC(t, s, runnerCaller(), `{"jsonrpc": "2.0", "method":`)
+		resp := decodeResponse(t, w)
+		if resp.Error == nil || resp.Error.Code != CodeParseError {
+			t.Fatalf("want parse error, got %+v", resp.Error)
+		}
+	})
+
+	t.Run("wrong jsonrpc version", func(t *testing.T) {
+		w := postJSONRPC(t, s, runnerCaller(), `{"jsonrpc":"1.0","id":1,"method":"ping"}`)
+		resp := decodeResponse(t, w)
+		if resp.Error == nil || resp.Error.Code != CodeInvalidRequest {
+			t.Fatalf("want invalid-request error, got %+v", resp.Error)
+		}
+	})
+
+	t.Run("unknown method", func(t *testing.T) {
+		w := postJSONRPC(t, s, runnerCaller(), `{"jsonrpc":"2.0","id":1,"method":"resources/list"}`)
+		resp := decodeResponse(t, w)
+		if resp.Error == nil || resp.Error.Code != CodeMethodNotFound {
+			t.Fatalf("want method-not-found error, got %+v", resp.Error)
+		}
+	})
+
+	t.Run("oversized body", func(t *testing.T) {
+		body := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"blob":"` +
+			strings.Repeat("x", MaxRequestBody) + `"}}`
+		w := postJSONRPC(t, s, runnerCaller(), body)
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413", w.Code)
+		}
+	})
+
+	t.Run("non-POST rejected", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+		w := httptest.NewRecorder()
+		s.ServeJSONRPC(w, req, runnerCaller())
+		if w.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("status = %d, want 405", w.Code)
+		}
+	})
+}
+
+func TestUnhealthyUpstreamFailsOpen(t *testing.T) {
+	healthy := newFakeUpstream(t, toolDef{Name: "echo"})
+	dead := newFakeUpstream(t, toolDef{Name: "never_served"})
+	dead.kill() // connection refused from here on
+
+	s := newTestServer(t, oneMinute,
+		fmt.Sprintf("  - name: dead\n    url: %s/mcp\n  - name: alive\n    url: %s/mcp\n", dead.url(), healthy.url()),
+		"  - namespace: runners\n    serviceAccount: arc-runner\n    tools: [\"dead__*\", \"alive__*\"]\n",
+	)
+
+	w := postJSONRPC(t, s, runnerCaller(), `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (dead upstream must not fail the aggregate)", w.Code)
+	}
+	resp := decodeResponse(t, w)
+	if resp.Error != nil {
+		t.Fatalf("aggregate tools/list errored: %+v", resp.Error)
+	}
+	body := string(resp.Result)
+	if !strings.Contains(body, "alive__echo") {
+		t.Errorf("surviving upstream's tool missing: %s", body)
+	}
+	if strings.Contains(body, "dead__") || strings.Contains(body, "never_served") {
+		t.Errorf("dead upstream contributed tools: %s", body)
+	}
+}
+
+func TestUpstreamErrorFailsClosedForCall(t *testing.T) {
+	up := newFakeUpstream(t, toolDef{Name: "echo"})
+	s := newTestServer(t, oneMinute,
+		fmt.Sprintf("  - name: hub\n    url: %s/mcp\n", up.url()),
+		"  - namespace: runners\n    serviceAccount: arc-runner\n    tools: [\"hub__*\"]\n",
+	)
+	up.mu.Lock()
+	up.failNext = true // next tools/list (verification) fails
+	up.mu.Unlock()
+
+	w := postJSONRPC(t, s, runnerCaller(),
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hub__echo"}}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 with a JSON-RPC error", w.Code)
+	}
+	resp := decodeResponse(t, w)
+	if resp.Error == nil {
+		t.Fatalf("unverifiable tool call must fail closed, got result %s", resp.Result)
+	}
+}
+
+func TestToolsCacheServesStaleOnRefreshFailure(t *testing.T) {
+	up := newFakeUpstream(t, toolDef{Name: "echo"})
+	// Very short TTL so the cache expires mid-test; the second list
+	// hits a failing upstream and must serve the stale entry rather
+	// than dropping the tool.
+	s := newTestServer(t, time.Nanosecond,
+		fmt.Sprintf("  - name: hub\n    url: %s/mcp\n", up.url()),
+		"  - namespace: runners\n    serviceAccount: arc-runner\n    tools: [\"hub__*\"]\n",
+	)
+
+	w := postJSONRPC(t, s, runnerCaller(), `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if !strings.Contains(w.Body.String(), "hub__echo") {
+		t.Fatalf("first list missing tool: %s", w.Body.String())
+	}
+	up.mu.Lock()
+	up.failNext = true
+	up.mu.Unlock()
+
+	w = postJSONRPC(t, s, runnerCaller(), `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (stale fail-open)", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "hub__echo") {
+		t.Errorf("stale cache not served on refresh failure: %s", w.Body.String())
+	}
+}
