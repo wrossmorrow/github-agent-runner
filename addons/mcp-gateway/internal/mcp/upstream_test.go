@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -57,20 +58,33 @@ func TestSSEUpstreamToolsListAndCall(t *testing.T) {
 		}
 	})
 
-	t.Run("tools/call unwraps the SSE frame and proxies as JSON", func(t *testing.T) {
+	t.Run("tools/call streams the SSE response through unbuffered", func(t *testing.T) {
 		sse := newSSEUpstream(t, `{"content":[{"type":"text","text":"ok"}]}`)
 		r := newRouter(t, sse.srv.URL+"/mcp")
-		body, ct, err := r.callTool(context.Background(),
+		res, err := r.callTool(context.Background(),
 			rpcRequest{JSONRPC: jsonRPCVersion, ID: json.RawMessage(`7`), Method: methodToolsCall},
-			"echo", json.RawMessage(`{"q":"hi"}`))
+			"echo", json.RawMessage(`{"q":"hi"}`), "")
 		if err != nil {
 			t.Fatalf("callTool: %v", err)
 		}
-		if ct != "application/json" {
-			t.Errorf("content type = %q, want application/json (unwrapped frame)", ct)
+		if res.stream == nil {
+			t.Fatalf("SSE reply must stream through, got buffered body %q", res.body)
 		}
-		if !strings.Contains(string(body), `"ok"`) || !strings.Contains(string(body), `"id":7`) {
-			t.Errorf("SSE frame not unwrapped to the JSON-RPC response: %s", body)
+		defer res.stream.Close()
+		if res.contentType != "text/event-stream" {
+			t.Errorf("content type = %q, want text/event-stream (passthrough)", res.contentType)
+		}
+		raw, err := io.ReadAll(res.stream)
+		if err != nil {
+			t.Fatalf("read stream: %v", err)
+		}
+		// The raw SSE framing (including the keep-alive/notification
+		// frames) is passed through untouched.
+		if !strings.Contains(string(raw), `"ok"`) || !strings.Contains(string(raw), `":\"7\"`) && !strings.Contains(string(raw), `"id":7`) {
+			t.Errorf("SSE stream missing the response frame: %s", raw)
+		}
+		if !strings.HasPrefix(strings.TrimSpace(string(raw)), ": keep-alive") {
+			t.Errorf("stream not passed through verbatim (keep-alive frame missing): %s", raw)
 		}
 	})
 }

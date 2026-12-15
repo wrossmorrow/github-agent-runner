@@ -29,11 +29,12 @@ plumbing (issues #382, #383).
   or control characters — tool names are `<server>__<tool>` and ACL
   globs match those prefixes), http(s) URLs only, no userinfo in URLs,
   `authScheme` and `authFile` must be set together, and valid glob syntax
-  only. **Note:** upstream credentials (`authFile`/`authScheme`/
-  `authHeader`) are validated at load time but not yet applied to
-  outbound requests — the gateway logs a startup warning for every
-  upstream with credentials configured, and calls it anonymously until
-  upstream auth lands in a later issue.
+  only. Upstream credentials (`authFile`/`authScheme`/`authHeader`) are
+  applied to every outbound request: the credential file is re-read on
+  every use, so a rotated Infisical/Secret projection takes effect
+  without a pod restart, and a missing/unreadable `authFile` fails
+  closed for that server (tool calls error, `tools/list` drops its
+  tools) rather than falling back to anonymous forwarding.
 - **`internal/mcp`**: the JSON-RPC 2.0 / MCP Streamable HTTP router.
   `initialize`, `notifications/initialized`, `ping`, `tools/list`, and
   `tools/call` are handled; anything else is a JSON-RPC
@@ -48,10 +49,19 @@ plumbing (issues #382, #383).
   structured grant-required error (dynamic `ToolGrant` enforcement
   lands in a later issue), rewrites the name back to the bare upstream
   tool, and forwards with the caller's `Authorization` header stripped
-  — the gateway never leaks caller tokens upstream. Upstream responses
+  — the gateway never leaks caller tokens upstream; instead it injects
+  the configured upstream credential. Every `tools/call` (allowed or
+  denied) emits a structured JSON audit record (`ts`, `namespace`,
+  `serviceAccount`, `pod`, `server`, `tool`, `decision`, `duration_ms`,
+  `status`; never token values) plus Prometheus metrics
+  (`mcp_tool_calls_total{server,tool,decision}`,
+  `mcp_tool_call_duration_seconds`, `mcp_upstream_errors_total{server}`)
+  on the healthz `/metrics` registry. Upstream responses
   are accepted as `application/json` or `text/event-stream` (the
-  Streamable HTTP default for major MCP SDKs); SSE bodies are parsed
-  for their JSON-RPC `data:` frame and proxied as JSON, while any other
+  Streamable HTTP default for major MCP SDKs); buffered SSE bodies are
+  parsed for their JSON-RPC `data:` frame and proxied as JSON, while
+  `tools/call` SSE responses stream through as an unbuffered passthrough
+  (long-lived streams are never cut off mid-stream), and any other
   content type is a clear error rather than a mislabeled response. The
   gateway↔upstream leg is pinned to the configured URL (redirects are
   never followed, so tool arguments can't be re-POSTed elsewhere), and
@@ -61,7 +71,9 @@ plumbing (issues #382, #383).
   `tools/list`/`tools/call` and resends the negotiated
   `Mcp-Session-Id` plus `MCP-Protocol-Version` on every request
   (re-initializing after a 404 signals an expired session), so
-  stateful SDK servers accept the requests. Response-bearing methods
+  stateful SDK servers accept the requests. A caller-supplied
+  `Mcp-Session-Id` is forwarded to the upstream on `tools/call` and the
+  upstream's session-id response header is echoed back to the caller. Response-bearing methods
   (`initialize`, `ping`, `tools/list`, `tools/call`) must carry a
   request id: idless notifications are rejected with
   CodeInvalidRequest rather than executed without a correlatable

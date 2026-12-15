@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,11 @@ const (
 	// request, along with the protocol version the gateway speaks.
 	headerMCPProtocolVersion = "MCP-Protocol-Version"
 	headerMCPSessionID       = "Mcp-Session-Id"
+
+	// defaultAuthHeader is the header the gateway injects credentials
+	// into for bearer/raw schemes when the upstream config does not
+	// override it with authHeader.
+	defaultAuthHeader = "Authorization"
 )
 
 // errExpiredSession marks the 404 an upstream returns for a request
@@ -37,16 +43,30 @@ var errExpiredSession = errors.New("upstream session expired")
 // tools/call requests with the tool name rewritten back to the bare
 // upstream name.
 //
-// Upstream credentials (config.AuthFile/AuthScheme) are not applied at
-// this stage: requests go out with no Authorization header, and the
-// caller's token is never forwarded upstream. NewServerWithTTL logs a
-// startup warning for every upstream with credentials configured so
-// the gap is never silent.
+// Upstream credentials (config.AuthFile/AuthScheme) are read from disk
+// on every request via a config.CredentialSource, so rotated projected
+// Secrets take effect without a restart. An upstream whose credential
+// file is missing/unreadable fails closed: tool calls error and its
+// tools drop from the aggregate listing — the gateway never falls back
+// to anonymous forwarding for an auth-required upstream. The caller's
+// own token is never forwarded upstream.
 type upstreamRouter struct {
 	cfg    config.Upstream
 	client *http.Client
-	ttl    time.Duration
-	now    func() time.Time
+	// streamClient serves tools/call requests: it has no whole-request
+	// timeout so long-lived text/event-stream responses are never cut
+	// off mid-stream, but its Transport bounds time-to-first-byte via
+	// ResponseHeaderTimeout — a stalled or black-holing upstream that
+	// accepts the connection but never finishes its response headers
+	// fails at the configured (or default) timeout instead of hanging
+	// the caller forever, and buffered application/json replies on this
+	// client are bounded by the same header bound.
+	streamClient *http.Client
+	// cred reads the upstream credential from disk on every use; nil
+	// when the upstream requires no auth.
+	cred *config.CredentialSource
+	ttl  time.Duration
+	now  func() time.Time
 
 	// mu guards the cached listing. The fetch itself runs outside the
 	// lock (concurrent callers may fetch simultaneously; the cache only
@@ -66,19 +86,34 @@ func newUpstreamRouter(cfg config.Upstream, ttl time.Duration, now func() time.T
 	if now == nil {
 		now = time.Now
 	}
-	return &upstreamRouter{
-		// A per-upstream client bounds each request by the configured
-		// (or default) timeout; there is no shared connection pool, so
-		// one slow upstream cannot occupy another's capacity.
-		//
-		// Redirects are never followed: the gateway↔upstream leg is
-		// pinned to the configured URL. Following a 307/308 would
-		// re-POST the caller's tool arguments to the redirect target,
-		// and a 301/302 would silently flip POST to GET. A redirect
-		// status is reported as an ordinary (failing) upstream status.
-		cfg: cfg,
-		client: &http.Client{
-			Timeout: cfg.TimeoutOrDefault(),
+	// Redirects are never followed on either client: the
+	// gateway↔upstream leg is pinned to the configured URL. Following
+	// a 307/308 would re-POST the caller's tool arguments to the
+	// redirect target, and a 301/302 would silently flip POST to GET.
+	// A redirect status is reported as an ordinary (failing) status.
+	mkClient := func(timeout time.Duration) *http.Client {
+		return &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	// The stream client must not carry a whole-request Timeout (SSE
+	// streams are legitimately unbounded), but time-to-first-byte is
+	// bounded via ResponseHeaderTimeout on the transport so a stalled
+	// upstream cannot hang the caller's connection forever.
+	streamTransport := http.DefaultTransport.(*http.Transport).Clone()
+	streamTransport.ResponseHeaderTimeout = cfg.TimeoutOrDefault()
+	r := &upstreamRouter{
+		// A per-upstream client bounds each buffered request by the
+		// configured (or default) timeout; there is no shared
+		// connection pool, so one slow upstream cannot occupy another's
+		// capacity.
+		cfg:    cfg,
+		client: mkClient(cfg.TimeoutOrDefault()),
+		streamClient: &http.Client{
+			Transport: streamTransport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -86,12 +121,18 @@ func newUpstreamRouter(cfg config.Upstream, ttl time.Duration, now func() time.T
 		ttl: ttl,
 		now: now,
 	}
+	if cfg.RequiresAuth() {
+		r.cred = config.NewCredentialSource(cfg.AuthFile)
+	}
+	return r
 }
 
 // tools returns the upstream's current tool list, serving a fresh cache
 // entry when possible. Fetch errors fall back to a stale cache entry
-// (degraded fail-open) before surfacing the error, so one unhealthy
-// upstream can never fail the aggregate tools/list.
+// (degraded fail-open) before surfacing the error — except credential
+// failures, which fail closed (the server's tools drop from the
+// aggregate listing rather than being served with credentials the
+// gateway no longer holds).
 func (u *upstreamRouter) tools(ctx context.Context) ([]toolDef, error) {
 	u.mu.Lock()
 	if u.cached != nil && u.now().Sub(u.fetchedAt) < u.ttl {
@@ -103,6 +144,15 @@ func (u *upstreamRouter) tools(ctx context.Context) ([]toolDef, error) {
 
 	tools, err := u.fetchTools(ctx)
 	if err != nil {
+		var credErr *config.CredentialError
+		if errors.As(err, &credErr) {
+			// Fail closed: never serve a listing (or forward a call)
+			// for an auth-required upstream whose credential cannot be
+			// read.
+			slog.Error("upstream credential unavailable; failing closed",
+				"server", u.cfg.Name, "err", err)
+			return nil, err
+		}
 		u.mu.Lock()
 		stale := u.cached
 		u.mu.Unlock()
@@ -136,42 +186,75 @@ func (u *upstreamRouter) hasTool(ctx context.Context, tool string) (bool, error)
 	return false, nil
 }
 
+// knownTool reports whether tool (bare upstream name) appears in the
+// currently cached tools/list — a pure cache lookup, no fetch. It is
+// used to bound the Prometheus tool label to tools the upstream
+// actually serves instead of arbitrary caller-supplied strings (a miss
+// simply records the "unknown" label value).
+func (u *upstreamRouter) knownTool(tool string) bool {
+	u.mu.Lock()
+	cached := u.cached
+	u.mu.Unlock()
+	for _, t := range cached {
+		if t.Name == tool {
+			return true
+		}
+	}
+	return false
+}
+
+// toolCallResponse is one upstream tools/call answer: either a
+// buffered JSON-RPC body (proxied verbatim) or a live SSE stream to
+// pass through to the caller untouched.
+type toolCallResponse struct {
+	body        []byte
+	stream      io.ReadCloser
+	contentType string
+	sessionID   string
+}
+
 // callTool forwards a tools/call to the upstream with the tool name
-// rewritten to the bare upstream name and no caller credentials, and
-// returns the upstream's JSON-RPC response body (already unwrapped
-// from an SSE frame when the upstream answered with text/event-stream)
-// plus its content type for verbatim proxying.
-func (u *upstreamRouter) callTool(ctx context.Context, req rpcRequest, bareName string, arguments json.RawMessage) ([]byte, string, error) {
+// rewritten to the bare upstream name, the gateway's own credential
+// (when configured), and the caller's Mcp-Session-Id (when present,
+// forwarded verbatim per upstream). JSON responses are returned
+// buffered; text/event-stream responses are returned as an
+// io.ReadCloser stream for passthrough (no full-body buffering).
+func (u *upstreamRouter) callTool(ctx context.Context, req rpcRequest, bareName string, arguments json.RawMessage, callerSession string) (*toolCallResponse, error) {
 	fwd := rpcRequest{
 		JSONRPC: jsonRPCVersion,
 		ID:      req.ID,
 		Method:  methodToolsCall,
 		Params:  mustMarshal(callParams{Name: bareName, Arguments: arguments}),
 	}
-	body, contentType, err := u.post(ctx, fwd)
+	resp, err := u.post(ctx, fwd, callerSession, true)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	return body, contentType, nil
+	return &toolCallResponse{
+		body:        resp.body,
+		stream:      resp.stream,
+		contentType: resp.contentType,
+		sessionID:   resp.sessionID,
+	}, nil
 }
 
 // fetchTools performs a tools/list round trip against the upstream.
 func (u *upstreamRouter) fetchTools(ctx context.Context) ([]toolDef, error) {
-	body, _, err := u.post(ctx, rpcRequest{JSONRPC: jsonRPCVersion, ID: json.RawMessage(`0`), Method: methodToolsList})
+	resp, err := u.post(ctx, rpcRequest{JSONRPC: jsonRPCVersion, ID: json.RawMessage(`0`), Method: methodToolsList}, "", false)
 	if err != nil {
 		return nil, err
 	}
-	var resp rpcResponse
-	if err := json.Unmarshal(body, &resp); err != nil {
+	var rpcResp rpcResponse
+	if err := json.Unmarshal(resp.body, &rpcResp); err != nil {
 		return nil, fmt.Errorf("upstream %q: malformed tools/list response: %w", u.cfg.Name, err)
 	}
-	if resp.Error != nil {
-		return nil, fmt.Errorf("upstream %q: tools/list error: %s", u.cfg.Name, resp.Error.Message)
+	if rpcResp.Error != nil {
+		return nil, fmt.Errorf("upstream %q: tools/list error: %s", u.cfg.Name, rpcResp.Error.Message)
 	}
 	var result struct {
 		Tools []toolDef `json:"tools"`
 	}
-	if err := json.Unmarshal(resp.Result, &result); err != nil {
+	if err := json.Unmarshal(rpcResp.Result, &result); err != nil {
 		return nil, fmt.Errorf("upstream %q: malformed tools/list result: %w", u.cfg.Name, err)
 	}
 	return result.Tools, nil
@@ -208,7 +291,7 @@ func (u *upstreamRouter) initialize(ctx context.Context) error {
 			"capabilities":    map[string]any{},
 			"clientInfo":      map[string]any{"name": serverInfoName, "version": serverVersion},
 		}),
-	})
+	}, "", false)
 	if err != nil {
 		return fmt.Errorf("upstream %q: initialize: %w", u.cfg.Name, err)
 	}
@@ -227,7 +310,7 @@ func (u *upstreamRouter) initialize(ctx context.Context) error {
 	// The handshake closes with the initialized notification; surface
 	// failures loudly (best effort: the session is established even if
 	// the notification itself fails).
-	if _, err := u.send(ctx, rpcRequest{JSONRPC: jsonRPCVersion, Method: methodInitializedNotif}); err != nil {
+	if _, err := u.send(ctx, rpcRequest{JSONRPC: jsonRPCVersion, Method: methodInitializedNotif}, "", false); err != nil {
 		slog.Warn("upstream notifications/initialized failed after initialize",
 			"server", u.cfg.Name, "err", err)
 	}
@@ -236,81 +319,116 @@ func (u *upstreamRouter) initialize(ctx context.Context) error {
 
 // post sends one JSON-RPC request to the upstream endpoint (after
 // ensuring the initialize handshake has run) and returns the upstream's
-// JSON-RPC response body plus its content type. If the upstream
-// reports the session as expired (404 on a request carrying
-// Mcp-Session-Id), the router re-initializes and retries once.
-func (u *upstreamRouter) post(ctx context.Context, req rpcRequest) ([]byte, string, error) {
-	if err := u.ensureSession(ctx); err != nil {
-		return nil, "", err
+// response. If the upstream reports the gateway's own session as
+// expired (404 on a request carrying the gateway-negotiated
+// Mcp-Session-Id), the router re-initializes and retries once; a
+// caller-supplied session that is rejected is reported as-is (see
+// sendPost). Every terminal failure increments the per-server
+// upstream-error metric.
+func (u *upstreamRouter) post(ctx context.Context, req rpcRequest, callerSession string, stream bool) (upstreamResponse, error) {
+	resp, err := u.sendPost(ctx, req, callerSession, stream)
+	if err != nil {
+		upstreamErrorsTotal.WithLabelValues(u.cfg.Name).Inc()
 	}
-	resp, err := u.send(ctx, req)
-	if errors.Is(err, errExpiredSession) {
+	return resp, err
+}
+
+func (u *upstreamRouter) sendPost(ctx context.Context, req rpcRequest, callerSession string, stream bool) (upstreamResponse, error) {
+	if err := u.ensureSession(ctx); err != nil {
+		return upstreamResponse{}, err
+	}
+	resp, err := u.send(ctx, req, callerSession, stream)
+	if errors.Is(err, errExpiredSession) && callerSession == "" {
+		// Only the gateway's own session triggers re-initialization.
+		// When the caller supplied the session id, the 404 rejects
+		// *their* (stale/bogus) session: tearing down the shared
+		// gateway-side session used by every header-less caller — and
+		// retrying with the same doomed caller session — would be both
+		// disruptive and futile, so the 404-derived error is returned
+		// as-is.
 		u.mu.Lock()
 		u.initialized = false
 		u.sessionID = ""
 		u.mu.Unlock()
 		if err := u.initialize(ctx); err != nil {
-			return nil, "", err
+			return upstreamResponse{}, err
 		}
-		resp, err = u.send(ctx, req)
+		resp, err = u.send(ctx, req, callerSession, stream)
 	}
-	if err != nil {
-		return nil, "", err
-	}
-	return resp.body, resp.contentType, nil
+	return resp, err
 }
 
-// upstreamResponse is one parsed upstream reply: the JSON-RPC body,
-// the content type it is proxied as, and the Mcp-Session-Id header
-// value from the initialize response (if the upstream returned one).
+// upstreamResponse is one parsed upstream reply: the JSON-RPC body
+// (buffered responses), the live SSE stream (stream passthrough), the
+// content type it is proxied as, and any Mcp-Session-Id response header
+// value (echoed back to the caller).
 type upstreamResponse struct {
 	body        []byte
+	stream      io.ReadCloser
 	contentType string
 	sessionID   string
 }
 
 // send transmits one JSON-RPC message carrying the negotiated session
-// headers and returns the parsed response.
+// headers, the configured upstream credential, and (when non-empty)
+// the caller's Mcp-Session-Id verbatim, and returns the response.
 //
-// The response body is bounded by MaxRequestBody (read one byte past
+// Buffered responses are bounded by MaxRequestBody (read one byte past
 // the limit and failing explicitly on overflow, so truncation can
 // never be mistaken for a complete response). Only JSON and SSE
 // responses are accepted: the request advertises both (major MCP SDKs
-// answer with text/event-stream by default), so an SSE body is parsed
-// for its JSON-RPC data frame; any other content type (an HTML error
-// page, plain text, ...) is a clear error rather than a silently
-// mislabeled response.
-func (u *upstreamRouter) send(ctx context.Context, req rpcRequest) (upstreamResponse, error) {
+// answer with text/event-stream by default), so a buffered SSE body is
+// parsed for its JSON-RPC data frame; when stream is true an SSE reply
+// is returned unbuffered for io.Copy-style passthrough; any other
+// content type (an HTML error page, plain text, ...) is a clear error
+// rather than a silently mislabeled response.
+func (u *upstreamRouter) send(ctx context.Context, req rpcRequest, callerSession string, stream bool) (upstreamResponse, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return upstreamResponse{}, fmt.Errorf("upstream %q: marshal request: %w", u.cfg.Name, err)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u.cfg.URL, bytes.NewReader(body))
 	if err != nil {
-		return upstreamResponse{}, fmt.Errorf("upstream %q: build request: %w", u.cfg.Name, err)
+		return upstreamResponse{}, fmt.Errorf("upstream %q: build request: %w", u.cfg.Name, redactTransportError(err))
 	}
 	// Deliberately constructed from scratch: the caller's headers
 	// (notably Authorization) are never copied onto this request, so
 	// the gateway can never leak a caller token upstream.
+	if err := u.applyAuth(httpReq); err != nil {
+		return upstreamResponse{}, err
+	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json, text/event-stream")
 	httpReq.Header.Set(headerMCPProtocolVersion, ProtocolVersionLatest)
 	u.mu.Lock()
 	sessionID := u.sessionID
 	u.mu.Unlock()
+	if callerSession != "" {
+		// The caller's session wins for this request: session ids are
+		// forwarded per upstream and the upstream's answer is echoed
+		// back to the caller.
+		sessionID = callerSession
+	}
 	if sessionID != "" {
 		httpReq.Header.Set(headerMCPSessionID, sessionID)
 	}
 
-	httpResp, err := u.client.Do(httpReq)
-	if err != nil {
-		return upstreamResponse{}, fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
+	httpClient := u.client
+	if stream {
+		httpClient = u.streamClient
 	}
-	defer httpResp.Body.Close()
-	respBody, err := readBoundedBody(httpResp.Body)
+	httpResp, err := httpClient.Do(httpReq)
 	if err != nil {
-		return upstreamResponse{}, fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
+		return upstreamResponse{}, fmt.Errorf("upstream %q: %w", u.cfg.Name, redactTransportError(err))
 	}
+	// The streamed response (when returned) owns its body; every other
+	// path closes it here.
+	ownBody := true
+	defer func() {
+		if ownBody {
+			_ = httpResp.Body.Close()
+		}
+	}()
 	if httpResp.StatusCode == http.StatusNotFound && sessionID != "" {
 		// The upstream does not know this session (expired or the
 		// server restarted): signal re-initialization rather than a
@@ -327,8 +445,22 @@ func (u *upstreamRouter) send(ctx context.Context, req rpcRequest) (upstreamResp
 	respSessionID := httpResp.Header.Get(headerMCPSessionID)
 	switch mediaType(httpResp.Header.Get("Content-Type")) {
 	case "application/json":
+		respBody, err := readBoundedBody(httpResp.Body)
+		if err != nil {
+			return upstreamResponse{}, fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
+		}
 		return upstreamResponse{body: respBody, contentType: "application/json", sessionID: respSessionID}, nil
 	case "text/event-stream":
+		if stream {
+			// Passthrough: hand the live stream to the caller
+			// untouched (no buffering, no premature termination).
+			ownBody = false
+			return upstreamResponse{stream: httpResp.Body, contentType: "text/event-stream", sessionID: respSessionID}, nil
+		}
+		respBody, err := readBoundedBody(httpResp.Body)
+		if err != nil {
+			return upstreamResponse{}, fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
+		}
 		msg, err := extractSSEResponse(respBody)
 		if err != nil {
 			return upstreamResponse{}, fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
@@ -339,6 +471,43 @@ func (u *upstreamRouter) send(ctx context.Context, req rpcRequest) (upstreamResp
 		return upstreamResponse{}, fmt.Errorf("upstream %q: unsupported content type %q (want application/json or text/event-stream)",
 			u.cfg.Name, httpResp.Header.Get("Content-Type"))
 	}
+}
+
+// applyAuth injects the upstream credential into an outbound request
+// according to the configured scheme: bearer ⇒ "Authorization: Bearer
+// <token>" (or authHeader), basic ⇒ "Authorization: Basic
+// <base64(user:pass)>", raw ⇒ the file contents verbatim into authHeader
+// (default Authorization). The file is re-read on every request so a
+// rotated projected Secret takes effect immediately. A missing or
+// unreadable credential file fails closed (an auth-required upstream is
+// never called anonymously); the token value itself is never logged.
+func (u *upstreamRouter) applyAuth(req *http.Request) error {
+	if u.cred == nil {
+		return nil
+	}
+	value, err := u.cred.Value()
+	if err != nil {
+		return fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
+	}
+	header := u.cfg.AuthHeader
+	if header == "" {
+		header = defaultAuthHeader
+	}
+	switch u.cfg.AuthScheme {
+	case config.AuthSchemeBearer:
+		req.Header.Set(header, "Bearer "+value)
+	case config.AuthSchemeBasic:
+		if _, _, ok := strings.Cut(value, ":"); !ok {
+			return fmt.Errorf("upstream %q: basic auth file must contain \"user:password\"", u.cfg.Name)
+		}
+		req.Header.Set(defaultAuthHeader, "Basic "+base64.StdEncoding.EncodeToString([]byte(value)))
+	case config.AuthSchemeRaw:
+		req.Header.Set(header, value)
+	default:
+		// Unreachable via validated config; fail closed.
+		return fmt.Errorf("upstream %q: unsupported authScheme %q", u.cfg.Name, u.cfg.AuthScheme)
+	}
+	return nil
 }
 
 // readBoundedBody reads an upstream response body with a hard
@@ -389,7 +558,7 @@ func extractSSEResponse(body []byte) (json.RawMessage, error) {
 		return payload, true
 	}
 	for _, line := range strings.Split(string(body), "\n") {
-		line = strings.TrimSuffix(line, "\r")
+		line := strings.TrimSuffix(line, "\r")
 		if line == "" {
 			// Blank line: end of event.
 			if msg, ok := flush(); ok {
