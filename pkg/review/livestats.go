@@ -2,7 +2,6 @@ package review
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"time"
 
@@ -62,10 +61,10 @@ func (c *liveStatsCollector) refreshAsync(client *pirpc.Client) {
 		defer cancel()
 		stats, err := client.Stats(fetchCtx)
 		if err != nil || len(stats) == 0 {
-			println("DBG refreshAsync failed:", err != nil, fmt.Sprint(err))
+			// Fail-open: keep the previous snapshot; the terminal closed
+			// archive re-fetches authoritative stats.
 			return
 		}
-		println("DBG refreshAsync stored stats")
 		c.mu.Lock()
 		c.stats = stats
 		c.mu.Unlock()

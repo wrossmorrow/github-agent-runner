@@ -916,7 +916,7 @@ func sendPromptWithTransportRetries(
 
 		delay := backoff * time.Duration(attempt+1)
 		_, _ = fmt.Fprintf(logOut, "transient model transport error (%v); retrying in-session (%d/%d) after %s...\n", err, attempt+1, maxRetries, delay)
-		piActive, waitErr := waitForBackoffOrActiveTurn(ctx, events, delay, turns, logOut)
+		piActive, waitErr := waitForBackoffOrActiveTurn(ctx, events, delay, turns, client, liveStats, logOut)
 		if waitErr != nil {
 			return "", waitErr
 		}
@@ -929,6 +929,8 @@ func waitForBackoffOrActiveTurn(
 	events <-chan pirpc.Event,
 	delay time.Duration,
 	turns *atomic.Int64,
+	client *pirpc.Client,
+	liveStats *liveStatsCollector,
 	logOut io.Writer,
 ) (bool, error) {
 	timer := time.NewTimer(delay)
@@ -951,6 +953,11 @@ func waitForBackoffOrActiveTurn(
 				return true, nil
 			case "turn_start":
 				turns.Add(1)
+				// Keep live stats in step with the turn count so the active
+				// archive snapshot does not lag a turn behind on retry paths.
+				if liveStats != nil {
+					liveStats.refreshAsync(client)
+				}
 				_, _ = fmt.Fprintln(logOut, "agentrunner: pi started next turn during backoff; awaiting active turn...")
 				return true, nil
 			case "session_closed":

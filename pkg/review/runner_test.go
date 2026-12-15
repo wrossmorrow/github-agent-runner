@@ -3246,6 +3246,57 @@ func TestLiveStatsCollectorRefresh(t *testing.T) {
 	}
 }
 
+// TestWaitForBackoffTurnStartRefreshesStats verifies that a turn_start
+// consumed during retry backoff keeps the live stats cache in step with the
+// shared turn counter (issue #379 review follow-up): both increment and the
+// background stats refresh must fire, so the active snapshot does not lag a
+// turn behind.
+func TestWaitForBackoffTurnStartRefreshesStats(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+
+	client := pirpc.NewClient(exe, []string{"-test.run=TestHelperPiReview"}, "", nil)
+	if err := client.Start(); err != nil {
+		t.Fatalf("starting helper pi: %v", err)
+	}
+	defer func() {
+		_ = client.CloseStdin()
+		_ = client.Stop()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var turns atomic.Int64
+	liveStats := newLiveStatsCollector(time.Hour)
+	events := make(chan pirpc.Event)
+	go func() {
+		events <- map[string]any{"type": "turn_start"}
+	}()
+
+	logOut := io.Discard
+	piActive, err := waitForBackoffOrActiveTurn(ctx, events, time.Hour, &turns, client, liveStats, logOut)
+	if err != nil {
+		t.Fatalf("waitForBackoffOrActiveTurn: %v", err)
+	}
+	if !piActive {
+		t.Fatal("piActive = false, want true after turn_start during backoff")
+	}
+	if got := turns.Load(); got != 1 {
+		t.Fatalf("turns = %d, want 1 after turn_start during backoff", got)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for liveStats.snapshot() == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if liveStats.snapshot() == nil {
+		t.Fatal("turn_start during backoff did not trigger a live stats refresh")
+	}
+}
+
 func TestRunnerFailedWriteBranchPatchOmittedWhenDisabled(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
