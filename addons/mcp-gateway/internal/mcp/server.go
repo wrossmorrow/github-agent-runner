@@ -9,8 +9,11 @@
 //     verified (namespace, serviceAccount) ACL globs, minus any tool
 //     gated behind requireGrantTools (dynamic grants land in a later
 //     issue; until then such tools are neither listed nor callable).
-//   - tools/call re-checks the ACL statically, denies grant-required
-//     tools with a structured error, verifies the tool exists upstream,
+//   - tools/call re-checks the ACL statically, enforces the
+//     requireGrantTools gate through the configured GrantGate (an
+//     approved, in-TTL ToolGrant CR allows the call; otherwise the
+//     denial is recorded as a pending ToolGrant CR and the structured
+//     error names it), verifies the tool exists upstream,
 //     rewrites the name back to the bare upstream tool name, and
 //     forwards with no caller credentials (the caller's Authorization
 //     header is never copied onto the upstream request).
@@ -90,9 +93,34 @@ type Caller struct {
 	Namespace      string
 	ServiceAccount string
 	// Pod is the bound pod name from the projected token's extra
-	// claims (audit trail); empty when the token was not issued with
-	// pod binding.
+	// claims (audit trail); also carried for ToolGrant provenance
+	// (requestedBy names the workload, pod included). Empty when the
+	// token was not issued with pod binding.
 	Pod string
+}
+
+// GrantDecision is the outcome of dynamic ToolGrant enforcement for one
+// grant-gated tools/call.
+type GrantDecision struct {
+	// Allowed is true only when an approved, in-TTL ToolGrant covers the
+	// tool for the caller.
+	Allowed bool
+	// GrantRef is the "namespace/name" reference of the pending ToolGrant
+	// CR created or reused for this denial ("" when allowed or when the
+	// escalation itself failed).
+	GrantRef string
+	// Reason is a human-readable explanation of the denial (safe to
+	// return to the caller).
+	Reason string
+}
+
+// GrantGate is the dynamic ToolGrant enforcement hook consulted on
+// tools/call for requireGrantTools-gated tools. Implementations fail
+// closed: anything short of an explicit approved grant denies. Without a
+// gate configured, grant-gated tools are denied outright with the
+// GrantRequiredError (the pre-ToolGrant behavior).
+type GrantGate interface {
+	Check(ctx context.Context, caller Caller, tool string) GrantDecision
 }
 
 // toolDef is one upstream tool description, passed through to clients
@@ -145,6 +173,7 @@ type Server struct {
 	// still recorded). Production wiring sets a JSON handler via
 	// SetAuditLogger.
 	audit *slog.Logger
+	gate  GrantGate
 }
 
 // SetAuditLogger installs the logger used for the per-tools/call
@@ -170,6 +199,12 @@ func NewServerWithTTL(cfg *config.Config, ttl time.Duration) *Server {
 	}
 	return s
 }
+
+// SetGrantGate installs the dynamic ToolGrant enforcement hook used by
+// tools/call for requireGrantTools-gated tools. Without a gate, gated
+// tools are denied outright (GrantRequiredError without a grant
+// reference).
+func (s *Server) SetGrantGate(g GrantGate) { s.gate = g }
 
 // ServeJSONRPC handles one authenticated MCP request: it decodes the
 // JSON-RPC body, dispatches the method, and writes the response. The
@@ -353,9 +388,24 @@ func (s *Server) handleToolsCall(w http.ResponseWriter, r *http.Request, req rpc
 		return
 	}
 	if grantRequired(up.cfg, params.Name) {
-		s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionGrantRequired, start, http.StatusForbidden)
-		deny(w, req, &GrantRequiredError{Tool: params.Name}, CodeGrantRequired)
-		return
+		if s.gate == nil {
+			s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionGrantRequired, start, http.StatusForbidden)
+			deny(w, req, &GrantRequiredError{Tool: params.Name}, CodeGrantRequired)
+			return
+		}
+		decision := s.gate.Check(r.Context(), caller, params.Name)
+		if !decision.Allowed {
+			s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionGrantRequired, start, http.StatusForbidden)
+			slog.Warn("grant-gated tool call denied",
+				"tool", params.Name, "namespace", caller.Namespace,
+				"service_account", caller.ServiceAccount, "grant_ref", decision.GrantRef)
+			deny(w, req, &GrantRequiredError{
+				Tool:     params.Name,
+				GrantRef: decision.GrantRef,
+				Reason:   decision.Reason,
+			}, CodeGrantRequired)
+			return
+		}
 	}
 	ok, err := up.hasTool(r.Context(), toolName)
 	if err != nil {
@@ -452,13 +502,22 @@ func (f *flushingWriter) Write(p []byte) (int, error) {
 // deny writes a structured ACL/grant denial: HTTP 403 with a JSON-RPC
 // error object whose code and data carry the structured reason.
 func deny(w http.ResponseWriter, req rpcRequest, denial error, code int) {
-	data, err := json.Marshal(map[string]any{
+	data := map[string]any{
 		"tool": denialText(denial),
-	})
-	if err != nil {
-		data = nil
 	}
-	writeError(w, http.StatusForbidden, req.ID, code, denial.Error(), data)
+	if e, ok := denial.(*GrantRequiredError); ok {
+		if e.GrantRef != "" {
+			data["grantRef"] = e.GrantRef
+		}
+		if e.Reason != "" {
+			data["reason"] = e.Reason
+		}
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		raw = nil
+	}
+	writeError(w, http.StatusForbidden, req.ID, code, denial.Error(), raw)
 }
 
 func denialText(err error) string {

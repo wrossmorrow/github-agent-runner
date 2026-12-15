@@ -7,13 +7,15 @@
 //
 // Wiring (issue #382) covers authentication, configuration
 // loading, health/metrics, and graceful shutdown; the JSON-RPC router
-// and ACL enforcement (issue #383) live in internal/mcp.
+// and ACL enforcement (issue #383) live in internal/mcp; dynamic
+// ToolGrant enforcement for requireGrantTools-gated tools (issue #385)
+// lives in internal/grants and is wired here behind --approval-wait.
 //
 // Usage:
 //
 //	mcp-gateway [--config path] [--addr :8443] [--health-addr :8080]
 //	    [--tls-cert path --tls-key path] [--auth-audience <aud>]
-//	    [--kubeconfig path]
+//	    [--kubeconfig path] [--approval-wait 25s]
 //
 // Two listeners are bound: the MCP listener (--addr, TLS via
 // --tls-cert/--tls-key or plaintext HTTP for in-cluster dev) which
@@ -38,8 +40,10 @@ import (
 
 	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/auth"
 	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/config"
+	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/grants"
 	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/healthz"
 	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/mcp"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -57,6 +61,7 @@ type runOptions struct {
 	tlsKey       string
 	authAudience string
 	kubeconfig   string
+	approvalWait time.Duration
 }
 
 func main() {
@@ -97,6 +102,7 @@ func registerRunFlags(fs *flag.FlagSet, opts *runOptions) {
 	fs.StringVar(&opts.tlsKey, "tls-key", "", "TLS private key for the MCP listener (with --tls-cert)")
 	fs.StringVar(&opts.authAudience, "auth-audience", auth.DefaultAudience, "TokenReview audience for projected service account tokens")
 	fs.StringVar(&opts.kubeconfig, "kubeconfig", "", "path to a kubeconfig (unset uses in-cluster config)")
+	fs.DurationVar(&opts.approvalWait, "approval-wait", 0, "how long a denied grant-gated tools/call blocks for ToolGrant approval (0s records the pending grant and returns immediately)")
 }
 
 func serve(ctx context.Context, opts runOptions) error {
@@ -106,11 +112,29 @@ func serve(ctx context.Context, opts runOptions) error {
 	}
 	slog.Info("config loaded", "upstreams", len(cfg.Upstreams), "acl_rules", len(cfg.ACL))
 
-	cs, err := newClientset(opts.kubeconfig)
+	restCfg, err := newRestConfig(opts.kubeconfig)
 	if err != nil {
-		return fmt.Errorf("kubernetes client: %w", err)
+		return fmt.Errorf("kubernetes config: %w", err)
+	}
+	cs, err := kubernetes.NewForConfig(restCfg)
+	if err != nil {
+		return fmt.Errorf("kubernetes clientset: %w", err)
+	}
+	dyn, err := dynamic.NewForConfig(restCfg)
+	if err != nil {
+		return fmt.Errorf("kubernetes dynamic client: %w", err)
 	}
 	authn := auth.NewAuthenticator(cs.AuthenticationV1().TokenReviews(), opts.authAudience, auth.DefaultCacheTTL)
+
+	// Dynamic ToolGrant enforcement (issue #385): a cluster-scoped
+	// informer caches ToolGrant CRs (the gateway serves callers from every
+	// namespace), denied grant-gated calls are recorded as pending ToolGrant
+	// CRs, and --approval-wait blocks the denial for out-of-band approval.
+	grantSrc, err := grants.StartSource(ctx, dyn, nil)
+	if err != nil {
+		return fmt.Errorf("toolgrant informer: %w", err)
+	}
+	escalator := grants.NewEscalator(dyn, grants.DefaultPendingTTL, nil)
 
 	// Operational listener: /healthz + /metrics, unauthenticated, fully
 	// separate from the MCP surface.
@@ -124,7 +148,7 @@ func serve(ctx context.Context, opts runOptions) error {
 	// MCP listener: every request must carry a verified bearer token;
 	// authenticated requests are then routed by the JSON-RPC/ACL
 	// server built from the same config.
-	mcpSrv0 := mcp.NewServer(cfg)
+	mcpSrv0 := newMCPBridge(cfg, grants.NewGate(grantSrc, escalator, opts.approvalWait, nil))
 	// Audit trail: every tools/call (allowed and denied) emits one
 	// structured JSON audit record on stderr. Operational logs share
 	// the fd but are JSON too (see main), so the whole stream is
@@ -170,6 +194,24 @@ func serve(ctx context.Context, opts runOptions) error {
 		return err
 	}
 	return serveErr
+}
+
+// mcpBridge adapts grants.Gate to the mcp.GrantGate hook: the mcp
+// package stays independent of the Kubernetes plumbing while tools/call
+// can enforce dynamic ToolGrants.
+type mcpBridge struct{ gate *grants.Gate }
+
+func (b mcpBridge) Check(ctx context.Context, caller mcp.Caller, tool string) mcp.GrantDecision {
+	d := b.gate.Check(ctx, caller.Namespace, caller.ServiceAccount, caller.Pod, tool)
+	return mcp.GrantDecision{Allowed: d.Allowed, GrantRef: d.GrantRef, Reason: d.Reason}
+}
+
+// newMCPBridge builds the JSON-RPC router from the gateway config and
+// installs the dynamic grant gate on it.
+func newMCPBridge(cfg *config.Config, gate *grants.Gate) *mcp.Server {
+	srv := mcp.NewServer(cfg)
+	srv.SetGrantGate(mcpBridge{gate: gate})
+	return srv
 }
 
 // mcpHandler is the authenticated MCP surface: it verifies the caller
@@ -241,16 +283,9 @@ func listenMCP(opts runOptions, srv *http.Server, errCh chan<- error) (net.Liste
 	return ln, nil
 }
 
-func newClientset(kubeconfig string) (*kubernetes.Clientset, error) {
-	var cfg *rest.Config
-	var err error
+func newRestConfig(kubeconfig string) (*rest.Config, error) {
 	if kubeconfig != "" {
-		cfg, err = clientcmd.BuildConfigFromFlags("", kubeconfig)
-	} else {
-		cfg, err = rest.InClusterConfig()
+		return clientcmd.BuildConfigFromFlags("", kubeconfig)
 	}
-	if err != nil {
-		return nil, err
-	}
-	return kubernetes.NewForConfig(cfg)
+	return rest.InClusterConfig()
 }
