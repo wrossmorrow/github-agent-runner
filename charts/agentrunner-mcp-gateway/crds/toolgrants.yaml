@@ -1,0 +1,248 @@
+# ToolGrant: a time-bound, provenance-carrying temporary MCP tool grant.
+#
+# Schema rules (mirrored, not replaced, by the Go core):
+#   - spec.ttl is required and must be a positive duration <= 168h (7 days).
+#     There is no "no expiry" grant. The gateway re-validates TTL on read
+#     and denies on missing/expired/invalid TTL regardless of what the API
+#     server accepted (schema validation is best-effort; enforcement is
+#     fail-closed).
+#   - Provenance is required: spec.requestedBy and spec.reason must be
+#     present so every grant is attributable. Grants created by the MCP
+#     gateway on a denied tools/call carry requestedBy
+#     "system:serviceaccount:<ns>:<sa>" (plus the calling pod) so the
+#     approval is attributable to a workload.
+#   - spec.state is the approval state machine (mirroring EgressGrant):
+#     pending | approved | denied, defaulting to pending. Transitions are
+#     only allowed from pending (approved and denied are terminal; the only
+#     way out is delete), and spec.approvedBy is required exactly when
+#     state=approved. spec.approvedAt is an immutable RFC3339 timestamp
+#     required exactly when state=approved: it anchors the grant TTL
+#     (approvedAt + spec.ttl), so a late approval gets the full TTL from
+#     the approval moment. The enforcement plane
+#     (addons/mcp-gateway/internal/grants.ConvertGrant) additionally
+#     refuses any CR whose state is not explicitly "approved", so a
+#     bypassed admission can never yield an enforceable grant.
+#   - spec.tools is a non-empty list of "<server>__<tool>" names or glob
+#     patterns (e.g. "config-validator__validate", "config-validator__*").
+#     Globs match the full namespaced tool name; an invalid pattern never
+#     matches (it can only fail closed).
+#   - status is reserved for observation only; the CR spec is the committed
+#     grant state. The Kubernetes API is the single source of truth for
+#     grants (no private grant store, no cache-as-authority): a deleted CR
+#     or an unreadable cache denies, never allows.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: toolgrants.agentrunner.wrossmorrow.org
+spec:
+  group: agentrunner.wrossmorrow.org
+  names:
+    kind: ToolGrant
+    listKind: ToolGrantList
+    plural: toolgrants
+    singular: toolgrant
+    shortNames:
+      - toolgrant
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+        - name: TTL
+          type: string
+          jsonPath: .spec.ttl
+        - name: RequestedBy
+          type: string
+          jsonPath: .spec.requestedBy
+        - name: State
+          type: string
+          jsonPath: .spec.state
+      schema:
+        openAPIV3Schema:
+          description: >-
+            ToolGrant is a temporary, TTL-bound grant for MCP tools listed
+            under an upstream's requireGrantTools. The namespace of the
+            object scopes the grant; optional spec.scope.serviceAccount
+            narrows it further.
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - ttl
+                - requestedBy
+                - reason
+                - tools
+              x-kubernetes-validations:
+                # At least one tool must be listed (a grant that covers
+                # nothing would never be created deliberately; refusing it
+                # keeps empty grants out of the cache).
+                - rule: >-
+                    self.tools.size() > 0
+                  message: >-
+                    spec.tools must list at least one "<server>__<tool>"
+                    name or glob pattern
+                # State machine (mirrors EgressGrant): state transitions
+                # are only allowed from pending — approved and denied are
+                # terminal (denied in particular can never be reopened; a
+                # denied grant must be deleted and re-requested).
+                - rule: >-
+                    !has(oldSelf.state) || oldSelf.state == 'pending' ||
+                    self.state == oldSelf.state
+                  message: >-
+                    spec.state may only change from "pending": approved and
+                    denied are terminal states (delete and recreate instead)
+                # approvedBy is required exactly when state=approved
+                # (approvedBy present => approved; approved => approvedBy
+                # present).
+                - rule: >-
+                    !has(self.approvedBy) || self.state == 'approved'
+                  message: >-
+                    spec.approvedBy may only be set when spec.state is
+                    "approved" (pending and denied CRs must not carry an
+                    approver)
+                - rule: >-
+                    self.state != 'approved' || has(self.approvedBy)
+                  message: >-
+                    spec.approvedBy is required when spec.state is
+                    "approved": an approved grant must name its approver
+                # approvedAt: the approval timestamp anchors the TTL
+                # (expiry = approvedAt + spec.ttl). Required exactly when
+                # state=approved, forbidden otherwise, and immutable once
+                # set (an approved grant's expiry must not be extendable by
+                # rewriting approvedAt). The absent->present transition is
+                # allowed only from a non-approved state (pending->approved).
+                - rule: >-
+                    !has(self.approvedAt) || self.state == 'approved'
+                  message: >-
+                    spec.approvedAt may only be set when spec.state is
+                    "approved" (pending and denied CRs must not carry an
+                    approval timestamp)
+                - rule: >-
+                    self.state != 'approved' || has(self.approvedAt)
+                  message: >-
+                    spec.approvedAt is required when spec.state is
+                    "approved": the approval timestamp anchors the grant TTL
+                - rule: >-
+                    (has(oldSelf.approvedAt) && self.approvedAt == oldSelf.approvedAt) || (!has(oldSelf.approvedAt) && oldSelf.state != 'approved')
+                  message: >-
+                    spec.approvedAt is immutable once set, and may only be
+                    introduced by a pending->approved transition: an
+                    approved grant's expiry (approvedAt + spec.ttl) must not
+                    be rewritable or extendable by stamping approvedAt on an
+                    already-approved CR
+              properties:
+                ttl:
+                  type: string
+                  description: >-
+                    Positive duration the grant is valid for (e.g. "15m", "4h").
+                    Must be > 0s and <= 168h; the grant is denied after expiry.
+                  x-kubernetes-validations:
+                    - rule: >-
+                        duration(self) > duration('0s') && duration(self) <= duration('168h')
+                      message: >-
+                        spec.ttl must be a positive duration no greater than
+                        168h (fail-closed: no "no expiry" grants)
+                requestedBy:
+                  type: string
+                  description: >-
+                    Identity (user or workload) that requested the grant.
+                    Provenance is mandatory; grants must be attributable.
+                    Gateway-created requests carry
+                    "system:serviceaccount:<ns>:<sa>" plus the calling pod.
+                  minLength: 1
+                  maxLength: 253
+                reason:
+                  type: string
+                  description: >-
+                    Human-readable justification for the grant.
+                  minLength: 3
+                  maxLength: 1024
+                source:
+                  type: string
+                  description: >-
+                    Optional reference backing the grant (approval comment
+                    URL, ticket, PR). Recommended for grants approved from an
+                    out-of-band review flow.
+                  maxLength: 1024
+                state:
+                  type: string
+                  description: >-
+                    Approval state of the grant (mirrors EgressGrant).
+                    Defaults to pending (CRD default); approval transitions
+                    the CR to approved together with spec.approvedBy and
+                    spec.approvedAt, and a reviewer may set denied. State
+                    transitions are only allowed from pending: approved and
+                    denied are terminal (the CEL rules above enforce this;
+                    the only way out of a terminal state is delete).
+                    Enforcement converts only CRs whose state is explicitly
+                    "approved"
+                    (addons/mcp-gateway/internal/grants.ConvertGrant).
+                  enum:
+                    - pending
+                    - approved
+                    - denied
+                  default: pending
+                approvedBy:
+                  type: string
+                  description: >-
+                    Identity of the human/admin that approved the grant.
+                    Required exactly when spec.state is "approved" (CEL
+                    enforced) and absent otherwise; enforcement refuses a
+                    CR without it even if state says approved (defense in
+                    depth, internal/grants.ConvertGrant).
+                  maxLength: 253
+                approvedAt:
+                  type: string
+                  format: date-time
+                  description: >-
+                    RFC3339 approval timestamp. Required exactly when
+                    spec.state is "approved" (CEL enforced) and absent
+                    otherwise; immutable once set. Enforcement computes the
+                    expiry as approvedAt + spec.ttl, so a grant approved long
+                    after the denial still gets its full TTL from the
+                    approval moment. A CR without approvedAt is never
+                    enforceable (fail closed; there is no legacy window: the
+                    field was required from v1alpha1).
+                  maxLength: 253
+                scope:
+                  type: object
+                  description: >-
+                    Optional narrowing within the object's namespace. Without
+                    this, the grant applies to the whole namespace.
+                  properties:
+                    serviceAccount:
+                      type: string
+                      description: >-
+                        ServiceAccount name the grant is scoped to. The grant
+                        scope key is {namespace, serviceAccount}.
+                      minLength: 1
+                      maxLength: 253
+                tools:
+                  type: array
+                  description: >-
+                    Tools covered by this grant: exact "<server>__<tool>"
+                    names or glob patterns over the same namespaced tool
+                    name (e.g. "config-validator__validate" or
+                    "config-validator__*"). Invalid globs never match (they
+                    can only fail closed).
+                  minItems: 1
+                  items:
+                    type: string
+                    maxLength: 253
+                    pattern: >-
+                      ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?__.+$
+            status:
+              type: object
+              description: >-
+                Reserved for observation only (conditions, last-notified
+                timestamp, etc.). The CR spec is the committed grant state;
+                nothing in status is consulted for enforcement, and no
+                controller reconciles status into policy.
+              x-kubernetes-preserve-unknown-fields: true

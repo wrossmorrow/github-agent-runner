@@ -1,0 +1,142 @@
+{{/*
+NetworkPolicy — fail closed everywhere, no default-allow:
+  - Ingress: the :8443 MCP listener is reachable ONLY from the peers
+    configured under mcpIngress (caller namespaces/pods/CIDRs). With no
+    peers configured the policy ships NO ingress rule at all (deny-all
+    ingress). The :8080 health/debug listener has no default ingress rule;
+    the opt-in healthIngress knob (default off) renders one narrowed rule
+    and fails closed on zero peers or wildcard CIDRs — an any-source :8080
+    rule is impossible by construction.
+  - Egress: DNS + the Kubernetes API server (TokenReview, ToolGrant
+    informer/writes) + the explicitly configured upstream targets
+    (upstreamEgress). apiServerCidr defaults to an UNROUTABLE placeholder
+    (192.0.2.1/32) that fails closed when applied unedited; no upstream
+    egress rule renders unless upstreamEgress is configured.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "mcpgateway.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mcpgateway.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "mcpgateway.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    {{- $namespaces := .Values.mcpIngress.namespaces | default list }}
+    {{- $nsSelector := .Values.mcpIngress.namespaceSelector | default dict }}
+    {{- $podSelector := .Values.mcpIngress.podSelector | default dict }}
+    {{- $cidrs := .Values.mcpIngress.ipBlockCidrs | default list }}
+    {{- include "mcpgateway.validateCidrs" $cidrs }}
+    {{- $peers := list }}
+    {{- if $namespaces }}
+    {{- $peers = append $peers (dict "namespaceSelector" (dict "matchExpressions" (list (dict "key" "kubernetes.io/metadata.name" "operator" "In" "values" $namespaces)))) }}
+    {{- end }}
+    {{- if $nsSelector }}
+    {{- $peers = append $peers (dict "namespaceSelector" (dict "matchLabels" $nsSelector)) }}
+    {{- end }}
+    {{- if $podSelector }}
+    {{- $peers = append $peers (dict "podSelector" (dict "matchLabels" $podSelector)) }}
+    {{- end }}
+    {{- range $cidrs }}
+    {{- $peers = append $peers (dict "ipBlock" (dict "cidr" .)) }}
+    {{- end }}
+    {{- if $peers }}
+    # :8443 MCP listener, narrowed to the operator-declared caller peers
+    # above. Every request is still TokenReview-gated; this rule only
+    # scopes which pods may reach the authenticated surface.
+    - ports:
+        - protocol: TCP
+          port: 8443
+      from:
+        {{- toYaml $peers | nindent 8 }}
+    {{- else }}
+    # NO mcpIngress peers configured: no ingress rule ships at all, so the
+    # policy denies ALL ingress (fail closed — no default-allow rule).
+    {{- end }}
+    {{- if .Values.healthIngress.enabled }}
+    {{- $hnSelector := .Values.healthIngress.namespaceSelector | default dict }}
+    {{- $hpodSelector := .Values.healthIngress.podSelector | default dict }}
+    {{- $hcidrs := .Values.healthIngress.ipBlockCidrs | default list }}
+    {{- if and (not (or $hnSelector $hpodSelector)) (eq (len $hcidrs) 0) }}
+    {{- fail "healthIngress.enabled=true requires at least one peer: set healthIngress.namespaceSelector, healthIngress.podSelector, and/or healthIngress.ipBlockCidrs (an any-source :8080 rule is refused)" }}
+    {{- end }}
+    {{- include "mcpgateway.validateCidrs" $hcidrs }}
+    {{- $hpeers := list }}
+    {{- if or $hnSelector $hpodSelector }}
+    {{- $hpeer := dict }}
+    {{- if $hnSelector }}{{- $hpeer = set $hpeer "namespaceSelector" (dict "matchLabels" $hnSelector) }}{{- end }}
+    {{- if $hpodSelector }}{{- $hpeer = set $hpeer "podSelector" (dict "matchLabels" $hpodSelector) }}{{- end }}
+    {{- $hpeers = append $hpeers $hpeer }}
+    {{- end }}
+    {{- range $hcidrs }}
+    {{- $hpeers = append $hpeers (dict "ipBlock" (dict "cidr" .)) }}
+    {{- end }}
+    # Opt-in :8080 health/debug ingress, narrowed to the operator-declared
+    # peers above. Port hardcoded on purpose: the Deployment listens on 8080
+    # (--health-addr=:8080) and nothing else.
+    - ports:
+        - protocol: TCP
+          port: 8080
+      from:
+        {{- toYaml $hpeers | nindent 8 }}
+    {{- end }}
+  egress:
+    # DNS (kube-dns / CoreDNS and GKE Autopilot NodeLocal DNSCache).
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: node-local-dns
+        - ipBlock:
+            cidr: 169.254.20.10/32
+    # Kubernetes API server: TokenReview + the ToolGrant informer and
+    # pending-grant writes. REQUIRED: apiServerCidr defaults to a fail-closed
+    # unroutable placeholder — set it to your cluster's actual API server
+    # CIDR before install (see values.yaml).
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.apiServerPort }}
+      to:
+        - ipBlock:
+            cidr: {{ .Values.apiServerCidr | quote }}
+    {{- $ucidrs := .Values.upstreamEgress.cidrs | default list }}
+    {{- $uns := .Values.upstreamEgress.namespaces | default list }}
+    {{- include "mcpgateway.validateCidrs" $ucidrs }}
+    {{- if or $ucidrs $uns }}
+    # Upstream MCP servers the gateway dials (configMap.upstreams targets).
+    # Ports are deliberately unrestricted — upstream MCP servers terminate
+    # HTTPS on arbitrary ports; narrow the rules further with your own
+    # policy if your upstreams are pinned.
+    - to:
+        {{- range $ucidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- if $uns }}
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values:
+                  {{- toYaml $uns | nindent 18 }}
+        {{- end }}
+    {{- end }}

@@ -1,0 +1,71 @@
+{{/*
+RBAC for the MCP gateway. Cluster-scoped ON PURPOSE: the gateway serves
+callers from every namespace (TokenReview verifies any caller, and denied
+grant-gated calls are recorded as pending ToolGrant CRs in the CALLER's
+namespace), so the ToolGrant verbs cannot be namespace-scoped at manifest
+time.
+*/}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "mcpgateway.name" . }}
+  labels:
+    {{- include "mcpgateway.labels" (dict "ctx" .) | nindent 4 }}
+rules:
+  # Caller authentication: every request's projected ServiceAccount token is
+  # verified via TokenReview. Create only — the resource is not readable,
+  # listable, or writable.
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  # ToolGrant enforcement (addons/mcp-gateway/internal/grants): the dynamic
+  # informer caches ToolGrant CRs cluster-wide (get/list/watch), denied
+  # grant-gated calls are recorded as pending ToolGrant CRs (create), and a
+  # lapsed approved CR is reopened via a resourceVersion-preconditioned
+  # delete followed by a fresh create (delete). Status is reserved for
+  # observation: the CR spec is the committed grant state, and only the
+  # update verb ships for it.
+  - apiGroups: ["agentrunner.wrossmorrow.org"]
+    resources: ["toolgrants"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  - apiGroups: ["agentrunner.wrossmorrow.org"]
+    resources: ["toolgrants/status"]
+    verbs: ["update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "mcpgateway.name" . }}
+  labels:
+    {{- include "mcpgateway.labels" (dict "ctx" .) | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "mcpgateway.name" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+{{- if .Values.serviceAccount.approver }}
+---
+{{/*
+Optional in-cluster approver ClusterRole: the verbs that flip a pending
+ToolGrant's state to approved (spec.state/approvedBy/approvedAt updates).
+UNBOUND BY DEFAULT — this chart ships no binding for it; bind this
+ClusterRole (cluster-wide) or a per-namespace Role copy to the approver
+identity explicitly when you want in-cluster approvals.
+*/}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "mcpgateway.name" . }}-approver
+  labels:
+    {{- include "mcpgateway.labels" (dict "ctx" . "component" "approver") | nindent 4 }}
+rules:
+  - apiGroups: ["agentrunner.wrossmorrow.org"]
+    resources: ["toolgrants"]
+    verbs: ["get", "list", "update", "patch"]
+  - apiGroups: ["agentrunner.wrossmorrow.org"]
+    resources: ["toolgrants/status"]
+    verbs: ["get", "update", "patch"]
+{{- end }}

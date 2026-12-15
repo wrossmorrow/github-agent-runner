@@ -149,6 +149,7 @@ sync-chart-crds:
     cp config/crd/agenticrunnermcpservers.yaml charts/agentrunner-controller/crds/agenticrunnermcpservers.yaml
     cp config/crd/agenticrunnerbuildcaches.yaml charts/agentrunner-controller/crds/agenticrunnerbuildcaches.yaml
     cp config/crd/egressgrants.yaml charts/agentrunner-egress-proctor/crds/egressgrants.yaml
+    cp config/crd/toolgrants.yaml charts/agentrunner-mcp-gateway/crds/toolgrants.yaml
 
 # cut a tagged release off main with pinned reusable-workflow refs (dry-run by default; pass --push to tag and push)
 release version *args="":

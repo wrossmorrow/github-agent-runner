@@ -1,0 +1,157 @@
+{{/*
+In-cluster MCP gateway Deployment (addons/mcp-gateway/cmd/mcp-gateway).
+
+Caller authentication is MANDATORY (TokenReview on every request; there is
+no auth-off mode in the binary): the :8443 MCP listener only ever serves
+verified projected-ServiceAccount-token callers, and the plain-HTTP :8080
+health listener (/healthz + /metrics) is fully separate and left closed by
+the NetworkPolicy by default.
+
+Hardened posture (mirrors charts/agentrunner-egress-proctor):
+  - enableServiceLinks: false + automountServiceAccountToken: false. The
+    projected kube-api-token volume IS the API credential (TokenReview +
+    ToolGrant informer/writes) and carries the full client-go
+    InClusterConfig trio — token + ca.crt (kube-root-ca.crt ConfigMap) +
+    namespace (downwardAPI); a token-only projection leaves InClusterConfig
+    unable to reach the API at all.
+  - runAsUser/runAsGroup 65532, runAsNonRoot, seccomp RuntimeDefault,
+    readOnlyRootFilesystem with ALL capabilities dropped; the only writable
+    path is a small tmpfs at /tmp.
+  - image.tag falls back to Chart.AppVersion so the default render is
+    pinned to the chart's app version.
+
+Probes ride the plain-HTTP :8080 health listener (the :8443 listener is a
+TokenReview-gated MCP surface). Upstream credentials come from
+upstreamSecretsMounts (Secrets mounted read-only under
+/etc/mcp-gateway/secrets/<name>); the gateway re-reads each authFile on
+every use, so rotated projections apply without restarts.
+*/}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "mcpgateway.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mcpgateway.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "mcpgateway.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "mcpgateway.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: mcp-gateway
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: mcp-gateway
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --config=/etc/mcp-gateway/config/config.yaml
+            - --addr=:8443
+            - --health-addr=:8080
+            {{- with .Values.authAudience }}
+            - --auth-audience={{ . }}
+            {{- end }}
+            {{- with .Values.approvalWait }}
+            - --approval-wait={{ . }}
+            {{- end }}
+          ports:
+            - name: mcp
+              containerPort: 8443
+              protocol: TCP
+            - name: health
+              containerPort: 8080
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          # Probes ride the plain-HTTP health listener (see header).
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          volumeMounts:
+            - name: kube-api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            - name: config
+              mountPath: /etc/mcp-gateway/config
+              readOnly: true
+            {{- range .Values.upstreamSecretsMounts | default list }}
+            # Upstream credential for translation (internal/config authFile):
+            # /etc/mcp-gateway/secrets/<secret-name>, re-read on every use.
+            - name: upstream-secret-{{ . }}
+              mountPath: /etc/mcp-gateway/secrets/{{ . }}
+              readOnly: true
+            {{- end }}
+            # readOnlyRootFilesystem is on: the gateway writes no persistent
+            # state, so the only writable path is this small tmpfs.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: kube-api-token
+          projected:
+            sources:
+              # All three files client-go's InClusterConfig() reads out of
+              # the mount directory — not just the token (see header).
+              - serviceAccountToken:
+                  expirationSeconds: 3600
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        - name: config
+          configMap:
+            name: {{ include "mcpgateway.configMapName" . }}
+        {{- range .Values.upstreamSecretsMounts | default list }}
+        - name: upstream-secret-{{ . }}
+          secret:
+            secretName: {{ . }}
+        {{- end }}
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Mi
