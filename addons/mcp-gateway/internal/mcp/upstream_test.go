@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/config"
@@ -169,6 +170,136 @@ func TestExtractSSEResponse(t *testing.T) {
 			t.Fatal("want error for stream without a JSON-RPC response frame")
 		}
 	})
+}
+
+// TestUpstreamInitializeHandshake covers the WARNING finding: the
+// gateway must perform the Streamable HTTP initialize handshake before
+// tools/list/tools/call (stateful SDK servers reject pre-handshake
+// requests) and resend the negotiated Mcp-Session-Id plus
+// MCP-Protocol-Version on every subsequent request.
+func TestUpstreamInitializeHandshake(t *testing.T) {
+	var mu sync.Mutex
+	inits := 0
+	var sessionHeaders, protoHeaders []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		sess := r.Header.Get(headerMCPSessionID)
+		sessionHeaders = append(sessionHeaders, sess)
+		protoHeaders = append(protoHeaders, r.Header.Get(headerMCPProtocolVersion))
+		if req.Method == methodInitialize {
+			inits++
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == methodInitialize {
+			w.Header().Set(headerMCPSessionID, "sess-1")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":-1,"result":{"protocolVersion":"` + ProtocolVersionLatest + `","capabilities":{},"serverInfo":{"name":"fake","version":"0"}}}`))
+			return
+		}
+		// Stateful server: reject any request without the negotiated
+		// session id.
+		if sess == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Bad SessionId"}}`))
+			return
+		}
+		if req.Method == methodInitializedNotif {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":0,"result":{"tools":[{"name":"echo"}]}}`))
+	}))
+	defer srv.Close()
+
+	r := newRouter(t, srv.URL+"/mcp")
+	tools, err := r.fetchTools(context.Background())
+	if err != nil {
+		t.Fatalf("fetchTools: %v", err)
+	}
+	if len(tools) != 1 || tools[0].Name != "echo" {
+		t.Fatalf("tools = %+v, want [echo]", tools)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if inits != 1 {
+		t.Fatalf("upstream saw %d initialize requests, want 1", inits)
+	}
+	if len(sessionHeaders) < 3 {
+		t.Fatalf("upstream saw requests %v, want initialize + initialized + tools/list", sessionHeaders)
+	}
+	if sessionHeaders[0] != "" {
+		t.Errorf("initialize sent with session %q, want none", sessionHeaders[0])
+	}
+	for _, sess := range sessionHeaders[1:] {
+		if sess != "sess-1" {
+			t.Errorf("post-handshake request sent session %q, want sess-1", sess)
+		}
+	}
+	for _, proto := range protoHeaders {
+		if proto != ProtocolVersionLatest {
+			t.Errorf("request carried %s = %q, want %q", headerMCPProtocolVersion, proto, ProtocolVersionLatest)
+		}
+	}
+}
+
+// TestUpstreamSessionExpiryReinitializes covers the re-initialize path:
+// when the upstream answers a session-carrying request with 404 (session
+// expired / server restarted), the gateway re-initializes and retries
+// the request once with the new session id.
+func TestUpstreamSessionExpiryReinitializes(t *testing.T) {
+	var mu sync.Mutex
+	gen := 0
+	current := ""
+	expiredOnce := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		sess := r.Header.Get(headerMCPSessionID)
+
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == methodInitialize {
+			gen++
+			current = fmt.Sprintf("s%d", gen)
+			w.Header().Set(headerMCPSessionID, current)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":-1,"result":{"protocolVersion":"` + ProtocolVersionLatest + `","capabilities":{},"serverInfo":{"name":"fake","version":"0"}}}`))
+			return
+		}
+		if sess != current || sess == "" {
+			// Unknown session: the upstream has restarted or expired it.
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if req.Method == methodToolsList && !expiredOnce {
+			expiredOnce = true
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if req.Method == methodInitializedNotif {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":0,"result":{"tools":[{"name":"echo"}]}}`))
+	}))
+	defer srv.Close()
+
+	r := newRouter(t, srv.URL+"/mcp")
+	tools, err := r.fetchTools(context.Background())
+	if err != nil {
+		t.Fatalf("fetchTools after session expiry: %v", err)
+	}
+	if len(tools) != 1 || tools[0].Name != "echo" {
+		t.Fatalf("tools = %+v, want [echo]", tools)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gen != 2 {
+		t.Fatalf("upstream ran %d initialize handshakes, want 2 (initial + re-init after 404)", gen)
+	}
 }
 
 // TestCallFailureReturnsGenericMessage covers the INFO finding: the

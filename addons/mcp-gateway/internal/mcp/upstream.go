@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,8 +16,24 @@ import (
 	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/config"
 )
 
-// upstreamRouter is one configured upstream MCP server: it fetches and
-// caches that server's tools/list (bounded TTL) and forwards
+const (
+	// MCP Streamable HTTP session headers: the session id is negotiated
+	// in the initialize response and echoed on every subsequent
+	// request, along with the protocol version the gateway speaks.
+	headerMCPProtocolVersion = "MCP-Protocol-Version"
+	headerMCPSessionID       = "Mcp-Session-Id"
+)
+
+// errExpiredSession marks the 404 an upstream returns for a request
+// carrying an Mcp-Session-Id it no longer recognizes (session
+// expired or server restarted); post() re-initializes and retries
+// the request once.
+var errExpiredSession = errors.New("upstream session expired")
+
+// upstreamRouter is one configured upstream MCP server: it performs
+// the Streamable HTTP initialize handshake on first use (caching the
+// negotiated Mcp-Session-Id and resending it on every request), fetches
+// and caches that server's tools/list (bounded TTL), and forwards
 // tools/call requests with the tool name rewritten back to the bare
 // upstream name.
 //
@@ -37,6 +54,12 @@ type upstreamRouter struct {
 	mu        sync.Mutex
 	cached    []toolDef
 	fetchedAt time.Time
+
+	// MCP session state negotiated via the initialize handshake, also
+	// guarded by mu. sessionID stays empty for stateless upstreams
+	// that do not return an Mcp-Session-Id header.
+	initialized bool
+	sessionID   string
 }
 
 func newUpstreamRouter(cfg config.Upstream, ttl time.Duration, now func() time.Time) *upstreamRouter {
@@ -154,8 +177,100 @@ func (u *upstreamRouter) fetchTools(ctx context.Context) ([]toolDef, error) {
 	return result.Tools, nil
 }
 
-// post sends one JSON-RPC request to the upstream endpoint and returns
-// the upstream's JSON-RPC response body plus its content type.
+// ensureSession guarantees the MCP initialize handshake has run before
+// any other upstream request. Per the Streamable HTTP transport, a
+// client must initialize before issuing other requests: stateful MCP
+// servers (the official TypeScript/Python SDKs in stateful mode)
+// reject pre-handshake tools/list and tools/call, which would silently
+// surface as a degraded (tool-less) upstream. The negotiated
+// Mcp-Session-Id is cached and resent on every request; stateless
+// upstreams simply get no session header.
+func (u *upstreamRouter) ensureSession(ctx context.Context) error {
+	u.mu.Lock()
+	initialized := u.initialized
+	u.mu.Unlock()
+	if initialized {
+		return nil
+	}
+	return u.initialize(ctx)
+}
+
+// initialize performs the Streamable HTTP initialize handshake (plus
+// the notifications/initialized follow-up) and caches the negotiated
+// session id. Callers must not hold u.mu.
+func (u *upstreamRouter) initialize(ctx context.Context) error {
+	resp, err := u.send(ctx, rpcRequest{
+		JSONRPC: jsonRPCVersion,
+		ID:      json.RawMessage(`-1`),
+		Method:  methodInitialize,
+		Params: mustMarshal(map[string]any{
+			"protocolVersion": ProtocolVersionLatest,
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": serverInfoName, "version": serverVersion},
+		}),
+	})
+	if err != nil {
+		return fmt.Errorf("upstream %q: initialize: %w", u.cfg.Name, err)
+	}
+	var rpcResp rpcResponse
+	if err := json.Unmarshal(resp.body, &rpcResp); err != nil {
+		return fmt.Errorf("upstream %q: malformed initialize response: %w", u.cfg.Name, err)
+	}
+	if rpcResp.Error != nil {
+		return fmt.Errorf("upstream %q: initialize error: %s", u.cfg.Name, rpcResp.Error.Message)
+	}
+	u.mu.Lock()
+	u.initialized = true
+	u.sessionID = resp.sessionID
+	u.mu.Unlock()
+
+	// The handshake closes with the initialized notification; surface
+	// failures loudly (best effort: the session is established even if
+	// the notification itself fails).
+	if _, err := u.send(ctx, rpcRequest{JSONRPC: jsonRPCVersion, Method: methodInitializedNotif}); err != nil {
+		slog.Warn("upstream notifications/initialized failed after initialize",
+			"server", u.cfg.Name, "err", err)
+	}
+	return nil
+}
+
+// post sends one JSON-RPC request to the upstream endpoint (after
+// ensuring the initialize handshake has run) and returns the upstream's
+// JSON-RPC response body plus its content type. If the upstream
+// reports the session as expired (404 on a request carrying
+// Mcp-Session-Id), the router re-initializes and retries once.
+func (u *upstreamRouter) post(ctx context.Context, req rpcRequest) ([]byte, string, error) {
+	if err := u.ensureSession(ctx); err != nil {
+		return nil, "", err
+	}
+	resp, err := u.send(ctx, req)
+	if errors.Is(err, errExpiredSession) {
+		u.mu.Lock()
+		u.initialized = false
+		u.sessionID = ""
+		u.mu.Unlock()
+		if err := u.initialize(ctx); err != nil {
+			return nil, "", err
+		}
+		resp, err = u.send(ctx, req)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return resp.body, resp.contentType, nil
+}
+
+// upstreamResponse is one parsed upstream reply: the JSON-RPC body,
+// the content type it is proxied as, and the Mcp-Session-Id header
+// value from the initialize response (if the upstream returned one).
+type upstreamResponse struct {
+	body        []byte
+	contentType string
+	sessionID   string
+}
+
+// send transmits one JSON-RPC message carrying the negotiated session
+// headers and returns the parsed response.
 //
 // The response body is bounded by MaxRequestBody (read one byte past
 // the limit and failing explicitly on overflow, so truncation can
@@ -165,45 +280,63 @@ func (u *upstreamRouter) fetchTools(ctx context.Context) ([]toolDef, error) {
 // for its JSON-RPC data frame; any other content type (an HTML error
 // page, plain text, ...) is a clear error rather than a silently
 // mislabeled response.
-func (u *upstreamRouter) post(ctx context.Context, req rpcRequest) ([]byte, string, error) {
+func (u *upstreamRouter) send(ctx context.Context, req rpcRequest) (upstreamResponse, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("upstream %q: marshal request: %w", u.cfg.Name, err)
+		return upstreamResponse{}, fmt.Errorf("upstream %q: marshal request: %w", u.cfg.Name, err)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u.cfg.URL, bytes.NewReader(body))
 	if err != nil {
-		return nil, "", fmt.Errorf("upstream %q: build request: %w", u.cfg.Name, err)
+		return upstreamResponse{}, fmt.Errorf("upstream %q: build request: %w", u.cfg.Name, err)
 	}
 	// Deliberately constructed from scratch: the caller's headers
 	// (notably Authorization) are never copied onto this request, so
 	// the gateway can never leak a caller token upstream.
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json, text/event-stream")
+	httpReq.Header.Set(headerMCPProtocolVersion, ProtocolVersionLatest)
+	u.mu.Lock()
+	sessionID := u.sessionID
+	u.mu.Unlock()
+	if sessionID != "" {
+		httpReq.Header.Set(headerMCPSessionID, sessionID)
+	}
 
 	httpResp, err := u.client.Do(httpReq)
 	if err != nil {
-		return nil, "", fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
+		return upstreamResponse{}, fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
 	}
 	defer httpResp.Body.Close()
 	respBody, err := readBoundedBody(httpResp.Body)
 	if err != nil {
-		return nil, "", fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
+		return upstreamResponse{}, fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
+	}
+	if httpResp.StatusCode == http.StatusNotFound && sessionID != "" {
+		// The upstream does not know this session (expired or the
+		// server restarted): signal re-initialization rather than a
+		// plain failure.
+		return upstreamResponse{}, fmt.Errorf("upstream %q: %w", u.cfg.Name, errExpiredSession)
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode > 299 {
-		return nil, "", fmt.Errorf("upstream %q: status %d", u.cfg.Name, httpResp.StatusCode)
+		return upstreamResponse{}, fmt.Errorf("upstream %q: status %d", u.cfg.Name, httpResp.StatusCode)
 	}
+	if httpResp.StatusCode == http.StatusAccepted || httpResp.StatusCode == http.StatusNoContent {
+		// Notification acknowledgement: nothing to parse.
+		return upstreamResponse{}, nil
+	}
+	respSessionID := httpResp.Header.Get(headerMCPSessionID)
 	switch mediaType(httpResp.Header.Get("Content-Type")) {
 	case "application/json":
-		return respBody, "application/json", nil
+		return upstreamResponse{body: respBody, contentType: "application/json", sessionID: respSessionID}, nil
 	case "text/event-stream":
 		msg, err := extractSSEResponse(respBody)
 		if err != nil {
-			return nil, "", fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
+			return upstreamResponse{}, fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
 		}
 		// The unwrapped JSON-RPC message is proxied as JSON.
-		return msg, "application/json", nil
+		return upstreamResponse{body: msg, contentType: "application/json", sessionID: respSessionID}, nil
 	default:
-		return nil, "", fmt.Errorf("upstream %q: unsupported content type %q (want application/json or text/event-stream)",
+		return upstreamResponse{}, fmt.Errorf("upstream %q: unsupported content type %q (want application/json or text/event-stream)",
 			u.cfg.Name, httpResp.Header.Get("Content-Type"))
 	}
 }

@@ -56,7 +56,16 @@ plumbing (issues #382, #383).
   gateway↔upstream leg is pinned to the configured URL (redirects are
   never followed, so tool arguments can't be re-POSTed elsewhere), and
   oversized upstream responses fail explicitly instead of being
-  truncated.
+  truncated. As an MCP client, the gateway performs the Streamable
+  HTTP `initialize` handshake against each upstream before
+  `tools/list`/`tools/call` and resends the negotiated
+  `Mcp-Session-Id` plus `MCP-Protocol-Version` on every request
+  (re-initializing after a 404 signals an expired session), so
+  stateful SDK servers accept the requests. Response-bearing methods
+  (`initialize`, `ping`, `tools/list`, `tools/call`) must carry a
+  request id: idless notifications are rejected with
+  CodeInvalidRequest rather than executed without a correlatable
+  response.
 - **`internal/healthz`**: plain-HTTP operational listener serving
   `/healthz` and Prometheus `/metrics`, fully separate from the
   authenticated MCP listener.

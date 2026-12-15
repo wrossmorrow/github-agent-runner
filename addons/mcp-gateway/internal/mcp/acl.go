@@ -32,12 +32,16 @@ func callerAllowed(rules []config.ACLRule, caller Caller, tool string) bool {
 // grantRequired reports whether the fully-qualified tool name matches
 // the upstream's requireGrantTools globs. Globs match the full
 // "<server>__<tool>" name (config comments and examples use e.g.
-// "config-validator__approve_*").
+// "config-validator__approve_*"). Like the ACL check, this fails
+// closed: an invalid glob means the tool cannot be shown to be
+// ungated, so it is treated as grant-required rather than un-gated.
 func grantRequired(up config.Upstream, tool string) bool {
 	for _, glob := range up.RequireGrantTools {
 		ok, err := path.Match(glob, tool)
 		if err != nil {
-			continue // invalid glob fails closed (no grant implied)
+			// Unreachable via validated config; fail closed by treating
+			// the tool as grant-required rather than un-gating it.
+			return true
 		}
 		if ok {
 			return true

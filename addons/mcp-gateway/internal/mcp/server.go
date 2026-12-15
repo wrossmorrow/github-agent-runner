@@ -193,6 +193,18 @@ func (s *Server) ServeJSONRPC(w http.ResponseWriter, r *http.Request, caller Cal
 		writeError(w, http.StatusOK, req.ID, CodeInvalidRequest, "request must be a JSON-RPC 2.0 message with a method")
 		return
 	}
+	// Response-bearing methods must carry an id. Per JSON-RPC 2.0 a
+	// notification (no id, or id:null) must not be answered — but a
+	// side-effecting tools/call (or an initialize/ping/tools/list
+	// whose result the client needs) sent as a notification would
+	// execute with no correlatable response, so it is rejected.
+	if req.isNotification() && req.Method != methodInitializedNotif {
+		switch req.Method {
+		case methodInitialize, methodPing, methodToolsList, methodToolsCall:
+			writeError(w, http.StatusOK, req.ID, CodeInvalidRequest, "method "+req.Method+" requires a request id (idless notifications are not supported)")
+			return
+		}
+	}
 
 	switch req.Method {
 	case methodInitializedNotif:

@@ -13,19 +13,23 @@ import (
 	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/config"
 )
 
-// fakeUpstream is a stand-in MCP server for tests: it answers
-// tools/list and records (and answers) tools/call, so tests can assert
-// what the gateway forwarded — including that the caller's
-// Authorization header never reaches the upstream.
+// fakeUpstream is a stand-in MCP server for tests: it performs the
+// Streamable HTTP initialize handshake (issuing an Mcp-Session-Id),
+// answers tools/list and records (and answers) tools/call, so tests
+// can assert what the gateway forwarded — including that the caller's
+// Authorization header never reaches the upstream and that the
+// negotiated session id is resent.
 type fakeUpstream struct {
 	srv *httptest.Server
 
-	mu       sync.Mutex
-	tools    []toolDef
-	calls    []string // bare tool names received by tools/call
-	authz    []string // Authorization header values seen per call
-	failNext bool     // make the next request fail (status 500)
-	response string   // canned tools/call result JSON
+	mu         sync.Mutex
+	tools      []toolDef
+	calls      []string // bare tool names received by tools/call
+	authz      []string // Authorization header values seen per call
+	sessions   []string // Mcp-Session-Id header values seen per request
+	failNext   bool     // make the next request fail (status 500)
+	response   string   // canned tools/call result JSON
+	sessionGen int      // Mcp-Session-Id issued by initialize
 }
 
 func newFakeUpstream(t *testing.T, tools ...toolDef) *fakeUpstream {
@@ -47,13 +51,28 @@ func (f *fakeUpstream) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	authz := r.Header.Get("Authorization")
+	f.sessions = append(f.sessions, r.Header.Get("Mcp-Session-Id"))
 	var req rpcRequest
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	tools := f.tools
+	if req.Method == methodInitialize {
+		f.sessionGen++
+		w.Header().Set("Mcp-Session-Id", fmt.Sprintf("fake-session-%d", f.sessionGen))
+	}
 	f.mu.Unlock()
 
 	var result any
 	switch req.Method {
+	case methodInitialize:
+		result = map[string]any{
+			"protocolVersion": ProtocolVersionLatest,
+			"capabilities":    map[string]any{},
+			"serverInfo":      map[string]any{"name": "fake-upstream", "version": "0"},
+		}
+	case methodInitializedNotif:
+		// Notification acknowledgement: no response body.
+		w.WriteHeader(http.StatusAccepted)
+		return
 	case methodToolsList:
 		result = map[string]any{"tools": tools}
 	case methodToolsCall:
@@ -92,6 +111,12 @@ func (f *fakeUpstream) seenCalls() (calls, authzs []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.calls...), append([]string(nil), f.authz...)
+}
+
+func (f *fakeUpstream) seenSessions() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.sessions...)
 }
 
 // newTestServer builds a Server from a validated config whose
@@ -463,5 +488,77 @@ func TestToolsCacheServesStaleOnRefreshFailure(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "hub__echo") {
 		t.Errorf("stale cache not served on refresh failure: %s", w.Body.String())
+	}
+}
+
+// TestIdlessRequestsRejected covers the INFO finding: a side-effecting
+// tools/call (or initialize/ping/tools/list) sent as a notification
+// (no id, or id:null) is rejected with CodeInvalidRequest instead of
+// executing with no correlatable response.
+func TestIdlessRequestsRejected(t *testing.T) {
+	up := newFakeUpstream(t, toolDef{Name: "echo"})
+	s := newTestServer(t, oneMinute,
+		fmt.Sprintf("  - name: hub\n    url: %s/mcp\n", up.url()),
+		"  - namespace: runners\n    serviceAccount: arc-runner\n    tools: [\"hub__*\"]\n",
+	)
+
+	cases := []string{
+		`{"jsonrpc":"2.0","method":"initialize"}`,
+		`{"jsonrpc":"2.0","id":null,"method":"ping"}`,
+		`{"jsonrpc":"2.0","method":"tools/list"}`,
+		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"hub__echo"}}`,
+		`{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"hub__echo"}}`,
+	}
+	for _, body := range cases {
+		w := postJSONRPC(t, s, runnerCaller(), body)
+		resp := decodeResponse(t, w)
+		if resp.Error == nil || resp.Error.Code != CodeInvalidRequest {
+			t.Errorf("%s: error = %+v, want CodeInvalidRequest", body, resp.Error)
+		}
+	}
+	calls, _ := up.seenCalls()
+	if len(calls) != 0 {
+		t.Errorf("idless tools/call executed upstream: %v", calls)
+	}
+}
+
+// TestGrantRequiredInvalidGlobFailsClosed covers the ACL finding: an
+// invalid requireGrantTools glob (unreachable via validated config)
+// must treat the tool as grant-required rather than un-gating it.
+func TestGrantRequiredInvalidGlobFailsClosed(t *testing.T) {
+	up := config.Upstream{Name: "hub", RequireGrantTools: []string{"[bad"}}
+	if !grantRequired(up, "hub__echo") {
+		t.Fatal("invalid glob must treat the tool as grant-required (fail closed)")
+	}
+}
+
+// TestUpstreamHandshakeAndSessionPinning asserts that the gateway
+// performs the MCP initialize handshake against each upstream before
+// tools/list/tools/call and resends the negotiated Mcp-Session-Id on
+// subsequent requests (stateful SDK servers require it).
+func TestUpstreamHandshakeAndSessionPinning(t *testing.T) {
+	up := newFakeUpstream(t, toolDef{Name: "echo"})
+	s := newTestServer(t, oneMinute,
+		fmt.Sprintf("  - name: hub\n    url: %s/mcp\n", up.url()),
+		"  - namespace: runners\n    serviceAccount: arc-runner\n    tools: [\"hub__*\"]\n",
+	)
+
+	w := postJSONRPC(t, s, runnerCaller(), `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "hub__echo") {
+		t.Fatalf("tools/list: status = %d body = %s", w.Code, w.Body.String())
+	}
+	sessions := up.seenSessions()
+	if len(sessions) < 2 {
+		t.Fatalf("upstream saw %d requests, want initialize handshake before tools/list", len(sessions))
+	}
+	// First request is initialize: no session id yet. Everything after
+	// carries the negotiated id.
+	if sessions[0] != "" {
+		t.Errorf("initialize sent with session %q, want none", sessions[0])
+	}
+	for _, sess := range sessions[1:] {
+		if sess != "fake-session-1" {
+			t.Errorf("post-handshake request sent session %q, want fake-session-1", sess)
+		}
 	}
 }
