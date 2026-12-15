@@ -6,8 +6,8 @@ single gateway, which authenticates callers via projected ServiceAccount
 JWTs and enforces per-tool ACLs with zero static credentials.
 
 This standalone Go module ships the gateway's authentication, routing,
-per-tool ACL enforcement, configuration loading, and health/metrics
-plumbing (issues #382, #383).
+per-tool ACL enforcement, dynamic ToolGrant enforcement, configuration
+loading, and health/metrics plumbing (issues #382, #383, #385).
 
 - **`cmd/mcp-gateway`**: the gateway binary. Callers present a projected
   `serviceAccountToken` (audience `agentrunner-mcp-gateway`); every
@@ -45,9 +45,15 @@ plumbing (issues #382, #383).
   fails and never invents tools). `tools/list` shows only tools
   matching the caller's verified `(namespace, serviceAccount)` ACL
   globs (fail closed: no matching rule ⇒ empty list); `tools/call`
-  re-checks the ACL, denies `requireGrantTools`-gated tools with a
-  structured grant-required error (dynamic `ToolGrant` enforcement
-  lands in a later issue), rewrites the name back to the bare upstream
+  re-checks the ACL, verifies the tool exists upstream, and then
+  enforces the `requireGrantTools` gate through
+  dynamic `ToolGrant` enforcement (issue #385: a call is allowed only
+  with an approved, in-TTL `ToolGrant` CR covering the tool; a denied
+  call records a pending `ToolGrant` CR carrying the caller's
+  provenance — `system:serviceaccount:<ns>:<sa>` plus pod — and the
+  structured denial names it so a human can find and approve it;
+  `--approval-wait` optionally blocks the denial for out-of-band
+  approval), rewrites the name back to the bare upstream
   tool, and forwards with the caller's `Authorization` header stripped
   — the gateway never leaks caller tokens upstream; instead it injects
   the configured upstream credential. Every `tools/call` (allowed or
@@ -78,6 +84,24 @@ plumbing (issues #382, #383).
   request id: idless notifications are rejected with
   CodeInvalidRequest rather than executed without a correlatable
   response.
+- **`internal/grants`**: dynamic `ToolGrant` enforcement (issue #385).
+  A cluster-scoped dynamic informer caches `ToolGrant` CRs
+  (`agentrunner.wrossmorrow.org/v1alpha1`, see
+  `config/crd/toolgrants.yaml`) and converts them fail closed: a grant
+  matches only when `spec.state == "approved"`, `spec.approvedBy` is
+  present, and `now < approvedAt + spec.ttl`, within the object's
+  namespace (and optional `spec.scope.serviceAccount`). Unsynced cache,
+  watch errors, malformed CRs, pending/denied/expired/deleted grants all
+  deny — the cache is never an authority. Denied grant-gated calls are
+  recorded as pending `ToolGrant` CRs (create-or-reuse per
+  {namespace, serviceAccount, tools}; a lapsed approved CR is reopened,
+  and a denial is terminal — under any name in the caller's namespace,
+  wildcard globs included: a covering denied CR blocks re-escalation and
+  approver re-notification), and with `--approval-wait` the denial blocks
+  (polling the cache) until an approver flips the CR. Note: grant-gated
+  tools are deliberately never shown in `tools/list` — even after
+  approval — because listing cannot reflect live approval state;
+  callers discover them through `tools/call`.
 - **`internal/healthz`**: plain-HTTP operational listener serving
   `/healthz` and Prometheus `/metrics`, fully separate from the
   authenticated MCP listener.
@@ -89,12 +113,32 @@ mcp-gateway --config /etc/mcp-gateway/config.yaml \
     [--addr :8443] [--health-addr :8080] \
     [--tls-cert tls.crt --tls-key tls.key] \
     [--auth-audience agentrunner-mcp-gateway] \
-    [--kubeconfig path]
+    [--kubeconfig path] [--approval-wait 25s]
 ```
 
 Plaintext HTTP on `--addr` is allowed for in-cluster dev; production
 deployments pass `--tls-cert`/`--tls-key`. Shutdown is graceful: SIGTERM
 or SIGINT drains both listeners within 15s.
+
+## Required RBAC
+
+Dynamic `ToolGrant` enforcement (`internal/grants`) needs the following
+verbs on `toolgrants.agentrunner.wrossmorrow.org`, cluster-wide (the
+gateway serves callers from every namespace, so its informer and
+escalation writes are cluster-scoped):
+
+- `get`, `list`, `watch` — the dynamic informer that caches `ToolGrant`
+  CRs, plus the pre-create reads of the caller's namespace;
+- `create` — recording denied calls as pending `ToolGrant` CRs;
+- `delete` — re-opening the escalation path by deleting a lapsed
+  approved CR (resourceVersion-preconditioned).
+
+`update`/`patch` are deliberately **not** required: the gateway must
+never be able to approve, deny, or rewrite a grant (it only ever creates
+the pending CRs it owns). This add-on ships no deployment manifests yet;
+whichever deployment/Helm wiring lands must grant exactly this verb set
+via a ClusterRole + ClusterRoleBinding bound to the gateway's
+ServiceAccount — no more.
 
 ## Development
 

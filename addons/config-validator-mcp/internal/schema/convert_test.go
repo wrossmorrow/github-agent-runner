@@ -140,9 +140,14 @@ func TestCRDConvertRepoCRDs(t *testing.T) {
 			t.Errorf("%s: no schemas extracted", e.Name())
 		}
 		for _, s := range schemas {
-			if !strings.HasPrefix(s.Name, "agenticrunner") && !strings.HasPrefix(s.Name, "egressgrant") {
+			if !strings.HasPrefix(s.Name, "agenticrunner") && !strings.HasPrefix(s.Name, "egressgrant") && !strings.HasPrefix(s.Name, "toolgrant") {
 				t.Errorf("%s: unexpected schema name %q", e.Name(), s.Name)
 			}
+		}
+		// toolgrants.yaml specifically: assert it registers the expected
+		// ToolGrant schema (issue #385).
+		if e.Name() == "toolgrants.yaml" && len(schemas) == 1 && schemas[0].Name != "toolgrant_agentrunner.wrossmorrow.org_v1alpha1.json" {
+			t.Errorf("toolgrants.yaml: schema name = %q", schemas[0].Name)
 		}
 		checked++
 	}

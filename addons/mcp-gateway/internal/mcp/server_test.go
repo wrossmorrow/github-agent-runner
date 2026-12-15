@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -365,6 +366,121 @@ func TestGrantRequiredDenial(t *testing.T) {
 		resp := decodeResponse(t, w)
 		if strings.Contains(string(resp.Result), "approve_merge") {
 			t.Errorf("grant-gated tool listed: %s", resp.Result)
+		}
+	})
+}
+
+// fakeGrantGate is a mcp.GrantGate stub for testing the tools/call
+// integration: it records each check and answers with a canned decision.
+type fakeGrantGate struct {
+	mu       sync.Mutex
+	allowed  bool
+	grantRef string
+	reason   string
+	calls    []Caller
+	tools    []string
+}
+
+func (f *fakeGrantGate) Check(ctx context.Context, caller Caller, tool string) GrantDecision {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, caller)
+	f.tools = append(f.tools, tool)
+	return GrantDecision{Allowed: f.allowed, GrantRef: f.grantRef, Reason: f.reason}
+}
+
+func TestGrantGatedCallWithGate(t *testing.T) {
+	up := newFakeUpstream(t, toolDef{Name: "approve_merge"})
+	s := newTestServer(t, oneMinute,
+		fmt.Sprintf("  - name: hub\n    url: %s/mcp\n    requireGrantTools: [\"hub__approve_*\"]\n", up.url()),
+		"  - namespace: runners\n    serviceAccount: arc-runner\n    tools: [\"hub__*\"]\n",
+	)
+	gate := &fakeGrantGate{allowed: true}
+	s.SetGrantGate(gate)
+
+	t.Run("approved grant lets the call through", func(t *testing.T) {
+		w := postJSONRPC(t, s, Caller{Namespace: "runners", ServiceAccount: "arc-runner", Pod: "agent-pod-1"},
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hub__approve_merge"}}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body %q)", w.Code, w.Body.String())
+		}
+		resp := decodeResponse(t, w)
+		if resp.Error != nil {
+			t.Fatalf("unexpected error: %+v", resp.Error)
+		}
+		if len(gate.calls) != 1 || gate.calls[0].Pod != "agent-pod-1" || gate.tools[0] != "hub__approve_merge" {
+			t.Fatalf("gate saw calls %+v tools %v (want caller provenance + namespaced tool)", gate.calls, gate.tools)
+		}
+		calls, _ := up.seenCalls()
+		if len(calls) != 1 || calls[0] != "approve_merge" {
+			t.Fatalf("upstream saw %v, want the rewritten bare name", calls)
+		}
+	})
+
+	t.Run("denied grant returns a structured denial naming the pending CR", func(t *testing.T) {
+		gate.allowed = false
+		gate.grantRef = "runners/toolgrant-abc123"
+		gate.reason = "tool call denied: ToolGrant runners/toolgrant-abc123 is pending approval"
+		w := postJSONRPC(t, s, runnerCaller(),
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hub__approve_merge"}}`)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", w.Code)
+		}
+		resp := decodeResponse(t, w)
+		if resp.Error == nil || resp.Error.Code != CodeGrantRequired {
+			t.Fatalf("want grant-required error, got %+v", resp.Error)
+		}
+		var data struct {
+			Tool     string `json:"tool"`
+			GrantRef string `json:"grantRef"`
+			Reason   string `json:"reason"`
+		}
+		if err := json.Unmarshal(resp.Error.Data, &data); err != nil {
+			t.Fatalf("decode denial data: %v", err)
+		}
+		if data.Tool != "hub__approve_merge" || data.GrantRef != "runners/toolgrant-abc123" || data.Reason == "" {
+			t.Fatalf("denial data = %+v", data)
+		}
+		if !strings.Contains(resp.Error.Message, "toolgrant-abc123") {
+			t.Errorf("denial message must name the pending CR: %q", resp.Error.Message)
+		}
+		calls, _ := up.seenCalls()
+		if len(calls) != 1 {
+			t.Errorf("denied call reached upstream (%v calls)", len(calls))
+		}
+	})
+
+	t.Run("static ACL still applies before the gate", func(t *testing.T) {
+		w := postJSONRPC(t, s, Caller{Namespace: "runners", ServiceAccount: "mallory"},
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hub__approve_merge"}}`)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", w.Code)
+		}
+		resp := decodeResponse(t, w)
+		if resp.Error == nil || resp.Error.Code != CodeAccessDenied {
+			t.Fatalf("want access-denied error, got %+v", resp.Error)
+		}
+	})
+
+	t.Run("unknown tool never reaches the gate", func(t *testing.T) {
+		// The gate must run after the upstream existence check: a call to a
+		// tool upstream does not list must be an invalid-params denial
+		// without ever consulting the gate (which would record/reuse a
+		// pending ToolGrant CR and notify approvers for a phantom tool).
+		gate.mu.Lock()
+		callsBefore := len(gate.tools)
+		gate.mu.Unlock()
+
+		w := postJSONRPC(t, s, runnerCaller(),
+			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hub__ghost"}}`)
+		resp := decodeResponse(t, w)
+		if resp.Error == nil || resp.Error.Code != CodeInvalidParams {
+			t.Fatalf("want invalid-params error for unknown tool, got %+v", resp.Error)
+		}
+		gate.mu.Lock()
+		defer gate.mu.Unlock()
+		if len(gate.tools) != callsBefore {
+			t.Fatalf("gate consulted for an unlisted tool: %v", gate.tools[callsBefore:])
 		}
 	})
 }
