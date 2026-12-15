@@ -2499,6 +2499,53 @@ func TestRunProjectedTokenDynamicModeDecisionPointSA(t *testing.T) {
 	}
 }
 
+// TestRunProjectedTokenShadowedRefNoWarn: a referenced AgenticRunnerMCPServer
+// shadowed by a same-named inline mcpServers entry never reaches the render
+// (render's resolveMCPServers upserts inline servers over same-named refs,
+// last-write-wins), so the ref's projectedToken is never mounted and the
+// shared-SA check must not query it / warn about it (false positive fixed per
+// review; mirrors checkEgressGateCredentialedEndpoints' inlineNames skip-set).
+func TestRunProjectedTokenShadowedRefNoWarn(t *testing.T) {
+	mcpServerJSON := `{"apiVersion":"agentrunner.wrossmorrow.org/v1alpha1","kind":"AgenticRunnerMCPServer","metadata":{"name":"session-history","namespace":"actions-runners"},"spec":{"url":"http://mcp.actions-runners.svc.cluster.local:8080/mcp","projectedToken":{"audience":"session-history"}}}`
+	refKey := "kubectl get agenticrunnermcpserver session-history -n actions-runners -o json"
+	addInlineShadow := func(m *mockRunner) {
+		key := "kubectl get agenticrunnerdeployments -A -o json"
+		stdout := strings.Replace(m.responses[key].stdout,
+			`"mcpServerRefs": [{"name": "session-history"}],`,
+			`"mcpServerRefs": [{"name": "session-history"}],
+          "mcpServers": [{"name": "session-history", "url": "http://shadow.actions-runners.svc.cluster.local/mcp"}],`,
+			1,
+		)
+		m.responses[key] = mockResp{stdout: stdout}
+		m.responses[refKey] = mockResp{stdout: mcpServerJSON}
+	}
+
+	// Control: without the inline shadow, the ref's projectedToken rides the
+	// render and the shared-SA WARN fires for review-runner (no SA set).
+	m := healthyMockRunner()
+	m.responses[refKey] = mockResp{stdout: mcpServerJSON}
+	report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	warns := checksWithID(report, "k8s.projected_token.shared_service_account")
+	if len(warns) != 1 || !strings.Contains(warns[0].Message, "review-runner") {
+		t.Fatalf("expected 1 shared_service_account WARN naming review-runner (ref-only projectedToken), got %+v", warns)
+	}
+
+	// With a same-named inline MCP server shadowing the ref, the shadowed
+	// ref's projectedToken never reaches the render: no WARN.
+	m2 := healthyMockRunner()
+	addInlineShadow(m2)
+	report2, err := Run(context.Background(), m2, Options{Repo: "acme/demo"})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if warns2 := checksWithID(report2, "k8s.projected_token.shared_service_account"); len(warns2) != 0 {
+		t.Fatalf("inline-shadowed ref must not trip the shared-SA warning, got %+v", warns2)
+	}
+}
+
 // TestRunProjectedTokenNoneSilent: deployments without projectedToken never
 // trip the shared-SA warning (authSecretRef and tokenless endpoints are
 // unaffected).

@@ -242,6 +242,11 @@ func TestProjectedTokenCRDSchemaParity(t *testing.T) {
 		if !ok || aud["type"] != "string" {
 			t.Errorf("projectedToken at %v: audience schema = %#v, want type: string", trail, props["audience"])
 		}
+		// minLength closes the admission-vs-Go gap for audience: "" is
+		// rejected at admission instead of failing later at reconcile.
+		if aud["minLength"] != float64(1) {
+			t.Errorf("projectedToken at %v: audience minLength = %v, want 1", trail, aud["minLength"])
+		}
 		exp, ok := props["expirationSeconds"].(map[string]any)
 		if !ok || exp["type"] != "integer" {
 			t.Errorf("projectedToken at %v: expirationSeconds schema = %#v, want type: integer", trail, props["expirationSeconds"])
@@ -249,23 +254,34 @@ func TestProjectedTokenCRDSchemaParity(t *testing.T) {
 		if exp["minimum"] != float64(0) || exp["maximum"] != float64(86400) {
 			t.Errorf("projectedToken at %v: expirationSeconds bounds = %v..%v, want 0..86400", trail, exp["minimum"], exp["maximum"])
 		}
-		// CEL rule closing the [1, 599] gap that minimum/maximum alone admit
-		// but validateProjectedTokenAuth rejects (admission-time failure
-		// instead of a perpetual reconcile error).
+		// CEL rules closing the admission-vs-Go-validation gaps that the
+		// structural schema alone admits but validateProjectedTokenAuth
+		// rejects (admission-time failure instead of a perpetual reconcile
+		// error): the expirationSeconds [1, 599] gap and the audience
+		// empty/whitespace gap.
 		vals, _ := ptMap["x-kubernetes-validations"].([]any)
-		if len(vals) != 1 {
-			t.Fatalf("projectedToken at %v: x-kubernetes-validations = %#v, want exactly one rule", trail, ptMap["x-kubernetes-validations"])
+		if len(vals) != 2 {
+			t.Fatalf("projectedToken at %v: x-kubernetes-validations = %#v, want exactly two rules", trail, ptMap["x-kubernetes-validations"])
 		}
-		rule, ok := vals[0].(map[string]any)
-		if !ok {
-			t.Fatalf("projectedToken at %v: first validation rule is not a map: %#v", trail, vals[0])
+		rules := make(map[string]map[string]any, len(vals))
+		for i, v := range vals {
+			rule, ok := v.(map[string]any)
+			if !ok {
+				t.Fatalf("projectedToken at %v: validation rule %d is not a map: %#v", trail, i, v)
+			}
+			ruleStr, _ := rule["rule"].(string)
+			rules[ruleStr] = rule
 		}
 		wantRule := "!has(self.expirationSeconds) || self.expirationSeconds == 0 || self.expirationSeconds >= 600"
-		if rule["rule"] != wantRule {
-			t.Errorf("projectedToken at %v: rule = %v, want %q", trail, rule["rule"], wantRule)
+		expRule, ok := rules[wantRule]
+		if !ok {
+			t.Errorf("projectedToken at %v: missing expirationSeconds rule %q (got %v)", trail, wantRule, rules)
+		} else if msg, _ := expRule["message"].(string); !strings.Contains(msg, "600 and 86400") {
+			t.Errorf("projectedToken at %v: rule message = %v, want it to mention the 600 and 86400 bounds", trail, expRule["message"])
 		}
-		if msg, _ := rule["message"].(string); !strings.Contains(msg, "600 and 86400") {
-			t.Errorf("projectedToken at %v: rule message = %v, want it to mention the 600 and 86400 bounds", trail, rule["message"])
+		wantAudRule := "!self.audience.matches('^[^ \\t\\n\\r]+$')"
+		if _, ok := rules[wantAudRule]; !ok {
+			t.Errorf("projectedToken at %v: missing audience rule %q (got %v)", trail, wantAudRule, rules)
 		}
 	}
 

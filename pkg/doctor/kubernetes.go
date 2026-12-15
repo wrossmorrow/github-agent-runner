@@ -1303,7 +1303,11 @@ const projectedTokenSharedSAWarningCheckID = "k8s.projected_token.shared_service
 // per-deployment identity/ACL (audit, rate limits, allowlists) collapses to
 // one shared principal. In dynamic egress mode an empty serviceAccountName
 // is exempt: the pod runs as the per-deployment decision-point SA
-// (<name>-decision-point), which is already a distinct identity.
+// (<name>-decision-point), which is already a distinct identity. Refs
+// shadowed by a same-named inline mcpServers entry are skipped for parity
+// with render's last-write-wins resolution: the inline spec wins and the
+// shadowed ref's projectedToken never rides the render, so flagging it
+// would be a false positive.
 func checkProjectedTokenSharedServiceAccount(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, report *Report) {
 	for _, dep := range deps {
 		usesProjectedToken := dep.Spec.Agent.Gateway.ProjectedToken != nil
@@ -1316,12 +1320,23 @@ func checkProjectedTokenSharedServiceAccount(kc *k8sChecker, deps []v1alpha1.Age
 			}
 		}
 		if !usesProjectedToken {
+			// Inline servers shadow same-named refs at render (last-write-wins
+			// upsert), so skip refs shadowed by a same-named inline server.
+			inlineNames := make(map[string]struct{}, len(dep.Spec.Agent.MCPServers))
+			for _, mcp := range dep.Spec.Agent.MCPServers {
+				if name := strings.TrimSpace(mcp.Name); name != "" {
+					inlineNames[name] = struct{}{}
+				}
+			}
 			// Referenced MCP servers may carry projectedToken too; resolve
 			// them best-effort (unqueryable refs are skipped —
 			// checkDeploymentRefs already reports missing refs).
 			for _, ref := range dep.Spec.Agent.MCPServerRefs {
 				name := strings.TrimSpace(ref.Name)
 				if name == "" {
+					continue
+				}
+				if _, shadowed := inlineNames[name]; shadowed {
 					continue
 				}
 				out, _, err := kc.kubectl("get", "agenticrunnermcpserver", name, "-n", dep.Metadata.Namespace, "-o", "json")
