@@ -329,8 +329,8 @@ func TestRemoteFailOpenAndCorruptCASRejected(t *testing.T) {
 		workers:  2,
 	}
 	in := encodeRequests(t,
-		ProgRequest{ID: 1, Command: "get", ActionID: fakeHash("a")},
-		ProgRequest{ID: 2, Command: "put", ActionID: fakeHash("a"), OutputID: fakeHash("data"), BodySize: 4},
+		ProgRequest{ID: 1, Command: "get", ActionID: fakeHash("a-get")},
+		ProgRequest{ID: 2, Command: "put", ActionID: fakeHash("a-put"), OutputID: fakeHash("data"), BodySize: 4},
 		[]byte("data"),
 		ProgRequest{ID: 3, Command: "close"},
 	)
