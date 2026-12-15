@@ -22,15 +22,13 @@ rules:
   # informer caches ToolGrant CRs cluster-wide (get/list/watch), denied
   # grant-gated calls are recorded as pending ToolGrant CRs (create), and a
   # lapsed approved CR is reopened via a resourceVersion-preconditioned
-  # delete followed by a fresh create (delete). Status is reserved for
-  # observation: the CR spec is the committed grant state, and only the
-  # update verb ships for it.
+  # delete followed by a fresh create (delete). Least privilege: the gateway
+  # never patches a ToolGrant and never touches toolgrants/status (the CRD
+  # reserves status for observation) — approver identities get update/patch
+  # via the optional unbound approver ClusterRole below, not this one.
   - apiGroups: ["agentrunner.wrossmorrow.org"]
     resources: ["toolgrants"]
-    verbs: ["get", "list", "watch", "create", "patch", "delete"]
-  - apiGroups: ["agentrunner.wrossmorrow.org"]
-    resources: ["toolgrants/status"]
-    verbs: ["update"]
+    verbs: ["get", "list", "watch", "create", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

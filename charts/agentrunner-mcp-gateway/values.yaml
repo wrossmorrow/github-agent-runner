@@ -82,8 +82,28 @@ existingConfigMap: ""
 # Secrets mounted read-only under /etc/mcp-gateway/secrets/<name> — the
 # authFile source for upstream credential translation (the credential file
 # is re-read on every use, so rotated projections apply without restarts).
-# Empty list = no upstream secrets mounted.
+# Each entry must be a DNS label ([a-z0-9]([-a-z0-9]*[a-z0-9])?, no dots):
+# it is used verbatim in a Kubernetes volume name, and entries violating
+# this fail the render. Empty list = no upstream secrets mounted.
 upstreamSecretsMounts: []
+
+# TLS for the :8443 MCP listener. The gateway serves plaintext HTTP when
+# --tls-cert/--tls-key are unset, and every caller authenticates with a
+# projected ServiceAccount bearer token that would cross the wire in the
+# clear (replayable until expiry). PRODUCTION INSTALLS SHOULD SET
+# tls.secretName (e.g. `kubectl create secret tls gateway-tls --cert=...
+# --key=...`) unless the listener is fronted by a service-mesh sidecar or a
+# terminating proxy that ends TLS in-cluster — NetworkPolicy scopes who may
+# CONNECT, not who can observe the wire. When set, the chart mounts the
+# Secret read-only at /etc/mcp-gateway/tls (keys normalized to tls.crt /
+# tls.key) and passes --tls-cert/--tls-key.
+tls:
+  # Name of the TLS Secret; "" (default) = plaintext listener, no TLS args
+  # or mount rendered.
+  secretName: ""
+  # Keys inside the Secret (Kubernetes TLS Secret convention: tls.crt/tls.key).
+  certKey: tls.crt
+  keyKey: tls.key
 
 # MCP listener (:8443) ingress peers — the caller namespaces/pods that may
 # reach the authenticated MCP surface. Empty means the NetworkPolicy ships
@@ -127,7 +147,8 @@ tolerations: []
 
 serviceAccount:
   # Gateway ServiceAccount (bound to the gateway ClusterRole: TokenReview
-  # create + ToolGrant get/list/watch/create/patch/delete + status update).
+  # create + ToolGrant get/list/watch/create/delete — least privilege; no
+  # patch and no toolgrants/status access).
   name: mcp-gateway
   # Optional separate approver ClusterRole (get/list/update/patch on
   # toolgrants — the verbs that flip a pending grant's state to approved).

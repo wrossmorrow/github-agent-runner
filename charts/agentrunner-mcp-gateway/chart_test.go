@@ -191,8 +191,13 @@ func TestTemplateGuards(t *testing.T) {
 		"downwardAPI:",
 		// image tag default fallback.
 		`| default .Chart.AppVersion`,
-		// upstream secrets mount root.
+		// upstream secrets mount root + TLS mount root (tls.secretName) +
+		// config-checksum rollout annotation + upstreamSecretsMounts DNS-label
+		// fail guard.
 		"/etc/mcp-gateway/secrets/",
+		"/etc/mcp-gateway/tls/",
+		"checksum/config",
+		"must be a DNS label",
 	} {
 		if !strings.Contains(deployment, needle) {
 			t.Errorf("deployment template missing %q", needle)
@@ -234,21 +239,29 @@ func TestTemplateGuards(t *testing.T) {
 		}
 	}
 
-	// RBAC: TokenReview create; toolgrants get/list/watch/create/patch +
-	// status update (delete covers the reopen flow's preconditioned delete);
+	// RBAC: TokenReview create; least-privilege toolgrants verbs
+	// (get/list/watch/create/delete — no patch, no status subresource);
 	// the approver role is gated behind serviceAccount.approver.
 	for _, needle := range []string{
 		`resources: ["tokenreviews"]`,
 		`verbs: ["create"]`,
 		`resources: ["toolgrants"]`,
-		`resources: ["toolgrants/status"]`,
-		`"get", "list", "watch", "create", "patch", "delete"`,
+		`"get", "list", "watch", "create", "delete"`,
 		".Values.serviceAccount.approver",
 		"-approver",
 	} {
 		if !strings.Contains(rbac, needle) {
 			t.Errorf("rbac template missing %q", needle)
 		}
+	}
+	// Least privilege: the gateway role ships neither patch nor a
+	// toolgrants/status rule (status writes are approver-only).
+	gatewayPart := rbac[:strings.Index(rbac, "-approver")]
+	if strings.Contains(gatewayPart, `"patch"`) {
+		t.Error("gateway ClusterRole must not grant patch on toolgrants (unused by the reconciliation path)")
+	}
+	if strings.Contains(gatewayPart, `"toolgrants/status"`) {
+		t.Error("gateway ClusterRole must not touch toolgrants/status (reserved for observation)")
 	}
 }
 
@@ -317,8 +330,9 @@ func TestRenderDefaults(t *testing.T) {
 		t.Errorf("ServiceAccount/mcp-gateway namespace = %q, want agentrunner-mcp", ns)
 	}
 
-	// ClusterRole: TokenReview create + toolgrants enforcement verbs +
-	// status update; the approver role does NOT render by default.
+	// ClusterRole: TokenReview create + least-privilege toolgrants verbs
+	// (get/list/watch/create/delete — no patch, no status subresource);
+	// the approver role does NOT render by default.
 	cr, ok := docs["ClusterRole/agentrunner-mcp-gateway"]
 	if !ok {
 		t.Fatal("missing ClusterRole/agentrunner-mcp-gateway")
@@ -326,11 +340,14 @@ func TestRenderDefaults(t *testing.T) {
 	if !rulesHaveVerbs(t, cr, "tokenreviews", "create") {
 		t.Error("gateway ClusterRole missing tokenreviews create")
 	}
-	if !rulesHaveVerbs(t, cr, "toolgrants", "get", "list", "watch", "create", "patch") {
-		t.Error("gateway ClusterRole missing toolgrants get/list/watch/create/patch")
+	if !rulesHaveVerbs(t, cr, "toolgrants", "get", "list", "watch", "create", "delete") {
+		t.Error("gateway ClusterRole missing toolgrants get/list/watch/create/delete")
 	}
-	if !rulesHaveVerbs(t, cr, "toolgrants/status", "update") {
-		t.Error("gateway ClusterRole missing toolgrants/status update")
+	if rulesHaveVerbs(t, cr, "toolgrants", "patch") {
+		t.Error("gateway ClusterRole must not grant patch on toolgrants (the gateway never patches)")
+	}
+	if rulesHaveVerbs(t, cr, "toolgrants/status", "update") {
+		t.Error("gateway ClusterRole must not touch toolgrants/status (reserved for observation)")
 	}
 	if _, ok := docs["ClusterRole/agentrunner-mcp-gateway-approver"]; ok {
 		t.Error("approver ClusterRole must not render by default (serviceAccount.approver defaults false)")
@@ -441,6 +458,19 @@ func TestRenderDefaults(t *testing.T) {
 		if !containsString(args, want) {
 			t.Errorf("deployment args missing %q (got %v)", want, args)
 		}
+	}
+	// Default render: no TLS args (tls.secretName defaults empty).
+	for _, want := range []string{"--tls-cert=/etc/mcp-gateway/tls/tls.crt", "--tls-key=/etc/mcp-gateway/tls/tls.key"} {
+		if containsString(args, want) {
+			t.Errorf("default render must not pass %q (tls.secretName defaults empty)", want)
+		}
+	}
+	// The pod template carries a checksum/config annotation (sha256 of the
+	// rendered inline ConfigMap) so config changes roll the pods.
+	podAnnotations, _ := dep["spec"].(map[string]any)["template"].(map[string]any)["metadata"].(map[string]any)["annotations"].(map[string]any)
+	checksum, _ := podAnnotations["checksum/config"].(string)
+	if len(checksum) != 64 {
+		t.Errorf("pod annotation checksum/config = %v, want a sha256 hex digest", podAnnotations)
 	}
 	csc := c["securityContext"].(map[string]any)
 	if csc["readOnlyRootFilesystem"] != true || csc["allowPrivilegeEscalation"] != false {
@@ -644,6 +674,144 @@ func TestRenderMcpIngress(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "wildcard") {
 		t.Errorf("render failure must carry the wildcard-CIDR guard message, got:\n%s", stderr.String())
+	}
+}
+
+// TestRenderMcpIngressCombinedSelectors guards the documented selector
+// semantics: namespaceSelector and podSelector set together must render as
+// ONE combined (intersected) peer — not two OR'd sibling peers, which would
+// over-grant ingress relative to the values.yaml contract.
+func TestRenderMcpIngressCombinedSelectors(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+	docs := renderDocs(t,
+		"--set", `mcpIngress.namespaceSelector.team=foo`,
+		"--set", `mcpIngress.podSelector.role=runner`)
+	np, ok := docs["NetworkPolicy/agentrunner-mcp-gateway"]
+	if !ok {
+		t.Fatal("missing NetworkPolicy/agentrunner-mcp-gateway")
+	}
+	ingress := np["spec"].(map[string]any)["ingress"].([]any)
+	if len(ingress) != 1 {
+		t.Fatalf("want exactly one 8443 ingress rule, got %d", len(ingress))
+	}
+	peers := ingress[0].(map[string]any)["from"].([]any)
+	if len(peers) != 1 {
+		t.Fatalf("namespaceSelector + podSelector must render as ONE combined peer, got %d: %v", len(peers), peers)
+	}
+	peer := peers[0].(map[string]any)
+	nsLabels, _ := peer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)
+	if nsLabels["team"] != "foo" {
+		t.Errorf("combined peer namespaceSelector = %v, want matchLabels team=foo", peer["namespaceSelector"])
+	}
+	podLabels, _ := peer["podSelector"].(map[string]any)["matchLabels"].(map[string]any)
+	if podLabels["role"] != "runner" {
+		t.Errorf("combined peer podSelector = %v, want matchLabels role=runner", peer["podSelector"])
+	}
+}
+
+// TestRenderApiServerCidrWildcardFails guards the API-server egress CIDR
+// with the same wildcard guard the ingress/upstream CIDR lists get: a /0
+// spelling must fail the render instead of allowing anywhere egress on the
+// API-server port.
+func TestRenderApiServerCidrWildcardFails(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+	for _, cidr := range []string{"0.0.0.0/0", "::/0"} {
+		cmd := exec.Command("helm", "template", "test-release", chartDir, "--namespace", "agentrunner-mcp",
+			"--set", "apiServerCidr="+cidr)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err == nil {
+			t.Fatalf("apiServerCidr=%s must fail the render (no allow-anywhere API-server egress)", cidr)
+		}
+		if !strings.Contains(stderr.String(), "wildcard") {
+			t.Errorf("apiServerCidr=%s render failure must carry the wildcard-CIDR guard message, got:\n%s", cidr, stderr.String())
+		}
+	}
+}
+
+// TestRenderTLS guards the :8443 listener TLS knob: the default render is
+// plaintext (no --tls-cert/--tls-key args, no tls-certs volume), and
+// tls.secretName renders the Secret mount + args with the Secret keys
+// normalized to tls.crt/tls.key.
+func TestRenderTLS(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+	docs := renderDocs(t, "--set", "tls.secretName=gateway-tls")
+	dep := docs["Deployment/agentrunner-mcp-gateway"]
+	if dep == nil {
+		t.Fatal("missing Deployment/agentrunner-mcp-gateway")
+	}
+	podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	c := podSpec["containers"].([]any)[0].(map[string]any)
+	args := toStringSlice(c["args"])
+	for _, want := range []string{
+		"--tls-cert=/etc/mcp-gateway/tls/tls.crt",
+		"--tls-key=/etc/mcp-gateway/tls/tls.key",
+	} {
+		if !containsString(args, want) {
+			t.Errorf("deployment args missing %q (got %v)", want, args)
+		}
+	}
+	var mountFound bool
+	for _, vm := range c["volumeMounts"].([]any) {
+		m := vm.(map[string]any)
+		if m["name"] == "tls-certs" {
+			mountFound = true
+			if m["mountPath"] != "/etc/mcp-gateway/tls" || m["readOnly"] != true {
+				t.Errorf("tls-certs mount = %v, want readOnly at /etc/mcp-gateway/tls", m)
+			}
+		}
+	}
+	if !mountFound {
+		t.Error("deployment volumeMounts missing the read-only tls-certs mount")
+	}
+	var secretFound bool
+	for _, vol := range podSpec["volumes"].([]any) {
+		v := vol.(map[string]any)
+		if v["name"] != "tls-certs" {
+			continue
+		}
+		secretFound = true
+		sec := v["secret"].(map[string]any)
+		if sec["secretName"] != "gateway-tls" {
+			t.Errorf("tls-certs secret secretName = %v, want gateway-tls", sec["secretName"])
+		}
+		items := sec["items"].([]any)
+		if len(items) != 2 {
+			t.Fatalf("tls-certs secret items = %v, want the two key normalizations", items)
+		}
+		if items[0].(map[string]any)["key"] != "tls.crt" || items[0].(map[string]any)["path"] != "tls.crt" ||
+			items[1].(map[string]any)["key"] != "tls.key" || items[1].(map[string]any)["path"] != "tls.key" {
+			t.Errorf("tls-certs secret items = %v, want tls.crt/tls.key -> tls.crt/tls.key", items)
+		}
+	}
+	if !secretFound {
+		t.Error("deployment volumes missing the tls-certs Secret volume")
+	}
+}
+
+// TestRenderUpstreamSecretsInvalidNameFails guards the volume-name
+// constraint: an upstreamSecretsMounts entry that is not a DNS label (e.g.
+// contains a dot) must fail the render rather than produce a pod that
+// fails validation at apply time.
+func TestRenderUpstreamSecretsInvalidNameFails(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+	cmd := exec.Command("helm", "template", "test-release", chartDir, "--namespace", "agentrunner-mcp",
+		"--set", "upstreamSecretsMounts={my.secret}")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatal("upstreamSecretsMounts entry with a dot must fail the render (volume names are DNS labels)")
+	}
+	if !strings.Contains(stderr.String(), "DNS label") {
+		t.Errorf("render failure must name the DNS-label constraint, got:\n%s", stderr.String())
 	}
 }
 

@@ -37,11 +37,11 @@ spec:
     {{- if $namespaces }}
     {{- $peers = append $peers (dict "namespaceSelector" (dict "matchExpressions" (list (dict "key" "kubernetes.io/metadata.name" "operator" "In" "values" $namespaces)))) }}
     {{- end }}
-    {{- if $nsSelector }}
-    {{- $peers = append $peers (dict "namespaceSelector" (dict "matchLabels" $nsSelector)) }}
-    {{- end }}
-    {{- if $podSelector }}
-    {{- $peers = append $peers (dict "podSelector" (dict "matchLabels" $podSelector)) }}
+    {{- if or $nsSelector $podSelector }}
+    {{- $peer := dict }}
+    {{- if $nsSelector }}{{- $peer = set $peer "namespaceSelector" (dict "matchLabels" $nsSelector) }}{{- end }}
+    {{- if $podSelector }}{{- $peer = set $peer "podSelector" (dict "matchLabels" $podSelector) }}{{- end }}
+    {{- $peers = append $peers $peer }}
     {{- end }}
     {{- range $cidrs }}
     {{- $peers = append $peers (dict "ipBlock" (dict "cidr" .)) }}
@@ -87,6 +87,10 @@ spec:
         {{- toYaml $hpeers | nindent 8 }}
     {{- end }}
   egress:
+    # The API-server egress CIDR goes through the same wildcard guard as the
+    # ingress/upstream CIDR lists: 0.0.0.0/0 (or any other /0 spelling) fails
+    # the render rather than shipping an allow-anywhere API-server rule.
+    {{- include "mcpgateway.validateCidrs" (list .Values.apiServerCidr) }}
     # DNS (kube-dns / CoreDNS and GKE Autopilot NodeLocal DNSCache).
     - ports:
         - protocol: UDP
