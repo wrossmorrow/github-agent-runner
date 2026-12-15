@@ -327,20 +327,33 @@ func (s *Server) handleToolsCall(w http.ResponseWriter, r *http.Request, req rpc
 	}
 	serverName, toolName, found := strings.Cut(params.Name, nameSeparator)
 	up := s.byName[serverName]
+	// Prometheus label values must stay in a bounded space: they only
+	// ever carry the configured server name and tools confirmed to
+	// exist upstream, or "unknown" — never the raw caller-supplied
+	// strings — so no caller can mint unbounded time series in the
+	// shared registry by varying tool names. The audit log (below)
+	// keeps the arbitrary strings.
+	metricServer, metricTool := "unknown", "unknown"
+	if found && up != nil {
+		metricServer = metricLabel(up.cfg.Name)
+		if up.knownTool(toolName) {
+			metricTool = metricLabel(toolName)
+		}
+	}
 	if !found || up == nil {
-		s.auditToolCall(caller, serverName, params.Name, auditDecisionDeny, start, http.StatusOK)
+		s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionDeny, start, http.StatusOK)
 		writeError(w, http.StatusOK, req.ID, CodeInvalidParams, "unknown tool "+params.Name)
 		return
 	}
 
 	// Fail closed at every step: ACL, grant gate, upstream existence.
 	if !callerAllowed(s.acl, caller, params.Name) {
-		s.auditToolCall(caller, serverName, params.Name, auditDecisionDeny, start, http.StatusForbidden)
+		s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionDeny, start, http.StatusForbidden)
 		deny(w, req, &DeniedError{Tool: params.Name}, CodeAccessDenied)
 		return
 	}
 	if grantRequired(up.cfg, params.Name) {
-		s.auditToolCall(caller, serverName, params.Name, auditDecisionGrantRequired, start, http.StatusForbidden)
+		s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionGrantRequired, start, http.StatusForbidden)
 		deny(w, req, &GrantRequiredError{Tool: params.Name}, CodeGrantRequired)
 		return
 	}
@@ -350,24 +363,29 @@ func (s *Server) handleToolsCall(w http.ResponseWriter, r *http.Request, req rpc
 		// server log only; callers get a generic message so internal
 		// hostnames/ports are never disclosed over the wire.
 		slog.Error("tool verification against upstream failed", "server", serverName, "tool", params.Name, "err", err)
-		s.auditToolCall(caller, serverName, params.Name, auditDecisionUpstreamError, start, http.StatusOK)
+		s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionUpstreamError, start, http.StatusOK)
 		writeError(w, http.StatusOK, req.ID, CodeInternalError, "cannot verify tool availability upstream")
 		return
 	}
 	if !ok {
-		s.auditToolCall(caller, serverName, params.Name, auditDecisionDeny, start, http.StatusOK)
+		s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionDeny, start, http.StatusOK)
 		writeError(w, http.StatusOK, req.ID, CodeInvalidParams, "unknown tool "+params.Name)
 		return
 	}
+	// toolName is now validated to exist upstream: it (not the raw
+	// caller string) is a safe metrics label. The pre-fetch metricTool
+	// computation may have been "unknown" on a cold cache; the label is
+	// refined once the upstream confirms the tool.
+	metricTool = metricLabel(toolName)
 
 	res, err := up.callTool(r.Context(), req, toolName, params.Arguments, r.Header.Get(headerMCPSessionID))
 	if err != nil {
 		slog.Error("upstream tools/call failed", "server", serverName, "tool", params.Name, "err", err)
-		s.auditToolCall(caller, serverName, params.Name, auditDecisionUpstreamError, start, http.StatusBadGateway)
+		s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionUpstreamError, start, http.StatusBadGateway)
 		writeError(w, http.StatusBadGateway, req.ID, CodeInternalError, "upstream call failed")
 		return
 	}
-	s.auditToolCall(caller, serverName, params.Name, auditDecisionAllow, start, http.StatusOK)
+	s.auditToolCall(caller, serverName, params.Name, metricServer, metricTool, auditDecisionAllow, start, http.StatusOK)
 	// Echo the upstream's Mcp-Session-Id (if any) back to the caller so
 	// the caller's session with this upstream stays coherent.
 	if res.sessionID != "" {
@@ -394,9 +412,12 @@ func (s *Server) handleToolsCall(w http.ResponseWriter, r *http.Request, req rpc
 
 // auditToolCall records one structured audit entry (allow, deny,
 // grant_required, or upstream_error) plus the Prometheus tool-call
-// metrics. Token values never appear here — only identity, tool name,
-// decision, timing, and status.
-func (s *Server) auditToolCall(caller Caller, serverName, tool, decision string, start time.Time, status int) {
+// metrics. The audit log carries the caller-supplied serverName/tool
+// verbatim; the metrics labels are the separately computed, bounded
+// metricServer/metricTool values (validated names or "unknown").
+// Token values never appear here — only identity, tool name, decision,
+// timing, and status.
+func (s *Server) auditToolCall(caller Caller, serverName, tool, metricServer, metricTool, decision string, start time.Time, status int) {
 	elapsed := time.Since(start)
 	if s.audit != nil {
 		s.audit.Info("mcp tools/call",
@@ -411,8 +432,8 @@ func (s *Server) auditToolCall(caller Caller, serverName, tool, decision string,
 			"status", status,
 		)
 	}
-	toolCallsTotal.WithLabelValues(serverName, tool, decision).Inc()
-	toolCallDurationSeconds.WithLabelValues(serverName, tool).Observe(elapsed.Seconds())
+	toolCallsTotal.WithLabelValues(metricServer, metricTool, decision).Inc()
+	toolCallDurationSeconds.WithLabelValues(metricServer, metricTool).Observe(elapsed.Seconds())
 }
 
 // flushingWriter flushes the underlying ResponseWriter after every

@@ -3,6 +3,7 @@ package mcp
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -345,7 +346,9 @@ func TestMCPSessionIDForwardedAndEchoed(t *testing.T) {
 }
 
 // TestToolCallMetrics scrapes the metrics registry after allow/deny
-// calls and asserts the counter and histogram series exist.
+// calls and asserts the counter and histogram series exist. Label
+// values carry the configured server name and the validated bare tool
+// name (never the raw namespaced caller string).
 func TestToolCallMetrics(t *testing.T) {
 	up := newFakeUpstream(t, toolDef{Name: "metric_tool"})
 	s := newTestServer(t, oneMinute,
@@ -379,7 +382,7 @@ func TestToolCallMetrics(t *testing.T) {
 				for _, l := range m.GetLabel() {
 					labels[l.GetName()] = l.GetValue()
 				}
-				if labels["server"] == "metrix" && labels["tool"] == "metrix__metric_tool" && labels["decision"] == decision {
+				if labels["server"] == "metrix" && labels["tool"] == "metric_tool" && labels["decision"] == decision {
 					return m.GetCounter().GetValue()
 				}
 			}
@@ -563,5 +566,196 @@ func TestRedactEndpoint(t *testing.T) {
 		if got := redactEndpoint(tt.in); got != tt.want {
 			t.Errorf("redactEndpoint(%q) = %q, want %q", tt.in, got, tt.want)
 		}
+	}
+}
+
+// TestMetricLabel covers the metrics label bounder: empty → "unknown",
+// unsafe characters collapse to "_", and length is capped.
+func TestMetricLabel(t *testing.T) {
+	if got := metricLabel(""); got != "unknown" {
+		t.Errorf("metricLabel(\"\") = %q, want unknown", got)
+	}
+	if got := metricLabel("hub__echo"); got != "hub__echo" {
+		t.Errorf("metricLabel of a safe name = %q, want hub__echo", got)
+	}
+	if got := metricLabel("bad name/with:stuff!"); got != "bad_name_with:stuff_" {
+		t.Errorf("metricLabel unsafe charset = %q, want bad_name_with:stuff_", got)
+	}
+	if got := metricLabel(strings.Repeat("a", maxMetricLabelLen+10)); len(got) != maxMetricLabelLen {
+		t.Errorf("metricLabel(len=%d) has length %d, want %d", maxMetricLabelLen+10, len(got), maxMetricLabelLen)
+	}
+}
+
+// TestToolCallMetricLabelsBounded covers the ERROR review finding:
+// arbitrary caller-supplied strings (unknown server prefixes,
+// unlisted tool names) must never reach Prometheus label values —
+// those record "unknown" — while validated names (configured server,
+// listed tool) do, so no caller can mint unbounded time series.
+func TestToolCallMetricLabelsBounded(t *testing.T) {
+	up := newFakeUpstream(t, toolDef{Name: "echo"})
+	s := newTestServer(t, oneMinute,
+		fmt.Sprintf("  - name: hub\n    url: %s/mcp\n", up.url()),
+		"  - namespace: runners\n    serviceAccount: arc-runner\n    tools: [\"hub__*\"]\n",
+	)
+	// Hammer the deny paths with unique caller-controlled names: an
+	// unknown server prefix (pre-lookup deny) and a known server with
+	// an unlisted tool (existence deny).
+	for i := range 5 {
+		marker := fmt.Sprintf("unbounded%d", i)
+		postJSONRPC(t, s, runnerCaller(), fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"%s__whatever"}}`, marker))
+		postJSONRPC(t, s, runnerCaller(), fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hub__%s"}}`, marker))
+	}
+	// ACL-denied call of a listed tool by an unauthorized caller: the
+	// validated bare tool name is a legitimate label value.
+	postJSONRPC(t, s, Caller{Namespace: "runners", ServiceAccount: "mallory-391"},
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hub__echo"}}`)
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	var sawUnknownPair, sawUnknownTool, sawACLDenied bool
+	for _, fam := range families {
+		if fam.GetName() != "mcp_tool_calls_total" {
+			continue
+		}
+		for _, m := range fam.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			for _, v := range []string{labels["server"], labels["tool"]} {
+				if strings.Contains(v, "unbounded") {
+					t.Errorf("caller-controlled string minted a metrics series: %v", labels)
+				}
+			}
+			if labels["server"] == "unknown" && labels["tool"] == "unknown" {
+				sawUnknownPair = true
+			}
+			if labels["server"] == "hub" && labels["tool"] == "unknown" {
+				sawUnknownTool = true
+			}
+			if labels["server"] == "hub" && labels["tool"] == "echo" && labels["decision"] == "deny" {
+				sawACLDenied = true
+			}
+		}
+	}
+	if !sawUnknownPair {
+		t.Error("expected an unknown server/tool deny series")
+	}
+	if !sawUnknownTool {
+		t.Error("expected a hub/unknown-tool deny series (unlisted tool names never become labels)")
+	}
+	if !sawACLDenied {
+		t.Error("expected an ACL-deny series labelled with the validated tool name")
+	}
+}
+
+// TestCallerSessionNotFoundKeepsGatewaySession covers the WARNING
+// review finding: a 404 caused by a caller-supplied (stale/bogus)
+// Mcp-Session-Id surfaces as an error without tearing down the shared
+// gateway-side session — no re-initialization, and subsequent
+// header-less calls keep using the established session.
+func TestCallerSessionNotFoundKeepsGatewaySession(t *testing.T) {
+	var mu sync.Mutex
+	inits := 0
+	const gatewaySession = "gateway-sess-1"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		sess := r.Header.Get(headerMCPSessionID)
+
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case methodInitialize:
+			inits++
+			w.Header().Set(headerMCPSessionID, gatewaySession)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":-1,"result":{"protocolVersion":"` + ProtocolVersionLatest + `","capabilities":{},"serverInfo":{"name":"fake","version":"0"}}}`))
+		case methodInitializedNotif:
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			if sess != gatewaySession {
+				// The upstream does not know this session.
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`))
+		}
+	}))
+	defer srv.Close()
+
+	r := newRouter(t, srv.URL+"/mcp")
+	call := func(callerSession string) error {
+		_, err := r.callTool(context.Background(),
+			rpcRequest{JSONRPC: jsonRPCVersion, ID: json.RawMessage(`1`), Method: methodToolsCall},
+			"echo", nil, callerSession)
+		return err
+	}
+	// Establish the shared gateway-side session with a header-less call.
+	if err := call(""); err != nil {
+		t.Fatalf("warm-up call: %v", err)
+	}
+	// A caller with a stale/bogus session id gets the 404-derived error.
+	if err := call("bogus-caller-session"); err == nil {
+		t.Fatal("call with a stale caller session must fail")
+	}
+	// The gateway-side session survived: the next header-less call
+	// still succeeds with the established session.
+	if err := call(""); err != nil {
+		t.Fatalf("header-less call after caller-session 404: %v", err)
+	}
+	mu.Lock()
+	gotInits := inits
+	mu.Unlock()
+	if gotInits != 1 {
+		t.Errorf("upstream saw %d initialize handshakes, want 1 (a caller-supplied session 404 must not re-initialize the shared session)", gotInits)
+	}
+}
+
+// TestStreamClientBoundsTimeToFirstByte covers the WARNING review
+// finding: tools/call runs over the stream client (no whole-request
+// timeout so SSE streams survive), but an upstream that accepts the
+// connection and never sends response headers must fail at the
+// configured timeout instead of hanging the caller forever.
+func TestStreamClientBoundsTimeToFirstByte(t *testing.T) {
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpcRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case methodInitialize:
+			w.Header().Set("Mcp-Session-Id", "stall-session")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":-1,"result":{"protocolVersion":"` + ProtocolVersionLatest + `","capabilities":{},"serverInfo":{"name":"fake","version":"0"}}}`))
+		case methodInitializedNotif:
+			w.WriteHeader(http.StatusAccepted)
+		case methodToolsList:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":0,"result":{"tools":[{"name":"echo"}]}}`))
+		default:
+			// tools/call: accept the connection, never respond.
+			<-release
+		}
+	}))
+	// Deferred LIFO: release the stalled handler before closing the
+	// server so srv.Close() never waits on a stuck request.
+	defer up.Close()
+	defer close(release)
+
+	s := newTestServer(t, oneMinute,
+		fmt.Sprintf("  - name: stall\n    url: %s/mcp\n    timeout: 300ms\n", up.URL),
+		"  - namespace: runners\n    serviceAccount: arc-runner\n    tools: [\"stall__*\"]\n",
+	)
+	start := time.Now()
+	w := postJSONRPC(t, s, runnerCaller(),
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stall__echo"}}`)
+	if elapsed := time.Since(start); elapsed > 15*time.Second {
+		t.Fatalf("tools/call hung for %v: the stream client has no time-to-first-byte bound", elapsed)
+	}
+	if w.Code != http.StatusBadGateway {
+		t.Errorf("status = %d, want 502 (stalled upstream must fail)", w.Code)
 	}
 }

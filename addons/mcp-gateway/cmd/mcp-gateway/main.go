@@ -60,6 +60,12 @@ type runOptions struct {
 }
 
 func main() {
+	// Operational logs are JSON as well: stderr is uniformly NDJSON, so
+	// a collector parsing the machine-readable audit stream is not
+	// choked by text-format operational lines. Audit records are
+	// identifiable within the stream by their "mcp tools/call" message
+	// and decision field.
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	if err := run(os.Args[1:]); err != nil {
 		slog.Error("mcp-gateway", "err", err)
 		os.Exit(1)
@@ -120,9 +126,12 @@ func serve(ctx context.Context, opts runOptions) error {
 	// server built from the same config.
 	mcpSrv0 := mcp.NewServer(cfg)
 	// Audit trail: every tools/call (allowed and denied) emits one
-	// structured JSON audit record on stderr; the Prometheus metrics
-	// (registered on the default registry) are served at /metrics on
-	// the operational listener.
+	// structured JSON audit record on stderr. Operational logs share
+	// the fd but are JSON too (see main), so the whole stream is
+	// machine-parseable NDJSON; audit records are separable by their
+	// "mcp tools/call" message. The Prometheus metrics (registered on
+	// the default registry) are served at /metrics on the operational
+	// listener.
 	mcpSrv0.SetAuditLogger(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	mcpSrv := &http.Server{
 		Addr:              opts.addr,

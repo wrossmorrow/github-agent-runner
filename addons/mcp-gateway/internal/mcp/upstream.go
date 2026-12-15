@@ -55,7 +55,12 @@ type upstreamRouter struct {
 	client *http.Client
 	// streamClient serves tools/call requests: it has no whole-request
 	// timeout so long-lived text/event-stream responses are never cut
-	// off mid-stream (bounded by the caller's request context instead).
+	// off mid-stream, but its Transport bounds time-to-first-byte via
+	// ResponseHeaderTimeout — a stalled or black-holing upstream that
+	// accepts the connection but never finishes its response headers
+	// fails at the configured (or default) timeout instead of hanging
+	// the caller forever, and buffered application/json replies on this
+	// client are bounded by the same header bound.
 	streamClient *http.Client
 	// cred reads the upstream credential from disk on every use; nil
 	// when the upstream requires no auth.
@@ -94,16 +99,27 @@ func newUpstreamRouter(cfg config.Upstream, ttl time.Duration, now func() time.T
 			},
 		}
 	}
+	// The stream client must not carry a whole-request Timeout (SSE
+	// streams are legitimately unbounded), but time-to-first-byte is
+	// bounded via ResponseHeaderTimeout on the transport so a stalled
+	// upstream cannot hang the caller's connection forever.
+	streamTransport := http.DefaultTransport.(*http.Transport).Clone()
+	streamTransport.ResponseHeaderTimeout = cfg.TimeoutOrDefault()
 	r := &upstreamRouter{
 		// A per-upstream client bounds each buffered request by the
 		// configured (or default) timeout; there is no shared
 		// connection pool, so one slow upstream cannot occupy another's
 		// capacity.
-		cfg:          cfg,
-		client:       mkClient(cfg.TimeoutOrDefault()),
-		streamClient: mkClient(0),
-		ttl:          ttl,
-		now:          now,
+		cfg:    cfg,
+		client: mkClient(cfg.TimeoutOrDefault()),
+		streamClient: &http.Client{
+			Transport: streamTransport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		ttl: ttl,
+		now: now,
 	}
 	if cfg.RequiresAuth() {
 		r.cred = config.NewCredentialSource(cfg.AuthFile)
@@ -168,6 +184,23 @@ func (u *upstreamRouter) hasTool(ctx context.Context, tool string) (bool, error)
 		}
 	}
 	return false, nil
+}
+
+// knownTool reports whether tool (bare upstream name) appears in the
+// currently cached tools/list — a pure cache lookup, no fetch. It is
+// used to bound the Prometheus tool label to tools the upstream
+// actually serves instead of arbitrary caller-supplied strings (a miss
+// simply records the "unknown" label value).
+func (u *upstreamRouter) knownTool(tool string) bool {
+	u.mu.Lock()
+	cached := u.cached
+	u.mu.Unlock()
+	for _, t := range cached {
+		if t.Name == tool {
+			return true
+		}
+	}
+	return false
 }
 
 // toolCallResponse is one upstream tools/call answer: either a
@@ -286,9 +319,11 @@ func (u *upstreamRouter) initialize(ctx context.Context) error {
 
 // post sends one JSON-RPC request to the upstream endpoint (after
 // ensuring the initialize handshake has run) and returns the upstream's
-// response. If the upstream reports the session as expired (404 on a
-// request carrying Mcp-Session-Id), the router re-initializes and
-// retries once. Every terminal failure increments the per-server
+// response. If the upstream reports the gateway's own session as
+// expired (404 on a request carrying the gateway-negotiated
+// Mcp-Session-Id), the router re-initializes and retries once; a
+// caller-supplied session that is rejected is reported as-is (see
+// sendPost). Every terminal failure increments the per-server
 // upstream-error metric.
 func (u *upstreamRouter) post(ctx context.Context, req rpcRequest, callerSession string, stream bool) (upstreamResponse, error) {
 	resp, err := u.sendPost(ctx, req, callerSession, stream)
@@ -303,7 +338,14 @@ func (u *upstreamRouter) sendPost(ctx context.Context, req rpcRequest, callerSes
 		return upstreamResponse{}, err
 	}
 	resp, err := u.send(ctx, req, callerSession, stream)
-	if errors.Is(err, errExpiredSession) {
+	if errors.Is(err, errExpiredSession) && callerSession == "" {
+		// Only the gateway's own session triggers re-initialization.
+		// When the caller supplied the session id, the 404 rejects
+		// *their* (stale/bogus) session: tearing down the shared
+		// gateway-side session used by every header-less caller — and
+		// retrying with the same doomed caller session — would be both
+		// disruptive and futile, so the 404-derived error is returned
+		// as-is.
 		u.mu.Lock()
 		u.initialized = false
 		u.sessionID = ""

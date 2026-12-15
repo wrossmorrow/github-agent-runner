@@ -1,6 +1,10 @@
 package mcp
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"strings"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
 
 // Prometheus metrics for the tool-call path. They register on the
 // default registry, which is what the operational listener serves at
@@ -40,4 +44,36 @@ var (
 
 func init() {
 	prometheus.MustRegister(toolCallsTotal, toolCallDurationSeconds, upstreamErrorsTotal)
+}
+
+// maxMetricLabelLen caps a Prometheus label value so a long name
+// cannot bloat the registry.
+const maxMetricLabelLen = 64
+
+// metricLabel bounds a value for use as a Prometheus label value:
+// empty → "unknown", characters outside a safe set (alphanumerics plus
+// "_.-:") collapse to "_", and the result is truncated to
+// maxMetricLabelLen bytes. Only names validated against configuration
+// or the upstream tools list should reach the metrics registry; this
+// is the last line of defense against caller-controlled strings.
+func metricLabel(v string) string {
+	if v == "" {
+		return "unknown"
+	}
+	if len(v) > maxMetricLabelLen {
+		v = v[:maxMetricLabelLen]
+	}
+	var b strings.Builder
+	b.Grow(len(v))
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '_', c == '-', c == '.', c == ':':
+			b.WriteByte(c)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
 }
