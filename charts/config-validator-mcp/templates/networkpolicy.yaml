@@ -2,12 +2,18 @@
 NetworkPolicy, mirroring deploy/networkpolicy.yaml — the air-gap
 enforcement layer:
 
-- Ingress: TCP 8080 ONLY from agentrunner-managed runner pods
-  (`app.kubernetes.io/managed-by: agentrunner`, the label pkg/render stamps
-  on runner pods) running in namespaces labeled with
-  peerNamespaceLabelKey/peerNamespaceLabelValue (the podSelector +
-  namespaceSelector PAIR — a bare podSelector would only match pods in this
-  namespace, so the runner namespaces must be opted in with that label).
+- Ingress: TCP 8080 ONLY, from one of two mutually exclusive shapes:
+  1. Default (gatewayIngress unset): agentrunner-managed runner pods
+     (`app.kubernetes.io/managed-by: agentrunner`, the label pkg/render
+     stamps on runner pods) running in namespaces labeled with
+     peerNamespaceLabelKey/peerNamespaceLabelValue (the podSelector +
+     namespaceSelector PAIR — a bare podSelector would only match pods in
+     this namespace, so the runner namespaces must be opted in with that
+     label).
+  2. Gateway-exclusive (gatewayIngress.namespaceSelector AND
+     gatewayIngress.podSelector both non-empty): only the mcp-gateway pods
+     selected by those labels may reach :8080 — the default runner-pod rule
+     is replaced. Setting only one of the two fails the render.
   :9090 health/metrics stays default-denied (node-local kubelet probes are
   exempted by standard CNIs).
 - Egress: `egress: []` — strictly ZERO outbound. The image is fully
@@ -15,8 +21,19 @@ enforcement layer:
   runs ever needs DNS, the Kubernetes API, or the internet. Egress is NOT
   parameterized: do not add DNS or any other egress rule.
 */}}
-{{- $peerKey := required "peerNamespaceLabelKey is required (label each runner namespace with it)" .Values.peerNamespaceLabelKey }}
-{{- $peerValue := required "peerNamespaceLabelValue is required" .Values.peerNamespaceLabelValue }}
+{{- $gwNsSel := .Values.gatewayIngress.namespaceSelector | default dict }}
+{{- $gwPodSel := .Values.gatewayIngress.podSelector | default dict }}
+{{- if or (and $gwNsSel (not $gwPodSel)) (and $gwPodSel (not $gwNsSel)) }}
+{{- fail "gatewayIngress.namespaceSelector and gatewayIngress.podSelector must be set together (both or neither)" }}
+{{- end }}
+{{- $gatewayOnly := and $gwNsSel $gwPodSel }}
+{{- $peerKey := .Values.peerNamespaceLabelKey }}
+{{- $peerValue := .Values.peerNamespaceLabelValue }}
+{{- if not $gatewayOnly }}
+{{- /* Default shape: the peer-namespace label pair is required. */}}
+{{- $peerKey = required "peerNamespaceLabelKey is required (label each runner namespace with it)" .Values.peerNamespaceLabelKey }}
+{{- $peerValue = required "peerNamespaceLabelValue is required" .Values.peerNamespaceLabelValue }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -32,8 +49,26 @@ spec:
     - Ingress
     - Egress
   ingress:
-    # Only agentrunner-managed runner pods may reach the MCP endpoint.
+    # Only the selected peers may reach the MCP endpoint.
     # :9090 is intentionally not admitted anywhere.
+    {{- if $gatewayOnly }}
+    # Gateway-exclusive mode: exclusively mcp-gateway pods (both
+    # selectors supplied by the operator; e.g. namespaceSelector
+    # kubernetes.io/metadata.name: mcp-gateway + the gateway's pod labels).
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- toYaml $gwPodSel | nindent 14 }}
+          namespaceSelector:
+            matchLabels:
+              {{- toYaml $gwNsSel | nindent 14 }}
+      ports:
+        # Follows listenAddr so a non-default MCP port stays admitted here
+        # instead of being silently denied by the policy.
+        - port: {{ include "config-validator-mcp.mcpPort" . }}
+          protocol: TCP
+    {{- else }}
+    # Only agentrunner-managed runner pods may reach the MCP endpoint.
     # podSelector alone matches pods only in this namespace, so pair it with
     # a namespaceSelector: label each namespace that runs
     # AgenticRunnerDeployment runners:
@@ -50,6 +85,7 @@ spec:
         # instead of being silently denied by the policy.
         - port: {{ include "config-validator-mcp.mcpPort" . }}
           protocol: TCP
+    {{- end }}
   # Strictly zero outbound: air-gapped by design. Do NOT add DNS or any
   # other egress rule — the server and its baked-in validator binaries
   # never need the network.

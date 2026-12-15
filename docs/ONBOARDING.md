@@ -192,8 +192,19 @@ Create the toolchain and deployment manifests (namespaced):
 - [ ] Deployments:
   - [ ] **Read-only reviewer** (this checklist's default) — `mode: read-only` (suggest)
   - [ ] **Write-branch author** — `mode: write-branch`, `model: <reasoning-model>`, `limits.maxTokens: 32768`, `limits.maxDuration: 15m`
-  - [ ] (Optional) **MCP-bot** — `spec.agent.mcpServerRefs: [name-of-armcp]`
+  - [ ] (Optional) **MCP-bot** — `spec.agent.mcpServerRefs: [name-of-armcp]` (or inline `spec.agent.mcpServers[]`; both shapes accept `projectedToken: {audience}` — a kubelet-projected ServiceAccount token — instead of `authSecretRef`: mutually exclusive with `authSecretRef`, `expirationSeconds` must be 0 (3600s default) or 600–86400, and each deployment should carry its own `spec.runner.serviceAccountName` or doctor WARNs on the shared-SA caveat)
   - [ ] (Optional) **Session-sink** — `spec.agent.sessionSink: {endpoint, authSecretRef}` (or `projectedToken: {audience}`)
+  - [ ] (Optional) **In-cluster MCP gateway** — route all runner MCP traffic through the `addons/mcp-gateway` add-on
+    ([`charts/agentrunner-mcp-gateway`](../charts/agentrunner-mcp-gateway/README.md)): give each deployment its own
+    `spec.runner.serviceAccountName` (the gateway's ACL identity is the projected SA — a shared `default` SA collapses
+    per-deployment ACLs and doctor WARNs), then point an `AgenticRunnerMCPServer` (or inline `mcpServers[]`) at the
+    gateway Service with `projectedToken: {audience: agentrunner-mcp-gateway}`. The gateway authenticates callers via
+    cached `TokenReview`, filters `tools/list` per `(namespace, serviceAccount)` ACL globs, gates `requireGrantTools`
+    behind approvable `ToolGrant` CRs, and emits a structured audit record per `tools/call`. Architecture details:
+    [ARCHITECTURE.md](ARCHITECTURE.md#mcp-gateway-optional). Static `authSecretRef` auth stays fully supported.
+    Operators running this alongside config-validator-mcp can lock that chart's NetworkPolicy ingress down to the
+    gateway pods via `gatewayIngress.{namespaceSelector,podSelector}` in
+    [`charts/config-validator-mcp`](../charts/config-validator-mcp/README.md).
   - [ ] (Optional) **Shared build cache** — create an `AgenticRunnerBuildCache` (examples: [build-cache-pvc.yaml](../examples/build-cache-pvc.yaml) for controller-managed or BYO RWX PVC, [build-cache-hostpath.yaml](../examples/build-cache-hostpath.yaml) for dedicated single-tenant/kind node pools) and set `spec.buildCacheRef.name` on your `AgenticRunnerDeployment` to persist `/home/runner/_work/_cache` across ephemeral runner pods (without any GitHub Actions cache API calls or `actions: write` grants; controller-managed PVCs are created once — resize/recreate the PVC directly if growing storage, and avoid `hostPath` in shared multi-tenant clusters).
 
 ## 6a. Dynamic egress mode (optional)

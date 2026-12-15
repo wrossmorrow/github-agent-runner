@@ -578,7 +578,7 @@ ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
 | `spec.runner.runnerScaleSetName` | yes | — | ARC runner scale-set name; the caller workflow uses it as `runs-on:`. |
 | `spec.runner.minRunners` / `maxRunners` | no | 0 / 0 (no schema defaults; unset renders as 0) | Autoscaling bounds. |
 | `spec.runner.runnerImage` | no | stock `actions-runner` | Override for the stock container; usually left empty. |
-| `spec.runner.serviceAccountName` | no | — | Dedicated SA for the pod. |
+| `spec.runner.serviceAccountName` | no | — | Dedicated SA for the pod. **Recommended: give every deployment its own SA** when any `projectedToken` auth is in play — projected tokens identify the pod's ServiceAccount, so deployments sharing `default` are indistinguishable to the upstream and per-deployment identity/ACL collapses to one shared principal (`agentrunner-doctor` WARNs as `k8s.projected_token.shared_service_account`). |
 | `spec.toolchainRef.name` | yes | — | Name of an `AgenticRunnerToolchain`. |
 | `spec.buildCacheRef` | no | — | Optional `AgenticRunnerBuildCache` reference (`name`, optional `subPath`, optional `readOnly` override) mounted at `/home/runner/_work/_cache` on `agent`. |
 | `spec.agent.harness` | no | `pi` | Agent harness (pi). |
@@ -588,6 +588,7 @@ ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
 | `spec.agent.allowedModels` | no | `[]` | Overrideable model allowlist passed to the harness (supports per-run overrides). |
 | `spec.agent.gateway.endpoint` | yes | — | Model gateway endpoint (OpenAI-compatible). |
 | `spec.agent.gateway.authSecretRef.name` | no | — | Secret carrying the gateway bearer token (required only for gateways that require auth). EGR-14a: the Secret is mounted read-only into the `envoy` sidecar only — Envoy's `credential_injector` adds the bearer at the loopback credential proxy (`http://127.0.0.1:10001/gateway/...`), which the agent's gateway endpoint is rewritten to; no `AGENT_GATEWAY_TOKEN` env ever reaches `agent`. |
+| `spec.agent.gateway.projectedToken` | no | — | Alternative to `authSecretRef` (mutually exclusive with it): authenticate the gateway with a kubelet-projected ServiceAccount token instead of a static Secret. `audience` required (non-empty, no whitespace); `expirationSeconds` must be 0 (3600s default at render time) or within [600, 86400]. The token rides the same :10001 credential proxy as an `authSecretRef` bearer. See [MCP Gateway (optional)](#mcp-gateway-optional) for the per-deployment SA caveat. |
 | `spec.agent.limits` | no | — | `maxTurns`, `maxDuration` (e.g. `15m`), `maxCostUsd`, `contextWindow`, `maxTokens`, `maxTransportRetries`. |
 | `spec.agent.protectedBranches` | no | `[main, master, HEAD]` | Branches the agent must never push to in `write-branch` mode. |
 | `spec.agent.mcpServerRefs` | no | `[]` | Names of `AgenticRunnerMCPServer` resources (resolved by controller). |
@@ -595,7 +596,7 @@ ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
 | `spec.agent.egress.mode` | no | `static` | Egress enforcement mode: `static` (default; Envoy enforces the merged allowlist in its generated route config — no external dependency) or `dynamic` (Envoy + decision-point sidecar pair; requires the external proctor + `EgressGrant` CRD — see [Egress modes](#egress-modes)). |
 | `spec.agent.egress.backend` | no | — | **Deprecated** (EGR-00). `envoy` is an alias for `mode: dynamic`; `squid` is rejected (Squid was removed). |
 | `spec.agent.egress.extProcUnixSocket` | no | `true` | Selects the Envoy ↔ decision-point ext_proc transport: default (unset) is the pod-private Unix-socket (`/var/run/decision-point/extproc.sock`); only an explicit `false` opts back into the legacy loopback TCP `127.0.0.1:8443` listener. Any explicit value requires dynamic mode (static renders are rejected). See [Egress modes](#egress-modes). |
-| `spec.agent.sessionSink` | no | — | Fail-open session transcript archival (`endpoint` + `authSecretRef`). |
+| `spec.agent.sessionSink` | no | — | Fail-open session transcript archival (`endpoint` + `authSecretRef`, or `projectedToken` — same `audience`/`expirationSeconds` semantics and `authSecretRef` mutual exclusion as the gateway row above). |
 | `spec.agent.runAuthSecretRef` | no | `key: token` | Optional shared bearer token (`name` + `key`; `key` defaults to `token` when omitted) that `agentrunnerd` requires on `POST /run` / `POST /review` (`AGENTRUNNER_RUN_TOKEN_FILE`, mounted read-only into `agent` and `runner`; the composite action presents it automatically). When unset, the endpoints rely on the `127.0.0.1` bind and the pod network boundary. |
 | `spec.agent.systemPromptRef` | no | — | `configMapName` + `key` for the base prompt (e.g. `00-base.md`). |
 | `spec.agent.agentsMd` | no | — | Extra AGENTS.md-style instructions appended as `20-deployment.md`. |
@@ -614,6 +615,7 @@ Deployments either by name (`mcpServerRefs`) or inline (`mcpServers[]`).
 | `spec.command` | one of `url`/`command` | — | Local subprocess command (e.g. `npx`). |
 | `spec.args` / `spec.headers` | no | — | Extra subprocess args; per-request headers. |
 | `spec.authSecretRef` | no | — | Secret carrying the bearer token for the MCP server (EGR-14a: mounted read-only into `envoy` only; bearer injected by Envoy `credential_injector` at `http://127.0.0.1:10001/mcp/<name>/...`, the URL rewritten into `config.json`; no `AGENTRUNNER_MCP_TOKEN_<NAME>` env reaches `agent`). |
+| `spec.projectedToken` | no | — | Alternative to `authSecretRef` (mutually exclusive; valid only with `url`): authenticate the MCP endpoint with a kubelet-projected ServiceAccount token — `audience` required, `expirationSeconds` 0 (3600s default) or [600, 86400]. The token rides the same :10001 credential proxy (`http://127.0.0.1:10001/mcp/<name>/...`). Inline `spec.agent.mcpServers[]` entries share this exact shape, as do deployments' `spec.agent.gateway` / `spec.agent.sessionSink` (`projectedToken` is fully supported on all three; static `authSecretRef` remains fully supported everywhere). Give each deployment its own `spec.runner.serviceAccountName` — see `k8s.projected_token.shared_service_account` in [MCP Gateway (optional)](#mcp-gateway-optional). |
 | `spec.egressAllowlist` | no | — | Extra egress hosts for the Envoy allowlist/NetworkPolicy (e.g. the MCP host). |
 | `spec.agentsMd` | no | — | MCP-server-specific `18-mcp-<name>.md` prompt guidance. |
 
@@ -646,6 +648,50 @@ lock contention and small-file NFS latency across concurrent pods.
 | `spec.remote.http.authScheme` | no | `bearer` | Authorization header scheme injected by Envoy when `authSecretRef` is set: `bearer` (`Bearer `), `basic` (`Basic `, for `bazel-remote --htpasswd_file`), or `raw` (no prefix). |
 
 > **Security & lifecycle notes:** Because `hostPath` grants the `agent` sidecar read/write access to an arbitrary directory on the scheduled node, avoid enabling `hostPath` `AgenticRunnerBuildCache` creation (or restrict `AgenticRunnerBuildCache` RBAC and node pools) in multi-tenant clusters — prefer namespace-scoped RWX PVCs instead. For controller-managed PVCs (`spec.persistentVolumeClaim.size`), the PVC is created once and left untouched so storage changes never loop; patch the PVC spec or recreate it if you need to grow capacity.
+
+## MCP Gateway (optional)
+
+All runner MCP traffic can instead route through a single in-cluster MCP gateway add-on
+([`addons/mcp-gateway`](../addons/mcp-gateway/README.md), installable via the
+[`charts/agentrunner-mcp-gateway`](../charts/agentrunner-mcp-gateway/README.md) Helm chart — which also
+ships the `ToolGrant` CRD, `config/crd/toolgrants.yaml`, kept in the chart's `crds/` directory by
+`just sync-chart-crds`): instead of each deployment holding its own static MCP bearer Secret
+(`authSecretRef` — **still fully supported**, see [Token / credential separation](#token--credential-separation)),
+runners present a kubelet-projected ServiceAccount token:
+
+- **Authentication — `TokenReview`, fail closed:** callers present a projected `serviceAccountToken`
+  (audience `agentrunner-mcp-gateway`); every request is verified through a cached Kubernetes
+  `TokenReview` before any routing. A missing, invalid, expired, or denied token never proceeds
+  unauthenticated.
+- **ACL filtering (static rules):** upstream tools are aggregated as `<server>__<tool>`; `tools/list`
+  shows only the tools matching the verified `(namespace, serviceAccount)` caller's ACL globs (no
+  matching rule ⇒ empty list, fail closed) and `tools/call` re-checks the ACL before forwarding.
+- **Dynamic grants (`ToolGrant`):** tools an upstream marks `requireGrantTools` additionally require an
+  approved, in-TTL `ToolGrant` CR (`agentrunner.wrossmorrow.org/v1alpha1`). A denied call records a
+  pending `ToolGrant` carrying the caller's provenance (`system:serviceaccount:<ns>:<sa>` plus the pod)
+  so a human can find and approve it.
+- **Audit/telemetry:** every `tools/call` (allowed or denied) emits a structured JSON audit record
+  (timestamp, namespace, service account, server, tool, verdict). The caller's `Authorization` header
+  is never forwarded upstream — the gateway strips it and injects the per-upstream credential it
+  holds itself.
+
+Runners wire it up like any other MCP server: an `AgenticRunnerMCPServer` (or inline
+`spec.agent.mcpServers[]`) with `url` at the gateway Service and
+`projectedToken: {audience: agentrunner-mcp-gateway}` instead of `authSecretRef`. Operator checks:
+
+- **Per-deployment ServiceAccount:** the caller identity is the pod's ServiceAccount, so give every
+  deployment its own `spec.runner.serviceAccountName`. A shared `default` SA makes all deployments
+  indistinguishable to the gateway (and to any audience-verifying upstream), collapsing per-deployment
+  ACLs to one principal — `agentrunner-doctor` WARNs on this as
+  `k8s.projected_token.shared_service_account`.
+- **Validator lockdown:** when every runner routes MCP traffic through the gateway, the
+  [`charts/config-validator-mcp`](../charts/config-validator-mcp/README.md) chart's optional
+  `gatewayIngress.{namespaceSelector,podSelector}` values restrict config-validator-mcp's NetworkPolicy
+  ingress exclusively to the gateway's namespace/pods (unset = unchanged default behavior).
+
+`projectedToken` is an alternative to static `authSecretRef` on all three credentialed endpoint types
+(gateway, session sink, MCP servers), not a deprecation of it: `authSecretRef` remains the supported
+path for external gateways/sinks/MCP hosts without a projected-token trust relationship.
 
 ## v0.0.x → v0.1.0 CRD migration steps
 
