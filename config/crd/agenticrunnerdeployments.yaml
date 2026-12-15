@@ -121,6 +121,12 @@ spec:
                     gateway:
                       type: object
                       required: [endpoint]
+                      # Admission parity with validateProjectedTokenAuth: an object
+                      # carrying both authSecretRef and projectedToken is rejected
+                      # here instead of failing later at reconcile/render time.
+                      x-kubernetes-validations:
+                        - rule: "!(has(self.authSecretRef) && has(self.projectedToken))"
+                          message: authSecretRef and projectedToken are mutually exclusive
                       properties:
                         endpoint:
                           type: string
@@ -146,7 +152,7 @@ spec:
                             # The audience rule closes the admission-vs-Go-validation gap for
                             # audience: minLength: 1 below rejects "" and this rule rejects any
                             # embedded whitespace, mirroring validateProjectedTokenAuth.
-                            - rule: "!self.audience.matches('^[^ \\t\\n\\r]+$')"
+                            - rule: "self.audience.matches('^[^ \\t\\n\\r]+$')"
                               message: audience must be non-empty and must not contain whitespace
                           properties:
                             audience:
@@ -202,6 +208,12 @@ spec:
                     sessionSink:
                       type: object
                       required: [endpoint]
+                      # Admission parity with validateProjectedTokenAuth: an object
+                      # carrying both authSecretRef and projectedToken is rejected
+                      # here instead of failing later at reconcile/render time.
+                      x-kubernetes-validations:
+                        - rule: "!(has(self.authSecretRef) && has(self.projectedToken))"
+                          message: authSecretRef and projectedToken are mutually exclusive
                       properties:
                         endpoint:
                           type: string
@@ -237,7 +249,7 @@ spec:
                             # The audience rule closes the admission-vs-Go-validation gap for
                             # audience: minLength: 1 below rejects "" and this rule rejects any
                             # embedded whitespace, mirroring validateProjectedTokenAuth.
-                            - rule: "!self.audience.matches('^[^ \\t\\n\\r]+$')"
+                            - rule: "self.audience.matches('^[^ \\t\\n\\r]+$')"
                               message: audience must be non-empty and must not contain whitespace
                           properties:
                             audience:
@@ -260,6 +272,12 @@ spec:
                       items:
                         type: object
                         required: [name]
+                        # Admission parity with validateProjectedTokenAuth: an object
+                        # carrying both authSecretRef and projectedToken is rejected
+                        # here instead of failing later at reconcile/render time.
+                        x-kubernetes-validations:
+                          - rule: "!(has(self.authSecretRef) && has(self.projectedToken))"
+                            message: authSecretRef and projectedToken are mutually exclusive
                         properties:
                           name:
                             type: string
@@ -297,7 +315,7 @@ spec:
                               # The audience rule closes the admission-vs-Go-validation gap for
                               # audience: minLength: 1 below rejects "" and this rule rejects any
                               # embedded whitespace, mirroring validateProjectedTokenAuth.
-                              - rule: "!self.audience.matches('^[^ \\t\\n\\r]+$')"
+                              - rule: "self.audience.matches('^[^ \\t\\n\\r]+$')"
                                 message: audience must be non-empty and must not contain whitespace
                             properties:
                               audience:

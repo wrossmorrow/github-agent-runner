@@ -3,6 +3,7 @@ package v1alpha1
 import (
 	"bytes"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -279,10 +280,40 @@ func TestProjectedTokenCRDSchemaParity(t *testing.T) {
 		} else if msg, _ := expRule["message"].(string); !strings.Contains(msg, "600 and 86400") {
 			t.Errorf("projectedToken at %v: rule message = %v, want it to mention the 600 and 86400 bounds", trail, expRule["message"])
 		}
-		wantAudRule := "!self.audience.matches('^[^ \\t\\n\\r]+$')"
+		// The rule must evaluate TRUE for a clean audience: an
+		// x-kubernetes-validations rule that evaluates false is an
+		// admission failure, so the matches() check must NOT be negated
+		// (TestProjectedTokenAudienceRuleSemantics pins the polarity).
+		wantAudRule := "self.audience.matches('^[^ \\t\\n\\r]+$')"
 		if _, ok := rules[wantAudRule]; !ok {
 			t.Errorf("projectedToken at %v: missing audience rule %q (got %v)", trail, wantAudRule, rules)
 		}
+	}
+
+	// The mutual-exclusion rule on the parent object closes the
+	// admission-vs-Go-validation parity gap for the authSecretRef /
+	// projectedToken pair: validateProjectedTokenAuth rejects an object
+	// carrying both, and render would resolve authSecretRef as the
+	// winner, so admitting such an object would produce a perpetual
+	// reconcile error instead of an admission failure.
+	checkMutualExclusion := func(t *testing.T, parent any, trail string) {
+		t.Helper()
+		parentMap, ok := parent.(map[string]any)
+		if !ok {
+			t.Fatalf("missing parent schema object at %s", trail)
+		}
+		vals, _ := parentMap["x-kubernetes-validations"].([]any)
+		want := "!(has(self.authSecretRef) && has(self.projectedToken))"
+		for _, v := range vals {
+			rule, _ := v.(map[string]any)
+			if rule["rule"] == want {
+				if msg, _ := rule["message"].(string); !strings.Contains(msg, "mutually exclusive") {
+					t.Errorf("%s: mutual-exclusion rule message = %v, want it to mention mutual exclusion", trail, rule["message"])
+				}
+				return
+			}
+		}
+		t.Errorf("%s: missing mutual-exclusion rule %q (got %v)", trail, want, parentMap["x-kubernetes-validations"])
 	}
 
 	for _, path := range crdPaths {
@@ -293,12 +324,84 @@ func TestProjectedTokenCRDSchemaParity(t *testing.T) {
 			}
 			if !strings.Contains(path, "deployments") {
 				checkSchema(t, crd, "spec", "properties", "projectedToken")
+				ver := crd["spec"].(map[string]any)["versions"].([]any)[0].(map[string]any)
+				checkMutualExclusion(t, dig(ver["schema"], "openAPIV3Schema", "properties", "spec"), "MCPServer spec")
 			}
 			if strings.Contains(path, "deployments") {
 				checkSchema(t, crd, "spec", "properties", "agent", "properties", "gateway", "properties", "projectedToken")
 				checkSchema(t, crd, "spec", "properties", "agent", "properties", "sessionSink", "properties", "projectedToken")
 				checkSchema(t, crd, "spec", "properties", "agent", "properties", "mcpServers", "items", "properties", "projectedToken")
+				ver := crd["spec"].(map[string]any)["versions"].([]any)[0].(map[string]any)
+				agent := dig(ver["schema"], "openAPIV3Schema", "properties", "spec", "properties", "agent", "properties")
+				checkMutualExclusion(t, dig(agent, "gateway"), "agent.gateway")
+				checkMutualExclusion(t, dig(agent, "sessionSink"), "agent.sessionSink")
+				checkMutualExclusion(t, dig(agent, "mcpServers", "items"), "agent.mcpServers items")
 			}
 		})
+	}
+}
+
+// TestProjectedTokenAudienceRuleSemantics pins the polarity of the audience
+// CEL rule in the CRDs: x-kubernetes-validations rules must evaluate TRUE for
+// the object to be admitted, so the matches() check must NOT be negated. An
+// inverted "!self.audience.matches(...)" rule rejects every clean audience
+// and admits whitespace-bearing ones. This test extracts the rule text from
+// the CRD schema, mirrors CEL's matches() with Go's regexp engine, and
+// asserts that clean audiences satisfy the rule's regex while
+// whitespace-bearing (or empty) audiences fail it.
+func TestProjectedTokenAudienceRuleSemantics(t *testing.T) {
+	data, err := os.ReadFile("../../config/crd/agenticrunnerdeployments.yaml")
+	if err != nil {
+		t.Fatalf("read CRD: %v", err)
+	}
+	var crd map[string]any
+	if err := yaml.Unmarshal(data, &crd); err != nil {
+		t.Fatalf("unmarshal CRD: %v", err)
+	}
+	ver := crd["spec"].(map[string]any)["versions"].([]any)[0].(map[string]any)
+	pt, ok := dig(ver["schema"], "openAPIV3Schema", "properties", "spec", "properties", "agent", "properties", "gateway", "properties", "projectedToken").(map[string]any)
+	if !ok {
+		t.Fatal("CRD missing projectedToken schema under agent.gateway")
+	}
+	rules, _ := pt["x-kubernetes-validations"].([]any)
+	var ruleStr string
+	for _, v := range rules {
+		rule, _ := v.(map[string]any)
+		rs, _ := rule["rule"].(string)
+		if strings.Contains(rs, "matches(") {
+			ruleStr = rs
+		}
+	}
+	// A negated rule here would admit exactly the wrong audiences.
+	want := "self.audience.matches('^[^ \\t\\n\\r]+$')"
+	if ruleStr != want {
+		t.Fatalf("audience rule = %q, want %q (rule must not be negated: CEL rules admit when true)", ruleStr, want)
+	}
+	const prefix = "matches('"
+	idx := strings.Index(ruleStr, prefix)
+	if idx < 0 {
+		t.Fatalf("rule %q has no matches() call", ruleStr)
+	}
+	// CEL matches() semantics == Go regexp semantics for this pattern.
+	re, err := regexp.Compile(ruleStr[idx+len(prefix) : len(ruleStr)-2])
+	if err != nil {
+		t.Fatalf("compile audience regex: %v", err)
+	}
+	cases := []struct {
+		audience     string
+		wantAdmitted bool
+	}{
+		{"kubernetes", true},
+		{"https://mcp.example.com", true},
+		{"has space", false},
+		{"tab\there", false},
+		{"new\nline", false},
+		{"carriage\rreturn", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := re.MatchString(tc.audience); got != tc.wantAdmitted {
+			t.Errorf("audience %q: rule admitted = %v, want %v", tc.audience, got, tc.wantAdmitted)
+		}
 	}
 }

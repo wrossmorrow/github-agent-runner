@@ -23,6 +23,12 @@ spec:
           properties:
             spec:
               type: object
+              # Admission parity with validateProjectedTokenAuth: an object
+              # carrying both authSecretRef and projectedToken is rejected
+              # here instead of failing later at reconcile/render time.
+              x-kubernetes-validations:
+                - rule: "!(has(self.authSecretRef) && has(self.projectedToken))"
+                  message: authSecretRef and projectedToken are mutually exclusive
               properties:
                 url:
                   type: string
@@ -58,7 +64,7 @@ spec:
                     # The audience rule closes the admission-vs-Go-validation gap for
                     # audience: minLength: 1 below rejects "" and this rule rejects any
                     # embedded whitespace, mirroring validateProjectedTokenAuth.
-                    - rule: "!self.audience.matches('^[^ \\t\\n\\r]+$')"
+                    - rule: "self.audience.matches('^[^ \\t\\n\\r]+$')"
                       message: audience must be non-empty and must not contain whitespace
                   properties:
                     audience:
