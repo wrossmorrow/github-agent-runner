@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,7 +22,9 @@ import (
 //
 // Upstream credentials (config.AuthFile/AuthScheme) are not applied at
 // this stage: requests go out with no Authorization header, and the
-// caller's token is never forwarded upstream.
+// caller's token is never forwarded upstream. NewServerWithTTL logs a
+// startup warning for every upstream with credentials configured so
+// the gap is never silent.
 type upstreamRouter struct {
 	cfg    config.Upstream
 	client *http.Client
@@ -44,10 +47,21 @@ func newUpstreamRouter(cfg config.Upstream, ttl time.Duration, now func() time.T
 		// A per-upstream client bounds each request by the configured
 		// (or default) timeout; there is no shared connection pool, so
 		// one slow upstream cannot occupy another's capacity.
-		cfg:    cfg,
-		client: &http.Client{Timeout: cfg.TimeoutOrDefault()},
-		ttl:    ttl,
-		now:    now,
+		//
+		// Redirects are never followed: the gateway↔upstream leg is
+		// pinned to the configured URL. Following a 307/308 would
+		// re-POST the caller's tool arguments to the redirect target,
+		// and a 301/302 would silently flip POST to GET. A redirect
+		// status is reported as an ordinary (failing) upstream status.
+		cfg: cfg,
+		client: &http.Client{
+			Timeout: cfg.TimeoutOrDefault(),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		ttl: ttl,
+		now: now,
 	}
 }
 
@@ -101,8 +115,9 @@ func (u *upstreamRouter) hasTool(ctx context.Context, tool string) (bool, error)
 
 // callTool forwards a tools/call to the upstream with the tool name
 // rewritten to the bare upstream name and no caller credentials, and
-// returns the upstream's raw JSON-RPC response body plus its content
-// type for verbatim proxying.
+// returns the upstream's JSON-RPC response body (already unwrapped
+// from an SSE frame when the upstream answered with text/event-stream)
+// plus its content type for verbatim proxying.
 func (u *upstreamRouter) callTool(ctx context.Context, req rpcRequest, bareName string, arguments json.RawMessage) ([]byte, string, error) {
 	fwd := rpcRequest{
 		JSONRPC: jsonRPCVersion,
@@ -110,16 +125,16 @@ func (u *upstreamRouter) callTool(ctx context.Context, req rpcRequest, bareName 
 		Method:  methodToolsCall,
 		Params:  mustMarshal(callParams{Name: bareName, Arguments: arguments}),
 	}
-	body, err := u.post(ctx, fwd)
+	body, contentType, err := u.post(ctx, fwd)
 	if err != nil {
 		return nil, "", err
 	}
-	return body, "application/json", nil
+	return body, contentType, nil
 }
 
 // fetchTools performs a tools/list round trip against the upstream.
 func (u *upstreamRouter) fetchTools(ctx context.Context) ([]toolDef, error) {
-	body, err := u.post(ctx, rpcRequest{JSONRPC: jsonRPCVersion, ID: json.RawMessage(`0`), Method: methodToolsList})
+	body, _, err := u.post(ctx, rpcRequest{JSONRPC: jsonRPCVersion, ID: json.RawMessage(`0`), Method: methodToolsList})
 	if err != nil {
 		return nil, err
 	}
@@ -139,17 +154,25 @@ func (u *upstreamRouter) fetchTools(ctx context.Context) ([]toolDef, error) {
 	return result.Tools, nil
 }
 
-// post sends one JSON-RPC request to the upstream endpoint. The
-// response body is bounded by MaxRequestBody: an upstream cannot
-// stream an unbounded reply into gateway memory.
-func (u *upstreamRouter) post(ctx context.Context, req rpcRequest) ([]byte, error) {
+// post sends one JSON-RPC request to the upstream endpoint and returns
+// the upstream's JSON-RPC response body plus its content type.
+//
+// The response body is bounded by MaxRequestBody (read one byte past
+// the limit and failing explicitly on overflow, so truncation can
+// never be mistaken for a complete response). Only JSON and SSE
+// responses are accepted: the request advertises both (major MCP SDKs
+// answer with text/event-stream by default), so an SSE body is parsed
+// for its JSON-RPC data frame; any other content type (an HTML error
+// page, plain text, ...) is a clear error rather than a silently
+// mislabeled response.
+func (u *upstreamRouter) post(ctx context.Context, req rpcRequest) ([]byte, string, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
-		return nil, fmt.Errorf("upstream %q: marshal request: %w", u.cfg.Name, err)
+		return nil, "", fmt.Errorf("upstream %q: marshal request: %w", u.cfg.Name, err)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u.cfg.URL, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("upstream %q: build request: %w", u.cfg.Name, err)
+		return nil, "", fmt.Errorf("upstream %q: build request: %w", u.cfg.Name, err)
 	}
 	// Deliberately constructed from scratch: the caller's headers
 	// (notably Authorization) are never copied onto this request, so
@@ -159,17 +182,99 @@ func (u *upstreamRouter) post(ctx context.Context, req rpcRequest) ([]byte, erro
 
 	httpResp, err := u.client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
+		return nil, "", fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
 	}
 	defer httpResp.Body.Close()
-	respBody, err := io.ReadAll(io.LimitReader(httpResp.Body, MaxRequestBody))
+	respBody, err := readBoundedBody(httpResp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("upstream %q: read response: %w", u.cfg.Name, err)
+		return nil, "", fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode > 299 {
-		return nil, fmt.Errorf("upstream %q: status %d", u.cfg.Name, httpResp.StatusCode)
+		return nil, "", fmt.Errorf("upstream %q: status %d", u.cfg.Name, httpResp.StatusCode)
 	}
-	return respBody, nil
+	switch mediaType(httpResp.Header.Get("Content-Type")) {
+	case "application/json":
+		return respBody, "application/json", nil
+	case "text/event-stream":
+		msg, err := extractSSEResponse(respBody)
+		if err != nil {
+			return nil, "", fmt.Errorf("upstream %q: %w", u.cfg.Name, err)
+		}
+		// The unwrapped JSON-RPC message is proxied as JSON.
+		return msg, "application/json", nil
+	default:
+		return nil, "", fmt.Errorf("upstream %q: unsupported content type %q (want application/json or text/event-stream)",
+			u.cfg.Name, httpResp.Header.Get("Content-Type"))
+	}
+}
+
+// readBoundedBody reads an upstream response body with a hard
+// MaxRequestBody bound, erroring explicitly when the body exceeds it
+// (io.LimitReader alone would silently truncate).
+func readBoundedBody(r io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, MaxRequestBody+1))
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if len(body) > MaxRequestBody {
+		return nil, fmt.Errorf("response exceeds %d bytes", MaxRequestBody)
+	}
+	return body, nil
+}
+
+// mediaType strips parameters from a Content-Type header value
+// ("application/json; charset=utf-8" → "application/json").
+func mediaType(contentType string) string {
+	if i := strings.Index(contentType, ";"); i >= 0 {
+		contentType = contentType[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(contentType))
+}
+
+// extractSSEResponse parses a text/event-stream body and returns the
+// JSON-RPC response carried in its first `data:` frame. The stream may
+// interleave other events (notifications, keep-alive comments); frames
+// are scanned until one whose payload parses as a JSON-RPC 2.0 response
+// (a non-empty result or error object). The scan is bounded: post()
+// already capped the body at MaxRequestBody.
+func extractSSEResponse(body []byte) (json.RawMessage, error) {
+	var data []string
+	flush := func() (json.RawMessage, bool) {
+		if len(data) == 0 {
+			return nil, false
+		}
+		payload := []byte(strings.Join(data, "\n"))
+		data = nil
+		var resp rpcResponse
+		if err := json.Unmarshal(payload, &resp); err != nil {
+			return nil, false
+		}
+		if resp.Result == nil && resp.Error == nil {
+			// A notification or request, not a response: keep scanning.
+			return nil, false
+		}
+		return payload, true
+	}
+	for _, line := range strings.Split(string(body), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			// Blank line: end of event.
+			if msg, ok := flush(); ok {
+				return msg, nil
+			}
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			// event:, id:, retry:, and comment (:) lines are irrelevant
+			// for a single response-bearing event.
+			continue
+		}
+		data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+	}
+	if msg, ok := flush(); ok {
+		return msg, nil
+	}
+	return nil, fmt.Errorf("text/event-stream body contains no JSON-RPC response frame")
 }
 
 func mustMarshal(v any) json.RawMessage {

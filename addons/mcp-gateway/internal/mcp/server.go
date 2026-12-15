@@ -141,6 +141,16 @@ func NewServer(cfg *config.Config) *Server {
 func NewServerWithTTL(cfg *config.Config, ttl time.Duration) *Server {
 	s := &Server{acl: cfg.ACL, byName: map[string]*upstreamRouter{}}
 	for _, u := range cfg.Upstreams {
+		// Upstream credentials are validated at load time but not yet
+		// applied to outbound requests: warn loudly so an operator who
+		// configures authFile/authScheme is never left believing the
+		// upstream is being authenticated against. (Application lands
+		// in a later issue; until then the upstream sees anonymous
+		// calls.)
+		if u.AuthScheme != config.AuthSchemeNone {
+			slog.Warn("upstream credentials configured but not yet applied; upstream will be called with no Authorization header (upstream auth lands in a later issue)",
+				"server", u.Name, "authScheme", u.AuthScheme)
+		}
 		r := newUpstreamRouter(u, ttl, nil)
 		s.upstreams = append(s.upstreams, r)
 		s.byName[u.Name] = r
@@ -307,7 +317,11 @@ func (s *Server) handleToolsCall(w http.ResponseWriter, ctx context.Context, req
 	}
 	ok, err := up.hasTool(ctx, toolName)
 	if err != nil {
-		writeError(w, http.StatusOK, req.ID, CodeInternalError, "cannot verify tool "+params.Name+": "+err.Error())
+		// Detailed cause (upstream names, dial errors) goes to the
+		// server log only; callers get a generic message so internal
+		// hostnames/ports are never disclosed over the wire.
+		slog.Error("tool verification against upstream failed", "server", serverName, "tool", params.Name, "err", err)
+		writeError(w, http.StatusOK, req.ID, CodeInternalError, "cannot verify tool availability upstream")
 		return
 	}
 	if !ok {
@@ -317,7 +331,8 @@ func (s *Server) handleToolsCall(w http.ResponseWriter, ctx context.Context, req
 
 	body, contentType, err := up.callTool(ctx, req, toolName, params.Arguments)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, req.ID, CodeInternalError, "upstream call failed: "+err.Error())
+		slog.Error("upstream tools/call failed", "server", serverName, "tool", params.Name, "err", err)
+		writeError(w, http.StatusBadGateway, req.ID, CodeInternalError, "upstream call failed")
 		return
 	}
 	// Proxy the upstream response verbatim (same JSON-RPC id, so the
