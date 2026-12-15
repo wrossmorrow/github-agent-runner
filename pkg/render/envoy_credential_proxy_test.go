@@ -184,7 +184,11 @@ func TestCredentialProxyEnvoyOnlyMounts(t *testing.T) {
 	if vol == nil {
 		t.Fatal("pod missing the egress-creds projected volume")
 	}
-	sources := vol["projected"].(K8sObject)["sources"].([]K8sObject)
+	proj := vol["projected"].(K8sObject)
+	if proj["defaultMode"] != 0o444 {
+		t.Fatalf("projected.defaultMode = %v, want 0444 (envoy runs as uid 101)", proj["defaultMode"])
+	}
+	sources := proj["sources"].([]K8sObject)
 	if len(sources) != 3 {
 		t.Fatalf("expected 2 secret sources + 1 configMap source, got %d: %#v", len(sources), sources)
 	}
@@ -193,8 +197,11 @@ func TestCredentialProxyEnvoyOnlyMounts(t *testing.T) {
 		t.Fatalf("unexpected first secret source: %#v", gotGateway)
 	}
 	items := gotGateway["items"].([]K8sObject)
-	if items[0]["key"] != "api-key" || items[0]["path"] != "gateway-token" || gotGateway["defaultMode"] != 0o444 {
+	if items[0]["key"] != "api-key" || items[0]["path"] != "gateway-token" {
 		t.Fatalf("unexpected gateway secret projection: %#v", gotGateway)
+	}
+	if _, has := gotGateway["defaultMode"]; has {
+		t.Fatalf("SecretProjection must not carry defaultMode (invalid core/v1 field; set on projected): %#v", gotGateway)
 	}
 	docs := sources[1]["secret"].(K8sObject)
 	if docs["name"] != "docs-mcp-secret" || docs["items"].([]K8sObject)[0]["key"] != "bearer" ||
@@ -835,6 +842,9 @@ func TestCredentialProxyProjectedToken(t *testing.T) {
 		"session-sink-token":      {"session-sink", 7200, "session-sink-token"},
 		"mcp-internal-docs-token": {"docs-mcp", 3600, "mcp-internal-docs-token"},
 	}
+	if vol["projected"].(K8sObject)["defaultMode"] != 0o444 {
+		t.Fatalf("projected.defaultMode = %v, want 0444 (envoy runs as uid 101)", vol["projected"].(K8sObject)["defaultMode"])
+	}
 	for _, src := range sources[:3] {
 		sat, ok := src["serviceAccountToken"].(K8sObject)
 		if !ok {
@@ -858,8 +868,8 @@ func TestCredentialProxyProjectedToken(t *testing.T) {
 		if expiryGot != want.expiry {
 			t.Fatalf("serviceAccountToken %s expirationSeconds = %v, want %d (0 defaults to 3600)", path, sat["expirationSeconds"], want.expiry)
 		}
-		if sat["defaultMode"] != 0o444 {
-			t.Fatalf("serviceAccountToken %s defaultMode = %v, want 0444 (envoy runs as uid 101)", path, sat["defaultMode"])
+		if _, has := sat["defaultMode"]; has {
+			t.Fatalf("serviceAccountToken %s must not carry defaultMode (invalid core/v1 field; set on projected): %#v", path, sat)
 		}
 		delete(wantSAToken, path)
 	}

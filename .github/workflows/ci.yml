@@ -24,6 +24,7 @@ jobs:
       usage_sink: ${{ steps.filter.outputs.usage_sink }}
       egress_gate: ${{ steps.filter.outputs.egress_gate }}
       egress_proctor: ${{ steps.filter.outputs.egress_proctor }}
+      mcp_gateway: ${{ steps.filter.outputs.mcp_gateway }}
       egress_sink: ${{ steps.filter.outputs.egress_sink }}
       config_validator: ${{ steps.filter.outputs.config_validator }}
       egresswire: ${{ steps.filter.outputs.egresswire }}
@@ -46,6 +47,7 @@ jobs:
           usage_sink=false
           egress_gate=false
           egress_proctor=false
+          mcp_gateway=false
           egress_sink=false
           config_validator=false
           egresswire=false
@@ -58,6 +60,7 @@ jobs:
             usage_sink=true
             egress_gate=true
             egress_proctor=true
+            mcp_gateway=true
             egress_sink=true
             config_validator=true
             egresswire=true
@@ -82,6 +85,9 @@ jobs:
             if printf '%s\n' "$changed" | grep -Eq '^addons/egress-proctor/|^justfile$|^\.github/workflows/ci\.yml$'; then
               egress_proctor=true
             fi
+            if printf '%s\n' "$changed" | grep -Eq '^addons/mcp-gateway/|^justfile$|^\.github/workflows/ci\.yml$'; then
+              mcp_gateway=true
+            fi
             if printf '%s\n' "$changed" | grep -Eq '^addons/egress-sink/|^justfile$|^\.github/workflows/ci\.yml$'; then
               egress_sink=true
             fi
@@ -103,6 +109,7 @@ jobs:
             echo "usage_sink=${usage_sink}"
             echo "egress_gate=${egress_gate}"
             echo "egress_proctor=${egress_proctor}"
+            echo "mcp_gateway=${mcp_gateway}"
             echo "egress_sink=${egress_sink}"
             echo "config_validator=${config_validator}"
             echo "egresswire=${egresswire}"
@@ -163,6 +170,7 @@ jobs:
               + glob.glob("config/controller/*.yaml")
               + glob.glob("charts/agentrunner-controller/crds/*.yaml")
               + glob.glob("charts/agentrunner-egress-proctor/crds/*.yaml")
+              + glob.glob("charts/agentrunner-mcp-gateway/crds/*.yaml")
               + glob.glob("addons/*/deploy/*.yaml")
               + glob.glob("examples/*.yaml")
               + glob.glob("examples/*.yml")
@@ -188,6 +196,7 @@ jobs:
           diff -u config/crd/agenticrunnermcpservers.yaml charts/agentrunner-controller/crds/agenticrunnermcpservers.yaml
           diff -u config/crd/agenticrunnerbuildcaches.yaml charts/agentrunner-controller/crds/agenticrunnerbuildcaches.yaml
           diff -u config/crd/egressgrants.yaml charts/agentrunner-egress-proctor/crds/egressgrants.yaml
+          diff -u config/crd/toolgrants.yaml charts/agentrunner-mcp-gateway/crds/toolgrants.yaml
 
   action-smoke:
     name: Action smoke test
@@ -336,6 +345,24 @@ jobs:
       - name: Run egress-proctor validation suite
         run: just check-egress-proctor
 
+  mcp-gateway:
+    name: MCP Gateway checks
+    needs: changes
+    if: needs.changes.outputs.mcp_gateway == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: addons/mcp-gateway/go.mod
+          cache-dependency-path: addons/mcp-gateway/go.sum
+
+      - uses: extractions/setup-just@v4
+
+      - name: Run mcp-gateway validation suite
+        run: just check-mcp-gateway
+
   config-validator-mcp:
     name: Config Validator MCP checks
     needs: changes
@@ -388,7 +415,7 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [changes, go, lint, action-smoke, usage-sink, egress-gate, egress-proctor, egress-sink, config-validator-mcp, egresswire, workflow-helper]
+    needs: [changes, go, lint, action-smoke, usage-sink, egress-gate, egress-proctor, mcp-gateway, egress-sink, config-validator-mcp, egresswire, workflow-helper]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -401,6 +428,7 @@ jobs:
           USAGE_SINK_RESULT: ${{ needs.usage-sink.result }}
           EGRESS_GATE_RESULT: ${{ needs.egress-gate.result }}
           EGRESS_PROCTOR_RESULT: ${{ needs.egress-proctor.result }}
+          MCP_GATEWAY_RESULT: ${{ needs.mcp-gateway.result }}
           EGRESS_SINK_RESULT: ${{ needs.egress-sink.result }}
           CONFIG_VALIDATOR_RESULT: ${{ needs.config-validator-mcp.result }}
           EGRESSWIRE_RESULT: ${{ needs.egresswire.result }}
@@ -416,6 +444,7 @@ jobs:
             "usage-sink:${USAGE_SINK_RESULT}" \
             "egress-gate:${EGRESS_GATE_RESULT}" \
             "egress-proctor:${EGRESS_PROCTOR_RESULT}" \
+            "mcp-gateway:${MCP_GATEWAY_RESULT}" \
             "egress-sink:${EGRESS_SINK_RESULT}" \
             "config-validator-mcp:${CONFIG_VALIDATOR_RESULT}" \
             "egresswire:${EGRESSWIRE_RESULT}" \
