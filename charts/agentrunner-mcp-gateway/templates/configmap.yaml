@@ -1,0 +1,24 @@
+{{/*
+Gateway routing + ACL configuration (internal/config shape), rendered as
+key config.yaml and mounted read-only at /etc/mcp-gateway/config/.
+
+Fail closed: the config loader REQUIRES at least one upstream, so a render
+with an empty inline upstream list and no existingConfigMap is refused here
+rather than left to crash-loop the gateway at startup. The default upstream
+is an inert RFC 6761 .invalid placeholder for the same reason.
+*/}}
+{{- if not .Values.existingConfigMap }}
+{{- if not (.Values.configMap.upstreams | default list) }}
+{{- fail "configMap.upstreams must define at least one upstream (the gateway config loader refuses an empty upstream list); set existingConfigMap to use an out-of-band ConfigMap instead" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mcpgateway.configMapName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mcpgateway.labels" (dict "ctx" .) | nindent 4 }}
+data:
+  config.yaml: |
+    {{- toYaml (dict "upstreams" (.Values.configMap.upstreams | default list) "acl" (.Values.configMap.acl | default list)) | nindent 4 }}
+{{- end }}

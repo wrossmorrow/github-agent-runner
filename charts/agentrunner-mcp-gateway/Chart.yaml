@@ -1,0 +1,24 @@
+# Chart for the in-cluster MCP gateway (addons/mcp-gateway/cmd/mcp-gateway)
+# install: all runner MCP traffic routes through the gateway, which
+# authenticates callers via projected ServiceAccount tokens (TokenReview)
+# and enforces per-tool ACLs plus dynamic ToolGrant escalation.
+apiVersion: v2
+name: agentrunner-mcp-gateway
+description: >-
+  In-cluster MCP gateway: routes runner MCP traffic to upstream MCP
+  servers with mandatory TokenReview caller authentication, per-tool ACL
+  enforcement, and dynamic ToolGrant (agentrunner.wrossmorrow.org/v1alpha1)
+  escalation. Ships crds/toolgrants.yaml (upgrade CRDs across minor
+  versions with helm show crds | kubectl apply --server-side -f -).
+type: application
+# Chart version. Bump on every chart change; the appVersion tracks the
+# pinned default image tag (release promotion moves image.tag).
+version: 0.1.0
+appVersion: "0.0.0"
+keywords:
+  - mcp
+  - gateway
+  - authorization
+  - security
+maintainers:
+  - name: wrossmorrow

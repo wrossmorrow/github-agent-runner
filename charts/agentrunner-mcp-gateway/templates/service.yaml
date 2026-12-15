@@ -1,0 +1,21 @@
+{{/*
+Service in front of the MCP gateway: the TokenReview-gated MCP listener
+(:8443) is the only exposed port. Probes/scraping ride the pod-local :8080
+health listener, which the NetworkPolicy leaves closed by default.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "mcpgateway.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "mcpgateway.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "mcpgateway.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: mcp
+      port: 8443
+      targetPort: 8443
+      protocol: TCP

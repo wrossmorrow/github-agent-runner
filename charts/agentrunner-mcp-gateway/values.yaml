@@ -1,0 +1,158 @@
+# Default values for the agentrunner-mcp-gateway chart.
+#
+# The defaults reproduce the hardened posture of charts/agentrunner-egress-proctor
+# (issue #386): fail-closed unroutable API-server CIDR placeholder, mandatory
+# caller authentication (projected ServiceAccount tokens verified with
+# TokenReview), no default-allow NetworkPolicy rules, and a hardened pod
+# security context. Nothing here opens real API access by default.
+
+# Base resource name. Override to install side-by-side variants.
+nameOverride: ""
+
+image:
+  repository: ghcr.io/wrossmorrow/agentrunner-mcp-gateway
+  # Defaults to Chart.AppVersion (set to the release semver tag by release
+  # promotion; the deployment renders image.tag | default .Chart.AppVersion).
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Reference deployments run replicas: 2 (mirrors the sibling chart).
+replicas: 2
+
+# Container resource bounds.
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 128Mi
+
+# TokenReview audience callers' projected ServiceAccount tokens must carry
+# (internal/auth.DefaultAudience). Set to "" to omit the flag (the binary
+# default applies).
+authAudience: "agentrunner-mcp-gateway"
+
+# How long a denied grant-gated tools/call blocks for ToolGrant approval
+# (cmd/mcp-gateway --approval-wait). "0s" (the binary default) records the
+# pending ToolGrant CR and returns immediately.
+approvalWait: "0s"
+
+# Kubernetes API server reachability for the egress NetworkPolicy (TokenReview,
+# ToolGrant informer/writes). MIRRORS charts/agentrunner-egress-proctor: the
+# default is an UNROUTABLE documentation placeholder (192.0.2.1/32, RFC 5737
+# TEST-NET-1) that FAILS CLOSED — applied unedited the gateway cannot reach
+# the API at all. Set this to your cluster's actual control-plane/API
+# load-balancer CIDR before install.
+apiServerCidr: "192.0.2.1/32"
+apiServerPort: 443
+
+# Gateway routing + ACL configuration (internal/config): upstream MCP servers
+# and (namespace, serviceAccount) -> tool-glob ACL rules, rendered into the
+# ConfigMap as key config.yaml.
+#
+# The default upstream is an inert RFC 6761 .invalid placeholder (the gateway
+# config loader requires at least one upstream): a default render is valid
+# but routes nothing, and the default ACL list is empty, so no caller can be
+# granted any tool. Replace the upstream list and ACL rules with your real
+# servers/grants. The render FAILS closed when upstreams is empty and no
+# existingConfigMap is set (the gateway would refuse to start).
+configMap:
+  # ConfigMap name. Defaults to the release's base resource name.
+  name: ""
+  # Upstream MCP servers (internal/config.Upstream):
+  #   name: routing name, [a-z0-9]([a-z0-9.-]*[a-z0-9])?, no "__"
+  #   url: http(s) URL, no userinfo
+  #   authFile: path under /etc/mcp-gateway/secrets/... (see upstreamSecretsMounts)
+  #   authScheme: bearer|basic|raw, authHeader, timeout, requireGrantTools
+  upstreams:
+    - name: example
+      url: https://mcp-gateway.invalid/mcp
+  # ACL rules (internal/config.ACLRule), e.g.:
+  #   - namespace: runners
+  #     serviceAccount: arc-runner
+  #     tools: ["config-validator__*"]
+  acl: []
+
+# Use an out-of-band ConfigMap (must carry key config.yaml) instead of the
+# inline configMap above. When set, the chart renders no ConfigMap and the
+# deployment mounts this one.
+existingConfigMap: ""
+
+# Secrets mounted read-only under /etc/mcp-gateway/secrets/<name> — the
+# authFile source for upstream credential translation (the credential file
+# is re-read on every use, so rotated projections apply without restarts).
+# Each entry must be a DNS label ([a-z0-9]([-a-z0-9]*[a-z0-9])?, no dots):
+# it is used verbatim in a Kubernetes volume name, and entries violating
+# this fail the render. Empty list = no upstream secrets mounted.
+upstreamSecretsMounts: []
+
+# TLS for the :8443 MCP listener. The gateway serves plaintext HTTP when
+# --tls-cert/--tls-key are unset, and every caller authenticates with a
+# projected ServiceAccount bearer token that would cross the wire in the
+# clear (replayable until expiry). PRODUCTION INSTALLS SHOULD SET
+# tls.secretName (e.g. `kubectl create secret tls gateway-tls --cert=...
+# --key=...`) unless the listener is fronted by a service-mesh sidecar or a
+# terminating proxy that ends TLS in-cluster — NetworkPolicy scopes who may
+# CONNECT, not who can observe the wire. When set, the chart mounts the
+# Secret read-only at /etc/mcp-gateway/tls (keys normalized to tls.crt /
+# tls.key) and passes --tls-cert/--tls-key.
+tls:
+  # Name of the TLS Secret; "" (default) = plaintext listener, no TLS args
+  # or mount rendered.
+  secretName: ""
+  # Keys inside the Secret (Kubernetes TLS Secret convention: tls.crt/tls.key).
+  certKey: tls.crt
+  keyKey: tls.key
+
+# MCP listener (:8443) ingress peers — the caller namespaces/pods that may
+# reach the authenticated MCP surface. Empty means the NetworkPolicy ships
+# NO ingress rule at all (deny-all ingress; fail closed, no default-allow).
+# Peers (OR-combined):
+#   - namespaces: namespace names (kubernetes.io/metadata.name In match)
+#   - namespaceSelector / podSelector: flat label maps wrapped in
+#     matchLabels; setting both combines them into ONE peer.
+#   - ipBlockCidrs: one ipBlock peer per CIDR; "" or any /0 spelling fails
+#     the render.
+mcpIngress:
+  namespaces: []
+  namespaceSelector: {}
+  podSelector: {}
+  ipBlockCidrs: []
+
+# Opt-in NetworkPolicy ingress for the gateway's :8080 health/debug listener
+# (/healthz + /metrics) — default CLOSED (mirrors the sibling chart). The
+# port is hardcoded to 8080 (the deployment runs --health-addr=:8080), so
+# there is deliberately no port value. Enabled with zero peers, or with an
+# empty or /0 ipBlock CIDR, fails the render: an any-source :8080 rule is
+# impossible by construction.
+healthIngress:
+  enabled: false
+  namespaceSelector: {}
+  podSelector: {}
+  ipBlockCidrs: []
+
+# Upstream MCP egress targets (NetworkPolicy): CIDRs and/or namespaces the
+# gateway may dial for the configured upstreams. No default-allow rule ships
+# — when both lists are empty no upstream egress rule renders (DNS + the
+# Kubernetes API server are the only egress).
+upstreamEgress:
+  cidrs: []
+  namespaces: []
+
+# Pod template passthroughs.
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+
+serviceAccount:
+  # Gateway ServiceAccount (bound to the gateway ClusterRole: TokenReview
+  # create + ToolGrant get/list/watch/create/delete — least privilege; no
+  # patch and no toolgrants/status access).
+  name: mcp-gateway
+  # Optional separate approver ClusterRole (get/list/update/patch on
+  # toolgrants — the verbs that flip a pending grant's state to approved).
+  # UNBOUND BY DEFAULT — no binding ships; bind it to approver apps/humans
+  # explicitly when you want in-cluster approvals. Set to false (default) to
+  # skip rendering the role entirely.
+  approver: false
