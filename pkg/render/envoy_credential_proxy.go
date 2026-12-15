@@ -369,15 +369,11 @@ func credentialProxyVolume(bootstrapCMName string, creds []credentialedEndpoint)
 			// same per-endpoint filename the SDS DiscoveryResponse
 			// references, inside the same directory as the Secret-token and
 			// sds-<slug>.yaml files (same-directory rotation invariant).
-			// 0444: envoy runs as uid 101, which is neither the token file
-			// owner's UID nor the pod fsGroup — world-readable is the only
-			// permission every reader can share.
 			sources = append(sources, K8sObject{
 				"serviceAccountToken": K8sObject{
 					"audience":          ep.projectedToken.Audience,
 					"expirationSeconds": projectedTokenExpirationSeconds(ep.projectedToken),
 					"path":              credentialedEndpointTokenFile(ep),
-					"defaultMode":       0o444,
 				},
 			})
 			continue
@@ -388,11 +384,6 @@ func credentialProxyVolume(bootstrapCMName string, creds []credentialedEndpoint)
 				"items": []K8sObject{
 					{"key": ep.secretKey, "path": credentialedEndpointTokenFile(ep)},
 				},
-				// 0444: envoy runs as uid 101, which is neither the file
-				// owner's UID nor the pod fsGroup — world-readable is the
-				// only permission every reader can share (readOnlyRootFilesystem
-				// containers cannot chmod).
-				"defaultMode": 0o444,
 			},
 		})
 	}
@@ -413,7 +404,12 @@ func credentialProxyVolume(bootstrapCMName string, creds []credentialedEndpoint)
 	return K8sObject{
 		"name": credentialVolumeName,
 		"projected": K8sObject{
-			"sources": sources,
+			// 0444 on ProjectedVolumeSource (core/v1 has no defaultMode on
+			// SecretProjection or ServiceAccountTokenProjection): envoy runs
+			// as uid 101, which is neither the file owner's UID nor the pod
+			// fsGroup, and readOnlyRootFilesystem containers cannot chmod.
+			"defaultMode": 0o444,
+			"sources":     sources,
 		},
 	}
 }
