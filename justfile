@@ -128,6 +128,16 @@ containerize-egress-decision-point tag="latest":
         -t {{ image_repository }}/{{ image_name_prefix }}-egress-decision-point:{{ tag }} \
         addons/egress-proctor
 
+# run formatting, static, build, and test checks for the mcp-gateway add-on
+check-mcp-gateway:
+    cd addons/mcp-gateway && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
+
+# build the mcp-gateway add-on image
+containerize-mcp-gateway tag="latest":
+    docker build -f addons/mcp-gateway/Dockerfile \
+        -t {{ image_repository }}/{{ image_name_prefix }}-mcp-gateway:{{ tag }} \
+        addons/mcp-gateway
+
 # run formatting, static, build, and test checks for the vendored egresswire module (copied from agentrunner-envoyegress v0.2.2)
 check-egresswire:
     cd pkg/egresswire && test -z "$(gofmt -l .)" && go vet ./... && go build ./... && go test -race -shuffle=on -count=1 ./...
