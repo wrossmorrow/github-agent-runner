@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 
@@ -129,10 +130,13 @@ func LoadFile(path string) (*Config, error) {
 	return Parse(data)
 }
 
-// Parse validates a raw YAML (or JSON) config document.
+// Parse validates a raw YAML (or JSON) config document. Decoding is
+// strict: unknown fields are rejected, so a typo such as
+// `requireGrantTols:` fails at load time instead of silently disabling
+// the setting it was meant to configure.
 func Parse(data []byte) (*Config, error) {
 	var c Config
-	if err := yaml.Unmarshal(data, &c); err != nil {
+	if err := yaml.UnmarshalStrict(data, &c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	if err := c.Validate(); err != nil {
@@ -141,14 +145,26 @@ func Parse(data []byte) (*Config, error) {
 	return &c, nil
 }
 
+// serverNamePattern constrains upstream server names to lowercase
+// alphanumeric characters, dots, and hyphens (DNS-subdomain style).
+// Names become literal prefix text in "<name>__<tool>" prefixes that
+// ACL and requireGrantTools globs match against, so glob metacharacters
+// (*, ?, [), spaces, and control characters are rejected: a name
+// containing "*" would make prefix matching ambiguous or surprising.
+var serverNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
+
 // Validate enforces every config invariant, failing closed on the first
 // violation:
-//   - at least one upstream, with unique names that never contain "__"
-//     (tool names are "<server>__<tool>"; the split must be unambiguous)
+//   - at least one upstream, with unique names matching
+//     [a-z0-9]([a-z0-9.-]*[a-z0-9])? (server names are literal prefix
+//     text in "<server>__<tool>" prefixes matched by ACL globs, so glob
+//     metacharacters, spaces, and control characters are rejected)
 //   - upstream URLs are valid http(s), with a host and no userinfo
 //     (credentials never live in the URL)
-//   - AuthScheme is one of "", bearer, basic, raw; AuthHeader is only
-//     meaningful for bearer/raw
+//   - AuthScheme is one of "", bearer, basic, raw; a scheme requires a
+//     non-empty authFile and a non-empty authFile requires an explicit
+//     scheme (the two are set together or not at all); AuthHeader is
+//     only meaningful for bearer/raw
 //   - every non-empty requireGrantTools / tools glob is valid glob syntax
 func (c *Config) Validate() error {
 	if len(c.Upstreams) == 0 {
@@ -162,6 +178,9 @@ func (c *Config) Validate() error {
 		}
 		if strings.Contains(u.Name, "__") {
 			return fmt.Errorf("upstream %q: server name must not contain \"__\" (tool names are <server>__<tool>; the split must be unambiguous)", u.Name)
+		}
+		if !serverNamePattern.MatchString(u.Name) {
+			return fmt.Errorf("upstream %q: server name must match [a-z0-9]([a-z0-9.-]*[a-z0-9])? (no glob metacharacters, spaces, or control characters: names are literal prefix text in ACL and requireGrantTools globs)", u.Name)
 		}
 		if seen[u.Name] {
 			return fmt.Errorf("upstream %q: duplicate server name", u.Name)
@@ -219,6 +238,16 @@ func validateAuth(u *Upstream) error {
 	case AuthSchemeNone, AuthSchemeBearer, AuthSchemeBasic, AuthSchemeRaw:
 	default:
 		return fmt.Errorf("authScheme %q must be one of bearer, basic, raw (or empty)", u.AuthScheme)
+	}
+	// The credential block is cross-validated: a scheme with no file
+	// would call the upstream with no credential (failing later, at
+	// request time, instead of at load time), and a file with no scheme
+	// would be silently ignored. Both fail closed at load time.
+	if u.AuthScheme != AuthSchemeNone && strings.TrimSpace(u.AuthFile) == "" {
+		return fmt.Errorf("authScheme %q requires a non-empty authFile (the upstream would otherwise be called with no credential)", u.AuthScheme)
+	}
+	if u.AuthFile != "" && u.AuthScheme == AuthSchemeNone {
+		return fmt.Errorf("authFile is set without an authScheme (bearer, basic, or raw): the file would be silently ignored and the upstream called with no auth")
 	}
 	if u.AuthHeader != "" && u.AuthScheme != AuthSchemeBearer && u.AuthScheme != AuthSchemeRaw {
 		return fmt.Errorf("authHeader %q is only valid with authScheme bearer or raw", u.AuthHeader)

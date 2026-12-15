@@ -16,14 +16,20 @@ router and ACL enforcement land in a follow-up issue.
   token never proceeds unauthenticated.
 - **`internal/auth`**: cached TokenReview verifier. Allow and deny
   verdicts are cached (bounded, keyed on the SHA-256 digest of the token,
-  TTL ≤ 60s); API errors are never cached and always fail closed.
+  TTL ≤ 60s and capped at 1024 live entries so unique-token floods
+  cannot grow the cache or amplify TokenReview calls); API errors are
+  never cached and always fail closed.
 - **`internal/config`**: YAML/JSON config for upstream MCP servers
   (`name`, `url`, `authFile`, `authScheme: bearer|basic|raw`,
   `authHeader`, `timeout`, `requireGrantTools`) and ACL rules
   (`namespace` + `serviceAccount` → allowed tool globs such as
-  `config-validator__*`). Validation is strict: unique server names, no
-  `__` in server names (tool names are `<server>__<tool>`), http(s) URLs
-  only, no userinfo in URLs, valid glob syntax only.
+  `config-validator__*`). Validation is strict: unknown YAML/JSON fields
+  are rejected, server names are unique and match
+  `[a-z0-9]([a-z0-9.-]*[a-z0-9])?` (no `__`, glob metacharacters, spaces,
+  or control characters — tool names are `<server>__<tool>` and ACL
+  globs match those prefixes), http(s) URLs only, no userinfo in URLs,
+  `authScheme` and `authFile` must be set together, and valid glob syntax
+  only.
 - **`internal/healthz`**: plain-HTTP operational listener serving
   `/healthz` and Prometheus `/metrics`, fully separate from the
   authenticated MCP listener.

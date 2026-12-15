@@ -44,6 +44,14 @@ const (
 	// verdicts well under the projected token's expiry.
 	MaxCacheTTL = 60 * time.Second
 
+	// DefaultMaxCacheEntries caps the number of live cache entries.
+	// Without a bound, a caller sending unique bearer tokens would grow
+	// the map without limit within the TTL window and force one
+	// TokenReview round trip per token against the apiserver
+	// (amplification). Per-caller rate limiting at the listener is
+	// tracked with the router follow-up; this cap bounds the cache.
+	DefaultMaxCacheEntries = 1024
+
 	// podNameExtraClaim is the bound-service-account pod claim the API
 	// server populates in UserInfo.Extra for projected SA tokens.
 	podNameExtraClaim = "authentication.kubernetes.io/pod-name"
@@ -173,12 +181,17 @@ func tokenCacheKey(token string) string {
 
 // ttlCache is a tiny mutex-guarded, TTL-bounded cache. Expired entries
 // are dropped lazily and swept on write, so projected-token rotation
-// cannot accumulate dead entries for the process lifetime.
+// cannot accumulate dead entries for the process lifetime. The live
+// entry count is additionally capped (DefaultMaxCacheEntries): when a
+// write would exceed the cap after sweeping, live entries are evicted
+// first, so a flood of unique bearer tokens cannot grow the map
+// without limit within the TTL window.
 type ttlCache struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	now     func() time.Time
-	entries map[string]cacheEntry
+	mu       sync.Mutex
+	ttl      time.Duration
+	maxEntry int
+	now      func() time.Time
+	entries  map[string]cacheEntry
 }
 
 func newTTLCache(ttl time.Duration) *ttlCache {
@@ -187,7 +200,7 @@ func newTTLCache(ttl time.Duration) *ttlCache {
 		// under the projected token expiry.
 		ttl = DefaultCacheTTL
 	}
-	return &ttlCache{ttl: ttl, now: time.Now, entries: map[string]cacheEntry{}}
+	return &ttlCache{ttl: ttl, maxEntry: DefaultMaxCacheEntries, now: time.Now, entries: map[string]cacheEntry{}}
 }
 
 func (c *ttlCache) get(key string) (cacheEntry, bool) {
@@ -211,6 +224,19 @@ func (c *ttlCache) set(key string, value cacheEntry) {
 	for k, e := range c.entries {
 		if !now.Before(e.expires()) {
 			delete(c.entries, k)
+		}
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= c.maxEntry {
+		// At capacity after sweeping: evict live entries until there
+		// is room for this one. Correctness is unaffected (eviction
+		// only costs a future TokenReview round trip).
+		for k, e := range c.entries {
+			if len(c.entries) < c.maxEntry {
+				break
+			}
+			if now.Before(e.expires()) {
+				delete(c.entries, k)
+			}
 		}
 	}
 	value.stored = now

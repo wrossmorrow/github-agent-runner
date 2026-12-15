@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -209,6 +210,27 @@ func TestCacheTTLClamped(t *testing.T) {
 	c := newTTLCache(5 * time.Second)
 	if c.ttl != 5*time.Second {
 		t.Errorf("newTTLCache(5s).ttl = %v, want 5s", c.ttl)
+	}
+}
+
+func TestCacheMaxEntriesBound(t *testing.T) {
+	c := newTTLCache(DefaultCacheTTL)
+	if c.maxEntry != DefaultMaxCacheEntries {
+		t.Fatalf("maxEntry = %d, want %d", c.maxEntry, DefaultMaxCacheEntries)
+	}
+	// A flood of unique keys within the TTL window must not grow the
+	// map beyond the cap: evicted keys simply miss on the next get.
+	now := time.Unix(1700000000, 0)
+	c.now = func() time.Time { return now }
+	for i := range c.maxEntry + 64 {
+		c.set(fmt.Sprintf("key-%d", i), cacheEntry{caller: &Caller{Namespace: "runners", ServiceAccount: "sa"}})
+	}
+	if len(c.entries) > c.maxEntry {
+		t.Errorf("cache size = %d, want <= %d", len(c.entries), c.maxEntry)
+	}
+	// The newest entry must still be cached (eviction makes room for it).
+	if _, ok := c.get(fmt.Sprintf("key-%d", c.maxEntry+63)); !ok {
+		t.Error("newest entry must remain cached after eviction")
 	}
 }
 

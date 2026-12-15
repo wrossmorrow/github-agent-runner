@@ -110,7 +110,7 @@ func TestValidateFailsClosed(t *testing.T) {
 		},
 		{
 			"authHeader without bearer/raw scheme",
-			"upstreams:\n  - name: s\n    url: http://a:80/mcp\n    authScheme: basic\n    authHeader: X-Key\n",
+			"upstreams:\n  - name: s\n    url: http://a:80/mcp\n    authFile: /etc/secret\n    authScheme: basic\n    authHeader: X-Key\n",
 			"authHeader",
 		},
 		{
@@ -127,6 +127,36 @@ func TestValidateFailsClosed(t *testing.T) {
 			"ACL rule without namespace",
 			"upstreams:\n  - name: s\n    url: http://a:80/mcp\nacl:\n  - serviceAccount: r\n    tools: [s__*]\n",
 			"namespace and serviceAccount are required",
+		},
+		{
+			"unknown top-level field rejected (strict decoding)",
+			"upstreams:\n  - name: s\n    url: http://a:80/mcp\nacls:\n  - namespace: runners\n    serviceAccount: r\n    tools: [s__*]\n",
+			"acls",
+		},
+		{
+			"unknown upstream field rejected (strict decoding)",
+			"upstreams:\n  - name: s\n    url: http://a:80/mcp\n    requireGrantTols:\n      - s__a\n",
+			"requireGrantTols",
+		},
+		{
+			"authScheme without authFile",
+			"upstreams:\n  - name: s\n    url: http://a:80/mcp\n    authScheme: bearer\n",
+			"requires a non-empty authFile",
+		},
+		{
+			"authFile without authScheme",
+			"upstreams:\n  - name: s\n    url: http://a:80/mcp\n    authFile: /etc/secret\n",
+			"authScheme",
+		},
+		{
+			"server name with glob metacharacter rejected",
+			"upstreams:\n  - name: star*\n    url: http://a:80/mcp\n",
+			"glob metacharacters",
+		},
+		{
+			"server name with uppercase rejected",
+			"upstreams:\n  - name: Hub\n    url: http://a:80/mcp\n",
+			"glob metacharacters",
 		},
 		{
 			"numeric timeout rejected",

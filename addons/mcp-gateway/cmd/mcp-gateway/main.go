@@ -67,13 +67,7 @@ func main() {
 func run(args []string) error {
 	fs := flag.NewFlagSet("mcp-gateway", flag.ContinueOnError)
 	var opts runOptions
-	fs.StringVar(&opts.configPath, "config", "", "path to the gateway YAML/JSON config (required)")
-	fs.StringVar(&opts.addr, "addr", ":8443", "MCP listener address")
-	fs.StringVar(&opts.healthAddr, "health-addr", ":8080", "health/metrics listener address")
-	fs.StringVar(&opts.tlsCert, "tls-cert", "", "TLS certificate for the MCP listener (with --tls-key; unset serves plaintext HTTP)")
-	fs.StringVar(&opts.tlsKey, "tls-key", "", "TLS private key for the MCP listener (with --tls-cert)")
-	fs.StringVar(&opts.authAudience, "auth-audience", auth.DefaultAudience, "TokenReview audience for projected service account tokens")
-	fs.StringVar(&opts.kubeconfig, "kubeconfig", "", "path to a kubeconfig (unset uses in-cluster config)")
+	registerRunFlags(fs, &opts)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -84,6 +78,17 @@ func run(args []string) error {
 		return errors.New("--tls-cert and --tls-key must be provided together")
 	}
 	return serve(context.Background(), opts)
+}
+
+// registerRunFlags registers the gateway CLI flags on fs, bound to opts.
+func registerRunFlags(fs *flag.FlagSet, opts *runOptions) {
+	fs.StringVar(&opts.configPath, "config", "", "path to the gateway YAML/JSON config (required)")
+	fs.StringVar(&opts.addr, "addr", ":8443", "MCP listener address")
+	fs.StringVar(&opts.healthAddr, "health-addr", ":8080", "health/metrics listener address")
+	fs.StringVar(&opts.tlsCert, "tls-cert", "", "TLS certificate for the MCP listener (with --tls-key; unset serves plaintext HTTP)")
+	fs.StringVar(&opts.tlsKey, "tls-key", "", "TLS private key for the MCP listener (with --tls-cert)")
+	fs.StringVar(&opts.authAudience, "auth-audience", auth.DefaultAudience, "TokenReview audience for projected service account tokens")
+	fs.StringVar(&opts.kubeconfig, "kubeconfig", "", "path to a kubeconfig (unset uses in-cluster config)")
 }
 
 func serve(ctx context.Context, opts runOptions) error {
@@ -116,30 +121,38 @@ func serve(ctx context.Context, opts runOptions) error {
 		Handler:           mcpHandler(authn),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	ln, err := listenMCP(opts, mcpSrv)
+	errCh := make(chan error, 1)
+	ln, err := listenMCP(opts, mcpSrv, errCh)
 	if err != nil {
 		return fmt.Errorf("mcp listener: %w", err)
 	}
 	slog.Info("mcp listener", "addr", ln.Addr().String(), "tls", opts.tlsCert != "")
 
-	// Graceful shutdown: drain both listeners on SIGTERM/SIGINT with a
-	// bounded drain timeout.
+	// Graceful shutdown: drain both listeners on SIGTERM/SIGINT (or when
+	// the caller's context is cancelled) with a bounded drain timeout.
+	// The shutdown path runs exactly once, then run/serve returns and
+	// main exits — the pod never hangs until the kubelet SIGKILLs it.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
-	go func() {
-		sig := <-sigCh
+	var serveErr error
+	select {
+	case <-ctx.Done():
+	case sig := <-sigCh:
 		slog.Info("shutting down", "signal", sig.String())
-		drainCtx, cancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
-		defer cancel()
-		stopHealth()
-		_ = mcpSrv.Shutdown(drainCtx)
-	}()
-
-	<-ctx.Done()
+	case serveErr = <-errCh:
+		// A serve goroutine died unexpectedly (e.g. an invalid
+		// --tls-cert/--tls-key makes ServeTLS return immediately).
+		// Fail fast here (after draining) instead of running as a
+		// zombie whose MCP port is dead while /healthz stays green.
+		slog.Error("serve error; shutting down", "err", serveErr)
+	}
 	drainCtx, cancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
 	defer cancel()
 	stopHealth()
-	return mcpSrv.Shutdown(drainCtx)
+	if err := mcpSrv.Shutdown(drainCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return serveErr
 }
 
 // mcpHandler is the authenticated MCP surface. Until the router lands,
@@ -189,16 +202,24 @@ func bearerToken(r *http.Request) (string, bool) {
 // listenMCP binds the MCP listener synchronously (fail fast on a bind
 // error) and serves in a background goroutine: TLS when
 // --tls-cert/--tls-key are set, plaintext HTTP otherwise (allowed for
-// in-cluster dev).
-func listenMCP(opts runOptions, srv *http.Server) (net.Listener, error) {
+// in-cluster dev). Serve errors that are not a clean shutdown
+// (http.ErrServerClosed) are sent on errCh so serve() can fail fast
+// instead of running as a zombie with a dead MCP surface and a green
+// /healthz.
+func listenMCP(opts runOptions, srv *http.Server, errCh chan<- error) (net.Listener, error) {
 	ln, err := net.Listen("tcp", opts.addr)
 	if err != nil {
 		return nil, err
 	}
+	serveErr := func(err error) {
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}
 	if opts.tlsCert != "" {
-		go func() { _ = srv.ServeTLS(ln, opts.tlsCert, opts.tlsKey) }()
+		go func() { serveErr(srv.ServeTLS(ln, opts.tlsCert, opts.tlsKey)) }()
 	} else {
-		go func() { _ = srv.Serve(ln) }()
+		go func() { serveErr(srv.Serve(ln)) }()
 	}
 	return ln, nil
 }

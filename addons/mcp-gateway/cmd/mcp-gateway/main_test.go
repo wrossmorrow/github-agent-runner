@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -72,6 +75,87 @@ func TestBearerToken(t *testing.T) {
 		if ok != tt.ok || got != tt.want {
 			t.Errorf("bearerToken(%q) = (%q, %v), want (%q, %v)", tt.header, got, ok, tt.want, tt.ok)
 		}
+	}
+}
+
+// writeTestFiles writes a minimal valid gateway config and kubeconfig
+// into a temp dir, returning the flags to point serve at them.
+func writeTestFiles(t *testing.T) []string {
+	t.Helper()
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("upstreams:\n  - name: hub\n    url: http://hub:80/mcp\nacl: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kubeconfig := filepath.Join(dir, "kubeconfig")
+	if err := os.WriteFile(kubeconfig, []byte(`apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: http://127.0.0.1:1
+contexts:
+- name: c
+  context:
+    cluster: c
+    user: u
+current-context: c
+users:
+- name: u
+  user: {}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return []string{"--config", cfgPath, "--kubeconfig", kubeconfig, "--addr", "127.0.0.1:0", "--health-addr", "127.0.0.1:0"}
+}
+
+// TestServeReturnsOnContextCancel guards the graceful-shutdown fix:
+// serve() passed context.Background() into a fire-and-forget goroutine,
+// so <-ctx.Done() blocked forever and the process never exited after
+// SIGTERM. serve must return once its context is cancelled.
+func TestServeReturnsOnContextCancel(t *testing.T) {
+	args := writeTestFiles(t)
+	fs := flag.NewFlagSet("mcp-gateway", flag.ContinueOnError)
+	var opts runOptions
+	registerRunFlags(fs, &opts)
+	if err := fs.Parse(args); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		cancel() // the shutdown trigger under test
+		done <- serve(ctx, opts)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve returned %v, want nil on context cancellation", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not return after context cancellation (shutdown would hang until SIGKILL)")
+	}
+}
+
+// TestServeFailsFastOnBadTLS guards the fail-fast fix: with an
+// unreadable/invalid --tls-cert/--tls-key, ServeTLS returns immediately;
+// serve must surface that error instead of running as a zombie with a
+// dead MCP port and a green /healthz.
+func TestServeFailsFastOnBadTLS(t *testing.T) {
+	args := writeTestFiles(t)
+	args = append(args, "--tls-cert", "/nonexistent/cert.pem", "--tls-key", "/nonexistent/key.pem")
+	fs := flag.NewFlagSet("mcp-gateway", flag.ContinueOnError)
+	var opts runOptions
+	registerRunFlags(fs, &opts)
+	if err := fs.Parse(args); err != nil {
+		t.Fatal(err)
+	}
+	err := serve(context.Background(), opts)
+	if err == nil {
+		t.Fatal("serve with an unreadable TLS cert must return an error, got nil")
+	}
+	if !strings.Contains(err.Error(), "nonexistent") {
+		t.Errorf("serve error = %q, want it to mention the unreadable cert path", err)
 	}
 }
 
