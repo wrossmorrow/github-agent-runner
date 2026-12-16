@@ -250,11 +250,17 @@ outputs:
   cap_reached:
     description: "true when hydrate-pr-fix skipped because max-iterations or max-conflict-rounds was reached"
     value: ${{ steps.helper.outputs.cap_reached }}
+  # NOTE: the two escalation outputs below are intentionally hyphenated
+  # (unlike the snake_case convention used by every other multi-word output
+  # here, e.g. cap_reached / resume_artifact_id) because issue #400 requested
+  # these exact names. Workflow consumers (e.g. the reusable-fix-pr.yml
+  # follow-up) must reference the hyphenated action output names exactly;
+  # only the internal step outputs are snake_case.
   escalation-available:
-    description: "true when hydrate-pr-fix hit the fix cap and the opt-in escalation stage still has budget (prior-escalations < escalation-rounds)"
+    description: "true when hydrate-pr-fix hit the fix cap and the opt-in escalation stage still has budget (prior-escalations < escalation-rounds); hyphenated name is intentional per issue #400"
     value: ${{ steps.helper.outputs.escalation_available }}
   prior-escalations:
-    description: "Lifetime count of prior escalation rounds recorded in the PR's sticky status rows (hydrate-pr-fix cap-reached skip path; 0 otherwise)"
+    description: "Lifetime count of prior escalation rounds recorded in the PR's sticky status rows (hydrate-pr-fix cap-reached skip path; 0 otherwise); hyphenated name is intentional per issue #400"
     value: ${{ steps.helper.outputs.prior_escalations }}
   resume_artifact_id:
     description: "Resume: id of the matched WIP artifact (hydrate-issue, hydrate-pr-fix; empty when not resuming or no match)"
