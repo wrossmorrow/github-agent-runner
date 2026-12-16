@@ -48,7 +48,6 @@ MAX_SUMMARY_LEN = 300
 ALLOWED_VERDICTS = ("actionable", "wontfix")
 _TOP_LEVEL_KEYS = frozenset({"actionable", "triage", "direction"})
 _TRIAGE_KEYS = frozenset({"thread_id", "verdict", "rationale"})
-_MODEL_KEY_HINTS = ("model",)
 
 
 def _describe_model_keys(obj: Any, allowed: frozenset[str], where: str) -> str:
@@ -273,17 +272,35 @@ def run(raw: str, directive_out: str = "") -> dict[str, Any]:
             "notice": f"::warning::escalation directive rejected: {err}",
         }
     if directive_out:
-        os.makedirs(os.path.dirname(os.path.abspath(directive_out)), exist_ok=True)
-        with open(directive_out, "w", encoding="utf-8") as fh:
-            fh.write(normalize_directive_json(directive) + "\n")
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(directive_out)), exist_ok=True)
+            with open(directive_out, "w", encoding="utf-8") as fh:
+                fh.write(normalize_directive_json(directive) + "\n")
+        except OSError as exc:
+            # fail closed like the validation path: the composite step must not
+            # be hard-killed by an unwritable artifact path.
+            return {
+                "valid": "false",
+                "actionable": "false",
+                "directive_path": "",
+                "summary": "",
+                "instructions": "",
+                "notice": f"::warning::could not write directive to {directive_out}: {exc}",
+            }
     prompt = build_escalated_fix_prompt(directive=directive)
+    notice = ""
+    if not directive_out:
+        notice = ("::warning::escalation-directive: valid directive parsed but no "
+                  "directive-out path configured; the normalized directive JSON was "
+                  "not written anywhere (only the prompt is available via the "
+                  "instructions output)")
     return {
         "valid": "true",
         "actionable": "true" if directive["actionable"] else "false",
         "directive_path": directive_out,
         "summary": build_sticky_summary(directive),
         "instructions": prompt,
-        "notice": "",
+        "notice": notice,
     }
 
 
@@ -319,7 +336,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with open(response_path, encoding="utf-8") as fh:
-            raw = fh.read()
+            # bounded read: only read one byte past the cap so an unexpectedly
+            # huge response file cannot exhaust memory before rejection.
+            raw = fh.read(MAX_DIRECTIVE_BYTES + 1)
     except OSError as exc:
         print(f"::warning::escalation-directive: could not read agent response "
               f"{response_path}: {exc}")

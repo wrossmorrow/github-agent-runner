@@ -230,7 +230,7 @@ inputs:
     required: false
     default: ""
   directive-out:
-    description: "Escalation-directive: path to write the normalized, validated directive JSON to (workflow artifact consumed by the spun-off fix round)."
+    description: "Escalation-directive: path to write the normalized, validated directive JSON to (workflow artifact consumed by the spun-off fix round; required for the artifact hand-off — when empty the directive is only available via the instructions output)."
     required: false
     default: ""
 
@@ -248,7 +248,7 @@ outputs:
     description: "PR base ref (hydrate-pr-fix, automerge-policy)"
     value: ${{ steps.helper.outputs.base_ref }}
   instructions:
-    description: "Formatted agent prompt (hydrate-issue, hydrate-pr-fix)"
+    description: "Formatted agent prompt (hydrate-issue, hydrate-pr-fix, escalation-directive)"
     value: ${{ steps.helper.outputs.instructions }}
   force_with_lease:
     description: "true when the PR-fix hydration is in conflict-resolution mode (force-with-lease push allowed); otherwise false"

@@ -277,6 +277,29 @@ class TestRunAndMain(unittest.TestCase):
             self.assertEqual(written["triage"][0]["verdict"], "actionable")
             self.assertIn("Actionable threads (1):", vals["instructions"])
 
+    def test_run_unwritable_directive_out_is_fail_closed(self):
+        # directive_out pointing at an existing directory makes the open fail
+        # with OSError; run() must fail closed (valid=false + warning) rather
+        # than raising and aborting the composite step.
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = os.path.join(tmp, "blocker")
+            os.makedirs(blocker)
+            vals = escalation_directive.run(make_raw(), blocker)
+            self.assertEqual(vals["valid"], "false")
+            self.assertEqual(vals["actionable"], "false")
+            self.assertEqual(vals["directive_path"], "")
+            self.assertEqual(vals["instructions"], "")
+            self.assertIn("::warning::", vals["notice"])
+            self.assertIn("could not write directive", vals["notice"])
+
+    def test_run_valid_without_directive_out_warns(self):
+        vals = escalation_directive.run(make_raw(), "")
+        self.assertEqual(vals["valid"], "true")
+        self.assertEqual(vals["directive_path"], "")
+        self.assertIn("::warning::", vals["notice"])
+        self.assertIn("no directive-out", vals["notice"])
+        self.assertIn("Actionable threads (1):", vals["instructions"])
+
     def test_run_invalid_is_fail_closed(self):
         vals = escalation_directive.run("{nope")
         self.assertEqual(vals["valid"], "false")
@@ -353,6 +376,42 @@ class TestRunAndMain(unittest.TestCase):
             outputs = self._read_outputs(github_output)
             self.assertEqual(outputs["valid"], "false")
             self.assertFalse(os.path.exists(directive_path))
+        finally:
+            self._restore(old_env)
+
+    def test_main_valid_without_directive_out_warns(self):
+        tmp, response_path, directive_path, github_output, old_env = self._main_env(make_raw())
+        try:
+            os.environ["DIRECTIVE_OUT_PATH"] = ""
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = escalation_directive.main([])
+            self.assertEqual(rc, 0)
+            self.assertIn("::warning::", buf.getvalue())
+            outputs = self._read_outputs(github_output)
+            self.assertEqual(outputs["valid"], "true")
+            self.assertEqual(outputs["directive_path"], "")
+            self.assertFalse(os.path.exists(directive_path))
+        finally:
+            self._restore(old_env)
+
+    def test_main_oversized_response_rejected_fail_soft(self):
+        # a response file larger than the byte cap must be rejected without
+        # reading the whole file into memory first
+        huge = json.dumps({"actionable": True, "triage": [
+            {"thread_id": "T1", "verdict": "wontfix",
+             "rationale": "x" * (escalation_directive.MAX_DIRECTIVE_BYTES + 10)}],
+            "direction": ""})
+        _, _, _, github_output, old_env = self._main_env(huge)
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = escalation_directive.main([])
+            self.assertEqual(rc, 0)
+            self.assertIn("::warning::", buf.getvalue())
+            outputs = self._read_outputs(github_output)
+            self.assertEqual(outputs["valid"], "false")
+            self.assertIn("bytes", buf.getvalue())
         finally:
             self._restore(old_env)
 
