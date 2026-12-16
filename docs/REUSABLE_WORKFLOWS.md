@@ -294,7 +294,7 @@ Conflict-resolution mode is entered automatically on `/fix sync [guidance]` or `
 
 ### Escalating review and solution (opt-in)
 
-When `escalation-rounds` is set to a positive integer (default `"0"` = off) and `escalation-runner` points at a read-only runner scale-set (e.g. the reviewer runner or a dedicated read-only escalation runner), hitting `max-iterations` in review-fix mode does not immediately label the PR `needs-human`:
+When `escalation-rounds` is set to a positive integer (default `"0"` = off), `status-comments` is `true` (required because the lifetime escalation budget is tracked via sticky status rows; escalation is skipped fail-closed when `status-comments: false`), and `escalation-runner` points at a read-only runner scale-set (e.g. the reviewer runner or a dedicated read-only escalation runner), hitting `max-iterations` in review-fix mode does not immediately label the PR `needs-human`:
 
 1. `fix`'s `hydrate-pr-fix` step counts prior completed/failed `escalate` / `escalated-fix` rows in the PR's sticky status comment (lifetime cap per PR) and reports the hyphenated action outputs `escalation-available` and `prior-escalations` (intentionally hyphenated per issue #400).
 2. When `escalation-available == "true"` and `escalation-runner` is non-empty, `escalate` runs on `escalation-runner` (strictly read-only, `output: stdout`, `model: escalation-review-model`), triaging unresolved review threads into `actionable` vs `wontfix` and emitting a raw JSON fix directive (`{actionable, triage, direction}`).

@@ -471,6 +471,37 @@ class TestRunAndMain(unittest.TestCase):
         finally:
             self._restore(old_env)
 
+    def test_main_threads_verify_command_and_extra_instructions(self):
+        _, _, _, github_output, old_env = self._main_env(
+            json.dumps({
+                "actionable": True,
+                "triage": [{"thread_id": "T1", "verdict": "actionable", "rationale": "Fix bug"}],
+                "direction": "Keep it simple",
+            })
+        )
+        old_verify = os.environ.get("VERIFY_COMMAND")
+        old_extra = os.environ.get("EXTRA_INSTRUCTIONS")
+        os.environ["VERIFY_COMMAND"] = "cargo test"
+        os.environ["EXTRA_INSTRUCTIONS"] = "Focus on zero-copy path"
+        try:
+            rc = escalation_directive.main([])
+            self.assertEqual(rc, 0)
+            outputs = self._read_outputs(github_output)
+            self.assertEqual(outputs["valid"], "true")
+            self.assertIn("cargo test", outputs["instructions"])
+            self.assertNotIn("just check", outputs["instructions"])
+            self.assertIn("Focus on zero-copy path", outputs["instructions"])
+        finally:
+            if old_verify is None:
+                os.environ.pop("VERIFY_COMMAND", None)
+            else:
+                os.environ["VERIFY_COMMAND"] = old_verify
+            if old_extra is None:
+                os.environ.pop("EXTRA_INSTRUCTIONS", None)
+            else:
+                os.environ["EXTRA_INSTRUCTIONS"] = old_extra
+            self._restore(old_env)
+
 
 if __name__ == "__main__":
     unittest.main()

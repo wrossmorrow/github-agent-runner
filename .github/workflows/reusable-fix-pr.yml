@@ -91,7 +91,7 @@ on:
         type: string
         default: "2"
       escalation-rounds:
-        description: Optional additive lifetime budget of advisory escalation rounds on this PR after hitting max-iterations (default 0 = disabled)
+        description: Optional additive lifetime budget of advisory escalation rounds on this PR after hitting max-iterations (default 0 = disabled; requires status-comments true)
         required: false
         type: string
         default: "0"
@@ -250,7 +250,7 @@ jobs:
   escalate:
     name: "Escalate PR #${{ inputs.pr-number }}"
     needs: fix
-    if: ${{ needs.fix.result == 'success' && needs.fix.outputs.skipped == 'true' && needs.fix.outputs.cap_reached == 'true' && needs.fix.outputs.resolved_fix_mode == 'review' && needs.fix.outputs.escalation_available == 'true' && inputs.escalation-runner != '' && needs.fix.outputs.head_ref != '' }}
+    if: ${{ inputs.status-comments && needs.fix.result == 'success' && needs.fix.outputs.skipped == 'true' && needs.fix.outputs.cap_reached == 'true' && needs.fix.outputs.resolved_fix_mode == 'review' && needs.fix.outputs.escalation_available == 'true' && inputs.escalation-runner != '' && needs.fix.outputs.head_ref != '' }}
     runs-on: ${{ inputs.escalation-runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
@@ -377,33 +377,14 @@ jobs:
           mode: escalation-directive
           agent-response: ${{ runner.temp }}/escalation-directive/escalation-directive.json
           directive-out: ${{ runner.temp }}/escalation-directive-verified.json
-
-      - id: compose_prompt
-        if: steps.directive_prompt.outputs.directive_valid == 'true' && steps.directive_prompt.outputs.directive_actionable == 'true'
-        shell: bash
-        env:
-          BASE_PROMPT: ${{ steps.directive_prompt.outputs.instructions }}
-          VERIFY_COMMAND: ${{ inputs.verify-command }}
-          EXTRA_INSTRUCTIONS: ${{ inputs.extra-instructions }}
-        run: |
-          set -euo pipefail
-          delim="AGENTRUNNER_ESC_FIX_EOF_$$_${RANDOM}"
-          {
-            printf 'instructions<<%s\n%s\n' "$delim" "$BASE_PROMPT"
-            if [ -n "$VERIFY_COMMAND" ] && [ "$VERIFY_COMMAND" != "just check" ]; then
-              printf '\nRepository verification command (overrides default): %s\n' "$VERIFY_COMMAND"
-            fi
-            if [ -n "$EXTRA_INSTRUCTIONS" ]; then
-              printf '\nAdditional repository guidance:\n%s\n' "$EXTRA_INSTRUCTIONS"
-            fi
-            printf '%s\n' "$delim"
-          } >> "$GITHUB_OUTPUT"
+          verify-command: ${{ inputs.verify-command }}
+          extra-instructions: ${{ inputs.extra-instructions }}
 
       - id: run
         if: steps.directive_prompt.outputs.directive_valid == 'true' && steps.directive_prompt.outputs.directive_actionable == 'true'
         uses: wrossmorrow/github-agent-runner/action@main
         with:
-          instructions: ${{ steps.compose_prompt.outputs.instructions }}
+          instructions: ${{ steps.directive_prompt.outputs.instructions }}
           model: ${{ inputs.escalation-fix-model || inputs.model }}
           fail-on: none
           output: branch-commit
@@ -501,7 +482,7 @@ jobs:
               if [ -n "$ESCALATED_FIX_WIP_URL" ]; then
                 details="${details}; [WIP patch](${ESCALATED_FIX_WIP_URL})"
               fi
-              if [[ "$PRIOR_ESCALATIONS" =~ ^[0-9]+$ ]] && [[ "$ESCALATION_ROUNDS" =~ ^[0-9]+$ ]] && [ $((PRIOR_ESCALATIONS + 1)) -ge "$ESCALATION_ROUNDS" ]; then
+              if [[ "$PRIOR_ESCALATIONS" =~ ^[0-9]+$ ]] && [[ "$ESCALATION_ROUNDS" =~ ^[0-9]+$ ]] && (( 10#$PRIOR_ESCALATIONS + 1 >= 10#$ESCALATION_ROUNDS )); then
                 add_labels="needs-human"
                 details="${details}; escalation budget exhausted, added needs-human"
               fi
