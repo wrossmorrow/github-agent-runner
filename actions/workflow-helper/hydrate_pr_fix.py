@@ -47,6 +47,16 @@ the ``agent-wip-pr-<N>-*`` WIP artifacts uploaded by a prior failed run
 ``resume_run_id`` outputs, and appends a resume section to the hydrated instructions.
 Artifact discovery fails open (HTTP 403 / no matches): warnings are printed and the
 run continues with clean-slate, empty resume outputs.
+
+On the cap-reached skip path (review mode only) the helper also accounts for the
+opt-in escalation budget (#400): with ``escalation-rounds > 0`` it paginates the
+PR's issue comments and counts sticky status rows with stage ``escalate``/
+``escalated-fix`` whose outcome is not ``started``/``skipped``, emitting
+``escalation_available="true"``/``prior_escalations="<n>"`` when the lifetime
+count is still below the budget, else ``escalation_available="false"``. Comment
+fetching fails open to ``0``. The two keys are always present (default
+``escalation_available="false"`` / ``prior_escalations="0"`` when the budget is
+disabled), so downstream consumers can rely on them existing.
 """
 
 from __future__ import annotations
@@ -76,6 +86,7 @@ _REVIEW_COMMENT_MARKER_RE = re.compile(r"\[(?:ERROR|WARNING)\]", re.IGNORECASE)
 _REVIEW_STATE_RE = re.compile(r"^(changes_requested|commented)$", re.IGNORECASE)
 FIX_MODES = frozenset({"review", "conflicts"})
 CONFLICT_STAGES = frozenset({"sync", "conflict-fix"})
+ESCALATION_STAGES = frozenset({"escalate", "escalated-fix"})
 SKIP_LABELS = frozenset({"needs-human", "do-not-merge"})
 MAX_MERGEABLE_RETRIES = 3
 MERGEABLE_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
@@ -261,6 +272,32 @@ def count_conflict_rounds(comments: Any) -> int:
         return sum(
             1 for row in rows
             if _status_row_stage(row) in CONFLICT_STAGES
+            and _status_row_outcome(row) not in ("started", "skipped")
+        )
+    return 0
+
+
+def count_escalation_rounds(comments: Any) -> int:
+    """Count completed/failed sticky status rows with stage ``escalate``/``escalated-fix``.
+
+    Prior escalation rounds are recorded by the status-comment helper as rows in
+    the PR's sticky comment (identified by the ``<!-- agentrunner:status -->``
+    marker). In-progress (``started``) and no-op (``skipped``) rows are excluded so
+    parallel status updates do not double-count a single attempt. This is the
+    lifetime per-PR escalation counter backing the cap-reached escalation budget
+    (#399 decision 5). Returns 0 when no sticky comment exists or it has no
+    counted escalation rows.
+    """
+    for comment in comments or []:
+        if not isinstance(comment, dict):
+            continue
+        body = comment.get("body") or ""
+        if STATUS_MARKER not in body:
+            continue
+        rows = parse_status_rows(body)
+        return sum(
+            1 for row in rows
+            if _status_row_stage(row) in ESCALATION_STAGES
             and _status_row_outcome(row) not in ("started", "skipped")
         )
     return 0
@@ -453,6 +490,8 @@ def _skip_vals(notice: str, force_with_lease: str = "false", *,
         "behind_by": "0",
         "resolved_fix_mode": resolved_fix_mode,
         "cap_reached": cap_reached,
+        "escalation_available": "false",
+        "prior_escalations": "0",
         "notice": notice,
     }
 
@@ -493,14 +532,17 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
                    comment_body: str = "", extra_instructions: str = "", review_id: str = "", review_state: str = "",
                    review_user: str = "", review_body: str = "", verify_command: str = DEFAULT_VERIFY_COMMAND,
                    token: str = "", gh: Any = None, resume_run_id: str = "",
-                   fix_mode: str = "review", max_conflict_rounds: str | int = "2") -> dict[str, Any]:
+                   fix_mode: str = "review", max_conflict_rounds: str | int = "2",
+                   escalation_rounds: str | int = "0") -> dict[str, Any]:
     """Hydrate the PR-fix context for the agent.
 
     Returns the outputs dict (``skip``, ``head_ref``, ``base_ref``, ``instructions``,
-    ``force_with_lease``, ``resolved_fix_mode``, ``cap_reached``, plus an optional
+    ``force_with_lease``, ``resolved_fix_mode``, ``cap_reached``,
+    ``escalation_available``, ``prior_escalations``, plus an optional
     ``notice``) — ``skip`` is always "true"/"false". Raises ``ValueError`` for
-    non-numeric ``pr_number``/``max_iterations``/``max_conflict_rounds``, an unknown
-    ``fix_mode``, or an invalid head ref; protected head refs skip with a
+    non-numeric ``pr_number``/``max_iterations``/``max_conflict_rounds``/
+    ``escalation_rounds``, an unknown ``fix_mode``, or an invalid head ref; protected
+    head refs skip with a
     ``::warning::`` notice in ``conflicts`` mode and raise ``ValueError`` in
     ``review`` mode. ``notice`` is a print-ready GitHub annotation line.
     """
@@ -519,6 +561,10 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
     if not re.fullmatch(r"[0-9]+", max_conflict_raw):
         raise ValueError(f"max_conflict_rounds must be numeric, got: {max_conflict_raw!r}")
     max_conflict = int(max_conflict_raw)
+    escalation_raw = str(escalation_rounds if escalation_rounds is not None else "").strip()
+    if not re.fullmatch(r"[0-9]+", escalation_raw):
+        raise ValueError(f"escalation_rounds must be numeric, got: {escalation_raw!r}")
+    escalation_budget = int(escalation_raw)
 
     extra = (extra_instructions or "").strip()
     resume_requested = False
@@ -582,9 +628,28 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
         if first_email == BOT_EMAIL and bot_count > 0:
             fix_rounds = bot_count - 1
         if fix_rounds >= max_iter:
-            return _skip_vals(f"::warning::PR #{pr_raw} reached autonomous fix cap "
+            escalation_available = "false"
+            prior_escalations_out = "0"
+            if escalation_budget > 0:
+                # Opt-in escalation budget accounting (#400): count the lifetime
+                # per-PR escalation rounds from sticky status rows and tell the
+                # caller whether the escalation stage still has budget.
+                try:
+                    issue_comments = client.paginate(
+                        f"https://api.github.com/repos/{repo}/issues/{pr_raw}/comments",
+                        max_pages=5,
+                    )
+                    prior_escalations = count_escalation_rounds(issue_comments)
+                except Exception:
+                    prior_escalations = 0  # fail open on comment counting errors
+                prior_escalations_out = str(prior_escalations)
+                escalation_available = "true" if prior_escalations < escalation_budget else "false"
+            vals = _skip_vals(f"::warning::PR #{pr_raw} reached autonomous fix cap "
                               f"({fix_rounds}/{max_raw}); add /fix manually or assign needs-human.",
                               resolved_fix_mode=fix_mode, cap_reached="true")
+            vals["escalation_available"] = escalation_available
+            vals["prior_escalations"] = prior_escalations_out
+            return vals
 
     review_id = (review_id or "").strip()
     review_state = (review_state or "").strip()
@@ -659,7 +724,9 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
             "force_with_lease": force_with_lease,
             "behind_by": str(behind_by),
             "resolved_fix_mode": "review",
-            "cap_reached": "false"}
+            "cap_reached": "false",
+            "escalation_available": "false",
+            "prior_escalations": "0"}
     if notice:
         vals["notice"] = notice
     return vals
@@ -741,7 +808,9 @@ def _hydrate_conflicts(*, client: Any, repo: str, pr: dict[str, Any], pr_raw: st
             "force_with_lease": "true",
             "behind_by": "0",
             "resolved_fix_mode": "conflicts",
-            "cap_reached": "false"}
+            "cap_reached": "false",
+            "escalation_available": "false",
+            "prior_escalations": "0"}
     if notice:
         vals["notice"] = notice
     return vals
@@ -766,6 +835,7 @@ def main(argv: list[str] | None = None) -> int:
     resume_run_id = os.environ.get("RESUME_RUN_ID", "").strip()
     fix_mode = os.environ.get("FIX_MODE", "").strip() or "review"
     max_conflict_rounds = os.environ.get("MAX_CONFLICT_ROUNDS", "").strip() or "2"
+    escalation_rounds = os.environ.get("ESCALATION_ROUNDS", "").strip() or "0"
 
     try:
         vals = hydrate_pr_fix(
@@ -784,6 +854,7 @@ def main(argv: list[str] | None = None) -> int:
             resume_run_id=resume_run_id,
             fix_mode=fix_mode,
             max_conflict_rounds=max_conflict_rounds,
+            escalation_rounds=escalation_rounds,
         )
     except ValueError as exc:
         print(f"::error::{exc}")

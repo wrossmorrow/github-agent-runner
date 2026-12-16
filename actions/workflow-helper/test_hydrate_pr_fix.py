@@ -22,7 +22,7 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import hydrate_pr_fix
-from test_hydrate import REPO, FakeGh, make_pr, strip_notice
+from test_hydrate import BOT_EMAIL, REPO, FakeGh, make_commit, make_pr, strip_notice
 
 COMPARE_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+/[^/]+)/compare/([^/]+)\.\.\.(.+)$")
 
@@ -199,6 +199,120 @@ class TestReviewModeBaseFreshness(unittest.TestCase):
         self.assertIn("::warning::", stdout)
         self.assertIn("mergeable_state=dirty", vals["instructions"])
         self.assertIn("git rebase origin/main", vals["instructions"])
+
+
+CAP_REACHED_STATUS_BODY = (
+    "<!-- agentrunner:status -->\n| Time (UTC) | Stage | Outcome | Details |\n"
+    "| :--- | :--- | :--- | :--- |\n"
+)
+
+
+def make_cap_reached_fake(**kwargs: Any) -> FakeGh:
+    """FakeGh whose PR already hit the review-mode fix cap (3 bot commits)."""
+    commits = [make_commit(BOT_EMAIL, f"b{i}") for i in range(4)]
+    return FakeGh(commits=commits, **kwargs)
+
+
+class TestCountEscalationRounds(unittest.TestCase):
+    def test_counts_both_stages_excluding_started_and_skipped(self) -> None:
+        body = CAP_REACHED_STATUS_BODY + (
+            "| `2024-01-01 00:00:00Z` | `escalate` | `completed` | x |\n"
+            "| `2024-01-02 00:00:00Z` | `escalated-fix` | `failed` | x |\n"
+            "| `2024-01-03 00:00:00Z` | `escalate` | `started` | Starting |\n"
+            "| `2024-01-04 00:00:00Z` | `escalate` | `skipped` | Declined |\n"
+            "| `2024-01-05 00:00:00Z` | `conflict-fix` | `completed` | x |\n"
+        )
+        self.assertEqual(hydrate_pr_fix.count_escalation_rounds([{"id": 1, "body": body}]), 2)
+
+    def test_no_sticky_comment_returns_zero(self) -> None:
+        self.assertEqual(hydrate_pr_fix.count_escalation_rounds([]), 0)
+        self.assertEqual(hydrate_pr_fix.count_escalation_rounds(None), 0)
+        self.assertEqual(
+            hydrate_pr_fix.count_escalation_rounds([{"id": 1, "body": "not a status comment"}]), 0)
+
+
+class TestEscalationBudgetAccounting(unittest.TestCase):
+    """Cap-reached escalation budget accounting (#400, ref #399)."""
+
+    def _hydrate(self, fake: FakeGh, **kwargs: Any) -> dict[str, Any]:
+        vals, notice = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7",
+            review_id="101", review_state="changes_requested",
+            gh=fake, **kwargs,
+        ))
+        if vals["skip"] == "true":
+            # The cap notice is expected on the cap path; no other warnings.
+            self.assertIn("reached autonomous fix cap", notice)
+        return vals
+
+    def test_default_zero_leaves_cap_skip_outputs_unchanged(self) -> None:
+        fake = make_cap_reached_fake()
+        vals = self._hydrate(fake, event_name="pull_request_review")
+        self.assertEqual(vals["skip"], "true")
+        self.assertEqual(vals["cap_reached"], "true")
+        self.assertEqual(vals["escalation_available"], "false")
+        self.assertEqual(vals["prior_escalations"], "0")
+        # Budget disabled: no issue-comment pagination happens.
+        self.assertFalse(any("/issues/7/comments" in u for u in fake.requests))
+
+    def test_explicit_zero_matches_default(self) -> None:
+        fake = make_cap_reached_fake()
+        vals = self._hydrate(fake, event_name="pull_request_review", escalation_rounds="0")
+        self.assertEqual(vals["escalation_available"], "false")
+        self.assertEqual(vals["prior_escalations"], "0")
+
+    def test_normal_run_always_emits_default_keys(self) -> None:
+        fake = FakeGh()
+        vals = self._hydrate(fake, event_name="workflow_dispatch")
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(vals["escalation_available"], "false")
+        self.assertEqual(vals["prior_escalations"], "0")
+
+    def test_cap_reached_with_budget_available(self) -> None:
+        body = CAP_REACHED_STATUS_BODY + (
+            "| `2024-01-01 00:00:00Z` | `escalate` | `completed` | x |\n"
+            "| `2024-01-02 00:00:00Z` | `escalated-fix` | `started` | Starting |\n"
+        )
+        fake = make_cap_reached_fake(issue_comments=[{"id": 1, "body": body}])
+        vals = self._hydrate(fake, event_name="pull_request_review", escalation_rounds=2)
+        self.assertEqual(vals["skip"], "true")
+        self.assertEqual(vals["cap_reached"], "true")
+        self.assertEqual(vals["prior_escalations"], "1")
+        self.assertEqual(vals["escalation_available"], "true")
+        self.assertTrue(any("/issues/7/comments" in u for u in fake.requests))
+
+    def test_cap_reached_with_budget_exhausted(self) -> None:
+        body = CAP_REACHED_STATUS_BODY + (
+            "| `2024-01-01 00:00:00Z` | `escalate` | `completed` | x |\n"
+            "| `2024-01-02 00:00:00Z` | `escalated-fix` | `completed` | x |\n"
+        )
+        fake = make_cap_reached_fake(issue_comments=[{"id": 1, "body": body}])
+        vals = self._hydrate(fake, event_name="pull_request_review", escalation_rounds=2)
+        self.assertEqual(vals["skip"], "true")
+        self.assertEqual(vals["cap_reached"], "true")
+        self.assertEqual(vals["prior_escalations"], "2")
+        self.assertEqual(vals["escalation_available"], "false")
+
+    def test_cap_reached_comment_fetch_failure_fails_open(self) -> None:
+        class FailingCommentsFake(FakeGh):
+            def paginate(self, url: str, page_size: int = 100, max_pages: int | None = None) -> list[Any]:
+                if "/issues/" in url and "/comments" in url:
+                    raise OSError("comments API down")
+                return super().paginate(url, page_size, max_pages)
+
+        fake = FailingCommentsFake(commits=[make_commit(BOT_EMAIL, f"b{i}") for i in range(4)])
+        vals = self._hydrate(fake, event_name="pull_request_review", escalation_rounds=1)
+        self.assertEqual(vals["skip"], "true")
+        self.assertEqual(vals["cap_reached"], "true")
+        self.assertEqual(vals["prior_escalations"], "0")
+        # 0 < 1: the budget is still considered available after a fetch failure.
+        self.assertEqual(vals["escalation_available"], "true")
+
+    def test_non_numeric_escalation_rounds_raises(self) -> None:
+        for bad in ("abc", "-1", "1.5", "2x", ""):
+            with self.assertRaises(ValueError):
+                hydrate_pr_fix.hydrate_pr_fix(
+                    repo=REPO, pr_number="7", gh=FakeGh(), escalation_rounds=bad)
 
 
 if __name__ == "__main__":
