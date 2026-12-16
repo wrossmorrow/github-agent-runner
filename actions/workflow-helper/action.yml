@@ -8,13 +8,14 @@ description: >-
   (fail-open bot review-thread resolution), save-dirty-workdir
   (fail-open dirty-workdir patch snapshot), sync-prs (behind PR branch sync via
   server-side update-branch; dirty PR flagging), find-ready-dependents (chained
-  issue solving: claim queued issues whose dependencies are all completed) and
+  issue solving: claim queued issues whose dependencies are all completed),
   upsert-issue (generic marker-based
-  rolling audit tracking issue).
+  rolling audit tracking issue) and escalation-directive (fail-soft parse and
+  validation of the escalation agent's fix directive into a workflow artifact).
 
 inputs:
   mode:
-    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | find-ready-dependents | upsert-issue"
+    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | find-ready-dependents | upsert-issue | escalation-directive"
     required: true
   repo:
     description: "GitHub repository (owner/name). Defaults to the repository running the workflow."
@@ -224,6 +225,14 @@ inputs:
     description: "Sync-prs: post a sticky status row noting dirty-PR conflicts via the status-comment mode (default: true)."
     required: false
     default: "true"
+  agent-response:
+    description: "Escalation-directive: path to the escalation agent's JSON response file (the fix directive)."
+    required: false
+    default: ""
+  directive-out:
+    description: "Escalation-directive: path to write the normalized, validated directive JSON to (workflow artifact consumed by the spun-off fix round; required for the artifact hand-off — when empty the directive is only available via the instructions output)."
+    required: false
+    default: ""
 
 outputs:
   skip:
@@ -239,7 +248,7 @@ outputs:
     description: "PR base ref (hydrate-pr-fix, automerge-policy)"
     value: ${{ steps.helper.outputs.base_ref }}
   instructions:
-    description: "Formatted agent prompt (hydrate-issue, hydrate-pr-fix)"
+    description: "Formatted agent prompt (hydrate-issue, hydrate-pr-fix, escalation-directive)"
     value: ${{ steps.helper.outputs.instructions }}
   force_with_lease:
     description: "true when the PR-fix hydration is in conflict-resolution mode (force-with-lease push allowed); otherwise false"
@@ -346,6 +355,18 @@ outputs:
   upsert_action:
     description: "Upsert-issue: created | updated | closed | noop | dry-run | skipped"
     value: ${{ steps.helper.outputs.upsert_action }}
+  directive_valid:
+    description: "Escalation-directive: true when the escalation agent's fix directive parsed and validated (false = fail-closed rejection; gate downstream steps on this)"
+    value: ${{ steps.helper.outputs.valid }}
+  directive_actionable:
+    description: "Escalation-directive: true when the directive's actionable flag is set (escalation-directive)"
+    value: ${{ steps.helper.outputs.actionable }}
+  directive_path:
+    description: "Escalation-directive: path to the normalized directive JSON written (empty when rejected)"
+    value: ${{ steps.helper.outputs.directive_path }}
+  directive_summary:
+    description: "Escalation-directive: table-cell-safe one-liner for the sticky status comment (escalation-directive)"
+    value: ${{ steps.helper.outputs.summary }}
 
 runs:
   using: composite
@@ -407,6 +428,8 @@ runs:
         ISSUE_LABELS: ${{ inputs['issue-labels'] }}
         APPEND_COMMENT: ${{ inputs['append-comment'] }}
         AUTO_CLOSE_CLEAN: ${{ inputs['auto-close-clean'] }}
+        AGENT_RESPONSE_PATH: ${{ inputs['agent-response'] }}
+        DIRECTIVE_OUT_PATH: ${{ inputs['directive-out'] }}
       run: |
         set -euo pipefail
         case "$MODE" in
@@ -441,8 +464,11 @@ runs:
           upsert-issue)
             python3 "$ACTION_PATH/upsert_issue.py"
             ;;
+          escalation-directive)
+            python3 "$ACTION_PATH/escalation_directive.py"
+            ;;
           *)
-            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | find-ready-dependents | upsert-issue)"
+            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | find-ready-dependents | upsert-issue | escalation-directive)"
             exit 1
             ;;
         esac
