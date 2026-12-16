@@ -8,8 +8,8 @@
    Maintainer comments `/solve` on an issue (or dispatches manually). Runs on the `write-branch` author runner, creates `bot/issue-<N>`, verifies changes locally, and opens a draft/ready PR linked with `Closes #<N>`.
 2. **PR Review (`agent-review.yml` → `reusable-review.yml`)**
    Runs on the `read-only` review runner (`Contents: Read`). Reviews the diff, emits structured inline findings (`INFO`, `WARNING`, `ERROR`), and approves or requests changes.
-3. **Automated Fix (`agent-fix-pr.yml` → `reusable-fix-pr.yml`)**
-   Wakes on `pull_request_review` from `vars.AGENT_REVIEW_BOT_LOGIN` (or maintainer `/fix`), enforces `max-iterations`, hydrates inline review comments, pushes fixes to the PR branch, and skips protected branches.
+3. **Automated Fix & Optional Escalation (`agent-fix-pr.yml` → `reusable-fix-pr.yml`)**
+   Wakes on `pull_request_review` from `vars.AGENT_REVIEW_BOT_LOGIN` (or maintainer `/fix`), enforces `max-iterations`, hydrates inline review comments, pushes fixes to the PR branch, and skips protected branches. When `escalation-rounds > 0` and `escalation-runner` are configured, hitting `max-iterations` triggers a **read-only advisory escalation** (`escalate` → validated JSON directive artifact → `escalated_fix` on the author runner) to triage valid findings vs. off-topic nits and redirect stuck PRs before falling back to `needs-human`.
 4. **Policy Gate & Blocking Audit (`agent-automerge.yml` → `reusable-automerge.yml`)**
    - `policy` (`ubuntu-latest`) reads `.github/automerge-policy.json` from the **default branch** only, checking branch prefixes / opt-in label, file & line budgets, `blockedPaths`, current-HEAD approval, and GraphQL `reviewThreads`.
    - `audit` (optional read-only review runner) acts as a final veto over untrusted issue text — never a weakening of policy rules. On veto (`REQUEST_CHANGES`/`COMMENT`) it posts the findings as a `REQUEST_CHANGES`/`COMMENTED` PR review with inline `[ERROR]`/`[WARNING]` comments and the session footer (fail-only posting), so `/fix` can hydrate and remediate it; on approval nothing is posted (approval would re-trigger automerge).
@@ -22,6 +22,7 @@ The reusable workflows post/update a **single sticky status comment** per issue/
 
 - **`status-comments`** (default `true`) toggles the sticky comment on every reusable workflow; **`session-hub-url`** adds clickable `[Session](<url>/s/<id>)` links to stage rows when set (review also accepts `pr-number`). See [Reusable Agent Workflows](/docs/REUSABLE_WORKFLOWS) for the full input tables.
 - The **`report`** job in `reusable-automerge.yml` (when `status-comments: true`) records the final automerge outcome row — `declined` (policy gate ineligible), `audit-vetoed` (read-only audit did not approve; the row links the posted veto review), `dry-run` (eligible but `dryRun=true`), `merged` (approved and queued/merged), or `failed` (policy/merge error).
+- When opt-in escalation is enabled on `reusable-fix-pr.yml` (requires `status-comments: true`), `status_end` records a single `escalate` or `escalated-fix` row per escalation round — which doubles as the lifetime per-PR escalation counter before `needs-human` is added.
 - With `spec.agent.sessionSink` configured, each `[Session]` link opens a run that session-hub **streams near-live**: `agentrunnerd` posts an initial `status="active"` snapshot, then incremental gzipped transcript snapshots from a background ticker (default ~5s, `Runner.SessionSinkFlushInterval`) as the pi JSONL session file grows, ending with a final `status="closed"` upload — fail-open, sink errors never fail the run.
 
 ## Separation of Powers
@@ -29,7 +30,7 @@ The reusable workflows post/update a **single sticky status comment** per issue/
 | Role | K8s Mode | GitHub Permissions | Runner / Token |
 | :--- | :--- | :--- | :--- |
 | **Author** | `write-branch` | `Contents: Write`, `Pull requests: Write` | Dedicated author App inside `github-auth` |
-| **Review / Audit** | `read-only` / `suggest` | `Contents: Read`, `Pull requests: Write` | Dedicated review App inside `github-auth` |
+| **Review / Audit / Escalate** | `read-only` / `suggest` | `Contents: Read`, `Pull requests: Write` | Dedicated review App inside `github-auth` (escalation runs read-only, `output: stdout`, emitting a directive artifact only) |
 | **Merge** | `ubuntu-latest` | `Contents: Write`, `Pull requests: Write`, `Issues: Write` (App token) | Ephemeral `merge-bot` token in isolated job |
 | **Status / Report** | `ubuntu-latest` | `pull-requests: write` (review / fix / automerge report), `issues: write` (solve) | GitHub-hosted ephemeral job; posts via the caller's `github.token` — no ARC runner, no App key |
 
