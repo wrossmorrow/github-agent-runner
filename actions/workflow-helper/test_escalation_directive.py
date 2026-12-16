@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -76,15 +77,30 @@ class TestParseDirective(unittest.TestCase):
         self.assertIsNone(directive)
         self.assertIn("malformed JSON", err)
 
+    def test_recursion_error_from_json_loads_rejected_fail_closed(self):
+        # RecursionError (a RuntimeError, not a ValueError) can escape the
+        # json C scanner for adversarial nesting depths — it must be converted
+        # into a fail-closed "malformed JSON" error rather than crashing
+        # main(). Patch json.loads so the except clause is exercised
+        # deterministically on every CPython build.
+        with mock.patch.object(
+            escalation_directive.json, "loads", side_effect=RecursionError("depth")
+        ):
+            directive, err = escalation_directive.parse_directive('{"actionable": true}')
+        self.assertIsNone(directive)
+        self.assertIn("malformed JSON", err)
+
     def test_deeply_nested_json_rejected_fail_closed(self):
-        # deeply nested adversarial JSON raises RecursionError (a RuntimeError,
-        # not a ValueError) inside json.loads — it must be rejected fail-closed
-        # rather than escaping the narrow except and crashing main()
+        # deeply nested adversarial JSON must be rejected fail-closed and must
+        # never raise out of parse_directive. The exact rejection path is
+        # runtime-dependent (RecursionError inside json.loads -> "malformed
+        # JSON", or a successful parse of the array -> rejected as a non-object
+        # list), so only the fail-closed contract itself is asserted here.
         deep = "[" * 2000 + "]" * 2000
         self.assertLess(len(deep.encode("utf-8")), escalation_directive.MAX_DIRECTIVE_BYTES)
         directive, err = escalation_directive.parse_directive(deep)
         self.assertIsNone(directive)
-        self.assertIn("malformed JSON", err)
+        self.assertTrue(err.strip(), "parse_directive must reject the payload with an error")
 
     def test_empty_payload(self):
         directive, err = escalation_directive.parse_directive("   ")
