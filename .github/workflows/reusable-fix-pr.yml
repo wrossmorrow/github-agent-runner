@@ -380,6 +380,13 @@ jobs:
           verify-command: ${{ inputs.verify-command }}
           extra-instructions: ${{ inputs.extra-instructions }}
 
+      - name: Fail when the directive fails re-validation
+        if: steps.directive_prompt.outputs.directive_valid != 'true' || steps.directive_prompt.outputs.directive_actionable != 'true'
+        shell: bash
+        run: |
+          echo "::error::Escalation directive failed re-validation; refusing to run the escalated fix"
+          exit 1
+
       - id: run
         if: steps.directive_prompt.outputs.directive_valid == 'true' && steps.directive_prompt.outputs.directive_actionable == 'true'
         uses: wrossmorrow/github-agent-runner/action@main
