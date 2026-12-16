@@ -90,6 +90,26 @@ on:
         required: false
         type: string
         default: "2"
+      escalation-rounds:
+        description: Optional additive lifetime budget of advisory escalation rounds on this PR after hitting max-iterations (default 0 = disabled)
+        required: false
+        type: string
+        default: "0"
+      escalation-runner:
+        description: ARC read-only runner scale-set label for the advisory escalation stage (required when escalation-rounds > 0)
+        required: false
+        type: string
+        default: ""
+      escalation-review-model:
+        description: Optional per-run model override for the read-only escalation agent (must match spec.agent.allowedModels on escalation-runner)
+        required: false
+        type: string
+        default: ""
+      escalation-fix-model:
+        description: Optional per-run model override for the escalated fix round on the author runner (defaults to model when unset; must match spec.agent.allowedModels)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -129,9 +149,12 @@ jobs:
     outputs:
       skipped: ${{ steps.hydrate.outputs.skip }}
       head_ref: ${{ steps.hydrate.outputs.head_ref }}
+      base_ref: ${{ steps.hydrate.outputs.base_ref }}
       force_with_lease: ${{ steps.hydrate.outputs.force_with_lease }}
       resolved_fix_mode: ${{ steps.hydrate.outputs.resolved_fix_mode }}
       cap_reached: ${{ steps.hydrate.outputs.cap_reached }}
+      escalation_available: ${{ steps.hydrate.outputs.escalation-available }}
+      prior_escalations: ${{ steps.hydrate.outputs.prior-escalations }}
       session_id: ${{ steps.run.outputs.session-id }}
       wip_artifact_url: ${{ steps.upload_snapshot.outputs.artifact-url }}
     steps:
@@ -154,6 +177,7 @@ jobs:
           resume-run-id: ${{ inputs.resume-run-id }}
           fix-mode: ${{ inputs.fix-mode }}
           max-conflict-rounds: ${{ inputs.max-conflict-rounds }}
+          escalation-rounds: ${{ inputs.escalation-rounds }}
 
       - if: steps.hydrate.outputs.skip != 'true'
         uses: actions/checkout@v7
@@ -223,9 +247,193 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  escalate:
+    name: "Escalate PR #${{ inputs.pr-number }}"
+    needs: fix
+    if: ${{ needs.fix.result == 'success' && needs.fix.outputs.skipped == 'true' && needs.fix.outputs.cap_reached == 'true' && needs.fix.outputs.resolved_fix_mode == 'review' && needs.fix.outputs.escalation_available == 'true' && inputs.escalation-runner != '' && needs.fix.outputs.head_ref != '' }}
+    runs-on: ${{ inputs.escalation-runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      directive_valid: ${{ steps.directive.outputs.directive_valid }}
+      directive_actionable: ${{ steps.directive.outputs.directive_actionable }}
+      directive_summary: ${{ steps.directive.outputs.directive_summary }}
+      artifact_name: ${{ steps.upload_directive.outputs.artifact-id != '' && format('agent-escalation-directive-pr-{0}-{1}-{2}', inputs.pr-number, github.run_id, github.run_attempt) || '' }}
+      session_id: ${{ steps.run.outputs.session-id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.fix.outputs.head_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: prompt
+        shell: bash
+        env:
+          PR_NUMBER: ${{ inputs.pr-number }}
+          HEAD_REF: ${{ needs.fix.outputs.head_ref }}
+          BASE_REF: ${{ needs.fix.outputs.base_ref }}
+          EXTRA_INSTRUCTIONS: ${{ inputs.extra-instructions }}
+        run: |
+          set -euo pipefail
+          delim="AGENTRUNNER_ESCALATE_PROMPT_EOF_$$_${RANDOM}"
+          {
+            printf 'instructions<<%s\n' "$delim"
+            cat <<PROMPT_EOF
+          You are the advisory read-only escalation reviewer for PR #${PR_NUMBER} (branch ${HEAD_REF} against ${BASE_REF}).
+
+          The autonomous fix loop hit its max-iterations cap after repeated review/fix rounds. Audit the PR diff, commit history, and unresolved review threads to determine WHY the fix loop stalled:
+          1. Triage every unresolved review thread: distinguish valid, actionable bugs/regressions/contract gaps ("actionable") from off-topic nits, style preferences, or already-addressed/false-positive items ("wontfix").
+          2. Critique the overall solution direction: if the author drifted into a dead-end approach or incremental band-aids, state the cleaner direction clearly.
+          3. Decide whether a targeted follow-up fix round can resolve this PR ("actionable": true) or whether it genuinely requires human judgment/intervention ("actionable": false).
+
+          CRITICAL OUTPUT CONTRACT:
+          Your \`summary\` field MUST be a single raw JSON object (no markdown code fences, no prose before or after) matching this exact schema and containing ONLY these keys:
+          {
+            "actionable": true | false,
+            "triage": [
+              {
+                "thread_id": "<review comment or thread ID>",
+                "verdict": "actionable" | "wontfix",
+                "rationale": "<concise rationale>"
+              }
+            ],
+            "direction": "<concise solution-direction guidance for the follow-up fix round>"
+          }
+          Do NOT include any extra keys (such as model names or runner settings).
+          PROMPT_EOF
+            if [ -n "$EXTRA_INSTRUCTIONS" ]; then
+              printf '\nAdditional repository guidance:\n%s\n' "$EXTRA_INSTRUCTIONS"
+            fi
+            printf '%s\n' "$delim"
+          } >> "$GITHUB_OUTPUT"
+
+      - id: run
+        uses: wrossmorrow/github-agent-runner/action@main
+        with:
+          instructions: ${{ steps.prompt.outputs.instructions }}
+          model: ${{ inputs.escalation-review-model }}
+          fail-on: none
+          output: stdout
+          pr-number: ${{ inputs.pr-number }}
+
+      - id: write_response
+        shell: bash
+        env:
+          AGENT_SUMMARY: ${{ steps.run.outputs.summary }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$AGENT_SUMMARY" > "${RUNNER_TEMP}/escalation-response.json"
+
+      - id: directive
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: escalation-directive
+          agent-response: ${{ runner.temp }}/escalation-response.json
+          directive-out: ${{ runner.temp }}/escalation-directive.json
+
+      - id: upload_directive
+        if: steps.directive.outputs.directive_valid == 'true' && steps.directive.outputs.directive_actionable == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-escalation-directive-pr-${{ inputs.pr-number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/escalation-directive.json
+          retention-days: 7
+          if-no-files-found: error
+
+  escalated_fix:
+    name: "Escalated Fix PR #${{ inputs.pr-number }}"
+    needs: [fix, escalate]
+    if: ${{ needs.escalate.result == 'success' && needs.escalate.outputs.directive_valid == 'true' && needs.escalate.outputs.directive_actionable == 'true' && needs.escalate.outputs.artifact_name != '' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read
+    outputs:
+      session_id: ${{ steps.run.outputs.session-id }}
+      wip_artifact_url: ${{ steps.upload_snapshot.outputs.artifact-url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.fix.outputs.head_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: download_directive
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.escalate.outputs.artifact_name }}
+          path: ${{ runner.temp }}/escalation-directive
+
+      - id: directive_prompt
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: escalation-directive
+          agent-response: ${{ runner.temp }}/escalation-directive/escalation-directive.json
+          directive-out: ${{ runner.temp }}/escalation-directive-verified.json
+
+      - id: compose_prompt
+        if: steps.directive_prompt.outputs.directive_valid == 'true' && steps.directive_prompt.outputs.directive_actionable == 'true'
+        shell: bash
+        env:
+          BASE_PROMPT: ${{ steps.directive_prompt.outputs.instructions }}
+          VERIFY_COMMAND: ${{ inputs.verify-command }}
+          EXTRA_INSTRUCTIONS: ${{ inputs.extra-instructions }}
+        run: |
+          set -euo pipefail
+          delim="AGENTRUNNER_ESC_FIX_EOF_$$_${RANDOM}"
+          {
+            printf 'instructions<<%s\n%s\n' "$delim" "$BASE_PROMPT"
+            if [ -n "$VERIFY_COMMAND" ] && [ "$VERIFY_COMMAND" != "just check" ]; then
+              printf '\nRepository verification command (overrides default): %s\n' "$VERIFY_COMMAND"
+            fi
+            if [ -n "$EXTRA_INSTRUCTIONS" ]; then
+              printf '\nAdditional repository guidance:\n%s\n' "$EXTRA_INSTRUCTIONS"
+            fi
+            printf '%s\n' "$delim"
+          } >> "$GITHUB_OUTPUT"
+
+      - id: run
+        if: steps.directive_prompt.outputs.directive_valid == 'true' && steps.directive_prompt.outputs.directive_actionable == 'true'
+        uses: wrossmorrow/github-agent-runner/action@main
+        with:
+          instructions: ${{ steps.compose_prompt.outputs.instructions }}
+          model: ${{ inputs.escalation-fix-model || inputs.model }}
+          fail-on: none
+          output: branch-commit
+          branch: ${{ needs.fix.outputs.head_ref }}
+          base-ref: ${{ needs.fix.outputs.base_ref }}
+          pr-number: ${{ inputs.pr-number }}
+          open-pr: "false"
+          allow-dirty: "false"
+          force-with-lease: "false"
+
+      - id: snapshot
+        if: ${{ always() && steps.run.outcome != 'success' && steps.run.outcome != 'skipped' }}
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: save-dirty-workdir
+          out-dir: ${{ runner.temp }}/agent-dirty-workdir
+
+      - id: upload_snapshot
+        if: ${{ always() && steps.snapshot.outputs.has_changes == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-wip-pr-${{ inputs.pr-number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/agent-dirty-workdir
+          retention-days: 7
+          if-no-files-found: ignore
+
   status_end:
     name: "Status: Fix Result PR #${{ inputs.pr-number }}"
-    needs: fix
+    needs: [fix, escalate, escalated_fix]
     if: ${{ always() && inputs.status-comments }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -239,6 +447,18 @@ jobs:
           RESOLVED_FIX_MODE: ${{ needs.fix.outputs.resolved_fix_mode }}
           INPUT_FIX_MODE: ${{ inputs.fix-mode }}
           CAP_REACHED: ${{ needs.fix.outputs.cap_reached }}
+          ESCALATION_AVAILABLE: ${{ needs.fix.outputs.escalation_available }}
+          PRIOR_ESCALATIONS: ${{ needs.fix.outputs.prior_escalations }}
+          ESCALATION_ROUNDS: ${{ inputs.escalation-rounds }}
+          ESCALATION_RUNNER: ${{ inputs.escalation-runner }}
+          ESCALATE_RESULT: ${{ needs.escalate.result }}
+          DIRECTIVE_VALID: ${{ needs.escalate.outputs.directive_valid }}
+          DIRECTIVE_ACTIONABLE: ${{ needs.escalate.outputs.directive_actionable }}
+          DIRECTIVE_SUMMARY: ${{ needs.escalate.outputs.directive_summary }}
+          ESCALATE_SESSION_ID: ${{ needs.escalate.outputs.session_id }}
+          ESCALATED_FIX_RESULT: ${{ needs.escalated_fix.result }}
+          ESCALATED_FIX_SESSION_ID: ${{ needs.escalated_fix.outputs.session_id }}
+          ESCALATED_FIX_WIP_URL: ${{ needs.escalated_fix.outputs.wip_artifact_url }}
           HEAD_REF: ${{ needs.fix.outputs.head_ref }}
           SESSION_ID: ${{ needs.fix.outputs.session_id }}
           WIP_ARTIFACT_URL: ${{ needs.fix.outputs.wip_artifact_url }}
@@ -258,12 +478,60 @@ jobs:
           session_url=""
           add_labels=""
           base_hub="${SESSION_HUB_URL%/}"
+          active_session_id="$SESSION_ID"
 
-          if [ "$SKIPPED" = "true" ]; then
+          if [ "$ESCALATED_FIX_RESULT" != "skipped" ]; then
+            stage="escalated-fix"
+            active_session_id="${ESCALATED_FIX_SESSION_ID:-$ESCALATE_SESSION_ID}"
+            if [ "$ESCALATED_FIX_RESULT" = "success" ]; then
+              outcome="completed"
+              details="Pushed escalated fix to ${HEAD_REF:-PR branch}"
+              if [ -n "$DIRECTIVE_SUMMARY" ]; then
+                details="${details} (${DIRECTIVE_SUMMARY})"
+              fi
+            elif [ "$ESCALATED_FIX_RESULT" = "cancelled" ]; then
+              outcome="cancelled"
+              details="Escalated fix cancelled (branch=${HEAD_REF:-unknown})"
+              if [ -n "$ESCALATED_FIX_WIP_URL" ]; then
+                details="${details}; [WIP patch](${ESCALATED_FIX_WIP_URL})"
+              fi
+            else
+              outcome="failed"
+              details="Escalated fix failed (result=${ESCALATED_FIX_RESULT}, branch=${HEAD_REF:-unknown})"
+              if [ -n "$ESCALATED_FIX_WIP_URL" ]; then
+                details="${details}; [WIP patch](${ESCALATED_FIX_WIP_URL})"
+              fi
+              if [[ "$PRIOR_ESCALATIONS" =~ ^[0-9]+$ ]] && [[ "$ESCALATION_ROUNDS" =~ ^[0-9]+$ ]] && [ $((PRIOR_ESCALATIONS + 1)) -ge "$ESCALATION_ROUNDS" ]; then
+                add_labels="needs-human"
+                details="${details}; escalation budget exhausted, added needs-human"
+              fi
+            fi
+          elif [ "$ESCALATE_RESULT" != "skipped" ]; then
+            stage="escalate"
+            active_session_id="$ESCALATE_SESSION_ID"
+            add_labels="needs-human"
+            if [ "$ESCALATE_RESULT" = "success" ] && [ "$DIRECTIVE_VALID" = "true" ] && [ "$DIRECTIVE_ACTIONABLE" = "false" ]; then
+              outcome="completed"
+              details="Escalation found nothing actionable; added needs-human"
+              if [ -n "$DIRECTIVE_SUMMARY" ]; then
+                details="Escalation found nothing actionable (${DIRECTIVE_SUMMARY}); added needs-human"
+              fi
+            elif [ "$ESCALATE_RESULT" = "cancelled" ]; then
+              outcome="cancelled"
+              details="Escalation cancelled; added needs-human"
+            else
+              outcome="failed"
+              details="Escalation failed or directive rejected (result=${ESCALATE_RESULT}, valid=${DIRECTIVE_VALID:-false}); added needs-human"
+            fi
+          elif [ "$SKIPPED" = "true" ]; then
             outcome="skipped"
             if [ "$CAP_REACHED" = "true" ]; then
               add_labels="needs-human"
-              details="Reached autonomous ${stage} cap; added needs-human"
+              if [ "$ESCALATION_AVAILABLE" = "true" ] && [ -z "$ESCALATION_RUNNER" ]; then
+                details="Reached autonomous ${stage} cap (escalation-runner unset); added needs-human"
+              else
+                details="Reached autonomous ${stage} cap; added needs-human"
+              fi
             else
               details="Skipped by hydration/loop guard"
             fi
@@ -287,8 +555,8 @@ jobs:
           elif [ -n "$WIP_ARTIFACT_URL" ]; then
             details="${details}; [WIP patch](${WIP_ARTIFACT_URL})"
           fi
-          if [ -n "$base_hub" ] && [ -n "$SESSION_ID" ]; then
-            session_url="${base_hub}/s/${SESSION_ID}"
+          if [ -n "$base_hub" ] && [ -n "$active_session_id" ]; then
+            session_url="${base_hub}/s/${active_session_id}"
           fi
 
           {

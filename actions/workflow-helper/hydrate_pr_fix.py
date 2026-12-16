@@ -647,6 +647,8 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
             vals = _skip_vals(f"::warning::PR #{pr_raw} reached autonomous fix cap "
                               f"({fix_rounds}/{max_raw}); add /fix manually or assign needs-human.",
                               resolved_fix_mode=fix_mode, cap_reached="true")
+            vals["head_ref"] = head_ref
+            vals["base_ref"] = base_ref
             vals["escalation_available"] = escalation_available
             vals["prior_escalations"] = prior_escalations_out
             return vals

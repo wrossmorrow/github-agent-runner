@@ -277,6 +277,8 @@ class TestEscalationBudgetAccounting(unittest.TestCase):
         vals = self._hydrate(fake, event_name="pull_request_review", escalation_rounds=2)
         self.assertEqual(vals["skip"], "true")
         self.assertEqual(vals["cap_reached"], "true")
+        self.assertEqual(vals["head_ref"], "bot/fix-flaky-test")
+        self.assertEqual(vals["base_ref"], "main")
         self.assertEqual(vals["prior_escalations"], "1")
         self.assertEqual(vals["escalation_available"], "true")
         self.assertTrue(any("/issues/7/comments" in u for u in fake.requests))
