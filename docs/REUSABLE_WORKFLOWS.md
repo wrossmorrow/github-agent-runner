@@ -218,6 +218,10 @@ pushes.
 | `resume-run-id` | no | `""` | Optional workflow run ID whose WIP patch artifact to restore before fixing |
 | `fix-mode` | no | `review` | Hydration mode for the PR fix run (`review` \| `conflicts`) |
 | `max-conflict-rounds` | no | `"2"` | Maximum autonomous conflict-resolution rounds on this PR before skipping |
+| `escalation-rounds` | no | `"0"` | Additive lifetime budget of advisory escalation rounds on this PR after hitting `max-iterations` (`"0"` = disabled) |
+| `escalation-runner` | no | `""` | ARC read-only runner scale-set label for the advisory escalation stage (required when `escalation-rounds > 0`) |
+| `escalation-review-model` | no | `""` | Optional per-run model override for the escalation agent (bounded by `spec.agent.allowedModels`) |
+| `escalation-fix-model` | no | `""` | Optional per-run model override for the escalated fix round (defaults to `model` when unset; bounded by `spec.agent.allowedModels`) |
 
 Secrets: none. Permissions: `contents: read`, `pull-requests: write`, `issues: read`, `actions: read` (`fix` runner job holds `contents: read`, `pull-requests: read`, `issues: read`, `actions: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
 
@@ -288,7 +292,15 @@ Manual recovery for redaction-damaged patches: when `manifest.json` has `redacte
 
 Conflict-resolution mode is entered automatically on `/fix sync [guidance]` or `/fix conflicts [guidance]` comments, or via `fix-mode: conflicts` on `workflow_dispatch`. Hydration verifies the PR is open, same-repo, not carrying `needs-human`/`do-not-merge`, and in `mergeable_state == "dirty"` (retrying up to 3 times while `unknown`). When prior completed/failed `conflict-fix`/`sync` status rows reach `max-conflict-rounds`, hydration skips with `cap_reached=true` and `status_end` adds `needs-human`. Otherwise, `reusable-fix-pr.yml` passes `base-ref` and `force-with-lease: "true"` to the action step so `agentrunnerd` validates all rebased commits against `base-ref` before pushing with `--force-with-lease`, and records the run under stage `conflict-fix`.
 
-**Escalation budget accounting (issue #400; wiring pending):** the `workflow-helper` hydration step supports an opt-in escalation budget (`escalation-rounds` input, default `0` = disabled). On the cap-reached skip path it reports two action-level outputs: `escalation-available` and `prior-escalations`. These two output names are intentionally **hyphenated** — the requested names from issue #400 — even though every other multi-word action output in `actions/workflow-helper` uses snake_case (`cap_reached`, `resume_artifact_id`, ...); do not "fix" them to snake_case. When the maintainer follow-up wires the budget into `reusable-fix-pr.yml`, that workflow must reference the hyphenated names exactly, and the `reusable-fix-pr.yml` input table above and this section must gain the `escalation-rounds` input row and the output documentation when that lands.
+### Escalating review and solution (opt-in)
+
+When `escalation-rounds` is set to a positive integer (default `"0"` = off), `status-comments` is `true` (required because the lifetime escalation budget is tracked via sticky status rows; escalation is skipped fail-closed when `status-comments: false`), and `escalation-runner` points at a read-only runner scale-set (e.g. the reviewer runner or a dedicated read-only escalation runner), hitting `max-iterations` in review-fix mode does not immediately label the PR `needs-human`:
+
+1. `fix`'s `hydrate-pr-fix` step counts prior completed/failed `escalate` / `escalated-fix` rows in the PR's sticky status comment (lifetime cap per PR) and reports the hyphenated action outputs `escalation-available` and `prior-escalations` (intentionally hyphenated per issue #400).
+2. When `escalation-available == "true"` and `escalation-runner` is non-empty, `escalate` runs on `escalation-runner` (strictly read-only, `output: stdout`, `model: escalation-review-model`), triaging unresolved review threads into `actionable` vs `wontfix` and emitting a raw JSON fix directive (`{actionable, triage, direction}`).
+3. `workflow-helper` (`mode: escalation-directive`) validates the directive fail-closed (rejecting malformed JSON, unknown/model keys, duplicate thread IDs, and oversized payloads) and uploads the normalized JSON as a 7-day workflow artifact (`agent-escalation-directive-pr-<pr>-<run_id>-<attempt>`) — never read back from a PR comment.
+4. When `directive_valid == "true"` and `directive_actionable == "true"`, `escalated_fix` runs on the author `runner` (`model: escalation-fix-model || model`), downloads and re-validates the directive artifact, pushes the targeted fix (including inline replies with triage rationale on `wontfix` threads so downstream `resolve-threads` closes them), and records a single `escalated-fix` sticky status row.
+5. When escalation rounds are exhausted, `actionable` is `false`, the directive is rejected, or `escalation-runner` is unset, `status_end` adds `needs-human`.
 
 ## 4. Reusable Agent Automerge (`reusable-automerge.yml`)
 

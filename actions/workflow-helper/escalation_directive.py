@@ -255,7 +255,12 @@ def normalize_directive_json(directive: dict[str, Any]) -> str:
     return json.dumps(directive, sort_keys=True, separators=(",", ":"))
 
 
-def run(raw: str, directive_out: str = "") -> dict[str, Any]:
+def run(
+    raw: str,
+    directive_out: str = "",
+    verify_command: str = "",
+    extra_instructions: str = "",
+) -> dict[str, Any]:
     """Parse ``raw``, write the normalized directive JSON to ``directive_out``.
 
     Returns the outputs dict (``valid``, ``actionable``, ``directive_path``,
@@ -289,7 +294,11 @@ def run(raw: str, directive_out: str = "") -> dict[str, Any]:
                 "instructions": "",
                 "notice": f"::warning::could not write directive to {directive_out}: {exc}",
             }
-    prompt = build_escalated_fix_prompt(directive=directive)
+    prompt = build_escalated_fix_prompt(
+        directive=directive,
+        verify_command=verify_command,
+        extra=extra_instructions,
+    )
     notice = ""
     if not directive_out:
         notice = ("::warning::escalation-directive: valid directive parsed but no "
@@ -322,10 +331,28 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to write the normalized directive JSON "
         "(default: $DIRECTIVE_OUT_PATH).",
     )
+    parser.add_argument(
+        "--verify-command",
+        default=None,
+        help="Verification command embedded in the escalated fix prompt "
+        "(default: $VERIFY_COMMAND or 'just check').",
+    )
+    parser.add_argument(
+        "--extra-instructions",
+        default=None,
+        help="Optional extra guidance appended to the escalated fix prompt "
+        "(default: $EXTRA_INSTRUCTIONS).",
+    )
     args = parser.parse_args(argv)
 
     response_path = (args.agent_response or os.environ.get("AGENT_RESPONSE_PATH") or "").strip()
     directive_out = (args.directive_out or os.environ.get("DIRECTIVE_OUT_PATH") or "").strip()
+    verify_command = (
+        args.verify_command if args.verify_command is not None else os.environ.get("VERIFY_COMMAND", "")
+    ).strip()
+    extra_instructions = (
+        args.extra_instructions if args.extra_instructions is not None else os.environ.get("EXTRA_INSTRUCTIONS", "")
+    ).strip()
 
     if not response_path:
         print("::warning::escalation-directive: no agent response path given "
@@ -352,7 +379,12 @@ def main(argv: list[str] | None = None) -> int:
         })
         return 0
 
-    vals = run(raw, directive_out)
+    vals = run(
+        raw,
+        directive_out,
+        verify_command=verify_command,
+        extra_instructions=extra_instructions,
+    )
     notice = vals.pop("notice", "")
     if notice:
         print(notice)
