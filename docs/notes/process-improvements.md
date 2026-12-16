@@ -44,14 +44,12 @@ This note captures rough ideas for making autonomous `solve` / `fix` / `review` 
 
 ## 4. Stronger-Model Fallback & "Fresh Eyes" Escalation
 
-**What already exists:** `spec.agent.allowedModels`, `review.Request.Model`, `action/action.yml` `inputs.model`, and `inputs.model` on `reusable-{solve-issue,fix-pr,review}.yml` are already wired end-to-end.
+**Shipped (PRs #402–#404, issue #399):** `reusable-fix-pr.yml` now supports an opt-in cap-reached advisory escalation stage (`escalation-rounds`, `escalation-runner`, `escalation-review-model`, `escalation-fix-model`) backed by `hydrate-pr-fix` lifetime budget accounting and the fail-closed `escalation-directive` artifact helper. `spec.agent.allowedModels`, `review.Request.Model`, and `inputs.model` on `reusable-{solve-issue,fix-pr,review}.yml` are also wired end-to-end.
 
-**What's missing (triggers & escalation):**
+**Remaining optional follow-ups:**
 1. **Manual audited override:** `/solve --model <stronger-model>`, `/fix --model <stronger-model>`, or `/review --model <stronger-model>` via the comment directive parser above (validated against `spec.agent.allowedModels`).
    - Calling `/solve --model <stronger-model>` without `resume <run-id>` gives a true "new look" on a clean branch rather than anchoring on a stuck WIP patch.
-2. **Automatic escalation on repeated failures:**
-   - Optional `fallback-model` and `fallback-after-attempts` inputs on `reusable-solve-issue.yml` and `reusable-fix-pr.yml` (still validated against `spec.agent.allowedModels`).
-   - `workflow-helper` counts prior failed/unapproved bot attempts (or detects a `stalled` / `max_turns` termination) and automatically switches to `fallback-model` on attempt `N+1`, recording the escalation in the `Agent Status` table.
+2. **Solve-side / early-trigger escalation:** Optional early-trigger heuristics (before `max-iterations`) or stronger-model fallback on `reusable-solve-issue.yml` once escalation hit-rate data is collected.
 
 ---
 

@@ -223,7 +223,7 @@ pushes.
 | `escalation-review-model` | no | `""` | Optional per-run model override for the escalation agent (bounded by `spec.agent.allowedModels`) |
 | `escalation-fix-model` | no | `""` | Optional per-run model override for the escalated fix round (defaults to `model` when unset; bounded by `spec.agent.allowedModels`) |
 
-Secrets: none. Permissions: `contents: read`, `pull-requests: write`, `issues: read`, `actions: read` (`fix` runner job holds `contents: read`, `pull-requests: read`, `issues: read`, `actions: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
+Secrets: none. Permissions: `contents: read`, `pull-requests: write`, `issues: read`, `actions: read` (`fix` and `escalated_fix` author jobs hold `contents: read`, `pull-requests: read`, `issues: read`, `actions: read`, pushing via the author App in-pod; `escalate` runs on a **read-only** `escalation-runner` with `contents: read`, `pull-requests: read`, `issues: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
 
 ```yaml
 jobs:
@@ -236,6 +236,12 @@ jobs:
       review-state: ${{ github.event.review.state }}
       review-user: ${{ github.event.review.user.login }}
       review-body: ${{ github.event.review.body }}
+      # Optional: advisory escalation stage when max-iterations is reached
+      # (requires status-comments: true and models listed in spec.agent.allowedModels).
+      # escalation-rounds: "1"
+      # escalation-runner: github-agent-runner-review
+      # escalation-review-model: anthropic/claude-opus-4-6
+      # escalation-fix-model: anthropic/claude-sonnet-4-6
 ```
 
 If the agent step fails or times out with uncommitted changes in the workspace, `fix` captures `wip.patch` + `manifest.json` (`save-dirty-workdir`, fail-open, 5 MiB cap) and uploads it as a 7-day Actions artifact (`agent-wip-pr-<pr>-<run_id>-<attempt>`), linked as `[WIP patch]` in the sticky status comment's `failed` row. The same credential-pattern redaction and the opt-in `AGENTRUNNER_REDACT_TOKENS` wiring described in the solve section apply here.

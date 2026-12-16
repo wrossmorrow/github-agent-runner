@@ -138,6 +138,22 @@ Commit and push those files to `main`, then verify everything is green:
    - If the reviewer requests changes, `agent-fix-pr.yml` fixes them on `bot/issue-<N>` and re-triggers review.
    - Once CI passes and `my-review-bot[bot]` posts `APPROVE`, `agent-automerge.yml` validates `.github/automerge-policy.json` and merges the PR via `merge-bot`.
 
+::: tip Optional: Escalating stuck PRs before `needs-human`
+By default, if a PR hits `max-iterations` (3) review/fix rounds, `reusable-fix-pr.yml` stops and adds the `needs-human` label. To give stuck PRs one fresh-eyes pass on a stronger model before paging a human, add four inputs to `.github/workflows/agent-fix-pr.yml` (requires `status-comments: true` and the stronger model(s) listed in `spec.agent.allowedModels` on the corresponding `AgenticRunnerDeployment`):
+
+```yaml
+    with:
+      runner: my-repo-author
+      # ... existing inputs ...
+      escalation-rounds: "1"
+      escalation-runner: my-repo-review          # read-only scale-set
+      escalation-review-model: <stronger-model>  # triages threads & solution direction
+      escalation-fix-model: <fix-model>          # optional; defaults to model
+```
+
+The escalation agent runs **read-only** (`output: stdout`), writes a validated JSON fix directive as a workflow artifact (never read from PR comments), and hands it to `my-repo-author` for one targeted fix round — only adding `needs-human` if escalation is exhausted or finds nothing actionable.
+:::
+
 ---
 
 ## Next Step
