@@ -83,7 +83,9 @@ def parse_directive(raw: str) -> tuple[dict[str, Any] | None, str]:
         )
     try:
         data = json.loads(raw)
-    except (json.JSONDecodeError, ValueError) as exc:
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        # RecursionError (a RuntimeError) escapes ValueError: deeply nested
+        # adversarial JSON must be rejected fail-closed, not crash main().
         return None, f"malformed JSON: {exc}"
 
     if not isinstance(data, dict):
@@ -339,7 +341,9 @@ def main(argv: list[str] | None = None) -> int:
             # bounded read: only read one byte past the cap so an unexpectedly
             # huge response file cannot exhaust memory before rejection.
             raw = fh.read(MAX_DIRECTIVE_BYTES + 1)
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
+        # UnicodeDecodeError (a ValueError) covers binary garbage in the
+        # response file so the fail-soft contract still holds.
         print(f"::warning::escalation-directive: could not read agent response "
               f"{response_path}: {exc}")
         write_github_output({

@@ -76,6 +76,16 @@ class TestParseDirective(unittest.TestCase):
         self.assertIsNone(directive)
         self.assertIn("malformed JSON", err)
 
+    def test_deeply_nested_json_rejected_fail_closed(self):
+        # deeply nested adversarial JSON raises RecursionError (a RuntimeError,
+        # not a ValueError) inside json.loads — it must be rejected fail-closed
+        # rather than escaping the narrow except and crashing main()
+        deep = "[" * 2000 + "]" * 2000
+        self.assertLess(len(deep.encode("utf-8")), escalation_directive.MAX_DIRECTIVE_BYTES)
+        directive, err = escalation_directive.parse_directive(deep)
+        self.assertIsNone(directive)
+        self.assertIn("malformed JSON", err)
+
     def test_empty_payload(self):
         directive, err = escalation_directive.parse_directive("   ")
         self.assertIsNone(directive)
@@ -412,6 +422,24 @@ class TestRunAndMain(unittest.TestCase):
             outputs = self._read_outputs(github_output)
             self.assertEqual(outputs["valid"], "false")
             self.assertIn("bytes", buf.getvalue())
+        finally:
+            self._restore(old_env)
+
+    def test_main_invalid_utf8_response_rejected_fail_soft(self):
+        # binary garbage in the response file raises UnicodeDecodeError (a
+        # ValueError, not an OSError) from fh.read() — the fail-soft contract
+        # must still hold: warning + valid=false outputs, exit 0
+        tmp, response_path, _, github_output, old_env = self._main_env(None)
+        try:
+            with open(response_path, "wb") as fh:
+                fh.write(b"\xff\xfe\x00\x80\x81 not valid utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = escalation_directive.main([])
+            self.assertEqual(rc, 0)
+            self.assertIn("::warning::", buf.getvalue())
+            outputs = self._read_outputs(github_output)
+            self.assertEqual(outputs["valid"], "false")
         finally:
             self._restore(old_env)
 
