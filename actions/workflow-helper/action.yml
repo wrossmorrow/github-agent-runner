@@ -53,6 +53,14 @@ inputs:
     description: "Hydrate-pr-fix: lifetime per-PR escalation budget reported on the cap-reached skip path (default: 0 = escalation budget disabled)."
     required: false
     default: "0"
+  max-consecutive-failures:
+    description: "Hydrate modes: cap on trailing consecutive timeout/maxTurns kill-limited status rows before the kill breaker skips the run with needs-human (default: 2; 0 disables the breaker)."
+    required: false
+    default: "2"
+  force:
+    description: "Hydrate modes: bypass the consecutive-kill breaker for this run (true | false; default: false)."
+    required: false
+    default: "false"
   target-branch:
     description: "Hydrate-issue: target branch name (defaults to bot/issue-<issue_number>)."
     required: false
@@ -385,6 +393,8 @@ runs:
         FIX_MODE: ${{ inputs['fix-mode'] }}
         MAX_CONFLICT_ROUNDS: ${{ inputs['max-conflict-rounds'] }}
         ESCALATION_ROUNDS: ${{ inputs['escalation-rounds'] }}
+        MAX_CONSECUTIVE_FAILURES: ${{ inputs['max-consecutive-failures'] }}
+        FORCE: ${{ inputs.force }}
         TARGET_BRANCH: ${{ inputs['target-branch'] }}
         EXTRA_INSTRUCTIONS: ${{ inputs['extra-instructions'] }}
         COMMENT_BODY: ${{ inputs['comment-body'] }}

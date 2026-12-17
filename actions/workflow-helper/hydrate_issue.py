@@ -17,6 +17,17 @@ the ``agent-wip-issue-<N>-*`` WIP artifacts uploaded by a prior failed run
 ``resume_run_id`` outputs, and appends a resume section to the hydrated instructions.
 Artifact discovery fails open (HTTP 403 / no matches): warnings are printed and the
 run continues with clean-slate, empty resume outputs.
+
+Consecutive kill breaker (#407): with ``max_consecutive_failures`` > 0 (env
+``MAX_CONSECUTIVE_FAILURES``, default 2; ``0`` disables), hydration counts the trailing
+consecutive ``solve`` status rows whose outcome is ``failed`` and whose details carry an
+``[end:max-turns]``/``[end:timeout]`` kill token (``kill_breaker``, shared with
+``hydrate_pr_fix``). When the streak reaches the cap, the helper returns ``skip=true``
+with a ``::warning::`` notice, adds ``needs-human`` (fail-open) and posts a one-time
+scope-split suggestion comment (``<!-- agentrunner:breaker -->`` marker, deduped).
+The ``/solve force`` subcommand (or the ``force`` parameter / ``FORCE`` env) bypasses the
+breaker for that run; forced runs do not reset the streak. Comment fetch errors fail
+open (breaker disabled, run proceeds).
 """
 
 from __future__ import annotations
@@ -29,8 +40,11 @@ import urllib.error
 from typing import Any
 
 from gh_api import GhClient, write_github_output
+from kill_breaker import check_kill_breaker, post_breaker_notice
 
 DEFAULT_VERIFY_COMMAND = "just check"
+DEFAULT_MAX_CONSECUTIVE_FAILURES = "2"
+_BREAKER_STAGE = "solve"
 PROTECTED_BRANCHES = frozenset({"main", "master", "head"})
 _UNSAFE_REF_RE = re.compile(r"^(-.*|/.*|.*/|.*\.|.*\.\..*|.*//.*)$")
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
@@ -49,16 +63,18 @@ def validate_branch(branch: str) -> str:
     return branch
 
 
-def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | None] | None:
-    """Extract extra guidance and resume intent from a ``/<command>`` trigger comment.
+def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | None, bool] | None:
+    """Extract extra guidance, resume intent and the force flag from a trigger comment.
 
-    Returns ``(guidance, resume_run_id)`` where ``resume_run_id`` is ``None`` when the
-    trigger carries no ``resume`` subcommand, else the pinned numeric run id (or ""
-    when no run id was given). Returns ``None`` when the comment does not start with
-    ``/<command>`` followed by a space, tab, newline or end of body (skip cleanly).
-    The trigger must appear at the very start of the body, mirroring the
-    workflow-level \`startsWith\` gate, so a trigger later in the body is not
-    hydrated. Guidance can still carry a multi-line remainder.
+    Returns ``(guidance, resume_run_id, force)`` where ``resume_run_id`` is ``None``
+    when the trigger carries no ``resume`` subcommand, else the pinned numeric run id
+    (or "" when no run id was given), and ``force`` is ``True`` when the trigger
+    opens with the ``force`` subcommand (bypassing the consecutive-kill breaker).
+    Returns ``None`` when the comment does not start with ``/<command>`` followed by
+    a space, tab, newline or end of body (skip cleanly). The trigger must appear at
+    the very start of the body, mirroring the workflow-level \`startsWith\` gate, so
+    a trigger later in the body is not hydrated. Guidance can still carry a
+    multi-line remainder.
     """
     body = comment_body or ""
     pattern = re.compile(rf"^/{command}(?=[ \t\r\n]|$)")
@@ -68,6 +84,11 @@ def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | No
     lines = body.split("\n")
     lines[0] = re.sub(rf"^/{command}[ \t]*", "", lines[0])
     rest = "\n".join(lines).strip()
+    force = False
+    fm = re.match(r"^force(?=[ \t\r\n]|$)", rest)
+    if fm:
+        force = True
+        rest = rest[fm.end():].lstrip(" \t\r\n")
     resume_run_id = None
     rm = re.match(r"^resume(?=[ \t\r\n]|$)", rest)
     if rm:
@@ -78,7 +99,7 @@ def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | No
             rest = rest[rid_m.end():].lstrip(" \t\r\n")
         else:
             resume_run_id = ""
-    return rest, resume_run_id
+    return rest, resume_run_id, force
 
 
 def _format_artifact_error(exc: Exception) -> str:
@@ -199,16 +220,23 @@ def _resume_section(artifact_name: str, run_id: str) -> str:
 
 def hydrate_issue(*, repo: str, issue_number: str | int, event_name: str = "workflow_dispatch", comment_body: str = "",
                   extra_instructions: str = "", target_branch: str = "", verify_command: str = DEFAULT_VERIFY_COMMAND,
-                  token: str = "", gh: Any = None, resume_run_id: str = "") -> dict[str, Any]:
+                  token: str = "", gh: Any = None, resume_run_id: str = "",
+                  max_consecutive_failures: str | int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
+                  force: bool = False) -> dict[str, Any]:
     """Hydrate the issue for the agent.
 
     Returns the outputs dict (``skip``, ``branch``, ``instructions``, plus an
     optional ``notice``) — ``skip`` is always "true"/"false". Raises ``ValueError``
-    for a non-numeric ``issue_number`` or an invalid ``target_branch``.
+    for a non-numeric ``issue_number``, an invalid ``target_branch``, or a
+    non-numeric ``max_consecutive_failures``.
     """
     num_raw = str(issue_number or "").strip()
     if not re.fullmatch(r"[0-9]+", num_raw):
         raise ValueError(f"issue_number must be numeric, got: {num_raw!r}")
+    breaker_raw = str(max_consecutive_failures if max_consecutive_failures is not None else "").strip()
+    if not re.fullmatch(r"[0-9]+", breaker_raw):
+        raise ValueError(f"max_consecutive_failures must be numeric, got: {breaker_raw!r}")
+    max_consecutive = int(breaker_raw)
 
     extra = (extra_instructions or "").strip()
     resume_requested = False
@@ -225,10 +253,11 @@ def hydrate_issue(*, repo: str, issue_number: str | int, event_name: str = "work
                 "resume_run_id": "",
                 "notice": "::notice::Skipping comment that does not start with /solve.",
             }
-        extra, parsed_run_id = parsed
+        extra, parsed_run_id, forced = parsed
         if parsed_run_id is not None:
             resume_requested = True
             pinned_run_id = parsed_run_id
+        force = force or forced
     else:
         pinned_run_id = (resume_run_id or "").strip()
         if pinned_run_id and not re.fullmatch(r"[0-9]+", pinned_run_id):
@@ -239,6 +268,37 @@ def hydrate_issue(*, repo: str, issue_number: str | int, event_name: str = "work
     validate_branch(branch)
 
     client = gh or GhClient(token)
+
+    # Consecutive kill breaker (#407): a timeout/maxTurns kill never pushes a
+    # commit, so identical re-runs never trip the commit-count loop guards.
+    # Count trailing consecutive kill-token failed `solve` rows and stand down
+    # when the cap is reached (`/solve force` / force=True / cap 0 bypasses).
+    tripped, streak, breaker_comments = check_kill_breaker(
+        client, repo, num_raw, stage=_BREAKER_STAGE,
+        max_consecutive=max_consecutive, force=force,
+    )
+    if tripped:
+        warn = post_breaker_notice(
+            client, repo, num_raw, kind="issue", command="/solve",
+            stage=_BREAKER_STAGE, streak=streak, comments=breaker_comments,
+        )
+        notice = (
+            f"::warning::kill breaker: {streak} consecutive `{_BREAKER_STAGE}` run(s) ended by a "
+            f"timeout/maxTurns kill, reaching the cap ({max_consecutive}); skipping the identical "
+            "re-run and adding needs-human. Split the scope or re-run with `/solve force` to bypass."
+        )
+        if warn:
+            notice = f"{notice}\n{warn}"
+        return {
+            "skip": "true",
+            "branch": "",
+            "instructions": "",
+            "resume_artifact_id": "",
+            "resume_artifact_name": "",
+            "resume_run_id": "",
+            "notice": notice,
+        }
+
     issue = fetch_issue(client, repo, num_raw)
     issue_title = issue.get("title") or ""
     issue_body = issue.get("body") or ""
@@ -299,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
     comment_body = os.environ.get("COMMENT_BODY", "")
     verify_command = os.environ.get("VERIFY_COMMAND", "").strip() or DEFAULT_VERIFY_COMMAND
     resume_run_id = os.environ.get("RESUME_RUN_ID", "").strip()
+    max_consecutive_failures = os.environ.get("MAX_CONSECUTIVE_FAILURES", "").strip() or DEFAULT_MAX_CONSECUTIVE_FAILURES
+    force = os.environ.get("FORCE", "").strip().lower() in ("1", "true", "yes", "on")
 
     try:
         vals = hydrate_issue(
@@ -311,6 +373,8 @@ def main(argv: list[str] | None = None) -> int:
             verify_command=verify_command,
             token=token,
             resume_run_id=resume_run_id,
+            max_consecutive_failures=max_consecutive_failures,
+            force=force,
         )
     except ValueError as exc:
         print(f"::error::{exc}")

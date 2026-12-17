@@ -65,6 +65,9 @@ outputs:
   session-id:
     description: Unique session UUID generated for this agent run
     value: ${{ steps.run.outputs.session-id }}
+  error:
+    description: "Error message reported by agentrunnerd for the failed run from the AGENTRUNNER_RESULT trailer (e.g. 'exceeded maxTurns (N)' / 'review timed out or cancelled'); empty on success or when no trailer was emitted"
+    value: ${{ steps.run.outputs.error }}
   pr-number:
     description: Pull request number targeted or opened during this run (when applicable)
     value: ${{ steps.run.outputs.pr-number }}
@@ -307,13 +310,13 @@ runs:
         findings="$(printf '%s' "$result_json" | jq -r '.findings // 0')"
         turns="$(printf '%s' "$result_json" | jq -r '.turns // 0')"
         exit_code="$(printf '%s' "$result_json" | jq -r '.exitCode // 1')"
+        error="$(printf '%s' "$result_json" | jq -r '.error // ""')"
         # Backward-compat fallback for write runs against an older agentrunnerd
         # (pre run-status contract) that emits no status in the trailer: infer
         # COMPLETED when the run exited cleanly without an error message, else
         # FAILED. Reviewer runs keep verdict-only semantics (status stays empty).
         if [ -z "$status" ] && [ "$write_output" = "true" ]; then
-          error_msg="$(printf '%s' "$result_json" | jq -r '.error // ""')"
-          if [ "$exit_code" = "0" ] && [ -z "$error_msg" ]; then
+          if [ "$exit_code" = "0" ] && [ -z "$error" ]; then
             status="COMPLETED"
           else
             status="FAILED"
@@ -334,6 +337,7 @@ runs:
             printf 'session-id=%s\n' "$session_id"
             printf 'pr-number=%s\n' "$pr_number"
             printf 'pending-resolved-thread-ids=%s\n' "$pending_resolved_thread_ids"
+            printf 'error<<%s\n%s\n%s\n' "$eof_delim" "$error" "$eof_delim"
             printf 'summary<<%s\n%s\n%s\n' "$eof_delim" "$summary" "$eof_delim"
           } >> "$GITHUB_OUTPUT"
         fi

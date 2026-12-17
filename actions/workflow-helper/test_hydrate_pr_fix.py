@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import hydrate_pr_fix
 from test_hydrate import BOT_EMAIL, REPO, FakeGh, make_commit, make_pr, strip_notice
+from test_kill_breaker import KILL_MAX_TURNS, KILL_TIMEOUT, sticky
 
 COMPARE_RE = re.compile(r"^https://api\.github\.com/repos/([^/]+/[^/]+)/compare/([^/]+)\.\.\.(.+)$")
 
@@ -44,7 +45,7 @@ class CompareFakeGh(FakeGh):
         self.compare_raw = compare_raw
         self.compare_calls: list[str] = []
 
-    def request(self, url: str, data: dict[str, Any] | None = None) -> Any:
+    def request(self, url: str, data: dict[str, Any] | None = None, method: str | None = None) -> Any:
         m = COMPARE_RE.match(url)
         if m:
             self.requests.append(url)
@@ -247,7 +248,9 @@ class TestEscalationBudgetAccounting(unittest.TestCase):
 
     def test_default_zero_leaves_cap_skip_outputs_unchanged(self) -> None:
         fake = make_cap_reached_fake()
-        vals = self._hydrate(fake, event_name="pull_request_review")
+        # The kill breaker (#407) is disabled here so this test keeps asserting
+        # that the escalation budget itself triggers no comment pagination.
+        vals = self._hydrate(fake, event_name="pull_request_review", max_consecutive_failures="0")
         self.assertEqual(vals["skip"], "true")
         self.assertEqual(vals["cap_reached"], "true")
         self.assertEqual(vals["escalation_available"], "false")
@@ -315,6 +318,135 @@ class TestEscalationBudgetAccounting(unittest.TestCase):
             with self.assertRaises(ValueError):
                 hydrate_pr_fix.hydrate_pr_fix(
                     repo=REPO, pr_number="7", gh=FakeGh(), escalation_rounds=bad)
+
+
+class TestFixKillBreaker(unittest.TestCase):
+    """Consecutive-kill breaker in hydrate_pr_fix review mode (#407)."""
+
+    @staticmethod
+    def _kill_rows(n: int = 2) -> list[dict[str, Any]]:
+        return sticky([
+            ("fix", "failed", KILL_TIMEOUT if i % 2 == 0 else KILL_MAX_TURNS)
+            for i in range(n)
+        ])
+
+    def _hydrate(self, fake: FakeGh, **kwargs: Any) -> dict[str, Any]:
+        vals, _notice = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", gh=fake, **kwargs,
+        ))
+        return vals
+
+    def test_parse_trigger_force_subcommand(self) -> None:
+        parsed = hydrate_pr_fix.parse_trigger("/fix force retry the same scope", "fix")
+        self.assertIsNotNone(parsed)
+        guidance, run_id, subcommand, force = parsed
+        self.assertEqual(guidance, "retry the same scope")
+        self.assertIsNone(run_id)
+        self.assertIsNone(subcommand)
+        self.assertTrue(force)
+
+    def test_parse_trigger_force_flag_false_for_plain(self) -> None:
+        parsed = hydrate_pr_fix.parse_trigger("/fix tighten it", "fix")
+        self.assertIsNotNone(parsed)
+        self.assertFalse(parsed[3])
+
+    def test_trailing_kill_streak_skips_with_label_and_comment(self) -> None:
+        fake = FakeGh(issue_comments=self._kill_rows(2))
+        vals, notice = strip_notice(hydrate_pr_fix.hydrate_pr_fix(
+            repo=REPO, pr_number="7", gh=fake))
+        self.assertEqual(vals["skip"], "true")
+        self.assertEqual(vals["cap_reached"], "false")
+        self.assertEqual(vals["escalation_available"], "false")
+        self.assertEqual(vals["head_ref"], "bot/fix-flaky-test")
+        self.assertIn("kill breaker", notice)
+        label_posts = [(u, d) for u, d in fake.posts if u.endswith("/issues/7/labels")]
+        comment_posts = [(u, d) for u, d in fake.posts if u.endswith("/issues/7/comments")]
+        self.assertEqual(len(label_posts), 1)
+        self.assertEqual(label_posts[0][1], {"labels": ["needs-human"]})
+        self.assertEqual(len(comment_posts), 1)
+        self.assertIn("<!-- agentrunner:breaker -->", comment_posts[0][1]["body"])
+
+    def test_streak_broken_by_completed_row_does_not_skip(self) -> None:
+        rows = sticky([
+            ("fix", "failed", KILL_TIMEOUT),
+            ("fix", "failed", KILL_TIMEOUT),
+            ("fix", "completed", "Pushed fix update"),
+        ])
+        fake = FakeGh(issue_comments=rows)
+        vals = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "false")
+        self.assertFalse(fake.posts)
+
+    def test_skipped_breaker_row_preserves_streak(self) -> None:
+        rows = sticky([
+            ("fix", "failed", KILL_TIMEOUT),
+            ("fix", "failed", KILL_TIMEOUT),
+            ("fix", "skipped", "Skipped by hydration/loop guard"),
+        ])
+        vals = self._hydrate(FakeGh(issue_comments=rows), max_consecutive_failures="2")
+        self.assertEqual(vals["skip"], "true")
+
+    def test_cap_one_trips_on_single_kill(self) -> None:
+        vals = self._hydrate(FakeGh(issue_comments=self._kill_rows(1)),
+                             max_consecutive_failures="1")
+        self.assertEqual(vals["skip"], "true")
+
+    def test_cap_zero_disables_breaker(self) -> None:
+        fake = FakeGh(issue_comments=self._kill_rows(5))
+        vals = self._hydrate(fake, max_consecutive_failures="0")
+        self.assertEqual(vals["skip"], "false")
+        self.assertFalse(any("/issues/7/comments" in u for u in fake.requests))
+
+    def test_force_parameter_bypasses_breaker(self) -> None:
+        fake = FakeGh(issue_comments=self._kill_rows(2))
+        vals = self._hydrate(fake, force=True)
+        self.assertEqual(vals["skip"], "false")
+        self.assertFalse(fake.posts)
+
+    def test_fix_force_comment_bypasses_breaker(self) -> None:
+        fake = FakeGh(issue_comments=self._kill_rows(2))
+        vals = self._hydrate(fake, event_name="issue_comment",
+                             comment_body="/fix force retry the same scope")
+        self.assertEqual(vals["skip"], "false")
+        self.assertIn("retry the same scope", vals["instructions"])
+        self.assertFalse(fake.posts)
+
+    def test_conflicts_mode_unaffected_by_breaker(self) -> None:
+        pr = make_pr(mergeable_state="dirty")
+        fake = FakeGh(pr=pr, issue_comments=self._kill_rows(2))
+        vals = self._hydrate(fake, fix_mode="conflicts", max_consecutive_failures="1")
+        self.assertEqual(vals["skip"], "false")
+        self.assertEqual(vals["resolved_fix_mode"], "conflicts")
+        # No breaker label/comment posts even though the `fix` streak is over cap.
+        self.assertFalse(fake.posts)
+
+    def test_second_dispatch_does_not_duplicate_breaker_comment(self) -> None:
+        rows = self._kill_rows(2) + [{
+            "id": 2,
+            "body": "<!-- agentrunner:breaker -->\nstale suggestion from the previous dispatch",
+        }]
+        fake = FakeGh(issue_comments=rows)
+        vals = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "true")
+        self.assertTrue(any(u.endswith("/issues/7/labels") for u, _ in fake.posts))
+        self.assertFalse(any(u.endswith("/issues/7/comments") for u, _ in fake.posts))
+
+    def test_comment_fetch_failure_fails_open(self) -> None:
+        class FailingFake(FakeGh):
+            def paginate(self, url: str, page_size: int = 100, max_pages: int | None = None) -> list[Any]:
+                if "/issues/" in url and "/comments" in url:
+                    raise OSError("comments API down")
+                return super().paginate(url, page_size, max_pages)
+
+        vals = self._hydrate(FailingFake())
+        self.assertEqual(vals["skip"], "false")
+
+    def test_non_numeric_max_consecutive_failures_raises(self) -> None:
+        for bad in ("abc", "-1", "1.5", ""):
+            with self.assertRaises(ValueError):
+                hydrate_pr_fix.hydrate_pr_fix(
+                    repo=REPO, pr_number="7", gh=FakeGh(),
+                    max_consecutive_failures=bad)
 
 
 if __name__ == "__main__":
