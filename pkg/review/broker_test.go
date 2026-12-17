@@ -103,9 +103,10 @@ func TestGhPosterIssueCommentViaBroker(t *testing.T) {
 
 // TestGhPosterPRReviewViaBroker422Fallback pins the broker-mode 422
 // inline-comment drop: GHBrokerClient.REST returns a GitHub 422 as the raw
-// body in out plus an error string carrying resp.Status, and an
+// body in out plus a typed *BrokerError carrying the status, and an
 // outdated-diff body ("Validation Failed") does not itself contain "422" —
-// the fallback must fire off the error string, not only the body.
+// the fallback must fire off the typed BrokerError.StatusCode (issue #410),
+// not a substring match of the error text or the body.
 func TestGhPosterPRReviewViaBroker422Fallback(t *testing.T) {
 	var payloads []map[string]any
 	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
@@ -315,6 +316,102 @@ func TestGhPosterPRReviewViaBroker4xxNoRetry(t *testing.T) {
 				t.Fatalf("status %d must not log retries, got:\n%s", status, logs.String())
 			}
 		})
+	}
+}
+
+// TestIsBrokerHTTP422TypedClassification pins the issue-#410 split: a typed
+// *BrokerError is classified via StatusCode alone, so an error whose text/body
+// merely mentions "422"/"unprocessable" (e.g. a numeric ID on a 502) is never
+// misclassified as a 422 — which would fire the inline-comment-drop fallback
+// and post a duplicate review. The body-based check remains only for errors
+// carrying no typed status.
+func TestIsBrokerHTTP422TypedClassification(t *testing.T) {
+	be502 := &BrokerError{
+		Method:     "POST",
+		Path:       "repos/o/r/pulls/7/reviews",
+		StatusCode: http.StatusBadGateway,
+		Body:       `{"message": "upstream failed for resource 422"}`,
+	}
+	if isBrokerHTTP422(be502, []byte(be502.Body)) {
+		t.Fatal("a 502 whose body mentions 422 must not classify as 422")
+	}
+	be422 := &BrokerError{
+		Method:     "POST",
+		Path:       "repos/o/r/pulls/7/reviews",
+		StatusCode: http.StatusUnprocessableEntity,
+		Body:       `{"message": "Validation Failed"}`,
+	}
+	if !isBrokerHTTP422(be422, []byte(be422.Body)) {
+		t.Fatal("a 422 whose body lacks 422/unprocessable must classify as 422")
+	}
+	if isBrokerHTTP422(nil, nil) {
+		t.Fatal("nil error must not classify as 422")
+	}
+	// Non-typed errors keep the body-based check: the status is unknowable
+	// and the raw response is the only signal.
+	if !isBrokerHTTP422(errors.New("gh: Unprocessable Entity"), []byte("gh: Unprocessable Entity")) {
+		t.Fatal("body check must remain for non-typed errors")
+	}
+	if isBrokerHTTP422(errors.New("read tcp: broken pipe"), []byte("resource 1234")) {
+		t.Fatal("unrelated body must not classify as 422")
+	}
+}
+
+// TestGhPosterPRReviewViaBroker422InBodyNoFallback pins issue #410
+// end-to-end: a broker error whose body merely mentions "422" must not fire
+// the inline-comment-drop fallback. The 403 fails immediately (exactly one
+// POST, no fallback POST); the retryable 502 exhausts the issue-#406 retry
+// loop re-posting the same payload (never an inline-comment-dropped one).
+// Either way the original typed error surfaces.
+func TestGhPosterPRReviewViaBroker422InBodyNoFallback(t *testing.T) {
+	shortReviewPostBackoff(t)
+	for _, tc := range []struct {
+		status    int
+		wantPosts int
+	}{
+		{http.StatusForbidden, 1},
+		{http.StatusBadGateway, reviewPostMaxAttempts},
+	} {
+		var inlineCounts []int
+		c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "POST" {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			body, _ := io.ReadAll(r.Body)
+			var p map[string]any
+			_ = json.Unmarshal(body, &p)
+			n := 0
+			if cs, ok := p["comments"].([]any); ok {
+				n = len(cs)
+			}
+			inlineCounts = append(inlineCounts, n)
+			http.Error(w, `{"message": "upstream failed for resource 422"}`, tc.status)
+		})
+		poster := &GhPoster{Broker: c}
+		err := poster.PostReview(context.Background(), Request{
+			Repo:     "o/r",
+			PRNumber: 7,
+			Output:   OutputPRReview,
+		}, &Result{
+			Verdict: "COMMENT",
+			Summary: "s",
+			Comments: []Comment{
+				{Path: "pkg/a.go", Line: 99, Severity: "error", Body: "inline"},
+			},
+		})
+		var be *BrokerError
+		if !errors.As(err, &be) || be.StatusCode != tc.status {
+			t.Fatalf("status %d: expected surfaced *BrokerError with %d, got %v", tc.status, tc.status, err)
+		}
+		if len(inlineCounts) != tc.wantPosts {
+			t.Fatalf("status %d: expected %d review POSTs, got %d", tc.status, tc.wantPosts, len(inlineCounts))
+		}
+		for i, n := range inlineCounts {
+			if n == 0 {
+				t.Fatalf("status %d: review POST %d dropped inline comments (fallback fired off the body text)", tc.status, i)
+			}
+		}
 	}
 }
 

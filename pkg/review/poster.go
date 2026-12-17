@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path"
@@ -227,11 +228,10 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 			// Issue #406: retry transient 5xx so a completed review is not
 			// discarded on a broker/api.github.com blip.
 			out, err := postBrokerReviewsWithRetry(ctx, p.Broker, reviewsPath, payload, req.SessionID, logOut)
-			// On a non-2xx the broker client returns the raw body in out AND an
-			// error string carrying the status; a GitHub 422 body ("Validation
-			// Failed") need not contain the literal 422, so match the error
-			// string too or the inline-comment-drop fallback never fires.
-			if err != nil && len(inlineGH) > 0 && (isHTTP422(out) || isHTTP422([]byte(err.Error()))) {
+			// Classify the 422 via the typed BrokerError.StatusCode rather than
+			// substring-matching the error text (issue #410; see
+			// isBrokerHTTP422).
+			if err != nil && len(inlineGH) > 0 && isBrokerHTTP422(err, out) {
 				fallbackPayload, merr := json.Marshal(map[string]any{
 					"event":    mapEvent(res.Verdict),
 					"body":     appendSessionFooter(p.redactBody(SanitizeOutboundMarkdown(formatReviewMarkdown(res))), req.SessionID),
@@ -670,6 +670,26 @@ func runGH(ctx context.Context, ghBin, token string, args []string, stdin []byte
 func isHTTP422(out []byte) bool {
 	s := strings.ToLower(string(out))
 	return strings.Contains(s, "422") || strings.Contains(s, "unprocessable")
+}
+
+// isBrokerHTTP422 classifies a failed broker PR-review POST as a GitHub 422
+// rejection — the case the inline-comment-drop fallback exists for (issue
+// #410). When the error is a typed *BrokerError, classification goes through
+// StatusCode alone: its Error() string embeds the status line plus up to
+// brokerResponseErrorPrefix bytes of the response body, so substring-matching
+// the text would let a non-422 error whose body happens to contain "422" or
+// "unprocessable" (e.g. a numeric ID) fire the fallback and post a second,
+// inline-comment-dropped review. The body check remains only for errors that
+// carry no typed status (e.g. transport failures wrapped by the broker
+// client), where the status is unknowable and the raw response is the only
+// signal; a GitHub 422 body ("Validation Failed") need not contain either
+// substring, which is why the typed arm — not the body check — is primary.
+func isBrokerHTTP422(err error, out []byte) bool {
+	var be *BrokerError
+	if errors.As(err, &be) {
+		return be.StatusCode == http.StatusUnprocessableEntity
+	}
+	return isHTTP422(out)
 }
 
 func (p *GhPoster) readToken() (string, error) {
