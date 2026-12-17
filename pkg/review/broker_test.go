@@ -6,8 +6,10 @@ package review
 // pinned by the existing fake-gh tests in poster_test.go/threads_test.go.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newTestBroker(t *testing.T, handler http.HandlerFunc) (*GHBrokerClient, *httptest.Server) {
@@ -149,6 +152,277 @@ func TestGhPosterPRReviewViaBroker422Fallback(t *testing.T) {
 	retry, _ := payloads[1]["comments"].([]any)
 	if len(retry) != 0 {
 		t.Fatalf("fallback payload should drop inline comments: %v", payloads[1])
+	}
+}
+
+// TestGHBrokerClientRESTTypedBrokerError pins the typed BrokerError returned
+// by GHBrokerClient.REST on non-2xx responses (issue #406): the message keeps
+// the "gh-broker <method> <path>: <status>: <body>" format and retryability
+// is classified off StatusCode, not string matching.
+func TestGHBrokerClientRESTTypedBrokerError(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		retry  bool
+	}{
+		{http.StatusInternalServerError, true},
+		{http.StatusBadGateway, true},
+		{http.StatusServiceUnavailable, true},
+		{http.StatusUnprocessableEntity, false},
+		{http.StatusBadRequest, false},
+		{http.StatusUnauthorized, false},
+		{http.StatusNotFound, false},
+	} {
+		c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, `{"message": "boom"}`, tc.status)
+		})
+		_, err := c.REST(context.Background(), "POST", "repos/o/r/pulls/1/reviews", []byte(`{}`))
+		var be *BrokerError
+		if !errors.As(err, &be) {
+			t.Fatalf("status %d: expected *BrokerError, got %v", tc.status, err)
+		}
+		if be.StatusCode != tc.status {
+			t.Fatalf("status %d: StatusCode = %d", tc.status, be.StatusCode)
+		}
+		if be.Retryable() != tc.retry {
+			t.Fatalf("status %d: Retryable() = %v, want %v", tc.status, be.Retryable(), tc.retry)
+		}
+		if !strings.Contains(err.Error(), fmt.Sprintf("gh-broker POST repos/o/r/pulls/1/reviews: %d", tc.status)) ||
+			!strings.Contains(err.Error(), "boom") {
+			t.Fatalf("status %d: unexpected message shape: %v", tc.status, err)
+		}
+	}
+
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	})
+	if _, err := c.REST(context.Background(), "GET", "repos/o/r/pulls/1/reviews", nil); err != nil {
+		t.Fatalf("2xx must not return a BrokerError: %v", err)
+	}
+}
+
+// shortReviewPostBackoff keeps the issue-#406 retry tests fast.
+func shortReviewPostBackoff(t *testing.T) {
+	t.Helper()
+	old := reviewPostRetryBackoff
+	reviewPostRetryBackoff = time.Millisecond
+	t.Cleanup(func() { reviewPostRetryBackoff = old })
+}
+
+// TestGhPosterPRReviewViaBroker5xxRetry pins the issue-#406 retry: a single
+// transient 5xx (500/502/503) on the broker review POST is retried and the
+// review lands; the legacy de-dup probe is skipped when the run has no
+// session ID (nothing to match on).
+func TestGhPosterPRReviewViaBroker5xxRetry(t *testing.T) {
+	shortReviewPostBackoff(t)
+	for _, status := range []int{http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var posts, gets int
+			c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "GET" {
+					gets++
+					_, _ = w.Write([]byte(`[]`))
+					return
+				}
+				posts++
+				if posts == 1 {
+					http.Error(w, "gh-broker: upstream error", status)
+					return
+				}
+				_, _ = w.Write([]byte(`{"html_url": "https://github.com/o/r/pull/7#pullrequestreview-1"}`))
+			})
+			var logs bytes.Buffer
+			poster := &GhPoster{Broker: c}
+			err := poster.PostReview(context.Background(), Request{
+				Repo:     "o/r",
+				PRNumber: 7,
+				Output:   OutputPRReview,
+				LogOut:   &logs,
+			}, &Result{Verdict: "COMMENT", Summary: "s", Body: "b"})
+			if err != nil {
+				t.Fatalf("expected retry after transient %d to succeed, got %v", status, err)
+			}
+			if posts != 2 {
+				t.Fatalf("expected 2 review POSTs (transient %d + success), got %d", status, posts)
+			}
+			if gets != 0 {
+				t.Fatalf("de-dup probe must be skipped without a session ID, got %d GETs", gets)
+			}
+			if !strings.Contains(logs.String(), "transient gh-broker error posting review") || !strings.Contains(logs.String(), "retrying (1/3)") {
+				t.Fatalf("missing retry log line, got:\n%s", logs.String())
+			}
+		})
+	}
+}
+
+// TestGhPosterPRReviewViaBroker5xxExhaustsRetries pins that a persistent 503
+// surfaces after exactly reviewPostMaxAttempts attempts and carries the typed
+// status.
+func TestGhPosterPRReviewViaBroker5xxExhaustsRetries(t *testing.T) {
+	shortReviewPostBackoff(t)
+	var posts int
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		posts++
+		http.Error(w, "gh-broker: upstream error", http.StatusServiceUnavailable)
+	})
+	var logs bytes.Buffer
+	poster := &GhPoster{Broker: c}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:     "o/r",
+		PRNumber: 7,
+		Output:   OutputPRReview,
+		LogOut:   &logs,
+	}, &Result{Verdict: "COMMENT", Summary: "s", Body: "b"})
+	var be *BrokerError
+	if !errors.As(err, &be) || be.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected surfaced *BrokerError with 503, got %v", err)
+	}
+	if posts != reviewPostMaxAttempts {
+		t.Fatalf("expected exactly %d attempts, got %d", reviewPostMaxAttempts, posts)
+	}
+	if !strings.Contains(logs.String(), "retrying (1/3)") || !strings.Contains(logs.String(), "retrying (2/3)") {
+		t.Fatalf("missing per-attempt retry log lines, got:\n%s", logs.String())
+	}
+}
+
+// TestGhPosterPRReviewViaBroker4xxNoRetry pins that non-5xx statuses fail
+// immediately with no status-based retry (422 keeps its inline-comment-drop
+// fallback via TestGhPosterPRReviewViaBroker422Fallback).
+func TestGhPosterPRReviewViaBroker4xxNoRetry(t *testing.T) {
+	shortReviewPostBackoff(t)
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusNotFound} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var posts int
+			c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+				posts++
+				http.Error(w, `{"message": "nope"}`, status)
+			})
+			var logs bytes.Buffer
+			poster := &GhPoster{Broker: c}
+			err := poster.PostReview(context.Background(), Request{
+				Repo:     "o/r",
+				PRNumber: 7,
+				Output:   OutputPRReview,
+				LogOut:   &logs,
+			}, &Result{Verdict: "COMMENT", Summary: "s", Body: "b"})
+			var be *BrokerError
+			if !errors.As(err, &be) || be.StatusCode != status {
+				t.Fatalf("expected surfaced *BrokerError with %d, got %v", status, err)
+			}
+			if posts != 1 {
+				t.Fatalf("status %d must fail immediately, got %d POSTs", status, posts)
+			}
+			if strings.Contains(logs.String(), "retrying") {
+				t.Fatalf("status %d must not log retries, got:\n%s", status, logs.String())
+			}
+		})
+	}
+}
+
+// TestGhPosterPRReviewViaBroker422FallbackNoRetry pins that a 422 on the
+// fallback POST itself is not status-retried: the fallback fires exactly once
+// and the 422 surfaces.
+func TestGhPosterPRReviewViaBroker422FallbackNoRetry(t *testing.T) {
+	shortReviewPostBackoff(t)
+	var posts int
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		posts++
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"message": "Validation Failed"}`))
+	})
+	poster := &GhPoster{Broker: c}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:     "o/r",
+		PRNumber: 7,
+		Output:   OutputPRReview,
+	}, &Result{
+		Verdict: "COMMENT",
+		Summary: "s",
+		Comments: []Comment{
+			{Path: "pkg/a.go", Line: 99, Severity: "error", Body: "inline"},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected the 422 to surface after the fallback")
+	}
+	if posts != 2 {
+		t.Fatalf("expected initial POST + exactly one fallback (no status retry), got %d POSTs", posts)
+	}
+}
+
+// TestGhPosterPRReviewViaBroker5xxDedupSessionFooter pins the issue-#406
+// de-duplication: when the first POST returns 502 but the GET reviews probe
+// already shows the run's session footer, PostReview treats the review as
+// landed and returns nil without re-posting.
+func TestGhPosterPRReviewViaBroker5xxDedupSessionFooter(t *testing.T) {
+	shortReviewPostBackoff(t)
+	const sessionID = "sess-406"
+	var posts, gets int
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			gets++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id": 1, "body": "review\n\n<!-- agentrunner-session: sess-406 -->\n"}]`))
+			return
+		}
+		posts++
+		http.Error(w, "gh-broker: upstream error", http.StatusBadGateway)
+	})
+	var logs bytes.Buffer
+	poster := &GhPoster{Broker: c}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:      "o/r",
+		PRNumber:  7,
+		Output:    OutputPRReview,
+		SessionID: sessionID,
+		LogOut:    &logs,
+	}, &Result{Verdict: "COMMENT", Summary: "s", Body: "b"})
+	if err != nil {
+		t.Fatalf("expected de-duplicated POST to count as success, got %v", err)
+	}
+	if posts != 1 {
+		t.Fatalf("review must not be re-posted after the footer was found, got %d POSTs", posts)
+	}
+	if gets != 1 {
+		t.Fatalf("expected exactly one de-dup probe GET, got %d", gets)
+	}
+}
+
+// TestGhPosterPRReviewViaBroker5xxDedupProbeFailsOpen pins the fail-open
+// probe convention: a failing GET reviews probe logs a warning and the retry
+// proceeds (here the second POST succeeds).
+func TestGhPosterPRReviewViaBroker5xxDedupProbeFailsOpen(t *testing.T) {
+	shortReviewPostBackoff(t)
+	var posts, gets int
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			gets++
+			http.Error(w, "probe denied", http.StatusForbidden)
+			return
+		}
+		posts++
+		if posts == 1 {
+			http.Error(w, "gh-broker: upstream error", http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte(`{"html_url": "https://github.com/o/r/pull/7#pullrequestreview-1"}`))
+	})
+	var logs bytes.Buffer
+	poster := &GhPoster{Broker: c}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:      "o/r",
+		PRNumber:  7,
+		Output:    OutputPRReview,
+		SessionID: "sess-406",
+		LogOut:    &logs,
+	}, &Result{Verdict: "COMMENT", Summary: "s", Body: "b"})
+	if err != nil {
+		t.Fatalf("expected retry after fail-open probe to succeed, got %v", err)
+	}
+	if posts != 2 || gets != 1 {
+		t.Fatalf("posts=%d gets=%d, want 2/1", posts, gets)
+	}
+	if !strings.Contains(logs.String(), "de-duplication probe failed") {
+		t.Fatalf("missing fail-open probe warning, got:\n%s", logs.String())
 	}
 }
 
