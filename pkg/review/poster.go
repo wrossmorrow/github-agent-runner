@@ -283,9 +283,10 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 // reviewPostMaxAttempts total attempts with linear backoff off
 // reviewPostRetryBackoff, so a broker/api.github.com blip never discards a
 // completed review at the last step (issue #406). Because a 5xx can follow a
-// write that actually landed upstream, each retry first probes the reviews
-// list for the run's session footer (reviewPostAlreadyLanded) and returns
-// success without re-posting if the review is already there. 4xx errors
+// write that actually landed upstream, the probe runs before each retry and
+// also before the final failure return: each probe GETs the reviews list for
+// the run's session footer (reviewPostAlreadyLanded) and returns success
+// instead of the error if the review is already there. 4xx errors
 // (including the 422 the caller handles via its inline-comment-drop fallback)
 // and transport-level failures are never retried by status: they are returned
 // as-is, exactly as a single REST call would.
@@ -299,11 +300,18 @@ func postBrokerReviewsWithRetry(ctx context.Context, c *GHBrokerClient, reviewsP
 		}
 		lastOut, lastErr = out, err
 		var be *BrokerError
-		if !errors.As(err, &be) || !be.Retryable() || attempt == reviewPostMaxAttempts {
+		if !errors.As(err, &be) || !be.Retryable() {
 			return out, err
 		}
+		// Probe before each retry and before the final failure return (issue
+		// #409): the last POST may still have landed upstream despite the 5xx,
+		// so a footer hit there is success, not an error. Fail-open: no session
+		// ID or a failed probe returns false and the original error surfaces.
 		if reviewPostAlreadyLanded(ctx, c, reviewsPath, sessionID, logOut) {
 			return nil, nil
+		}
+		if attempt == reviewPostMaxAttempts {
+			return out, err
 		}
 		delay := reviewPostRetryBackoff * time.Duration(attempt)
 		_, _ = fmt.Fprintf(logOut, "transient gh-broker error posting review (%v); retrying (%d/%d) after %s...\n", err, attempt, reviewPostMaxAttempts, delay)

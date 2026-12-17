@@ -285,6 +285,93 @@ func TestGhPosterPRReviewViaBroker5xxExhaustsRetries(t *testing.T) {
 	}
 }
 
+// TestGhPosterPRReviewViaBroker5xxFinalAttemptLands pins the issue-#409
+// final-attempt probe: when all reviewPostMaxAttempts POSTs return 503 but
+// the probe before the final failure return finds the run's session footer,
+// the review actually landed upstream and the poster returns success rather
+// than failing the run.
+func TestGhPosterPRReviewViaBroker5xxFinalAttemptLands(t *testing.T) {
+	shortReviewPostBackoff(t)
+	const sessionID = "sess-409"
+	var posts, gets int
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			gets++
+			w.Header().Set("Content-Type", "application/json")
+			if gets < reviewPostMaxAttempts {
+				// The earlier probes must not see the footer: only the last
+				// POST actually landed, so the review is absent until then.
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"id": 1, "body": "review\n\n<!-- agentrunner-session: sess-409 -->\n"}]`))
+			return
+		}
+		posts++
+		http.Error(w, "gh-broker: upstream error", http.StatusServiceUnavailable)
+	})
+	var logs bytes.Buffer
+	poster := &GhPoster{Broker: c}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:      "o/r",
+		PRNumber:  7,
+		Output:    OutputPRReview,
+		SessionID: sessionID,
+		LogOut:    &logs,
+	}, &Result{Verdict: "COMMENT", Summary: "s", Body: "b"})
+	if err != nil {
+		t.Fatalf("expected the landed review to count as success, got %v", err)
+	}
+	if posts != reviewPostMaxAttempts {
+		t.Fatalf("expected exactly %d attempts, got %d", reviewPostMaxAttempts, posts)
+	}
+	// One probe before each of the two retries, plus the final-attempt probe.
+	if gets != reviewPostMaxAttempts {
+		t.Fatalf("expected %d de-dup probe GETs (one per attempt), got %d", reviewPostMaxAttempts, gets)
+	}
+	if !strings.Contains(logs.String(), "already landed upstream") {
+		t.Fatalf("missing landed-upstream log line, got:\n%s", logs.String())
+	}
+}
+
+// TestGhPosterPRReviewViaBroker5xxFinalAttemptNoFooter pins that the
+// issue-#409 final-attempt probe still surfaces the original error when the
+// session footer is absent: a persistent 503 with no landed review fails the
+// run after exactly reviewPostMaxAttempts attempts.
+func TestGhPosterPRReviewViaBroker5xxFinalAttemptNoFooter(t *testing.T) {
+	shortReviewPostBackoff(t)
+	var posts, gets int
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			gets++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		posts++
+		http.Error(w, "gh-broker: upstream error", http.StatusServiceUnavailable)
+	})
+	var logs bytes.Buffer
+	poster := &GhPoster{Broker: c}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:      "o/r",
+		PRNumber:  7,
+		Output:    OutputPRReview,
+		SessionID: "sess-409-missing",
+		LogOut:    &logs,
+	}, &Result{Verdict: "COMMENT", Summary: "s", Body: "b"})
+	var be *BrokerError
+	if !errors.As(err, &be) || be.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected surfaced *BrokerError with 503, got %v", err)
+	}
+	if posts != reviewPostMaxAttempts {
+		t.Fatalf("expected exactly %d attempts, got %d", reviewPostMaxAttempts, posts)
+	}
+	if gets != reviewPostMaxAttempts {
+		t.Fatalf("expected %d de-dup probe GETs (one per attempt), got %d", reviewPostMaxAttempts, gets)
+	}
+}
+
 // TestGhPosterPRReviewViaBroker4xxNoRetry pins that non-5xx statuses fail
 // immediately with no status-based retry (422 keeps its inline-comment-drop
 // fallback via TestGhPosterPRReviewViaBroker422Fallback).
