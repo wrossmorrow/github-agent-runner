@@ -12,11 +12,11 @@ the pieces the bot branch owns are wired up:
 * both hydrate modules agree on the default cap of 2 (with 0 disabling the
   breaker) and on the breaker's stage/marker/label constants.
 
-The ``.github/workflows/**`` reusable/dispatch workflow wiring (max-consecutive-
-failures and force inputs, the end_reason classification step, and the force
-workflow_dispatch input) is intentionally not asserted here: bot branches may
-not edit workflow files, so that wiring is applied by a human/maintainer pass
-and documented in docs/REUSABLE_WORKFLOWS.md.
+The ``.github/workflows/**`` reusable/dispatch workflow wiring
+(``max-consecutive-failures`` and ``force`` inputs, the ``end_reason``
+classification step + ``[end:${END_REASON}]`` suffix in ``status_end``, and the
+``force`` ``workflow_dispatch`` input) is asserted alongside the action/helper
+plumbing below and documented in ``docs/REUSABLE_WORKFLOWS.md``.
 """
 
 from __future__ import annotations
@@ -80,6 +80,32 @@ class TestHelperActionDefaults(unittest.TestCase):
         self.assertEqual(kill_breaker.BREAKER_LABEL, "needs-human")
         self.assertEqual(kill_breaker.BREAKER_MARKER, "<!-- agentrunner:breaker -->")
         self.assertEqual(kill_breaker.MAX_COMMENT_PAGES, 5)
+
+
+class TestWorkflowKillBreakerWiring(unittest.TestCase):
+    def test_reusable_workflows_wire_breaker_inputs_and_end_reason(self) -> None:
+        for name in ("reusable-solve-issue.yml", "reusable-fix-pr.yml"):
+            text = _read(os.path.join(_ROOT, ".github", "workflows", name))
+            self.assertIn("max-consecutive-failures:", text, name)
+            self.assertIn("force:", text, name)
+            self.assertIn("- id: end_reason", text, name)
+            self.assertIn('reason="max-turns"', text, name)
+            self.assertIn('reason="timeout"', text, name)
+            self.assertIn("end_reason: ${{ steps.end_reason.outputs.reason }}", text, name)
+            self.assertIn("[end:${END_REASON}]", text, name)
+
+    def test_caller_workflows_wire_force_dispatch_input(self) -> None:
+        for name in ("agent-solve-issue.yml", "agent-fix-pr.yml"):
+            text = _read(os.path.join(_ROOT, ".github", "workflows", name))
+            self.assertIn("      force:\n        description:", text, name)
+            self.assertIn("force: ${{ inputs.force || false }}", text, name)
+
+    def test_docs_document_kill_breaker(self) -> None:
+        text = _read(os.path.join(_ROOT, "docs", "REUSABLE_WORKFLOWS.md"))
+        self.assertIn("max-consecutive-failures", text)
+        self.assertIn("Consecutive-kill circuit breaker", text)
+        self.assertIn("[end:max-turns]", text)
+        self.assertIn("[end:timeout]", text)
 
 
 if __name__ == "__main__":
