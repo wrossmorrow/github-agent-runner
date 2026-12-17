@@ -19,9 +19,48 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// BrokerError is the typed error GHBrokerClient.REST returns on a non-2xx
+// broker response (issue #406). It carries the HTTP status code so callers
+// can classify retryability by code (BrokerError.Retryable) instead of
+// string-matching the message text.
+type BrokerError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	// Body is the broker/upstream response body, capped at
+	// brokerResponseErrorPrefix bytes (matching the pre-#406 error text).
+	Body string
+}
+
+// Error preserves the pre-#406 message format "gh-broker <method> <path>:
+// <status>: <body>" so existing log/error assertions keep matching.
+func (e *BrokerError) Error() string {
+	status := strconv.Itoa(e.StatusCode)
+	if text := http.StatusText(e.StatusCode); text != "" {
+		status += " " + text
+	}
+	return fmt.Sprintf("gh-broker %s %s: %s: %s", e.Method, e.Path, status, e.Body)
+}
+
+// Retryable reports whether the non-2xx response was a transient upstream
+// failure worth retrying (HTTP 500/502/503). The in-pod broker emits 502 for
+// its own upstream-request/transport failures and forwards api.github.com's
+// statuses verbatim, so these codes say nothing about the request payload;
+// every other status (including 422, which the review poster handles via its
+// inline-comment-drop fallback) is permanent for retry purposes.
+func (e *BrokerError) Retryable() bool {
+	switch e.StatusCode {
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable:
+		return true
+	default:
+		return false
+	}
+}
 
 // maxBrokerResponseBytes bounds a broker response read client-side (the
 // broker itself caps upstream responses; this mirrors the bound so a
@@ -179,7 +218,7 @@ func (c *GHBrokerClient) REST(ctx context.Context, method, path string, body []b
 		if len(detail) > brokerResponseErrorPrefix {
 			detail = detail[:brokerResponseErrorPrefix] + "…"
 		}
-		return out, fmt.Errorf("gh-broker %s %s: %s: %s", method, path, resp.Status, detail)
+		return out, &BrokerError{Method: method, Path: path, StatusCode: resp.StatusCode, Body: detail}
 	}
 	return out, nil
 }

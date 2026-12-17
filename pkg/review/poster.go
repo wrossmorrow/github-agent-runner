@@ -12,6 +12,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -35,6 +36,28 @@ var ErrOutputNotImplemented = errors.New("output mode not yet implemented")
 // write-run failures wrapping ErrBlocked as the BLOCKED run status; every other
 // write-run failure is FAILED.
 var ErrBlocked = errors.New("run blocked by safety guardrail")
+
+// reviewPostMaxAttempts is the total number of attempts (including the first)
+// for the broker-mode PR review POST: a transient upstream 5xx
+// (BrokerError.Retryable) is retried so a blip in gh-broker/api.github.com
+// never discards a completed review at the last step (issue #406). Mirrors
+// the defaultMaxTransportRetries convention: package-level, not config
+// surface.
+const reviewPostMaxAttempts = 3
+
+// reviewPostRetryBackoff is the base backoff between review-POST retry
+// attempts (linear: attempt N waits N × backoff). Mirrors defaultRetryBackoff;
+// a package-level var (not config surface) so tests can shorten it.
+var reviewPostRetryBackoff = defaultRetryBackoff
+
+// reviewPostProbeMaxPages bounds how many full review-page reads the de-dup
+// probe follows before concluding a review did not land: the reviews list is
+// oldest-first, so a just-landed review (the newest) sits on the last page,
+// and following page= until a short/empty page is the only complete fix
+// short of a GraphQL probe. 10 pages × reviewPageCommentSize (100) covers
+// 1,000 prior reviews; beyond that the probe fails open (logs a warning and
+// lets the retry proceed).
+const reviewPostProbeMaxPages = 10
 
 // CheckOutputSupport validates whether req.Output is currently implemented.
 // Planned future outputs wrap ErrOutputNotImplemented so callers can surface HTTP 501.
@@ -197,9 +220,15 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 
 		if p.brokerEnabled() {
 			reviewsPath := fmt.Sprintf("repos/%s/pulls/%d/reviews", req.Repo, req.PRNumber)
-			out, err := p.Broker.REST(ctx, "POST", reviewsPath, payload)
+			logOut := req.LogOut
+			if logOut == nil {
+				logOut = os.Stderr
+			}
+			// Issue #406: retry transient 5xx so a completed review is not
+			// discarded on a broker/api.github.com blip.
+			out, err := postBrokerReviewsWithRetry(ctx, p.Broker, reviewsPath, payload, req.SessionID, logOut)
 			// On a non-2xx the broker client returns the raw body in out AND an
-			// error string carrying resp.Status; a GitHub 422 body ("Validation
+			// error string carrying the status; a GitHub 422 body ("Validation
 			// Failed") need not contain the literal 422, so match the error
 			// string too or the inline-comment-drop fallback never fires.
 			if err != nil && len(inlineGH) > 0 && (isHTTP422(out) || isHTTP422([]byte(err.Error()))) {
@@ -211,7 +240,7 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 				if merr != nil {
 					return merr
 				}
-				_, err = p.Broker.REST(ctx, "POST", reviewsPath, fallbackPayload)
+				_, err = postBrokerReviewsWithRetry(ctx, p.Broker, reviewsPath, fallbackPayload, req.SessionID, logOut)
 			}
 			if err != nil {
 				return err
@@ -246,6 +275,98 @@ func (p *GhPoster) PostReview(ctx context.Context, req Request, res *Result) err
 	default:
 		return fmt.Errorf("unsupported output mode %q", req.Output)
 	}
+}
+
+// postBrokerReviewsWithRetry POSTs a PR review payload via the broker, retrying
+// transient upstream 5xx failures (HTTP 500/502/503, classified via
+// BrokerError.StatusCode rather than string matching) up to
+// reviewPostMaxAttempts total attempts with linear backoff off
+// reviewPostRetryBackoff, so a broker/api.github.com blip never discards a
+// completed review at the last step (issue #406). Because a 5xx can follow a
+// write that actually landed upstream, each retry first probes the reviews
+// list for the run's session footer (reviewPostAlreadyLanded) and returns
+// success without re-posting if the review is already there. 4xx errors
+// (including the 422 the caller handles via its inline-comment-drop fallback)
+// and transport-level failures are never retried by status: they are returned
+// as-is, exactly as a single REST call would.
+func postBrokerReviewsWithRetry(ctx context.Context, c *GHBrokerClient, reviewsPath string, payload []byte, sessionID string, logOut io.Writer) ([]byte, error) {
+	var lastOut []byte
+	var lastErr error
+	for attempt := 1; attempt <= reviewPostMaxAttempts; attempt++ {
+		out, err := c.REST(ctx, "POST", reviewsPath, payload)
+		if err == nil {
+			return out, nil
+		}
+		lastOut, lastErr = out, err
+		var be *BrokerError
+		if !errors.As(err, &be) || !be.Retryable() || attempt == reviewPostMaxAttempts {
+			return out, err
+		}
+		if reviewPostAlreadyLanded(ctx, c, reviewsPath, sessionID, logOut) {
+			return nil, nil
+		}
+		delay := reviewPostRetryBackoff * time.Duration(attempt)
+		_, _ = fmt.Fprintf(logOut, "transient gh-broker error posting review (%v); retrying (%d/%d) after %s...\n", err, attempt, reviewPostMaxAttempts, delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return lastOut, lastErr
+		case <-timer.C:
+		}
+	}
+	return lastOut, lastErr
+}
+
+// reviewPostAlreadyLanded is the retry de-duplication probe for the broker
+// review POST (issue #406): a 5xx can follow a write that actually landed
+// upstream, so before re-posting, GET the reviews list over the broker and
+// look for this run's session footer ("<!-- agentrunner-session: <id> -->",
+// appended by appendSessionFooter). If found, the POST is treated as already
+// succeeded. Because GitHub serves the reviews list oldest-first and ignores
+// direction=desc, a just-landed review (the newest) only appears on page 1
+// when the PR has fewer than reviewPageCommentSize prior reviews; the probe
+// therefore paginates (page=1, 2, ... with per_page=reviewPageCommentSize)
+// until the footer is found or a short/empty page proves the review is
+// absent, bounded by reviewPostProbeMaxPages. Fail-open: an empty session ID
+// skips the probe, and a failed probe, unparsable response, or the page bound
+// logs a warning and returns false so the caller retries (or surfaces the
+// original error on the final attempt).
+func reviewPostAlreadyLanded(ctx context.Context, c *GHBrokerClient, reviewsPath, sessionID string, logOut io.Writer) bool {
+	id := strings.TrimSpace(sessionID)
+	if id == "" {
+		return false
+	}
+	footer := "<!-- agentrunner-session: " + id + " -->"
+	for page := 1; page <= reviewPostProbeMaxPages; page++ {
+		out, err := c.REST(ctx, "GET", fmt.Sprintf("%s?per_page=%d&page=%d", reviewsPath, reviewPageCommentSize, page), nil)
+		if err != nil {
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: review de-duplication probe failed (%v); retrying the review POST\n", err)
+			return false
+		}
+		// Decode the JSON rather than substring-matching the raw bytes so the
+		// footer match is robust to HTML-unsafe escaping (e.g. \u003c) applied by
+		// the upstream JSON encoder.
+		var reviews []struct {
+			Body string `json:"body"`
+		}
+		if err := json.Unmarshal(out, &reviews); err != nil {
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not parse review de-duplication probe response (%v); retrying the review POST\n", err)
+			return false
+		}
+		for _, rv := range reviews {
+			if strings.Contains(rv.Body, footer) {
+				_, _ = fmt.Fprintf(logOut, "agentrunner: review POST already landed upstream (session footer found); not re-posting\n")
+				return true
+			}
+		}
+		// A short page is the end of the list: the footer is absent.
+		if len(reviews) < reviewPageCommentSize {
+			return false
+		}
+	}
+	_, _ = fmt.Fprintf(logOut, "agentrunner: warning: review de-duplication probe exceeded %d pages of %d reviews; retrying the review POST\n", reviewPostProbeMaxPages, reviewPageCommentSize)
+	return false
 }
 
 // isResolveForbiddenError reports whether err is a GitHub permission failure
