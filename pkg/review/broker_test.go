@@ -352,7 +352,10 @@ func TestGhPosterPRReviewViaBroker422FallbackNoRetry(t *testing.T) {
 // TestGhPosterPRReviewViaBroker5xxDedupSessionFooter pins the issue-#406
 // de-duplication: when the first POST returns 502 but the GET reviews probe
 // already shows the run's session footer, PostReview treats the review as
-// landed and returns nil without re-posting.
+// landed and returns nil without re-posting. The probe must also request the
+// bounded per_page=reviewPageCommentSize page so a just-landed review (the
+// newest) is on the fetched page even for PRs with more than GitHub's
+// 30-per-page default.
 func TestGhPosterPRReviewViaBroker5xxDedupSessionFooter(t *testing.T) {
 	shortReviewPostBackoff(t)
 	const sessionID = "sess-406"
@@ -360,6 +363,9 @@ func TestGhPosterPRReviewViaBroker5xxDedupSessionFooter(t *testing.T) {
 	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" {
 			gets++
+			if got := r.URL.Query().Get("per_page"); got != fmt.Sprint(reviewPageCommentSize) {
+				t.Errorf("de-dup probe per_page = %q, want %d", got, reviewPageCommentSize)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`[{"id": 1, "body": "review\n\n<!-- agentrunner-session: sess-406 -->\n"}]`))
 			return
@@ -384,6 +390,83 @@ func TestGhPosterPRReviewViaBroker5xxDedupSessionFooter(t *testing.T) {
 	}
 	if gets != 1 {
 		t.Fatalf("expected exactly one de-dup probe GET, got %d", gets)
+	}
+}
+
+// TestGhPosterPRReviewViaBroker5xxDedupEscapedFooter pins that the de-dup
+// probe decodes the reviews JSON before matching the session footer, so an
+// upstream JSON encoder that HTML-escapes unsafe characters (\u003c instead
+// of '<') does not silently defeat de-duplication.
+func TestGhPosterPRReviewViaBroker5xxDedupEscapedFooter(t *testing.T) {
+	shortReviewPostBackoff(t)
+	var posts, gets int
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			gets++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id": 1, "body": "review\n\n\u003c!-- agentrunner-session: sess-esc --\u003e\n"}]`))
+			return
+		}
+		posts++
+		http.Error(w, "gh-broker: upstream error", http.StatusBadGateway)
+	})
+	var logs bytes.Buffer
+	poster := &GhPoster{Broker: c}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:      "o/r",
+		PRNumber:  7,
+		Output:    OutputPRReview,
+		SessionID: "sess-esc",
+		LogOut:    &logs,
+	}, &Result{Verdict: "COMMENT", Summary: "s", Body: "b"})
+	if err != nil {
+		t.Fatalf("expected de-duplicated POST to count as success, got %v", err)
+	}
+	if posts != 1 {
+		t.Fatalf("review must not be re-posted after the escaped footer was found, got %d POSTs", posts)
+	}
+	if gets != 1 {
+		t.Fatalf("expected exactly one de-dup probe GET, got %d", gets)
+	}
+}
+
+// TestGhPosterPRReviewViaBroker5xxDedupProbeUnparsable pins the fail-open
+// convention for an unparsable probe response: the warning is logged and the
+// retry proceeds (here the second POST succeeds).
+func TestGhPosterPRReviewViaBroker5xxDedupProbeUnparsable(t *testing.T) {
+	shortReviewPostBackoff(t)
+	var posts, gets int
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			gets++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`not json`))
+			return
+		}
+		posts++
+		if posts == 1 {
+			http.Error(w, "gh-broker: upstream error", http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte(`{"html_url": "https://github.com/o/r/pull/7#pullrequestreview-1"}`))
+	})
+	var logs bytes.Buffer
+	poster := &GhPoster{Broker: c}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:      "o/r",
+		PRNumber:  7,
+		Output:    OutputPRReview,
+		SessionID: "sess-406",
+		LogOut:    &logs,
+	}, &Result{Verdict: "COMMENT", Summary: "s", Body: "b"})
+	if err != nil {
+		t.Fatalf("expected retry after unparsable probe to succeed, got %v", err)
+	}
+	if posts != 2 || gets != 1 {
+		t.Fatalf("posts=%d gets=%d, want 2/1", posts, gets)
+	}
+	if !strings.Contains(logs.String(), "could not parse review de-duplication probe response") {
+		t.Fatalf("missing unparsable-probe warning, got:\n%s", logs.String())
 	}
 }
 

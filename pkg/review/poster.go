@@ -314,22 +314,38 @@ func postBrokerReviewsWithRetry(ctx context.Context, c *GHBrokerClient, reviewsP
 // upstream, so before re-posting, GET the reviews list over the broker and
 // look for this run's session footer ("<!-- agentrunner-session: <id> -->",
 // appended by appendSessionFooter). If found, the POST is treated as already
-// succeeded. Fail-open: an empty session ID skips the probe, and a failed
-// probe logs a warning and returns false so the caller retries (or surfaces
-// the original error on the final attempt).
+// succeeded. The probe fetches reviews?per_page=reviewPageCommentSize so the
+// newest reviews (where a just-landed POST lives) fit on one page even for
+// PRs with more than GitHub's 30-per-page default. Fail-open: an empty
+// session ID skips the probe, and a failed probe or unparsable response logs
+// a warning and returns false so the caller retries (or surfaces the original
+// error on the final attempt).
 func reviewPostAlreadyLanded(ctx context.Context, c *GHBrokerClient, reviewsPath, sessionID string, logOut io.Writer) bool {
 	id := strings.TrimSpace(sessionID)
 	if id == "" {
 		return false
 	}
-	out, err := c.REST(ctx, "GET", reviewsPath, nil)
+	out, err := c.REST(ctx, "GET", fmt.Sprintf("%s?per_page=%d", reviewsPath, reviewPageCommentSize), nil)
 	if err != nil {
 		_, _ = fmt.Fprintf(logOut, "agentrunner: warning: review de-duplication probe failed (%v); retrying the review POST\n", err)
 		return false
 	}
-	if strings.Contains(string(out), "<!-- agentrunner-session: "+id+" -->") {
-		_, _ = fmt.Fprintf(logOut, "agentrunner: review POST already landed upstream (session footer found); not re-posting\n")
-		return true
+	// Decode the JSON rather than substring-matching the raw bytes so the
+	// footer match is robust to HTML-unsafe escaping (e.g. \u003c) applied by
+	// the upstream JSON encoder.
+	var reviews []struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal(out, &reviews); err != nil {
+		_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not parse review de-duplication probe response (%v); retrying the review POST\n", err)
+		return false
+	}
+	footer := "<!-- agentrunner-session: " + id + " -->"
+	for _, rv := range reviews {
+		if strings.Contains(rv.Body, footer) {
+			_, _ = fmt.Fprintf(logOut, "agentrunner: review POST already landed upstream (session footer found); not re-posting\n")
+			return true
+		}
 	}
 	return false
 }
