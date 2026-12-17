@@ -32,6 +32,11 @@ on:
         required: false
         type: string
         default: "2"
+      force:
+        description: Bypass the consecutive-kill circuit breaker for this dispatch
+        required: false
+        type: boolean
+        default: false
   issue_comment:
     types: [created]
   pull_request_review:
@@ -97,3 +102,4 @@ jobs:
       resume-run-id: ${{ inputs.resume_run_id }}
       fix-mode: ${{ inputs.fix_mode || 'review' }}
       max-conflict-rounds: ${{ inputs.max_conflict_rounds || '2' }}
+      force: ${{ inputs.force || false }}

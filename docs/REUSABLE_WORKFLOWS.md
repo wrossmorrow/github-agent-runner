@@ -162,6 +162,8 @@ the caller's responsibility (e.g. `/solve` comment from a trusted author).
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on issue |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 | `resume-run-id` | no | `""` | Optional workflow run ID whose WIP patch artifact to restore before solving |
+| `max-consecutive-failures` | no | `"2"` | Consecutive timeout/max-turns kills before the circuit breaker skips and adds `needs-human` (`"0"` disables) |
+| `force` | no | `false` | Bypass the consecutive-kill circuit breaker for this dispatch without resetting the streak |
 
 Secrets: none. Permissions: `contents: read`, `issues: write`, `actions: read` (`solve` runner job holds `contents: read`, `issues: read`, `actions: read`; `ubuntu-latest` status jobs hold `issues: write`).
 
@@ -222,6 +224,8 @@ pushes.
 | `escalation-runner` | no | `""` | ARC read-only runner scale-set label for the advisory escalation stage (required when `escalation-rounds > 0`) |
 | `escalation-review-model` | no | `""` | Optional per-run model override for the escalation agent (bounded by `spec.agent.allowedModels`) |
 | `escalation-fix-model` | no | `""` | Optional per-run model override for the escalated fix round (defaults to `model` when unset; bounded by `spec.agent.allowedModels`) |
+| `max-consecutive-failures` | no | `"2"` | Consecutive timeout/max-turns kills before the circuit breaker skips and adds `needs-human` (`"0"` disables) |
+| `force` | no | `false` | Bypass the consecutive-kill circuit breaker for this dispatch without resetting the streak |
 
 Secrets: none. Permissions: `contents: read`, `pull-requests: write`, `issues: read`, `actions: read` (`fix` and `escalated_fix` author jobs hold `contents: read`, `pull-requests: read`, `issues: read`, `actions: read`, pushing via the author App in-pod; `escalate` runs on a **read-only** `escalation-runner` with `contents: read`, `pull-requests: read`, `issues: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
 
@@ -307,6 +311,16 @@ When `escalation-rounds` is set to a positive integer (default `"0"` = off), `st
 3. `workflow-helper` (`mode: escalation-directive`) validates the directive fail-closed (rejecting malformed JSON, unknown/model keys, duplicate thread IDs, and oversized payloads) and uploads the normalized JSON as a 7-day workflow artifact (`agent-escalation-directive-pr-<pr>-<run_id>-<attempt>`) — never read back from a PR comment.
 4. When `directive_valid == "true"` and `directive_actionable == "true"`, `escalated_fix` runs on the author `runner` (`model: escalation-fix-model || model`), downloads and re-validates the directive artifact, pushes the targeted fix (including inline replies with triage rationale on `wontfix` threads so downstream `resolve-threads` closes them), and records a single `escalated-fix` sticky status row.
 5. When escalation rounds are exhausted, `actionable` is `false`, the directive is rejected, or `escalation-runner` is unset, `status_end` adds `needs-human`.
+
+### Consecutive-kill circuit breaker
+
+Both `reusable-solve-issue.yml` (`solve` stage) and `reusable-fix-pr.yml` (`fix` stage; conflict-fix/escalate rows are unaffected) include a consecutive-kill circuit breaker (`max-consecutive-failures`, default `"2"`, `"0"` disables):
+
+- After each agent run, the `end_reason` step classifies `maxTurns` kills (`exceeded maxTurns` → `max-turns`) and timeouts (`timed out`, or a failed/cancelled step with empty `exit-code` and `session-id` → `timeout`), and `status_end` appends `[end:max-turns]` or `[end:timeout]` to the sticky status row's details cell.
+- Before hydrating the next run, `hydrate-issue` / `hydrate-pr-fix` counts the trailing consecutive stage-scoped `failed` rows carrying a kill token (`completed` rows and non-kill failures reset the streak; `started`/`skipped`/`cancelled` rows are transparent).
+- Once the streak reaches `max-consecutive-failures`, hydration skips (`skip=true`), adds `needs-human`, and posts a one-time scope-split suggestion comment (`<!-- agentrunner:breaker -->`, deduplicated across retries).
+- To override for a single run without resetting the streak, comment `/solve force` / `/fix force` or pass `force: true` on `workflow_dispatch`.
+- Requires `status-comments: true` to record kill tokens (when `status-comments: false` or comment lookup fails, the breaker fails open).
 
 ## 4. Reusable Agent Automerge (`reusable-automerge.yml`)
 

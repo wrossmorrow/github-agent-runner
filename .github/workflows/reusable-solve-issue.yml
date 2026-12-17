@@ -60,6 +60,16 @@ on:
         required: false
         type: string
         default: ""
+      max-consecutive-failures:
+        description: Consecutive timeout/max-turns kills before the circuit breaker skips and adds needs-human (0 disables)
+        required: false
+        type: string
+        default: "2"
+      force:
+        description: Bypass the consecutive-kill circuit breaker for this dispatch without resetting the streak
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -100,6 +110,7 @@ jobs:
       pr_number: ${{ steps.run.outputs.pr-number }}
       session_id: ${{ steps.run.outputs.session-id }}
       wip_artifact_url: ${{ steps.upload_snapshot.outputs.artifact-url }}
+      end_reason: ${{ steps.end_reason.outputs.reason }}
     steps:
       - id: hydrate
         uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
@@ -114,6 +125,8 @@ jobs:
           comment-body: ${{ inputs.comment-body }}
           verify-command: ${{ inputs.verify-command }}
           resume-run-id: ${{ inputs.resume-run-id }}
+          max-consecutive-failures: ${{ inputs.max-consecutive-failures }}
+          force: ${{ inputs.force && 'true' || 'false' }}
 
       - if: steps.hydrate.outputs.skip != 'true'
         uses: actions/checkout@v7
@@ -163,6 +176,28 @@ jobs:
           open-pr: "true"
           allow-dirty: ${{ steps.apply_wip.outputs.applied == 'true' && 'true' || 'false' }}
 
+      - id: end_reason
+        if: ${{ always() && steps.hydrate.outputs.skip != 'true' && steps.run.outcome != 'skipped' }}
+        shell: bash
+        env:
+          RUN_OUTCOME: ${{ steps.run.outcome }}
+          RUN_ERROR: ${{ steps.run.outputs.error }}
+          RUN_EXIT_CODE: ${{ steps.run.outputs.exit-code }}
+          RUN_SESSION_ID: ${{ steps.run.outputs.session-id }}
+        run: |
+          set -euo pipefail
+          reason=""
+          if [ "$RUN_OUTCOME" != "success" ]; then
+            if [[ "$RUN_ERROR" == *"exceeded maxTurns"* ]]; then
+              reason="max-turns"
+            elif [[ "$RUN_ERROR" == *"timed out"* ]]; then
+              reason="timeout"
+            elif [ -z "$RUN_EXIT_CODE" ] && [ -z "$RUN_SESSION_ID" ]; then
+              reason="timeout"
+            fi
+          fi
+          printf 'reason=%s\n' "$reason" >> "$GITHUB_OUTPUT"
+
       - id: snapshot
         if: ${{ always() && steps.hydrate.outputs.skip != 'true' && steps.run.outcome != 'success' && steps.run.outcome != 'skipped' }}
         uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
@@ -197,6 +232,7 @@ jobs:
           PR_NUMBER: ${{ needs.solve.outputs.pr_number }}
           SESSION_ID: ${{ needs.solve.outputs.session_id }}
           WIP_ARTIFACT_URL: ${{ needs.solve.outputs.wip_artifact_url }}
+          END_REASON: ${{ needs.solve.outputs.end_reason }}
           SESSION_HUB_URL: ${{ inputs.session-hub-url }}
         run: |
           set -euo pipefail
@@ -223,6 +259,9 @@ jobs:
             fi
           elif [ -n "$WIP_ARTIFACT_URL" ]; then
             details="${details}; [WIP patch](${WIP_ARTIFACT_URL})"
+          fi
+          if [ -n "$END_REASON" ] && [ "$outcome" = "failed" ]; then
+            details="${details} [end:${END_REASON}]"
           fi
           if [ -n "$base_hub" ] && [ -n "$SESSION_ID" ]; then
             session_url="${base_hub}/s/${SESSION_ID}"

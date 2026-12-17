@@ -22,6 +22,11 @@ on:
         required: false
         type: string
         default: ""
+      force:
+        description: Bypass the consecutive-kill circuit breaker for this dispatch
+        required: false
+        type: boolean
+        default: false
   issue_comment:
     types: [created]
 
@@ -57,3 +62,4 @@ jobs:
       comment-body: ${{ github.event.comment.body }}
       verify-command: "just check"
       resume-run-id: ${{ inputs.resume_run_id }}
+      force: ${{ inputs.force || false }}
