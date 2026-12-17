@@ -366,6 +366,9 @@ func TestGhPosterPRReviewViaBroker5xxDedupSessionFooter(t *testing.T) {
 			if got := r.URL.Query().Get("per_page"); got != fmt.Sprint(reviewPageCommentSize) {
 				t.Errorf("de-dup probe per_page = %q, want %d", got, reviewPageCommentSize)
 			}
+			if got := r.URL.Query().Get("page"); got != "1" {
+				t.Errorf("de-dup probe page = %q, want 1", got)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`[{"id": 1, "body": "review\n\n<!-- agentrunner-session: sess-406 -->\n"}]`))
 			return
@@ -427,6 +430,105 @@ func TestGhPosterPRReviewViaBroker5xxDedupEscapedFooter(t *testing.T) {
 	}
 	if gets != 1 {
 		t.Fatalf("expected exactly one de-dup probe GET, got %d", gets)
+	}
+}
+
+// TestGhPosterPRReviewViaBroker5xxDedupPaginates pins that the de-dup probe
+// follows pagination: GitHub serves the reviews list oldest-first, so on a PR
+// with more than reviewPageCommentSize prior reviews a just-landed review is
+// only visible on a later page. A full page 1 (no footer) must be followed by
+// page=2, where the footer is found, without re-posting.
+func TestGhPosterPRReviewViaBroker5xxDedupPaginates(t *testing.T) {
+	shortReviewPostBackoff(t)
+	fullPage := func(t *testing.T) []byte {
+		t.Helper()
+		rvs := make([]string, 0, reviewPageCommentSize)
+		for i := 0; i < reviewPageCommentSize; i++ {
+			rvs = append(rvs, fmt.Sprintf(`{"id": %d, "body": "older review %d"}`, i, i))
+		}
+		return []byte("[" + strings.Join(rvs, ",") + "]")
+	}
+	var posts, gets int
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			gets++
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("page") == "2" {
+				_, _ = w.Write([]byte(`[{"id": 101, "body": "review\n\n<!-- agentrunner-session: sess-page -->\n"}]`))
+				return
+			}
+			_, _ = w.Write(fullPage(t))
+			return
+		}
+		posts++
+		http.Error(w, "gh-broker: upstream error", http.StatusBadGateway)
+	})
+	var logs bytes.Buffer
+	poster := &GhPoster{Broker: c}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:      "o/r",
+		PRNumber:  7,
+		Output:    OutputPRReview,
+		SessionID: "sess-page",
+		LogOut:    &logs,
+	}, &Result{Verdict: "COMMENT", Summary: "s", Body: "b"})
+	if err != nil {
+		t.Fatalf("expected de-duplicated POST to count as success, got %v", err)
+	}
+	if posts != 1 {
+		t.Fatalf("review must not be re-posted after the footer was found on page 2, got %d POSTs", posts)
+	}
+	if gets != 2 {
+		t.Fatalf("expected two probe GETs (page 1 full, page 2 with footer), got %d", gets)
+	}
+}
+
+// TestGhPosterPRReviewViaBroker5xxDedupPageBound pins the bounded pagination
+// of the de-dup probe: when reviewPostProbeMaxPages full pages carry no
+// footer, the probe stops, logs a warning, and fails open so the retry
+// proceeds (here the second POST succeeds).
+func TestGhPosterPRReviewViaBroker5xxDedupPageBound(t *testing.T) {
+	shortReviewPostBackoff(t)
+	rvs := make([]string, 0, reviewPageCommentSize)
+	for i := 0; i < reviewPageCommentSize; i++ {
+		rvs = append(rvs, fmt.Sprintf(`{"id": %d, "body": "older review %d"}`, i, i))
+	}
+	fullPage := []byte("[" + strings.Join(rvs, ",") + "]")
+	var posts, gets int
+	c, _ := newTestBroker(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			gets++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(fullPage)
+			return
+		}
+		posts++
+		if posts == 1 {
+			http.Error(w, "gh-broker: upstream error", http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte(`{"html_url": "https://github.com/o/r/pull/7#pullrequestreview-1"}`))
+	})
+	var logs bytes.Buffer
+	poster := &GhPoster{Broker: c}
+	err := poster.PostReview(context.Background(), Request{
+		Repo:      "o/r",
+		PRNumber:  7,
+		Output:    OutputPRReview,
+		SessionID: "sess-406",
+		LogOut:    &logs,
+	}, &Result{Verdict: "COMMENT", Summary: "s", Body: "b"})
+	if err != nil {
+		t.Fatalf("expected retry after page-bounded probe to succeed, got %v", err)
+	}
+	if gets != reviewPostProbeMaxPages {
+		t.Fatalf("expected %d probe GETs before failing open, got %d", reviewPostProbeMaxPages, gets)
+	}
+	if posts != 2 {
+		t.Fatalf("posts=%d, want 2", posts)
+	}
+	if !strings.Contains(logs.String(), "exceeded") || !strings.Contains(logs.String(), "pages") {
+		t.Fatalf("missing page-bound warning, got:\n%s", logs.String())
 	}
 }
 

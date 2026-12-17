@@ -50,6 +50,15 @@ const reviewPostMaxAttempts = 3
 // a package-level var (not config surface) so tests can shorten it.
 var reviewPostRetryBackoff = defaultRetryBackoff
 
+// reviewPostProbeMaxPages bounds how many full review-page reads the de-dup
+// probe follows before concluding a review did not land: the reviews list is
+// oldest-first, so a just-landed review (the newest) sits on the last page,
+// and following page= until a short/empty page is the only complete fix
+// short of a GraphQL probe. 10 pages × reviewPageCommentSize (100) covers
+// 1,000 prior reviews; beyond that the probe fails open (logs a warning and
+// lets the retry proceed).
+const reviewPostProbeMaxPages = 10
+
 // CheckOutputSupport validates whether req.Output is currently implemented.
 // Planned future outputs wrap ErrOutputNotImplemented so callers can surface HTTP 501.
 func CheckOutputSupport(output string) error {
@@ -314,39 +323,49 @@ func postBrokerReviewsWithRetry(ctx context.Context, c *GHBrokerClient, reviewsP
 // upstream, so before re-posting, GET the reviews list over the broker and
 // look for this run's session footer ("<!-- agentrunner-session: <id> -->",
 // appended by appendSessionFooter). If found, the POST is treated as already
-// succeeded. The probe fetches reviews?per_page=reviewPageCommentSize so the
-// newest reviews (where a just-landed POST lives) fit on one page even for
-// PRs with more than GitHub's 30-per-page default. Fail-open: an empty
-// session ID skips the probe, and a failed probe or unparsable response logs
-// a warning and returns false so the caller retries (or surfaces the original
-// error on the final attempt).
+// succeeded. Because GitHub serves the reviews list oldest-first and ignores
+// direction=desc, a just-landed review (the newest) only appears on page 1
+// when the PR has fewer than reviewPageCommentSize prior reviews; the probe
+// therefore paginates (page=1, 2, ... with per_page=reviewPageCommentSize)
+// until the footer is found or a short/empty page proves the review is
+// absent, bounded by reviewPostProbeMaxPages. Fail-open: an empty session ID
+// skips the probe, and a failed probe, unparsable response, or the page bound
+// logs a warning and returns false so the caller retries (or surfaces the
+// original error on the final attempt).
 func reviewPostAlreadyLanded(ctx context.Context, c *GHBrokerClient, reviewsPath, sessionID string, logOut io.Writer) bool {
 	id := strings.TrimSpace(sessionID)
 	if id == "" {
 		return false
 	}
-	out, err := c.REST(ctx, "GET", fmt.Sprintf("%s?per_page=%d", reviewsPath, reviewPageCommentSize), nil)
-	if err != nil {
-		_, _ = fmt.Fprintf(logOut, "agentrunner: warning: review de-duplication probe failed (%v); retrying the review POST\n", err)
-		return false
-	}
-	// Decode the JSON rather than substring-matching the raw bytes so the
-	// footer match is robust to HTML-unsafe escaping (e.g. \u003c) applied by
-	// the upstream JSON encoder.
-	var reviews []struct {
-		Body string `json:"body"`
-	}
-	if err := json.Unmarshal(out, &reviews); err != nil {
-		_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not parse review de-duplication probe response (%v); retrying the review POST\n", err)
-		return false
-	}
 	footer := "<!-- agentrunner-session: " + id + " -->"
-	for _, rv := range reviews {
-		if strings.Contains(rv.Body, footer) {
-			_, _ = fmt.Fprintf(logOut, "agentrunner: review POST already landed upstream (session footer found); not re-posting\n")
-			return true
+	for page := 1; page <= reviewPostProbeMaxPages; page++ {
+		out, err := c.REST(ctx, "GET", fmt.Sprintf("%s?per_page=%d&page=%d", reviewsPath, reviewPageCommentSize, page), nil)
+		if err != nil {
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: review de-duplication probe failed (%v); retrying the review POST\n", err)
+			return false
+		}
+		// Decode the JSON rather than substring-matching the raw bytes so the
+		// footer match is robust to HTML-unsafe escaping (e.g. \u003c) applied by
+		// the upstream JSON encoder.
+		var reviews []struct {
+			Body string `json:"body"`
+		}
+		if err := json.Unmarshal(out, &reviews); err != nil {
+			_, _ = fmt.Fprintf(logOut, "agentrunner: warning: could not parse review de-duplication probe response (%v); retrying the review POST\n", err)
+			return false
+		}
+		for _, rv := range reviews {
+			if strings.Contains(rv.Body, footer) {
+				_, _ = fmt.Fprintf(logOut, "agentrunner: review POST already landed upstream (session footer found); not re-posting\n")
+				return true
+			}
+		}
+		// A short page is the end of the list: the footer is absent.
+		if len(reviews) < reviewPageCommentSize {
+			return false
 		}
 	}
+	_, _ = fmt.Fprintf(logOut, "agentrunner: warning: review de-duplication probe exceeded %d pages of %d reviews; retrying the review POST\n", reviewPostProbeMaxPages, reviewPageCommentSize)
 	return false
 }
 
