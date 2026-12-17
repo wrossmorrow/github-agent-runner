@@ -29,6 +29,17 @@ a Base Branch Status section instructing the agent to ``git rebase origin/
 fast-forward pushes with ``force_with_lease="false"``). Compare API failures
 fail soft with a ``::warning::`` notice and normal review-fix behavior.
 
+Consecutive kill breaker (#407, review mode only): with ``max_consecutive_failures``
+> 0 (env ``MAX_CONSECUTIVE_FAILURES``, default 2; ``0`` disables), hydration counts the
+trailing consecutive ``fix`` status rows whose outcome is ``failed`` and whose details
+carry an ``[end:max-turns]``/``[end:timeout]`` kill token (``kill_breaker``, shared with
+``hydrate_issue``). When the streak reaches the cap, the helper returns ``skip=true``
+with a ``::warning::`` notice, adds ``needs-human`` (fail-open) and posts a one-time
+scope-split suggestion comment (``<!-- agentrunner:breaker -->`` marker, deduped).
+The ``/fix force`` subcommand (or the ``force`` parameter / ``FORCE`` env) bypasses the
+breaker for that run; forced runs do not reset the streak. Comment fetch errors fail
+open (breaker disabled, run proceeds).
+
 Supports a dedicated conflict-resolution mode (``fix-mode: conflicts`` for
 ``workflow_dispatch`` or the ``/fix sync`` / ``/fix conflicts`` subcommands on
 ``issue_comment`` triggers): skips closed PRs, fork PRs, protected head branches
@@ -70,6 +81,8 @@ import urllib.error
 from typing import Any
 
 from gh_api import GhClient, write_github_output
+from kill_breaker import check_kill_breaker, post_breaker_notice
+from kill_breaker import status_row_outcome, status_row_stage
 from status_comment import MARKER as STATUS_MARKER
 from status_comment import parse_rows as parse_status_rows
 
@@ -90,7 +103,8 @@ ESCALATION_STAGES = frozenset({"escalate", "escalated-fix"})
 SKIP_LABELS = frozenset({"needs-human", "do-not-merge"})
 MAX_MERGEABLE_RETRIES = 3
 MERGEABLE_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
-_CONFLICT_STAGE_RE = re.compile(r"^\s*`([^`]+)`\s*$")
+DEFAULT_MAX_CONSECUTIVE_FAILURES = "2"
+_BREAKER_STAGE = "fix"
 
 
 def validate_ref(ref: str) -> str:
@@ -104,18 +118,21 @@ def validate_ref(ref: str) -> str:
     return ref
 
 
-def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | None, str | None] | None:
-    """Extract extra guidance, resume intent and the fix subcommand from a trigger comment.
+def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | None, str | None, bool] | None:
+    """Extract extra guidance, resume intent, the fix subcommand and the force flag.
 
-    Returns ``(guidance, resume_run_id, subcommand)`` where ``resume_run_id`` is
+    Returns ``(guidance, resume_run_id, subcommand, force)`` where ``resume_run_id`` is
     ``None`` when the trigger carries no ``resume`` subcommand, else the pinned numeric
-    run id (or "" when no run id was given), and ``subcommand`` is ``"sync"`` /
+    run id (or "" when no run id was given), ``subcommand`` is ``"sync"`` /
     ``"conflicts"`` when the trigger opens with one of those subcommands (selecting the
-    conflict-resolution mode), else ``None``. Returns ``None`` when the comment does
-    not start with ``/<command>`` followed by a space, tab, newline or end of body
-    (skip cleanly). The trigger must appear at the very start of the body, mirroring
-    the workflow-level \`startsWith\` gate, so a trigger later in the body is not
-    hydrated. Guidance can still carry a multi-line remainder.
+    conflict-resolution mode), else ``None`` (``"force"`` is consumed and reported via
+    the ``force`` flag, not as a subcommand), and ``force`` is ``True`` when the trigger
+    opens with the ``force`` subcommand (bypassing the consecutive-kill breaker).
+    Returns ``None`` when the comment does not start with ``/<command>`` followed by a
+    space, tab, newline or end of body (skip cleanly). The trigger must appear at the
+    very start of the body, mirroring the workflow-level \`startsWith\` gate, so a
+    trigger later in the body is not hydrated. Guidance can still carry a
+    multi-line remainder.
     """
     body = comment_body or ""
     pattern = re.compile(rf"^/{command}(?=[ \t\r\n]|$)")
@@ -130,6 +147,11 @@ def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | No
     if sm:
         subcommand = sm.group(1)
         rest = rest[sm.end():].lstrip(" \t\r\n")
+    force = False
+    fm = re.match(r"^force(?=[ \t\r\n]|$)", rest)
+    if fm:
+        force = True
+        rest = rest[fm.end():].lstrip(" \t\r\n")
     resume_run_id = None
     rm = re.match(r"^resume(?=[ \t\r\n]|$)", rest)
     if rm:
@@ -140,7 +162,7 @@ def parse_trigger(comment_body: str | None, command: str) -> tuple[str, str | No
             rest = rest[rid_m.end():].lstrip(" \t\r\n")
         else:
             resume_run_id = ""
-    return rest, resume_run_id, subcommand
+    return rest, resume_run_id, subcommand, force
 
 
 def _format_artifact_error(exc: Exception) -> str:
@@ -233,26 +255,6 @@ def commit_email(commit: Any) -> str:
     return (author or {}).get("email", "") if isinstance(author, dict) else ""
 
 
-def _status_row_stage(row: str) -> str:
-    """Extract the stage cell from a sticky status-comment row line."""
-    cells = [c.strip() for c in row.split("|")]
-    if len(cells) >= 4:
-        stage = cells[2]
-        m = _CONFLICT_STAGE_RE.match(stage)
-        if m:
-            return m.group(1).strip()
-        return stage.strip("`").strip()
-    return ""
-
-
-def _status_row_outcome(row: str) -> str:
-    """Extract the lowercased outcome cell from a sticky status-comment row line."""
-    cells = [c.strip() for c in row.split("|")]
-    if len(cells) >= 4:
-        return cells[3].strip("`").strip().lower()
-    return ""
-
-
 def count_conflict_rounds(comments: Any) -> int:
     """Count completed/failed sticky status rows with stage ``sync``/``conflict-fix``.
 
@@ -271,8 +273,8 @@ def count_conflict_rounds(comments: Any) -> int:
         rows = parse_status_rows(body)
         return sum(
             1 for row in rows
-            if _status_row_stage(row) in CONFLICT_STAGES
-            and _status_row_outcome(row) not in ("started", "skipped")
+            if status_row_stage(row) in CONFLICT_STAGES
+            and status_row_outcome(row) not in ("started", "skipped")
         )
     return 0
 
@@ -297,8 +299,8 @@ def count_escalation_rounds(comments: Any) -> int:
         rows = parse_status_rows(body)
         return sum(
             1 for row in rows
-            if _status_row_stage(row) in ESCALATION_STAGES
-            and _status_row_outcome(row) not in ("started", "skipped")
+            if status_row_stage(row) in ESCALATION_STAGES
+            and status_row_outcome(row) not in ("started", "skipped")
         )
     return 0
 
@@ -533,7 +535,9 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
                    review_user: str = "", review_body: str = "", verify_command: str = DEFAULT_VERIFY_COMMAND,
                    token: str = "", gh: Any = None, resume_run_id: str = "",
                    fix_mode: str = "review", max_conflict_rounds: str | int = "2",
-                   escalation_rounds: str | int = "0") -> dict[str, Any]:
+                   escalation_rounds: str | int = "0",
+                   max_consecutive_failures: str | int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
+                   force: bool = False) -> dict[str, Any]:
     """Hydrate the PR-fix context for the agent.
 
     Returns the outputs dict (``skip``, ``head_ref``, ``base_ref``, ``instructions``,
@@ -541,7 +545,8 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
     ``escalation_available``, ``prior_escalations``, plus an optional
     ``notice``) — ``skip`` is always "true"/"false". Raises ``ValueError`` for
     non-numeric ``pr_number``/``max_iterations``/``max_conflict_rounds``/
-    ``escalation_rounds``, an unknown ``fix_mode``, or an invalid head ref; protected
+    ``escalation_rounds``/``max_consecutive_failures``, an unknown ``fix_mode``,
+    or an invalid head ref; protected
     head refs skip with a
     ``::warning::`` notice in ``conflicts`` mode and raise ``ValueError`` in
     ``review`` mode. ``notice`` is a print-ready GitHub annotation line.
@@ -565,6 +570,10 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
     if not re.fullmatch(r"[0-9]+", escalation_raw):
         raise ValueError(f"escalation_rounds must be numeric, got: {escalation_raw!r}")
     escalation_budget = int(escalation_raw)
+    breaker_raw = str(max_consecutive_failures if max_consecutive_failures is not None else "").strip()
+    if not re.fullmatch(r"[0-9]+", breaker_raw):
+        raise ValueError(f"max_consecutive_failures must be numeric, got: {breaker_raw!r}")
+    max_consecutive = int(breaker_raw)
 
     extra = (extra_instructions or "").strip()
     resume_requested = False
@@ -574,12 +583,13 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
         if parsed is None:
             return _skip_vals("::notice::Skipping comment that does not start with /fix.",
                               resolved_fix_mode=fix_mode)
-        extra, parsed_run_id, subcommand = parsed
+        extra, parsed_run_id, subcommand, forced = parsed
         if subcommand in ("sync", "conflicts"):
             fix_mode = "conflicts"
         if parsed_run_id is not None:
             resume_requested = True
             pinned_run_id = parsed_run_id
+        force = force or forced
     else:
         pinned_run_id = (resume_run_id or "").strip()
         if pinned_run_id and not re.fullmatch(r"[0-9]+", pinned_run_id):
@@ -614,6 +624,31 @@ def hydrate_pr_fix(*, repo: str, pr_number: str | int, max_iterations: str | int
         )
 
     validate_ref(head_ref)
+
+    # Consecutive kill breaker (#407): a timeout/maxTurns kill never pushes a
+    # commit, so identical re-runs never trip the commit-count fix cap. Count
+    # trailing consecutive kill-token failed `fix` rows and stand down when the
+    # cap is reached (`/fix force` / force=True / cap 0 bypasses).
+    tripped, streak, breaker_comments = check_kill_breaker(
+        client, repo, pr_raw, stage=_BREAKER_STAGE,
+        max_consecutive=max_consecutive, force=force,
+    )
+    if tripped:
+        warn = post_breaker_notice(
+            client, repo, pr_raw, kind="pull request", command="/fix",
+            stage=_BREAKER_STAGE, streak=streak, comments=breaker_comments,
+        )
+        vals = _skip_vals(
+            f"::warning::kill breaker: {streak} consecutive `{_BREAKER_STAGE}` run(s) ended by a "
+            f"timeout/maxTurns kill, reaching the cap ({max_consecutive}); skipping the identical "
+            "re-run and adding needs-human. Split the scope or re-run with `/fix force` to bypass.",
+            resolved_fix_mode=fix_mode,
+        )
+        vals["head_ref"] = head_ref
+        vals["base_ref"] = base_ref
+        if warn:
+            vals["notice"] = f"{vals['notice']}\n{warn}"
+        return vals
 
     if event_name == "pull_request_review":
         commits = fetch_commits(client, repo, pr_raw)
@@ -838,6 +873,8 @@ def main(argv: list[str] | None = None) -> int:
     fix_mode = os.environ.get("FIX_MODE", "").strip() or "review"
     max_conflict_rounds = os.environ.get("MAX_CONFLICT_ROUNDS", "").strip() or "2"
     escalation_rounds = os.environ.get("ESCALATION_ROUNDS", "").strip() or "0"
+    max_consecutive_failures = os.environ.get("MAX_CONSECUTIVE_FAILURES", "").strip() or DEFAULT_MAX_CONSECUTIVE_FAILURES
+    force = os.environ.get("FORCE", "").strip().lower() in ("1", "true", "yes", "on")
 
     try:
         vals = hydrate_pr_fix(
@@ -857,6 +894,8 @@ def main(argv: list[str] | None = None) -> int:
             fix_mode=fix_mode,
             max_conflict_rounds=max_conflict_rounds,
             escalation_rounds=escalation_rounds,
+            max_consecutive_failures=max_consecutive_failures,
+            force=force,
         )
     except ValueError as exc:
         print(f"::error::{exc}")

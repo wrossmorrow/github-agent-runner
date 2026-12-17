@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gh_api
 import hydrate_issue
 import hydrate_pr_fix
+from test_kill_breaker import KILL_MAX_TURNS, KILL_TIMEOUT, sticky
 
 REPO = "owner/repo"
 BOT_EMAIL = "agentrunner-bot@users.noreply.github.com"
@@ -105,9 +106,12 @@ class FakeGh:
         self.review_comments = dict(review_comments or {})
         self.artifacts = list(artifacts or [])
         self.requests = []
+        self.posts = []
 
-    def request(self, url: str, data: dict[str, Any] | None = None) -> Any:
+    def request(self, url: str, data: dict[str, Any] | None = None, method: str | None = None) -> Any:
         self.requests.append(url)
+        if method == "POST":
+            self.posts.append((url, data))
         if "/actions/artifacts" in url:
             q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
             per_page = int(q.get("per_page", 100))
@@ -912,7 +916,7 @@ class TestConflictsTrigger(unittest.TestCase):
         from hydrate_pr_fix import parse_trigger
         parsed = parse_trigger("/fix sync resolve the conflict in main.go", "fix")
         self.assertIsNotNone(parsed)
-        guidance, run_id, subcommand = parsed
+        guidance, run_id, subcommand, _force = parsed
         self.assertEqual(subcommand, "sync")
         self.assertIsNone(run_id)
         self.assertEqual(guidance, "resolve the conflict in main.go")
@@ -921,7 +925,7 @@ class TestConflictsTrigger(unittest.TestCase):
         from hydrate_pr_fix import parse_trigger
         parsed = parse_trigger("/fix conflicts keep both sides", "fix")
         self.assertIsNotNone(parsed)
-        guidance, run_id, subcommand = parsed
+        guidance, run_id, subcommand, _force = parsed
         self.assertEqual(subcommand, "conflicts")
         self.assertIsNone(run_id)
         self.assertEqual(guidance, "keep both sides")
@@ -930,7 +934,7 @@ class TestConflictsTrigger(unittest.TestCase):
         from hydrate_pr_fix import parse_trigger
         parsed = parse_trigger("/fix sync", "fix")
         self.assertIsNotNone(parsed)
-        guidance, run_id, subcommand = parsed
+        guidance, run_id, subcommand, _force = parsed
         self.assertEqual(subcommand, "sync")
         self.assertIsNone(run_id)
         self.assertEqual(guidance, "")
@@ -939,7 +943,7 @@ class TestConflictsTrigger(unittest.TestCase):
         from hydrate_pr_fix import parse_trigger
         parsed = parse_trigger("/fix do the thing", "fix")
         self.assertIsNotNone(parsed)
-        guidance, run_id, subcommand = parsed
+        guidance, run_id, subcommand, _force = parsed
         self.assertIsNone(subcommand)
         self.assertIsNone(run_id)
         self.assertEqual(guidance, "do the thing")
@@ -948,7 +952,7 @@ class TestConflictsTrigger(unittest.TestCase):
         from hydrate_pr_fix import parse_trigger
         parsed = parse_trigger("/fix resume 42 then fix", "fix")
         self.assertIsNotNone(parsed)
-        guidance, run_id, subcommand = parsed
+        guidance, run_id, subcommand, _force = parsed
         self.assertIsNone(subcommand)
         self.assertEqual(run_id, "42")
         self.assertEqual(guidance, "then fix")
@@ -1218,6 +1222,134 @@ class TestConflictsMain(unittest.TestCase):
             code, out = self._capture(hydrate_pr_fix)
         self.assertEqual(code, 1)
         self.assertIn("fix_mode", out)
+
+
+class TestSolveParseTriggerForce(unittest.TestCase):
+    def test_force_subcommand_parsed(self) -> None:
+        parsed = hydrate_issue.parse_trigger("/solve force", "solve")
+        self.assertEqual(parsed, ("", None, True))
+
+    def test_force_with_guidance(self) -> None:
+        parsed = hydrate_issue.parse_trigger("/solve force tighten the error handling", "solve")
+        self.assertEqual(parsed, ("tighten the error handling", None, True))
+
+    def test_force_word_in_guidance_is_not_subcommand(self) -> None:
+        parsed = hydrate_issue.parse_trigger("/solve forcefully fix it", "solve")
+        self.assertEqual(parsed, ("forcefully fix it", None, False))
+
+    def test_plain_trigger_no_force(self) -> None:
+        parsed = hydrate_issue.parse_trigger("/solve fix the login bug", "solve")
+        self.assertEqual(parsed, ("fix the login bug", None, False))
+
+
+class TestSolveKillBreaker(unittest.TestCase):
+    """End-to-end consecutive-kill breaker behavior in hydrate_issue (#407)."""
+
+    @staticmethod
+    def _kill_rows(n: int = 2) -> list[dict[str, Any]]:
+        return sticky([
+            ("solve", "failed", KILL_TIMEOUT if i % 2 == 0 else KILL_MAX_TURNS)
+            for i in range(n)
+        ])
+
+    def _hydrate(self, fake: FakeGh, **kwargs: Any) -> tuple[dict[str, Any], str]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            vals, notice = strip_notice(hydrate_issue.hydrate_issue(
+                repo=REPO, issue_number="12", gh=fake, **kwargs,
+            ))
+        return vals, out.getvalue() + notice
+
+    def test_trailing_kill_streak_skips_with_label_and_comment(self) -> None:
+        fake = FakeGh(issue_comments=self._kill_rows(2))
+        vals, out = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "true")
+        self.assertEqual(vals["instructions"], "")
+        self.assertIn("kill breaker", out)
+        self.assertIn("::warning::", out)
+        self.assertIn("needs-human", out)
+        label_posts = [(u, d) for u, d in fake.posts if u.endswith("/issues/12/labels")]
+        comment_posts = [(u, d) for u, d in fake.posts if u.endswith("/issues/12/comments")]
+        self.assertEqual(len(label_posts), 1)
+        self.assertEqual(label_posts[0][1], {"labels": ["needs-human"]})
+        self.assertEqual(len(comment_posts), 1)
+        self.assertIn("<!-- agentrunner:breaker -->", comment_posts[0][1]["body"])
+
+    def test_streak_broken_by_completed_row_does_not_skip(self) -> None:
+        rows = sticky([
+            ("solve", "failed", KILL_TIMEOUT),
+            ("solve", "failed", KILL_TIMEOUT),
+            ("solve", "completed", "Opened PR"),
+        ])
+        fake = FakeGh(issue_comments=rows)
+        vals, _ = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "false")
+        self.assertFalse(fake.posts)
+
+    def test_cap_one_trips_on_single_kill(self) -> None:
+        fake = FakeGh(issue_comments=self._kill_rows(1))
+        vals, _ = self._hydrate(fake, max_consecutive_failures="1")
+        self.assertEqual(vals["skip"], "true")
+
+    def test_cap_zero_disables_breaker(self) -> None:
+        fake = FakeGh(issue_comments=self._kill_rows(5))
+        vals, _ = self._hydrate(fake, max_consecutive_failures="0")
+        self.assertEqual(vals["skip"], "false")
+        self.assertFalse(any("/issues/12/comments" in u for u in fake.requests))
+        self.assertFalse(fake.posts)
+
+    def test_force_parameter_bypasses_breaker(self) -> None:
+        fake = FakeGh(issue_comments=self._kill_rows(2))
+        vals, _ = self._hydrate(fake, force=True)
+        self.assertEqual(vals["skip"], "false")
+        self.assertFalse(fake.posts)
+
+    def test_solve_force_comment_bypasses_breaker(self) -> None:
+        fake = FakeGh(issue_comments=self._kill_rows(2))
+        vals, _ = self._hydrate(fake, event_name="issue_comment",
+                                comment_body="/solve force retry the same scope")
+        self.assertEqual(vals["skip"], "false")
+        self.assertIn("retry the same scope", vals["instructions"])
+        self.assertFalse(fake.posts)
+
+    def test_second_dispatch_does_not_duplicate_breaker_comment(self) -> None:
+        rows = self._kill_rows(2) + [{
+            "id": 2,
+            "body": "<!-- agentrunner:breaker -->\nstale suggestion from the previous dispatch",
+        }]
+        fake = FakeGh(issue_comments=rows)
+        vals, _ = self._hydrate(fake)
+        self.assertEqual(vals["skip"], "true")
+        self.assertTrue(any(u.endswith("/issues/12/labels") for u, _ in fake.posts))
+        self.assertFalse(any(u.endswith("/issues/12/comments") for u, _ in fake.posts))
+
+    def test_comment_fetch_failure_fails_open(self) -> None:
+        class FailingFake(FakeGh):
+            def paginate(self, url: str, page_size: int = 100, max_pages: int | None = None) -> list[Any]:
+                if "/issues/" in url and "/comments" in url:
+                    raise OSError("comments API down")
+                return super().paginate(url, page_size, max_pages)
+
+        vals, _ = self._hydrate(FailingFake())
+        self.assertEqual(vals["skip"], "false")
+        self.assertFalse(vals.get("notice", "").startswith("::warning::kill breaker"))
+
+    def test_non_matching_comment_skips_without_breaker(self) -> None:
+        fake = FakeGh(issue_comments=self._kill_rows(2))
+        vals, out = self._hydrate(fake, event_name="issue_comment",
+                                comment_body="lgtm")
+        self.assertEqual(vals["skip"], "true")
+        self.assertIn("does not start with /solve", out)
+        self.assertFalse(fake.posts)
+        self.assertFalse(any("/issues/12/comments" in u for u in fake.requests))
+
+    def test_non_numeric_max_consecutive_failures_raises(self) -> None:
+        for bad in ("abc", "-1", "1.5", "", None):
+            with self.assertRaises(ValueError):
+                hydrate_issue.hydrate_issue(
+                    repo=REPO, issue_number="12", gh=FakeGh(),
+                    max_consecutive_failures=bad)
+
 
 if __name__ == "__main__":
     unittest.main()
