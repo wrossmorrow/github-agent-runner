@@ -243,6 +243,10 @@ jobs:
           allow-dirty: ${{ steps.apply_wip.outputs.applied == 'true' && 'true' || 'false' }}
           force-with-lease: ${{ steps.hydrate.outputs.force_with_lease == 'true' && 'true' || 'false' }}
 
+      # Classify daemon maxTurns/maxDuration kills (and pre-trailer failures)
+      # for status_end's [end:...] token. Note: job-level timeout-minutes kills
+      # conclude the job as cancelled (no needs.*.outputs exported), so keep
+      # spec.agent.limits.maxDuration < timeout-minutes.
       - id: end_reason
         if: ${{ always() && steps.hydrate.outputs.skip != 'true' && steps.run.outcome != 'skipped' }}
         shell: bash
