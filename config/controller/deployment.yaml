@@ -85,6 +85,76 @@ subjects:
     name: agentrunner-controller
     namespace: agentrunner-system
 ---
+# RBAC delegator identity (issue #428): holds exactly the arc-manager Role's
+# verbs (render.ARCManagerRoleRules), which the controller ServiceAccount must
+# never hold (issue #417: zero secrets read verbs). Applied as the impersonated
+# principal for the bundle's Role/RoleBinding objects via --rbac-impersonate-as.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentrunner-controller-rbac-delegator
+  namespace: agentrunner-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agentrunner-controller-rbac-delegator
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "delete", "get"]
+  - apiGroups: [""]
+    resources: ["pods/status"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete", "get", "list", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["create", "delete", "get", "patch", "update"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentrunner-controller-rbac-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: agentrunner-controller-rbac-delegator
+subjects:
+  - kind: ServiceAccount
+    name: agentrunner-controller-rbac-delegator
+    namespace: agentrunner-system
+---
+# Impersonation grant: the controller ServiceAccount may impersonate ONLY the
+# delegator ServiceAccount (resourceNames-scoped).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agentrunner-controller-rbac-impersonator
+rules:
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["serviceaccounts"]
+    resourceNames:
+      - agentrunner-controller-rbac-delegator
+    verbs: ["impersonate"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentrunner-controller-rbac-impersonator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: agentrunner-controller-rbac-impersonator
+subjects:
+  - kind: ServiceAccount
+    name: agentrunner-controller
+    namespace: agentrunner-system
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -115,6 +185,10 @@ spec:
           args:
             - --health-probe-bind-address=:8081
             - --metrics-bind-address=:8080
+            # Apply the bundle's arc-manager Role/RoleBinding as the RBAC
+            # delegator (issue #428); the controller SA itself must not hold
+            # secrets read verbs (issue #417).
+            - --rbac-impersonate-as=system:serviceaccount:agentrunner-system:agentrunner-controller-rbac-delegator
           ports:
             - name: health
               containerPort: 8081

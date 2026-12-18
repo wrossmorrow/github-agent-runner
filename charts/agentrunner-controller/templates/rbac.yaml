@@ -78,4 +78,93 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "agentrunner-controller.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+---
+# RBAC delegator identity (issue #428). The agentrunner controller renders a
+# per-deployment Role/<runner-scale-set>-arc-manager for the ARC v2 controller
+# (render.ARCManagerRoleRules) granting secrets [create delete get list patch
+# update]; the controller ServiceAccount must never hold secrets get/list (the
+# issue #417 invariant), so Kubernetes' privilege-escalation check rejects the
+# controller applying that Role itself. This ServiceAccount legitimately holds
+# exactly the arc-manager rule set, and the controller impersonates it
+# (--rbac-impersonate-as) for the bundle's Role/RoleBinding applies only.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "agentrunner-controller.rbacDelegatorName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentrunner-controller.labels" . | nindent 4 }}
+---
+# Cluster role contract: these rules MUST stay identical to
+# render.ARCManagerRoleRules() (pkg/controller/clusterrole_arcmanager_test.go is
+# the drift gate against both this template and config/controller/deployment.yaml).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "agentrunner-controller.rbacDelegatorClusterRoleName" . }}
+  labels:
+    {{- include "agentrunner-controller.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "delete", "get"]
+  - apiGroups: [""]
+    resources: ["pods/status"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete", "get", "list", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["create", "delete", "get", "patch", "update"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "agentrunner-controller.rbacDelegatorClusterRoleName" . }}
+  labels:
+    {{- include "agentrunner-controller.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "agentrunner-controller.rbacDelegatorClusterRoleName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "agentrunner-controller.rbacDelegatorName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# Impersonation grant: the controller ServiceAccount may impersonate ONLY the
+# delegator ServiceAccount (resourceNames-scoped). Created by the chart
+# installer, so the escalation check is satisfied at install time by the admin
+# identity that applies this manifest.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "agentrunner-controller.rbacImpersonatorClusterRoleName" . }}
+  labels:
+    {{- include "agentrunner-controller.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["serviceaccounts"]
+    resourceNames:
+      - {{ include "agentrunner-controller.rbacDelegatorName" . }}
+    verbs: ["impersonate"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "agentrunner-controller.rbacImpersonatorClusterRoleName" . }}
+  labels:
+    {{- include "agentrunner-controller.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "agentrunner-controller.rbacImpersonatorClusterRoleName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "agentrunner-controller.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
 {{- end }}

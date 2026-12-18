@@ -16,6 +16,17 @@ serviceAccount:
 
 rbac:
   create: true
+  # RBAC delegator ServiceAccount name (issue #428). Empty (default) derives
+  # "<fullname>-rbac-delegator"; with rbac.create=true the chart installs it
+  # together with the arc-manager ClusterRole, the resourceNames-scoped
+  # impersonate grant for the controller ServiceAccount, and the matching
+  # --rbac-impersonate-as Deployment arg. The arg is rendered regardless of
+  # rbac.create (without it, the controller applies the arc-manager Role as
+  # itself and fails the privilege-escalation check), so rbac.create=false
+  # (BYO-RBAC) installs must hand-wire the four delegator objects themselves —
+  # see docs/ARCHITECTURE.md's #428 upgrade note. Set this value only to pin
+  # an explicit name.
+  delegatorServiceAccountName: ""
 
 controller:
   # Empty means auto-detect from the ARC controller Deployment in arcControllerNamespace.

@@ -40,3 +40,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- default "default" .Values.serviceAccount.name -}}
 {{- end -}}
 {{- end -}}
+
+{{- /*
+RBAC delegator (issue #428): the chart-installed identity that legitimately holds
+the arc-manager Role's verbs, which the controller ServiceAccount must never hold
+(issue #417: zero secrets read verbs). The controller impersonates it
+(--rbac-impersonate-as) when applying the bundle's Role/RoleBinding.
+*/ -}}
+{{- define "agentrunner-controller.rbacDelegatorName" -}}
+{{- default (printf "%s-rbac-delegator" (include "agentrunner-controller.fullname" .)) .Values.rbac.delegatorServiceAccountName | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "agentrunner-controller.rbacDelegatorClusterRoleName" -}}
+{{- printf "%s-rbac-delegator" (include "agentrunner-controller.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "agentrunner-controller.rbacImpersonatorClusterRoleName" -}}
+{{- printf "%s-rbac-impersonator" (include "agentrunner-controller.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}

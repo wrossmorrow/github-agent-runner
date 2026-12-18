@@ -5349,3 +5349,53 @@ func TestRenderRunAuthSecretRef(t *testing.T) {
 		}
 	})
 }
+
+// TestBuildARCRBACUsesExportedRuleSource pins the issue #428 contract: the
+// arc-manager Role's rules — including the secrets [create delete get list
+// patch update] verbs upstream ARC v2 genuinely needs to manage per-runner
+// token Secrets — come verbatim from the exported single source of truth
+// (ARCManagerRoleRules), which is also the contract the chart-installed RBAC
+// delegator ClusterRole must satisfy. If these drift apart, the controller's
+// apply of the Role (now routed through the impersonated delegator) fails the
+// Kubernetes privilege-escalation check with
+// `attempting to grant RBAC permissions not currently held: secrets [get list]`.
+func TestBuildARCRBACUsesExportedRuleSource(t *testing.T) {
+	dep, tc := sampleInputs()
+	bundle, err := Render(dep, tc, Options{})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	if bundle.ARCControllerRole == nil {
+		t.Fatal("bundle missing the arc-manager Role")
+	}
+	raw, err := yaml.Marshal(bundle.ARCControllerRole["rules"])
+	if err != nil {
+		t.Fatalf("marshal rendered arc-manager Role rules: %v", err)
+	}
+	var rendered []PolicyRule
+	if err := yaml.Unmarshal(raw, &rendered); err != nil {
+		t.Fatalf("unmarshal rendered arc-manager Role rules: %v", err)
+	}
+	if !reflect.DeepEqual(rendered, ARCManagerRoleRules()) {
+		t.Fatalf("rendered arc-manager Role rules differ from ARCManagerRoleRules():\n rendered: %+v\n source:   %+v", rendered, ARCManagerRoleRules())
+	}
+
+	// The secrets verbs specifically: the full upstream ARC v2 set.
+	var secrets []PolicyRule
+	for _, r := range rendered {
+		if len(r.Resources) == 1 && r.Resources[0] == "secrets" {
+			secrets = append(secrets, r)
+		}
+	}
+	if len(secrets) != 1 {
+		t.Fatalf("rendered arc-manager Role has %d secrets rules, want exactly 1: %+v", len(secrets), rendered)
+	}
+	wantVerbs := []string{"create", "delete", "get", "list", "patch", "update"}
+	if !reflect.DeepEqual(secrets[0].Verbs, wantVerbs) {
+		t.Fatalf("arc-manager Role secrets verbs = %v, want %v (upstream ARC v2 manager_role contract)",
+			secrets[0].Verbs, wantVerbs)
+	}
+	if len(secrets[0].APIGroups) != 1 || secrets[0].APIGroups[0] != "" {
+		t.Fatalf("arc-manager Role secrets rule apiGroups = %v, want [\"\"]", secrets[0].APIGroups)
+	}
+}

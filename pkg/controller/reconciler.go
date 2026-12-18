@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -63,7 +64,16 @@ var (
 
 // DeploymentReconciler reconciles AgenticRunnerDeployment resources.
 type DeploymentReconciler struct {
-	Client               client.Client
+	Client client.Client
+	// RBACClient is an optional second client authenticated as the chart-installed
+	// RBAC delegator (built with rest.Config.Impersonate from --rbac-impersonate-as,
+	// issue #428). It is used exclusively for the namespace-scoped Role/RoleBinding
+	// objects of the ARC bundle: the controller's own ServiceAccount must never hold
+	// secrets read verbs (issue #417), so Kubernetes' privilege-escalation check
+	// would otherwise reject applying the arc-manager Role (which upstream ARC v2
+	// requires secrets [create delete get list patch update] on). Nil keeps the
+	// single-client behavior: every object goes through Client.
+	RBACClient           client.Client
 	RenderOptions        render.Options
 	AutoDetectARCVersion bool
 }
@@ -530,12 +540,42 @@ func ownerConflict(existing *unstructured.Unstructured, desired metav1.OwnerRefe
 	return "", false
 }
 
+// arcManagerRoleSuffix is the name suffix of the arc-manager Role/RoleBinding
+// the RBAC delegator is authorized to apply (see buildARCRBAC in pkg/render:
+// the Role is named `<scaleSetName>-arc-manager` and the RoleBinding shares
+// the name).
+const arcManagerRoleSuffix = "-arc-manager"
+
+// applyClientFor routes the arc-manager Role/RoleBinding through the
+// impersonated RBAC delegator client when one is configured (issue #428);
+// everything else — and everything when --rbac-impersonate-as is unset —
+// stays on the main client. Both Create and Update need the delegator: the
+// escalation check fires on both. Routing is by name, not just kind: the
+// dynamic-egress bundle also carries the decision-point Role/RoleBinding
+// (`<dep>-agentrunner-envoyegress-decision-point`), which grants egressgrants
+// get/list/watch — a rule the delegator ClusterRole does NOT hold (it holds
+// exactly the arc-manager rule set), so routing it through the delegator would
+// trip Kubernetes' privilege-escalation check. The controller's own
+// ClusterRole does hold egressgrants get/list/watch, so the decision-point
+// objects must stay on the main client.
+func (r *DeploymentReconciler) applyClientFor(obj *unstructured.Unstructured) client.Client {
+	if r.RBACClient != nil {
+		if kind := obj.GetKind(); kind == "Role" || kind == "RoleBinding" {
+			if name := obj.GetName(); strings.HasSuffix(name, arcManagerRoleSuffix) {
+				return r.RBACClient
+			}
+		}
+	}
+	return r.Client
+}
+
 func (r *DeploymentReconciler) applyObject(ctx context.Context, desired *unstructured.Unstructured) error {
+	c := r.applyClientFor(desired)
 	existing := &unstructured.Unstructured{}
 	existing.SetGroupVersionKind(desired.GroupVersionKind())
-	err := r.Client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	err := c.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	if apierrors.IsNotFound(err) {
-		return r.Client.Create(ctx, desired)
+		return c.Create(ctx, desired)
 	}
 	if err != nil {
 		return err
@@ -549,7 +589,7 @@ func (r *DeploymentReconciler) applyObject(ctx context.Context, desired *unstruc
 	if fins := existing.GetFinalizers(); len(fins) > 0 {
 		desired.SetFinalizers(fins)
 	}
-	return r.Client.Update(ctx, desired)
+	return c.Update(ctx, desired)
 }
 
 func decodeUnstructured(u *unstructured.Unstructured, dst any) error {
