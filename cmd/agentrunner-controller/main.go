@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -100,14 +102,11 @@ func main() {
 
 	var rbacClient client.Client
 	if principal := strings.TrimSpace(rbacImpersonateAs); principal != "" {
-		rbacCfg := rest.CopyConfig(ctrl.GetConfigOrDie())
-		rbacCfg.Impersonate = rest.ImpersonationConfig{UserName: principal}
-		ru, err := client.New(rbacCfg, client.Options{})
+		rbacClient, err = newRBACDelegatorClient(rbacImpersonateAs, ctrl.GetConfigOrDie(), mgr.GetScheme(), mgr.GetRESTMapper())
 		if err != nil {
 			setupLog.Error(err, "unable to create RBAC delegator client", "impersonate", principal)
 			os.Exit(1)
 		}
-		rbacClient = ru
 		setupLog.Info("arc-manager RBAC objects will be applied as the RBAC delegator", "impersonate", principal)
 	}
 
@@ -178,6 +177,23 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+// newRBACDelegatorClient builds the client used to apply the bundle's
+// namespace-scoped Role/RoleBinding objects as the --rbac-impersonate-as
+// principal (issue #428). It must reuse the manager's Scheme and RESTMapper:
+// a bare client.Options{} would make controller-runtime construct a fresh
+// discovery-backed RESTMapper, issuing GET /api and GET /apis as the
+// impersonated principal. The RBAC delegator ServiceAccount has no
+// system:discovery access, so that discovery fails ("failed to get server
+// groups: unknown") and blocks reconciliation. The manager's mapper is built
+// from the controller's own credentials, which do pass discovery. Reusing the
+// manager's scheme is behaviorally inert here: the delegator client only
+// applies unstructured Role/RoleBinding objects.
+func newRBACDelegatorClient(principal string, baseCfg *rest.Config, sch *runtime.Scheme, mapper meta.RESTMapper) (client.Client, error) {
+	rbacCfg := rest.CopyConfig(baseCfg)
+	rbacCfg.Impersonate = rest.ImpersonationConfig{UserName: principal}
+	return client.New(rbacCfg, client.Options{Scheme: sch, Mapper: mapper})
 }
 
 // splitCSV splits a comma-separated flag value into trimmed non-empty entries.
