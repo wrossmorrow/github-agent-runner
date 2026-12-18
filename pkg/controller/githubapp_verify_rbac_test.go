@@ -73,8 +73,9 @@ func assertVerifyJobRBAC(t *testing.T, source string, rules []policyRule) {
 		t.Fatalf("%s: ClusterRole lacks a pods get/list rule; "+
 			"the verification result is read from the check pod's termination message", source)
 	}
-	// Least privilege: pods "watch" is never exercised (the reconciler Lists
-	// check pods and watches only CRs and Jobs) — keep it off.
+	// Least privilege: pods "watch" is never exercised (the reconciler reads
+	// check pods through the manager's direct API reader — one-shot list,
+	// no informer, issue #426 — and watches only CRs and Jobs) — keep it off.
 	if rule, ok := ruleFor(rules, "", "pods", []string{"watch"}); ok {
 		t.Fatalf("%s: ClusterRole grants pods watch (%v); the verification loop never watches pods", source, rule.Verbs)
 	}

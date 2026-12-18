@@ -88,6 +88,14 @@ const (
 // Secret reads and zero GitHub HTTP clients.
 type GitHubAppVerifyReconciler struct {
 	Client client.Client
+	// APIReader is the direct (uncached) client used for the one-shot
+	// check-pod read in jobTerminationMessage (issue #426). The cached
+	// Client would lazily start a cluster-wide pods informer, which needs
+	// pods list+watch; the ClusterRole deliberately pins pods "watch" off
+	// (issue #419 least privilege), so cache reads can never fold reliably.
+	// mgr.GetAPIReader() needs only pods get/list, which are granted. When
+	// nil, reads fall back to Client (unit tests with a fake client).
+	APIReader client.Reader
 	// CheckImage is the image running /usr/local/bin/github-app-check (the
 	// github-auth image by default).
 	CheckImage string
@@ -410,9 +418,16 @@ func parseAppCheckReport(message string) (*appCheckReport, error) {
 // jobTerminationMessage reads
 // pod.status.containerStatuses[0].state.terminated.message from the (single)
 // pod owned by the Job.
+//
+// The read goes through APIReader (the manager's direct client) when set, so
+// it never triggers a cluster-wide pods informer: starting an informer needs
+// pods list+watch, but the ClusterRole grants pods get/list without watch
+// (issue #419 least privilege, issue #426). A direct read needs only the
+// granted get/list verbs.
 func (r *GitHubAppVerifyReconciler) jobTerminationMessage(ctx context.Context, job *batchv1.Job) (string, error) {
+	reader := r.apiReader()
 	pods := &corev1.PodList{}
-	if err := r.Client.List(ctx, pods, client.InNamespace(job.Namespace)); err != nil {
+	if err := reader.List(ctx, pods, client.InNamespace(job.Namespace)); err != nil {
 		return "", err
 	}
 	for i := range pods.Items {
@@ -429,6 +444,15 @@ func (r *GitHubAppVerifyReconciler) jobTerminationMessage(ctx context.Context, j
 		}
 	}
 	return "", fmt.Errorf("no terminated container status found for pod of Job %q", job.GetName())
+}
+
+// apiReader returns the direct (uncached) reader for one-shot reads, falling
+// back to Client when APIReader is unset (tests).
+func (r *GitHubAppVerifyReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 // ownedJobs lists the namespace's Jobs and returns those owned by the CR

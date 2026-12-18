@@ -133,7 +133,12 @@ func main() {
 		checkImage = githubAuthImage
 	}
 	verifyReconciler := &controller.GitHubAppVerifyReconciler{
-		Client:     mgr.GetClient(),
+		Client: mgr.GetClient(),
+		// Read check pods via the direct API reader, not the cache client:
+		// a cache read would start a pods informer, and informer startup
+		// requires pods watch, which the ClusterRole deliberately omits
+		// (issues #419/#426).
+		APIReader:  mgr.GetAPIReader(),
 		CheckImage: checkImage,
 	}
 	if err := verifyReconciler.SetupWithManager(mgr); err != nil {
