@@ -47,7 +47,24 @@ spec:
       ephemeral-storage: 6Gi
 ```
 
-Create one `read-only` `AgenticRunnerDeployment` for your repository (replace `owner/repo`, your Review Bot App IDs, and your model gateway endpoint/model):
+Declare your Review Bot once with an `AgenticRunnerGitHubApp` (`argapp`), then reference it from your `read-only` `AgenticRunnerDeployment` (replace `owner/repo`, your Review Bot App IDs, and your model gateway endpoint/model):
+
+```yaml
+# github-app-review.yaml
+apiVersion: agentrunner.wrossmorrow.org/v1alpha1
+kind: AgenticRunnerGitHubApp
+metadata:
+  name: review-bot
+  namespace: actions-runners
+spec:
+  intent: review
+  appId: "<REVIEW_APP_ID>"
+  installationId: "<REVIEW_INSTALL_ID>"
+  privateKeySecretRef:
+    name: review-app-pem
+  verify:
+    enabled: true   # runs an isolated zero-RBAC check Job to verify live GitHub App permissions
+```
 
 ```yaml
 # deployment-review.yaml
@@ -72,20 +89,20 @@ spec:
       endpoint: https://your-model-gateway.example.com/v1
       authSecretRef:
         name: gateway-auth
-    githubAppId: "<REVIEW_APP_ID>"
-    githubAppInstallationId: "<REVIEW_INSTALL_ID>"
-    githubAppSecretRef:
-      name: review-app-pem
+    githubAppRef:
+      name: review-bot
     limits:
       maxTurns: 40
       maxDuration: 15m
 ```
 
-Apply both manifests and confirm the controller reconciled an ARC `AutoscalingRunnerSet`:
+*(Inline `githubAppId` / `githubAppInstallationId` / `githubAppSecretRef` fields on `AgenticRunnerDeployment` remain supported too, but `AgenticRunnerGitHubApp` avoids repeating them across repos, enforces `intent` vs `mode` compatibility at render time, and lets `agentrunner-controller` verify live App permissions without ever reading PEM Secrets itself.)*
+
+Apply the manifests and confirm the controller reconciled your App and ARC `AutoscalingRunnerSet`:
 
 ```bash
-kubectl apply -f toolchain-golang.yaml -f deployment-review.yaml
-kubectl -n actions-runners get ard,autoscalingrunnersets
+kubectl apply -f toolchain-golang.yaml -f github-app-review.yaml -f deployment-review.yaml
+kubectl -n actions-runners get argapp,ard,autoscalingrunnersets
 ```
 
 ---

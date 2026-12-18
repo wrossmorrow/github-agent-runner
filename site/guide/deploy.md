@@ -63,7 +63,7 @@ kubectl -n actions-runners create secret generic gateway-auth \
   --from-literal=token="<MODEL_GATEWAY_TOKEN>"
 ```
 
-If you use hands-off automerge on a ruleset-protected default branch, create a separate **merge App** (`Contents: Read & write`, `Pull requests: Read & write`) and store its App ID and PEM in GitHub Actions (not in Kubernetes):
+If you use hands-off automerge on a ruleset-protected default branch, create a separate **merge App** (`Contents: Read & write`, `Pull requests: Read & write`, `Issues: Read & write`, `Actions: Read-only`) and store its App ID and PEM in GitHub Actions (not in Kubernetes):
 
 - Repository Actions variable: `MERGE_BOT_APP_ID`
 - Repository Actions secret: `MERGE_BOT_PRIVATE_KEY`
@@ -76,15 +76,16 @@ If you use hands-off automerge on a ruleset-protected default branch, create a s
 - **Model Gateway**: point `spec.agent.gateway.endpoint` at a model gateway ([Agent Router](https://theagentrouter.ai/), [LiteLLM](https://www.litellm.ai/)) to route seamlessly across local models and hosted frontier APIs from a single cluster endpoint, centralizing auth, rate limits, and cost attribution.
 - **Per-run model selection**: each `AgenticRunnerDeployment` sets a fixed default `spec.agent.model`, and can optionally enable fail-closed per-run overrides via `spec.agent.allowedModels` (any non-allowlisted model requested from a workflow is rejected with HTTP `403`).
 
-## 4. Apply Toolchain, MCP, and Runner Manifests
+## 4. Apply Toolchain, GitHub App, MCP, and Runner Manifests
 
-Apply manifests in order (`Toolchain` → optional `MCPServer` → `Deployment`):
+Apply manifests in order (`Toolchain` → optional `GitHubApp` / `MCPServer` / `BuildCache` → `Deployment`):
 
 1. **`AgenticRunnerToolchain`** (cluster-scoped): picks the prebuilt toolchain image (`ghcr.io/wrossmorrow/agentrunner-golang`, `-python`, `-rust`, `-java`, etc.), compute resources, base egress allowlist, and shared `AGENTS.md` instructions.
-2. **`AgenticRunnerMCPServer`** (optional, namespace-scoped): configures HTTP or stdio MCP servers (for example session transcript recall).
-3. **`AgenticRunnerDeployment`** (namespace-scoped, one per role):
-   - **Review runner** (`mode: read-only` or `suggest`, `runnerScaleSetName: github-agent-runner-review`) referencing `review-app-pem`.
-   - **Author runner** (`mode: write-branch`, `runnerScaleSetName: github-agent-runner-author`) referencing `author-app-pem` with `limits.maxTokens >= 16384` (recommended for reasoning models) and `protectedBranches` left enabled.
+2. **`AgenticRunnerGitHubApp`** (optional, namespace-scoped, short name `argapp`): declares a GitHub App once per namespace (`intent: review | author | release | merge | controller`, `appId`, `installationId`, `privateKeySecretRef`, optional convenience `urls`, and optional `verify.enabled: true` for live permission checks via an isolated zero-RBAC check Job). Reference it from deployments via `spec.agent.githubAppRef` instead of repeating inline `githubApp*` fields, and let the controller reject intent-vs-mode mismatches automatically.
+3. **`AgenticRunnerMCPServer`** (optional, namespace-scoped): configures HTTP or stdio MCP servers (for example session transcript recall or an in-cluster `mcp-gateway`), authenticating via `authSecretRef` or short-lived kubelet `projectedToken` JWTs through Envoy `:10001`.
+4. **`AgenticRunnerDeployment`** (namespace-scoped, one per role):
+   - **Review runner** (`mode: read-only` or `suggest`, `runnerScaleSetName: github-agent-runner-review`) referencing `review-app-pem` (or `githubAppRef: { name: review-bot }`).
+   - **Author runner** (`mode: write-branch`, `runnerScaleSetName: github-agent-runner-author`) referencing `author-app-pem` (or `githubAppRef: { name: author-bot }`) with `limits.maxTokens >= 16384` (recommended for reasoning models) and `protectedBranches` left enabled.
 
 See ready-to-adapt starter manifests in [`examples/`](https://github.com/wrossmorrow/github-agent-runner/tree/main/examples).
 

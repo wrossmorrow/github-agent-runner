@@ -127,6 +127,29 @@ You now have full L3/L4 `1B-Gate` egress confinement, DNS lockdown, `:10001` cre
 
 ---
 
+## Step 4 (Optional): Zero-Secret MCP Gateway & `projectedToken` Auth
+
+If your runners call internal or external MCP servers (like `config-validator-mcp` or `session-hub /mcp`), you can replace static bearer Secrets in runner namespaces with **1-hour kubelet-projected ServiceAccount JWTs** injected by Envoy `:10001`:
+
+1. Give each `AgenticRunnerDeployment` its own `spec.runner.serviceAccountName` (so per-deployment ACLs can distinguish review vs. author pods; `agentrunner-doctor` warns if `projectedToken` rides the shared `default` SA).
+2. Configure `projectedToken` (mutually exclusive with `authSecretRef`) on `AgenticRunnerMCPServer` (also supported on `spec.agent.gateway` and `spec.agent.sessionSink`):
+
+```yaml
+apiVersion: agentrunner.wrossmorrow.org/v1alpha1
+kind: AgenticRunnerMCPServer
+metadata:
+  name: mcp-gateway
+  namespace: actions-runners
+spec:
+  url: http://agentrunner-mcp-gateway.mcp-gateway.svc:8443/mcp
+  projectedToken:
+    audience: agentrunner-mcp-gateway
+```
+
+3. Deploy the in-repo **`agentrunner-mcp-gateway`** chart (`oci://ghcr.io/wrossmorrow/charts/agentrunner-mcp-gateway`, setting `apiServerCidr` to your cluster's API CIDR): it authenticates callers via Kubernetes `TokenReview`, filters `tools/list` and enforces per-`(namespace, serviceAccount)` ACLs on `tools/call`, translates upstream credentials for external SaaS MCPs, and supports TTL-bounded **`ToolGrant`** CRs for sensitive tools. You can then lock `config-validator-mcp`'s ingress `NetworkPolicy` exclusively to `mcp-gateway` via `gatewayIngress`.
+
+---
+
 ## Next Step
 
 Ready to speed up concurrent Go builds by 85–90% and centralize egress/usage telemetry? Continue to **[Tutorial 4: Fast Builds & Telemetry](/tutorials/04-fast-builds-and-telemetry)**.
