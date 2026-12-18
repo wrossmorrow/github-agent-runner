@@ -102,7 +102,7 @@ func main() {
 
 	var rbacClient client.Client
 	if principal := strings.TrimSpace(rbacImpersonateAs); principal != "" {
-		rbacClient, err = newRBACDelegatorClient(rbacImpersonateAs, ctrl.GetConfigOrDie(), mgr.GetScheme(), mgr.GetRESTMapper())
+		rbacClient, err = newRBACDelegatorClient(principal, ctrl.GetConfigOrDie(), mgr.GetScheme(), mgr.GetRESTMapper())
 		if err != nil {
 			setupLog.Error(err, "unable to create RBAC delegator client", "impersonate", principal)
 			os.Exit(1)
@@ -191,6 +191,9 @@ func main() {
 // manager's scheme is behaviorally inert here: the delegator client only
 // applies unstructured Role/RoleBinding objects.
 func newRBACDelegatorClient(principal string, baseCfg *rest.Config, sch *runtime.Scheme, mapper meta.RESTMapper) (client.Client, error) {
+	// Trim defensively so a whitespace-padded --rbac-impersonate-as value
+	// cannot make the logged identity and the impersonated identity diverge.
+	principal = strings.TrimSpace(principal)
 	rbacCfg := rest.CopyConfig(baseCfg)
 	rbacCfg.Impersonate = rest.ImpersonationConfig{UserName: principal}
 	return client.New(rbacCfg, client.Options{Scheme: sch, Mapper: mapper})
