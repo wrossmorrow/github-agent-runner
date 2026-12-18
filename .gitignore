@@ -4,6 +4,7 @@
 /agentrunnerd
 /agentrunner-render
 /gh-broker
+/github-app-check
 *.exe
 *.dll
 *.so
