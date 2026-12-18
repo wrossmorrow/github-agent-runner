@@ -11,10 +11,16 @@ RUN go mod download
 COPY api/ ./api/
 COPY pkg/ ./pkg/
 COPY cmd/gh-broker/ ./cmd/gh-broker/
+COPY cmd/github-app-check/ ./cmd/github-app-check/
 # Verify cross-compiled target OS/arch and static linkage (CGO_ENABLED=0) without QEMU execution.
 RUN os="${TARGETOS:-linux}" arch="${TARGETARCH:-$(go env GOARCH)}" \
     && CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="-s -w" -o /gh-broker ./cmd/gh-broker \
     && meta="$(go version -m /gh-broker)" \
+    && printf '%s\n' "${meta}" | grep -q "CGO_ENABLED=0" \
+    && printf '%s\n' "${meta}" | grep -q "GOOS=${os}" \
+    && printf '%s\n' "${meta}" | grep -q "GOARCH=${arch}" \
+    && CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="-s -w" -o /github-app-check ./cmd/github-app-check \
+    && meta="$(go version -m /github-app-check)" \
     && printf '%s\n' "${meta}" | grep -q "CGO_ENABLED=0" \
     && printf '%s\n' "${meta}" | grep -q "GOOS=${os}" \
     && printf '%s\n' "${meta}" | grep -q "GOARCH=${arch}"
@@ -26,6 +32,7 @@ RUN apk add --no-cache bash openssl curl jq ca-certificates \
     && adduser -D -u 1000 minter
 
 COPY --from=builder --chmod=755 /gh-broker /usr/local/bin/gh-broker
+COPY --from=builder --chmod=755 /github-app-check /usr/local/bin/github-app-check
 COPY --chmod=755 images/github-auth/github-token.sh images/github-auth/refresh.sh /usr/local/bin/
 
 USER minter
