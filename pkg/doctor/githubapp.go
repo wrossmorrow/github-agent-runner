@@ -28,8 +28,9 @@ const githubAppResource = "agenticrunnergithubapps"
 //   - FAIL when the referenced AgenticRunnerGitHubApp is missing (or not
 //     queryable) in the deployment's namespace, cannot be parsed, fails
 //     CR-level Validate() (e.g. missing spec.privateKeySecretRef, unknown
-//     spec.intent), the referenced spec.privateKeySecretRef Secret is absent
-//     from the namespace, or the CR carries an intent incompatible with the
+//     spec.intent), the referenced spec.privateKeySecretRef Secret or the
+//     spec.appIdRef/spec.installationIdRef ConfigMaps are absent from the
+//     namespace, or the CR carries an intent incompatible with the
 //     deployment's spec.agent.mode (same matrix as pkg/render's render-time
 //     enforcement);
 //   - FAIL when status.phase is Error, Suspended, or UnderPrivileged, and
@@ -38,11 +39,14 @@ const githubAppResource = "agenticrunnergithubapps"
 //   - PASS otherwise (including Ready, unverified Pending without
 //     spec.verify.enabled, and an unset status).
 //
-// The referenced privateKeySecretRef Secret is existence-checked here (not via
-// checkDeploymentRefs, which only sees the deployment's own refs): a ref-based
-// deployment carries no secretName on the deployment itself, so without this
-// check a missing/misnamed PEM Secret would only surface as a pod mount error
-// after rollout.
+// The referenced privateKeySecretRef Secret and the App-ID/Installation-ID
+// ConfigMaps are existence-checked here (not via checkDeploymentRefs, which
+// only sees the deployment's own refs): a ref-based deployment carries no
+// secretName or githubAppConfigMapRef on the deployment itself, so without
+// these checks a missing/misnamed PEM Secret or ID ConfigMap would only
+// surface as a pod mount error (or a runtime token-minting failure) after
+// rollout. spec.clientIdRef is optional and intentionally not existence-
+// checked: a missing client-id ConfigMap key is tolerated by the sidecar.
 func checkGitHubAppRefs(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, report *Report) {
 	for i := range deps {
 		dep := &deps[i]
@@ -100,6 +104,40 @@ func checkGitHubAppRefs(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment,
 				Status:   StatusFail,
 				Message:  fmt.Sprintf("AgenticRunnerGitHubApp/%s referenced by %s/%s points at spec.privateKeySecretRef.name %q, but Secret/%s was not found in namespace %s", dep.Metadata.Namespace, dep.Metadata.Name, name, pemName, pemName, ns),
 				Hint:     fmt.Sprintf("Create the Secret in namespace %s (kubectl create secret generic %s --from-file=private-key.pem=...) or fix spec.privateKeySecretRef on AgenticRunnerGitHubApp/%s.", ns, pemName, name),
+			})
+			continue
+		}
+		// Existence-check the ConfigMaps carrying spec.appIdRef and
+		// spec.installationIdRef: like the PEM Secret, a ref-based deployment
+		// carries no inline githubAppConfigMapRef, so without this check a
+		// missing/typo'd ConfigMap renders an absent optional configMapKeyRef
+		// env var and pods only fail token minting at runtime (and only when
+		// spec.verify.enabled is on would status.phase surface it).
+		var missingCMField, missingCMName, missingCMKey string
+		for _, cmRef := range []struct {
+			field string
+			ref   *v1alpha1.ConfigMapKeyRef
+		}{
+			{"spec.appIdRef", app.Spec.AppIDRef},
+			{"spec.installationIdRef", app.Spec.InstallationIDRef},
+		} {
+			if cmRef.ref == nil {
+				continue
+			}
+			cmName := strings.TrimSpace(cmRef.ref.ConfigMapName)
+			if cmName == "" || kc.namespacedExists("configmap", ns, cmName) {
+				continue
+			}
+			missingCMField, missingCMName, missingCMKey = cmRef.field, cmName, strings.TrimSpace(cmRef.ref.Key)
+			break
+		}
+		if missingCMField != "" {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       checkID,
+				Status:   StatusFail,
+				Message:  fmt.Sprintf("AgenticRunnerGitHubApp/%s referenced by %s/%s points at %s.configMapName %q, but ConfigMap/%s was not found in namespace %s", name, dep.Metadata.Namespace, dep.Metadata.Name, missingCMField, missingCMName, missingCMName, ns),
+				Hint:     fmt.Sprintf("Create the ConfigMap in namespace %s (with the %q key) or fix %s on AgenticRunnerGitHubApp/%s.", ns, missingCMKey, missingCMField, name),
 			})
 			continue
 		}

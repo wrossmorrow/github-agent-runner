@@ -120,6 +120,80 @@ func TestDoctorGitHubAppMissingPrivateKeySecret(t *testing.T) {
 	}
 }
 
+func TestDoctorGitHubAppMissingIDConfigMap(t *testing.T) {
+	// The referenced CR passes Validate(), but the ConfigMaps carrying
+	// spec.appIdRef / spec.installationIdRef are absent: doctor must FAIL
+	// k8s.githubapp.* instead of letting the failure surface as a runtime
+	// token-minting error (which status.phase only catches when
+	// spec.verify.enabled is on).
+	tests := []struct {
+		name       string
+		refField   string
+		cmName     string
+		literalKey string
+	}{
+		{"appIdRef ConfigMap missing", "appIdRef", "app-id-cm", "appId"},
+		{"installationIdRef ConfigMap missing", "installationIdRef", "installation-id-cm", "installationId"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cr := validGitHubAppCRJSON("Ready", "review", "")
+			var doc map[string]any
+			if err := json.Unmarshal([]byte(cr), &doc); err != nil {
+				t.Fatal(err)
+			}
+			spec := doc["spec"].(map[string]any)
+			// appIdRef/appId are mutually exclusive: drop the literal.
+			delete(spec, tc.literalKey)
+			spec[tc.refField] = map[string]any{"configMapName": tc.cmName, "key": "value"}
+			out, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := githubAppMockRunner(t, string(out))
+			// The PEM Secret exists; the ID ConfigMap does not (unregistered
+			// commands error in the mock runner).
+			report := runDoctorWithGitHubApp(t, m)
+			check := findCheck(t, report, "k8s.githubapp.review-runner")
+			if check.Status != StatusFail {
+				t.Fatalf("expected FAIL, got %s: %s", check.Status, check.Message)
+			}
+			for _, want := range []string{tc.refField, tc.cmName} {
+				if !strings.Contains(check.Message, want) {
+					t.Fatalf("expected message to mention %q, got %q", want, check.Message)
+				}
+			}
+		})
+	}
+}
+
+func TestDoctorGitHubAppIDConfigMapPresentPasses(t *testing.T) {
+	// When both ID ConfigMaps exist, the check must PASS (no spurious FAIL
+	// from the new existence checks).
+	cr := validGitHubAppCRJSON("Ready", "review", "")
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(cr), &doc); err != nil {
+		t.Fatal(err)
+	}
+	spec := doc["spec"].(map[string]any)
+	delete(spec, "appId")
+	delete(spec, "installationId")
+	spec["appIdRef"] = map[string]any{"configMapName": "app-id-cm", "key": "id"}
+	spec["installationIdRef"] = map[string]any{"configMapName": "installation-id-cm", "key": "id"}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := githubAppMockRunner(t, string(out))
+	m.responses["kubectl get configmap app-id-cm -n actions-runners -o name"] = mockResp{stdout: "configmap/app-id-cm\n"}
+	m.responses["kubectl get configmap installation-id-cm -n actions-runners -o name"] = mockResp{stdout: "configmap/installation-id-cm\n"}
+	report := runDoctorWithGitHubApp(t, m)
+	check := findCheck(t, report, "k8s.githubapp.review-runner")
+	if check.Status != StatusPass {
+		t.Fatalf("expected PASS with both ID ConfigMaps present, got %s: %s", check.Status, check.Message)
+	}
+}
+
 func TestDoctorGitHubAppMissingCR(t *testing.T) {
 	m := githubAppMockRunner(t, "")
 	m.responses[githubAppCRKey] = mockResp{
