@@ -579,6 +579,57 @@ func TestVerifyNowAnnotationTrigger(t *testing.T) {
 	}
 }
 
+func TestVerifyNowAnnotationTrimmed(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	// A whitespace-padded annotation (e.g. trailing newline from
+	// `kubectl annotate --from-file=-`) must still be consumed exactly once.
+	annotations := map[string]string{VerifyNowAnnotation: "  run-1\n"}
+	app := newVerifyApp("actions-runners", "rev-bot", "review", nil, annotations)
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, now)
+	req := verifyTestRequest("actions-runners", "rev-bot")
+
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (padded annotation): %v", err)
+	}
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("expected the padded verify-now annotation to launch a Job, got %d", len(jobs.Items))
+	}
+
+	completeVerifyJob(t, cl, "actions-runners", "rev-bot",
+		`{"slug":"rev-bot","suspended":false,"permissions":{"issues":"read"},"checkedAt":"2026-12-18T12:00:05Z"}`)
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (result): %v", err)
+	}
+	st := getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+	if st.LastVerifyTrigger != "run-1" {
+		t.Errorf("lastVerifyTrigger = %q, want trimmed run-1", st.LastVerifyTrigger)
+	}
+
+	// After folding, the padded annotation must not re-fire the Job.
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	for i := range jobs.Items {
+		if err := cl.Delete(context.Background(), &jobs.Items[i]); err != nil && !apierrors.IsNotFound(err) {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (consumed padded annotation): %v", err)
+	}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("padded verify-now annotation must not re-trigger, got %d Jobs", len(jobs.Items))
+	}
+}
+
 func TestVerifySingleActiveJobDedup(t *testing.T) {
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	app := newVerifyApp("actions-runners", "rev-bot", "review",

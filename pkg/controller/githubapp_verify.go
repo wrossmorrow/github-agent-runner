@@ -160,7 +160,9 @@ func (r *GitHubAppVerifyReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	// No check Job exists: decide whether one is due.
-	annotation := appObj.GetAnnotations()[VerifyNowAnnotation]
+	// Trim here so a whitespace-padded annotation compares equal to the
+	// trimmed value stamped on the Job and recorded in status.lastVerifyTrigger.
+	annotation := strings.TrimSpace(appObj.GetAnnotations()[VerifyNowAnnotation])
 	manual := annotation != "" && annotation != statusField(&app, func(s *v1alpha1.AgenticRunnerGitHubAppStatus) string { return s.LastVerifyTrigger })
 
 	if !manual {
