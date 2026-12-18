@@ -1,5 +1,6 @@
 // Package v1alpha1 defines the Kubernetes CRD schema for AgenticRunnerToolchain,
-// AgenticRunnerDeployment, AgenticRunnerMCPServer, and AgenticRunnerBuildCache.
+// AgenticRunnerDeployment, AgenticRunnerMCPServer, AgenticRunnerBuildCache, and
+// AgenticRunnerGitHubApp.
 package v1alpha1
 
 import (
@@ -8,6 +9,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -44,6 +46,32 @@ const (
 	// removed with Squid (EGR-00) and is rejected by Validate().
 	EgressBackendSquid = "squid"
 	EgressBackendEnvoy = "envoy"
+
+	// Security intent selections for AgenticRunnerGitHubApp.spec.intent:
+	// the least-privilege vocabulary implemented by EvaluateAppPermissions.
+	GitHubAppIntentReview     = "review"
+	GitHubAppIntentAuthor     = "author"
+	GitHubAppIntentRelease    = "release"
+	GitHubAppIntentMerge      = "merge"
+	GitHubAppIntentController = "controller"
+
+	// Status phase values for AgenticRunnerGitHubApp.status.phase.
+	GitHubAppPhasePending         = "Pending"
+	GitHubAppPhaseReady           = "Ready"
+	GitHubAppPhaseOverPrivileged  = "OverPrivileged"
+	GitHubAppPhaseUnderPrivileged = "UnderPrivileged"
+	GitHubAppPhaseSuspended       = "Suspended"
+	GitHubAppPhaseError           = "Error"
+
+	// defaultGitHubAppPrivateKeyKey is the Secret key assumed for the App
+	// private-key PEM when spec.privateKeySecretRef.key is unset.
+	defaultGitHubAppPrivateKeyKey = "private-key.pem"
+
+	// verify interval bounds for AgenticRunnerGitHubApp.spec.verify.interval:
+	// unset selects the default, anything shorter than the minimum is rejected
+	// by Validate().
+	defaultGitHubAppVerifyInterval = "24h"
+	minGitHubAppVerifyInterval     = 5 * time.Minute
 )
 
 // TypeMeta mirrors Kubernetes metav1.TypeMeta.
@@ -216,7 +244,16 @@ type AgentSpec struct {
 	GitHubAppConfigMapRef *ConfigMapKeyRef      `json:"githubAppConfigMapRef,omitempty"`
 	GitHubAppID           string                `json:"githubAppId,omitempty"`
 	GitHubInstallID       string                `json:"githubAppInstallationId,omitempty"`
-	Egress                *EgressSpec           `json:"egress,omitempty"`
+
+	// GitHubAppRef references a namespace-scoped AgenticRunnerGitHubApp that
+	// carries the GitHub App credentials (PEM Secret ref, App/Client/
+	// Installation IDs) and the least-privilege security intent (issue #416).
+	// Mutually exclusive with the inline githubAppSecretRef,
+	// githubAppConfigMapRef, githubAppId, and githubAppInstallationId fields
+	// above (enforced in Validate() and by a CEL admission rule on
+	// spec.agent in the CRDs).
+	GitHubAppRef *LocalRef   `json:"githubAppRef,omitempty"`
+	Egress       *EgressSpec `json:"egress,omitempty"`
 
 	// RunAuthSecretRef optionally requires callers to present a shared bearer
 	// token on POST /run and POST /review requests to agentrunnerd. The Secret
@@ -378,6 +415,108 @@ type SessionSinkSpec struct {
 	// [1, 60]; values outside that range are rejected by Validate(). Rendered as the agent
 	// container env AGENTRUNNER_SESSION_SINK_FLUSH_INTERVAL_SECONDS.
 	FlushIntervalSeconds int `json:"flushIntervalSeconds,omitempty"`
+}
+
+// AgenticRunnerGitHubApp is a namespace-scoped resource declaring one GitHub
+// App per namespace: the App private-key PEM Secret, the App/Client/
+// Installation identifiers, convenience URLs, and the least-privilege security
+// intent the App's live permissions are checked against. AgenticRunnerDeployment
+// resources reference it via spec.agent.githubAppRef instead of repeating the
+// inline githubApp* credential fields. The status subresource is reserved for
+// the future isolated live-permission verification (no controller behavior is
+// driven by this resource yet).
+type AgenticRunnerGitHubApp struct {
+	TypeMeta `json:",inline"`
+	Metadata ObjectMeta                    `json:"metadata"`
+	Spec     AgenticRunnerGitHubAppSpec    `json:"spec"`
+	Status   *AgenticRunnerGitHubAppStatus `json:"status,omitempty"`
+}
+
+// AgenticRunnerGitHubAppSpec declares a GitHub App's identity, credentials,
+// and security intent.
+type AgenticRunnerGitHubAppSpec struct {
+	// Intent is the required least-privilege security intent of this App:
+	// one of review, author, release, merge, or controller (see
+	// EvaluateAppPermissions for the permission matrix each intent enforces).
+	Intent string `json:"intent"`
+
+	// AppID is the numeric GitHub App ID. Required unless AppIDRef is set;
+	// the two are mutually exclusive (enforced in Validate() and by CEL).
+	AppID string `json:"appId,omitempty"`
+	// AppIDRef references the ConfigMap key carrying the App ID.
+	AppIDRef *ConfigMapKeyRef `json:"appIdRef,omitempty"`
+
+	// ClientID is the GitHub App's OAuth client ID (optional convenience).
+	ClientID string `json:"clientId,omitempty"`
+	// ClientIDRef references the ConfigMap key carrying the client ID.
+	ClientIDRef *ConfigMapKeyRef `json:"clientIdRef,omitempty"`
+
+	// InstallationID is the GitHub App installation ID. Required unless
+	// InstallationIDRef is set; the two are mutually exclusive (enforced in
+	// Validate() and by CEL).
+	InstallationID string `json:"installationId,omitempty"`
+	// InstallationIDRef references the ConfigMap key carrying the installation ID.
+	InstallationIDRef *ConfigMapKeyRef `json:"installationIdRef,omitempty"`
+
+	// PrivateKeySecretRef references the Secret carrying the App private-key
+	// PEM. Key is optional and defaults to "private-key.pem".
+	PrivateKeySecretRef *SecretRef `json:"privateKeySecretRef"`
+
+	// URLs optionally records the GitHub settings/installation base URLs the
+	// App points at (each an http(s) URL without userinfo).
+	URLs *GitHubAppURLsSpec `json:"urls,omitempty"`
+
+	// Verify optionally configures live-permission re-verification cadence.
+	Verify *GitHubAppVerifySpec `json:"verify,omitempty"`
+}
+
+// GitHubAppURLsSpec records the convenience URLs of a GitHub App.
+type GitHubAppURLsSpec struct {
+	// Settings is the GitHub App settings URL
+	// (e.g. https://github.com/settings/apps/<slug>).
+	Settings string `json:"settings,omitempty"`
+	// Installation is the installation-selection URL
+	// (e.g. https://github.com/apps/<slug>/installations/new).
+	Installation string `json:"installation,omitempty"`
+}
+
+// GitHubAppVerifySpec configures live GitHub App permission re-verification.
+// Interval defaults to "24h" when unset and must be at least "5m".
+type GitHubAppVerifySpec struct {
+	// Enabled toggles live verification for this App.
+	Enabled bool `json:"enabled,omitempty"`
+	// Interval is the minimum spacing between verification runs (a Go
+	// duration string; default "24h", minimum "5m").
+	Interval string `json:"interval,omitempty"`
+}
+
+// AgenticRunnerGitHubAppStatus records the verified state of a GitHub App.
+type AgenticRunnerGitHubAppStatus struct {
+	// Phase is the verification lifecycle phase: one of Pending, Ready,
+	// OverPrivileged, UnderPrivileged, Suspended, or Error.
+	Phase string `json:"phase,omitempty"`
+	// Slug is the GitHub App slug reported by the live verification.
+	Slug string `json:"slug,omitempty"`
+	// RepositorySelection is the installation's repository selection mode
+	// (e.g. "all" or "selected").
+	RepositorySelection string `json:"repositorySelection,omitempty"`
+	// Suspended records whether the installation is currently suspended.
+	Suspended bool `json:"suspended,omitempty"`
+	// Permissions maps GitHub permission names (e.g. "contents") to their
+	// granted levels (e.g. "write") as reported by the App.
+	Permissions map[string]string `json:"permissions,omitempty"`
+	// ExcessPermissions lists "<permission>:<level>" entries that exceed the
+	// least-privilege matrix for spec.intent (see EvaluateAppPermissions).
+	ExcessPermissions []string `json:"excessPermissions,omitempty"`
+	// MissingPermissions lists "<permission>:<level>" entries required by the
+	// matrix for spec.intent but not granted (see EvaluateAppPermissions).
+	MissingPermissions []string `json:"missingPermissions,omitempty"`
+	// ObservedGeneration is the .metadata.generation this status reflects.
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// LastVerifiedAt is the RFC 3339 timestamp of the last verification.
+	LastVerifiedAt string `json:"lastVerifiedAt,omitempty"`
+	// Message carries a human-readable detail about the last verification.
+	Message string `json:"message,omitempty"`
 }
 
 // SecretRef references a Kubernetes Secret.
@@ -798,6 +937,27 @@ func (d *AgenticRunnerDeployment) Validate() error {
 	if d.Spec.Agent.RunAuthSecretRef != nil && strings.TrimSpace(d.Spec.Agent.RunAuthSecretRef.Name) == "" {
 		errs = append(errs, errors.New("spec.agent.runAuthSecretRef.name is required"))
 	}
+	if d.Spec.Agent.GitHubAppRef != nil {
+		if !isDNS1123Subdomain(strings.TrimSpace(d.Spec.Agent.GitHubAppRef.Name)) {
+			errs = append(errs, fmt.Errorf("invalid spec.agent.githubAppRef.name %q: must be a lowercase RFC 1123 subdomain", d.Spec.Agent.GitHubAppRef.Name))
+		}
+		var inline []string
+		if d.Spec.Agent.GitHubAppSecretRef != nil {
+			inline = append(inline, "spec.agent.githubAppSecretRef")
+		}
+		if d.Spec.Agent.GitHubAppConfigMapRef != nil {
+			inline = append(inline, "spec.agent.githubAppConfigMapRef")
+		}
+		if strings.TrimSpace(d.Spec.Agent.GitHubAppID) != "" {
+			inline = append(inline, "spec.agent.githubAppId")
+		}
+		if strings.TrimSpace(d.Spec.Agent.GitHubInstallID) != "" {
+			inline = append(inline, "spec.agent.githubAppInstallationId")
+		}
+		if len(inline) > 0 {
+			errs = append(errs, fmt.Errorf("spec.agent.githubAppRef is mutually exclusive with %s", strings.Join(inline, ", ")))
+		}
+	}
 	if strings.TrimSpace(d.Spec.Agent.Model) == "" {
 		errs = append(errs, errors.New("spec.agent.model is required"))
 	}
@@ -900,4 +1060,221 @@ func validateURL(raw, field string) error {
 		return fmt.Errorf("%s must be a valid http(s) URL", field)
 	}
 	return nil
+}
+
+// Validate checks required fields and invariants on AgenticRunnerGitHubApp.
+func (a *AgenticRunnerGitHubApp) Validate() error {
+	var errs []error
+	if strings.TrimSpace(a.Metadata.Name) == "" {
+		errs = append(errs, errors.New("metadata.name is required"))
+	}
+	switch a.Spec.Intent {
+	case GitHubAppIntentReview, GitHubAppIntentAuthor, GitHubAppIntentRelease, GitHubAppIntentMerge, GitHubAppIntentController:
+	default:
+		errs = append(errs, fmt.Errorf("unsupported spec.intent %q (supported: %s, %s, %s, %s, %s)",
+			a.Spec.Intent, GitHubAppIntentReview, GitHubAppIntentAuthor, GitHubAppIntentRelease, GitHubAppIntentMerge, GitHubAppIntentController))
+	}
+	errs = append(errs, validateGitHubAppIDField("spec.appId", a.Spec.AppID, "spec.appIdRef", a.Spec.AppIDRef)...)
+	errs = append(errs, validateGitHubAppIDField("spec.installationId", a.Spec.InstallationID, "spec.installationIdRef", a.Spec.InstallationIDRef)...)
+	if ref := a.Spec.ClientIDRef; ref != nil {
+		errs = append(errs, validateConfigMapKeyRef("spec.clientIdRef", ref)...)
+	}
+	if a.Spec.PrivateKeySecretRef == nil {
+		errs = append(errs, errors.New("spec.privateKeySecretRef is required"))
+	} else if strings.TrimSpace(a.Spec.PrivateKeySecretRef.Name) == "" {
+		errs = append(errs, errors.New("spec.privateKeySecretRef.name is required"))
+	}
+	if u := a.Spec.URLs; u != nil {
+		if err := validateGitHubAppURL(u.Settings, "spec.urls.settings"); err != nil {
+			errs = append(errs, err)
+		}
+		if err := validateGitHubAppURL(u.Installation, "spec.urls.installation"); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v := a.Spec.Verify; v != nil {
+		interval := strings.TrimSpace(v.Interval)
+		if interval == "" {
+			interval = defaultGitHubAppVerifyInterval
+		}
+		d, err := time.ParseDuration(interval)
+		if err != nil || d < minGitHubAppVerifyInterval {
+			errs = append(errs, fmt.Errorf("invalid spec.verify.interval %q: must be a duration of at least %s (unset defaults to %q)",
+				v.Interval, minGitHubAppVerifyInterval, defaultGitHubAppVerifyInterval))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// validateGitHubAppIDField enforces the "exactly one of literal or ConfigMap
+// ref" shape shared by spec.appId/appIdRef and spec.installationId/
+// installationIdRef, and validates the ConfigMap key ref when set.
+func validateGitHubAppIDField(literalField, literal, refField string, ref *ConfigMapKeyRef) []error {
+	var errs []error
+	hasLiteral := strings.TrimSpace(literal) != ""
+	switch {
+	case !hasLiteral && ref == nil:
+		errs = append(errs, fmt.Errorf("%s or %s is required", literalField, refField))
+	case hasLiteral && ref != nil:
+		errs = append(errs, fmt.Errorf("%s and %s are mutually exclusive", literalField, refField))
+	}
+	if ref != nil {
+		errs = append(errs, validateConfigMapKeyRef(refField, ref)...)
+	}
+	return errs
+}
+
+func validateConfigMapKeyRef(field string, ref *ConfigMapKeyRef) []error {
+	var errs []error
+	if strings.TrimSpace(ref.ConfigMapName) == "" {
+		errs = append(errs, fmt.Errorf("%s.configMapName is required", field))
+	}
+	if ref.Key != "" && strings.ContainsAny(ref.Key, " \t\n\r/") {
+		errs = append(errs, fmt.Errorf("invalid %s.key %q: must not contain whitespace or '/'", field, ref.Key))
+	}
+	return errs
+}
+
+// validateGitHubAppURL validates an optional AgenticRunnerGitHubApp URL: blank
+// is allowed (both URLs are optional), but any set value must be an http(s)
+// URL with a host and no userinfo (credentials belong in a Secret).
+func validateGitHubAppURL(raw, field string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%s must be a valid http(s) URL", field)
+	}
+	if u.User != nil {
+		return fmt.Errorf("invalid %s %q: userinfo is not allowed (put credentials in a Secret instead)", field, raw)
+	}
+	return nil
+}
+
+// githubAppPermissionTier orders the GitHub App permission levels from least
+// to most privileged. Any level string outside this table (e.g. "admin" or a
+// malformed value) is treated as unrecognized and reported as excess.
+var githubAppPermissionTier = map[string]int{"read": 1, "write": 2}
+
+// githubAppIntentPolicy is one row of the intent permission matrix.
+type githubAppIntentPolicy struct {
+	// required maps permission names to the minimum tier each intent needs.
+	required map[string]string
+	// maxTier is the highest tier allowed for ANY granted permission: grants
+	// above it are excess (e.g. review caps at read, so every write-tier grant
+	// — including contents:write and workflows:write — is excess).
+	maxTier string
+	// forbidden lists "<permission>:<tier>" pairs that are excess even when
+	// within maxTier (e.g. workflows:write for intents that may write).
+	forbidden []string
+}
+
+// githubAppIntentPolicies is the least-privilege matrix implemented by
+// EvaluateAppPermissions.
+var githubAppIntentPolicies = map[string]githubAppIntentPolicy{
+	GitHubAppIntentReview: {
+		required: map[string]string{},
+		maxTier:  "read",
+	},
+	GitHubAppIntentAuthor: {
+		required:  map[string]string{"contents": "write", "pull_requests": "write"},
+		maxTier:   "write",
+		forbidden: []string{"workflows:write"},
+	},
+	GitHubAppIntentRelease: {
+		required:  map[string]string{"contents": "write"},
+		maxTier:   "write",
+		forbidden: []string{"workflows:write"},
+	},
+	GitHubAppIntentMerge: {
+		required:  map[string]string{"contents": "write", "pull_requests": "write", "issues": "write", "actions": "read"},
+		maxTier:   "write",
+		forbidden: []string{"workflows:write"},
+	},
+	GitHubAppIntentController: {
+		required: map[string]string{"actions": "read", "administration": "read"},
+		maxTier:  "read",
+	},
+}
+
+// EvaluateAppPermissions evaluates a GitHub App's live permissions (a
+// permission-name to level map as reported by GitHub, e.g.
+// {"contents": "write"}) against the least-privilege matrix for the given
+// security intent.
+//
+// The chosen matrix:
+//   - review: read-tier triage and review only. Requires no specific
+//     permissions; any write-tier grant (including contents:write and
+//     workflows:write) is excess because review needs read-tier permissions
+//     only.
+//   - author: opens and pushes pull requests. Requires contents:write and
+//     pull_requests:write; forbids workflows:write so the App cannot amend
+//     the CI pipelines it is being reviewed/produced by; write is the maximum
+//     tier for every permission.
+//   - release: drafts and publishes releases. Requires contents:write;
+//     forbids workflows:write; write is the maximum tier for every permission.
+//   - merge: merges approved pull requests. Requires contents:write,
+//     pull_requests:write, issues:write, and actions:read; forbids
+//     workflows:write; write is the maximum tier for every permission.
+//   - controller: the agentrunner-controller's scale-set plumbing. Requires
+//     the ARC scale-set basics — actions:read and administration:read, the
+//     ARC GitHub App baseline covering runner registration and scale-set
+//     lifecycle inspection — and read is the maximum tier for every
+//     permission: the controller never needs write-tier App access.
+//
+// Tiers are ordered read < write (githubAppPermissionTier); any unrecognized
+// level string is itself reported as excess. Returned slices contain
+// deterministic, sorted "permission:tier" entries (excess) and
+// "permission:requiredTier" entries (missing). Unknown intents return an
+// error and nil slices.
+func EvaluateAppPermissions(intent string, perms map[string]string) (excess, missing []string, err error) {
+	policy, ok := githubAppIntentPolicies[intent]
+	if !ok {
+		return nil, nil, fmt.Errorf("unknown GitHub App intent %q (supported: %s, %s, %s, %s, %s)",
+			intent, GitHubAppIntentReview, GitHubAppIntentAuthor, GitHubAppIntentRelease, GitHubAppIntentMerge, GitHubAppIntentController)
+	}
+	capTier := githubAppPermissionTier[policy.maxTier]
+	forbidden := make(map[string]struct{}, len(policy.forbidden))
+	for _, f := range policy.forbidden {
+		forbidden[f] = struct{}{}
+	}
+	excessSet := map[string]struct{}{}
+	names := make([]string, 0, len(perms))
+	for name := range perms {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		level := perms[name]
+		key := name + ":" + level
+		tier, known := githubAppPermissionTier[level]
+		switch {
+		case !known:
+			excessSet[key] = struct{}{}
+		default:
+			if _, bad := forbidden[key]; bad || tier > capTier {
+				excessSet[key] = struct{}{}
+			}
+		}
+	}
+	for key := range excessSet {
+		excess = append(excess, key)
+	}
+	sort.Strings(excess)
+	reqNames := make([]string, 0, len(policy.required))
+	for name := range policy.required {
+		reqNames = append(reqNames, name)
+	}
+	sort.Strings(reqNames)
+	for _, name := range reqNames {
+		want := policy.required[name]
+		got, known := perms[name]
+		gotTier, knownTier := githubAppPermissionTier[got]
+		wantTier := githubAppPermissionTier[want]
+		if !known || !knownTier || gotTier < wantTier {
+			missing = append(missing, name+":"+want)
+		}
+	}
+	return excess, missing, nil
 }

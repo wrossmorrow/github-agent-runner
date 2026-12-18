@@ -94,6 +94,13 @@ spec:
                 agent:
                   type: object
                   required: [model, gateway]
+                  # Admission parity with AgentSpec.Validate() (issue #416):
+                  # spec.agent.githubAppRef and the inline githubApp* credential
+                  # fields are two ways of supplying the same GitHub App, so an
+                  # object carrying both is rejected at admission.
+                  x-kubernetes-validations:
+                    - rule: "!(has(self.githubAppRef) && (has(self.githubAppSecretRef) || has(self.githubAppConfigMapRef) || has(self.githubAppId) || has(self.githubAppInstallationId)))"
+                      message: githubAppRef and githubAppSecretRef/githubAppConfigMapRef/githubAppId/githubAppInstallationId are mutually exclusive
                   properties:
                     harness:
                       type: string
@@ -351,6 +358,13 @@ spec:
                       type: string
                     githubAppInstallationId:
                       type: string
+                    githubAppRef:
+                      description: "Reference to a namespace-scoped AgenticRunnerGitHubApp carrying the GitHub App credentials and intent (mutually exclusive with the inline githubAppSecretRef/githubAppConfigMapRef/githubAppId/githubAppInstallationId fields)."
+                      type: object
+                      required: [name]
+                      properties:
+                        name:
+                          type: string
                     runAuthSecretRef:
                       type: object
                       required: [name]
