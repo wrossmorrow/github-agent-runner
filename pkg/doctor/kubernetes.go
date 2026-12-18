@@ -283,6 +283,7 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 		checkEgressNetworkPolicy(kc, dep, report)
 		checkDeploymentGuardrails(dep, report)
 	}
+	checkGitHubAppRefs(kc, matching, report)
 	checkEgressPolicyConfig(kc, opts, report)
 	checkEgressGate(kc, matching, opts, report)
 	checkEgressGateExternalEndpoints(kc, matching, opts, report)
@@ -515,7 +516,7 @@ func checkSeparationOfPowers(deps []v1alpha1.AgenticRunnerDeployment, report *Re
 // checkGitHubCredentialScope warns when an org-level spec.runner.githubConfigUrl
 // (host github.com with a single path segment, i.e. no repo) is paired with
 // GitHub App credentials (spec.agent.githubAppId / githubAppSecretRef /
-// githubAppConfigMapRef): render omits GITHUB_REPO_NAME, so github-auth mints
+// githubAppConfigMapRef / githubAppRef): render omits GITHUB_REPO_NAME, so github-auth mints
 // an installation-wide token granting access to every repo in the App
 // installation. Recommends a repo-level githubConfigUrl or a PAT instead.
 func checkGitHubCredentialScope(deps []v1alpha1.AgenticRunnerDeployment, report *Report) {
@@ -576,6 +577,9 @@ func deploymentAppIdentity(dep v1alpha1.AgenticRunnerDeployment) string {
 	}
 	if dep.Spec.Agent.GitHubAppConfigMapRef != nil && strings.TrimSpace(dep.Spec.Agent.GitHubAppConfigMapRef.ConfigMapName) != "" {
 		return "configmap:" + dep.Metadata.Namespace + "/" + dep.Spec.Agent.GitHubAppConfigMapRef.ConfigMapName
+	}
+	if dep.Spec.Agent.GitHubAppRef != nil && strings.TrimSpace(dep.Spec.Agent.GitHubAppRef.Name) != "" {
+		return "appRef:" + dep.Metadata.Namespace + "/" + dep.Spec.Agent.GitHubAppRef.Name
 	}
 	return ""
 }

@@ -704,13 +704,16 @@ func resolveMCPServers(dep *v1alpha1.AgenticRunnerDeployment, available []*v1alp
 	return out, nil
 }
 
-// validateGitHubAppIntentMode enforces intent-vs-mode compatibility at render
+// ValidateGitHubAppIntentMode enforces intent-vs-mode compatibility at render
 // time (issue #417): a write-intent App (author, merge) referenced by a
 // read-only deployment could never have its writes honored, and a review-
 // intent App (read-tier permissions capped by its least-privilege matrix)
 // cannot grant the branch pushes write-branch requires. Both combinations
 // are rejected rather than silently rendering an unhonored deployment.
-func validateGitHubAppIntentMode(dep *v1alpha1.AgenticRunnerDeployment, app *v1alpha1.AgenticRunnerGitHubApp) error {
+// Exported so pkg/doctor can enforce the same matrix on live
+// spec.agent.githubAppRef references (issue #420) without duplicating the
+// table.
+func ValidateGitHubAppIntentMode(dep *v1alpha1.AgenticRunnerDeployment, app *v1alpha1.AgenticRunnerGitHubApp) error {
 	mode := effectiveMode(dep)
 	switch mode {
 	case v1alpha1.AgentModeReadOnly:
@@ -812,7 +815,7 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 		if err := opts.GitHubApp.Validate(); err != nil {
 			return nil, fmt.Errorf("invalid githubApp %q: %w", opts.GitHubApp.Metadata.Name, err)
 		}
-		if err := validateGitHubAppIntentMode(dep, opts.GitHubApp); err != nil {
+		if err := ValidateGitHubAppIntentMode(dep, opts.GitHubApp); err != nil {
 			return nil, err
 		}
 	}
