@@ -48,6 +48,12 @@ var (
 		Version: v1alpha1.Version,
 		Kind:    "AgenticRunnerBuildCache",
 	}
+	// GitHubAppGVK is the GroupVersionKind for AgenticRunnerGitHubApp.
+	GitHubAppGVK = schema.GroupVersionKind{
+		Group:   v1alpha1.Group,
+		Version: v1alpha1.Version,
+		Kind:    "AgenticRunnerGitHubApp",
+	}
 	appsDeploymentListGVK = schema.GroupVersionKind{
 		Group:   "apps",
 		Version: "v1",
@@ -171,6 +177,36 @@ func (r *DeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		opts.BuildCache = &cache
 	}
+	if dep.Spec.Agent.GitHubAppRef != nil {
+		appNS := dep.Metadata.Namespace
+		if appNS == "" {
+			appNS = req.Namespace
+		}
+		if appNS == "" {
+			appNS = "default"
+		}
+		appObj := &unstructured.Unstructured{}
+		appObj.SetGroupVersionKind(GitHubAppGVK)
+		if err := r.Client.Get(ctx, types.NamespacedName{Namespace: appNS, Name: dep.Spec.Agent.GitHubAppRef.Name}, appObj); err != nil {
+			if apierrors.IsNotFound(err) {
+				msg := fmt.Sprintf("AgenticRunnerGitHubApp %q not found in namespace %q", dep.Spec.Agent.GitHubAppRef.Name, appNS)
+				logger.Info(msg)
+				_ = r.updateStatus(ctx, depObj, tc.Spec.Image, "", dep.Spec.Runner.RunnerScaleSetName, "False", "GitHubAppNotFound", msg)
+				return ctrl.Result{}, nil
+			}
+			return ctrl.Result{}, err
+		}
+		var app v1alpha1.AgenticRunnerGitHubApp
+		if err := decodeUnstructured(appObj, &app); err != nil {
+			return ctrl.Result{}, fmt.Errorf("decode github app %q: %w", dep.Spec.Agent.GitHubAppRef.Name, err)
+		}
+		if err := app.Validate(); err != nil {
+			logger.Info("invalid AgenticRunnerGitHubApp spec", "gitHubApp", dep.Spec.Agent.GitHubAppRef.Name, "error", err)
+			_ = r.updateStatus(ctx, depObj, tc.Spec.Image, "", dep.Spec.Runner.RunnerScaleSetName, "False", "InvalidGitHubApp", err.Error())
+			return ctrl.Result{}, nil
+		}
+		opts.GitHubApp = &app
+	}
 	if opts.ARCVersion == "" && r.AutoDetectARCVersion {
 		opts.ARCVersion = r.detectARCVersion(ctx, opts.ARCControllerNamespace)
 	}
@@ -222,8 +258,10 @@ func (r *DeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	return ctrl.Result{}, nil
 }
 
-// SetupWithManager registers watches on AgenticRunnerDeployment (primary) and
-// AgenticRunnerToolchain (fan-out to referencing deployments).
+// SetupWithManager registers watches on AgenticRunnerDeployment (primary),
+// AgenticRunnerToolchain (fan-out to referencing deployments), and
+// AgenticRunnerGitHubApp (fan-out so intent changes / ref swaps
+// re-reconcile every referencing deployment, issue #417).
 func (r *DeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	depWatch := &unstructured.Unstructured{}
 	depWatch.SetGroupVersionKind(DeploymentGVK)
@@ -237,12 +275,16 @@ func (r *DeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	cacheWatch := &unstructured.Unstructured{}
 	cacheWatch.SetGroupVersionKind(BuildCacheGVK)
 
+	appWatch := &unstructured.Unstructured{}
+	appWatch.SetGroupVersionKind(GitHubAppGVK)
+
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("agenticrunnerdeployment").
 		For(depWatch).
 		Watches(tcWatch, handler.EnqueueRequestsFromMapFunc(r.deploymentsForToolchain)).
 		Watches(mcpWatch, handler.EnqueueRequestsFromMapFunc(r.deploymentsForMCPServer)).
 		Watches(cacheWatch, handler.EnqueueRequestsFromMapFunc(r.deploymentsForBuildCache)).
+		Watches(appWatch, handler.EnqueueRequestsFromMapFunc(r.deploymentsForGitHubApp)).
 		Complete(r)
 }
 
@@ -293,6 +335,37 @@ func (r *DeploymentReconciler) deploymentsForBuildCache(ctx context.Context, obj
 	var reqs []reconcile.Request
 	for _, item := range list.Items {
 		ref, found, _ := unstructured.NestedString(item.Object, "spec", "buildCacheRef", "name")
+		if found && ref == obj.GetName() {
+			reqs = append(reqs, reconcile.Request{
+				NamespacedName: types.NamespacedName{
+					Namespace: item.GetNamespace(),
+					Name:      item.GetName(),
+				},
+			})
+		}
+	}
+	return reqs
+}
+
+// deploymentsForGitHubApp fans an AgenticRunnerGitHubApp change out to every
+// namespace-scoped AgenticRunnerDeployment referencing it via
+// spec.agent.githubAppRef.name (issue #417), so an intent change or ref swap
+// re-renders each referencing deployment.
+func (r *DeploymentReconciler) deploymentsForGitHubApp(ctx context.Context, obj client.Object) []reconcile.Request {
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(schema.GroupVersionKind{
+		Group:   DeploymentGVK.Group,
+		Version: DeploymentGVK.Version,
+		Kind:    "AgenticRunnerDeploymentList",
+	})
+	if err := r.Client.List(ctx, list, client.InNamespace(obj.GetNamespace())); err != nil {
+		log.FromContext(ctx).Error(err, "listing AgenticRunnerDeployments for github app", "gitHubApp", obj.GetName())
+		return nil
+	}
+
+	var reqs []reconcile.Request
+	for _, item := range list.Items {
+		ref, found, _ := unstructured.NestedString(item.Object, "spec", "agent", "githubAppRef", "name")
 		if found && ref == obj.GetName() {
 			reqs = append(reqs, reconcile.Request{
 				NamespacedName: types.NamespacedName{

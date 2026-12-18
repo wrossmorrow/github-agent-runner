@@ -331,6 +331,14 @@ type Options struct {
 	ClusterEgressAllowlist      []string
 	MCPServers                  []*v1alpha1.AgenticRunnerMCPServer
 	BuildCache                  *v1alpha1.AgenticRunnerBuildCache
+	// GitHubApp is the resolved AgenticRunnerGitHubApp referenced by
+	// spec.agent.githubAppRef (issue #417), following the BuildCache
+	// pattern: Render enforces the name-match against the ref, runs the
+	// CR's own Validate, and checks intent-vs-mode compatibility before
+	// the github-auth sidecar env renders from it. The CR and the inline
+	// githubApp* fields are mutually exclusive (AgentSpec.Validate), and
+	// the CR path renders byte-identically to the inline fields.
+	GitHubApp *v1alpha1.AgenticRunnerGitHubApp
 	// DefaultEnvoyImage is the Envoy forward-proxy image used by every
 	// render (static and dynamic egress modes).
 	DefaultEnvoyImage string
@@ -696,6 +704,29 @@ func resolveMCPServers(dep *v1alpha1.AgenticRunnerDeployment, available []*v1alp
 	return out, nil
 }
 
+// validateGitHubAppIntentMode enforces intent-vs-mode compatibility at render
+// time (issue #417): a write-intent App (author, merge) referenced by a
+// read-only deployment could never have its writes honored, and a review-
+// intent App (read-tier permissions capped by its least-privilege matrix)
+// cannot grant the branch pushes write-branch requires. Both combinations
+// are rejected rather than silently rendering an unhonored deployment.
+func validateGitHubAppIntentMode(dep *v1alpha1.AgenticRunnerDeployment, app *v1alpha1.AgenticRunnerGitHubApp) error {
+	mode := effectiveMode(dep)
+	switch mode {
+	case v1alpha1.AgentModeReadOnly:
+		if app.Spec.Intent == v1alpha1.GitHubAppIntentAuthor || app.Spec.Intent == v1alpha1.GitHubAppIntentMerge {
+			return fmt.Errorf("spec.agent.githubAppRef %q has intent %q, which requires write permissions a %q deployment can never honor: point the deployment at a read-only-intent App (review, controller) or raise spec.agent.mode",
+				dep.Spec.Agent.GitHubAppRef.Name, app.Spec.Intent, v1alpha1.AgentModeReadOnly)
+		}
+	case v1alpha1.AgentModeWriteBranch:
+		if app.Spec.Intent == v1alpha1.GitHubAppIntentReview {
+			return fmt.Errorf("spec.agent.githubAppRef %q has intent %q (read-tier permissions), which forbids the branch pushes %q requires: point the deployment at a write-intent App (author, merge, release) or lower spec.agent.mode",
+				dep.Spec.Agent.GitHubAppRef.Name, app.Spec.Intent, v1alpha1.AgentModeWriteBranch)
+		}
+	}
+	return nil
+}
+
 func effectiveMode(dep *v1alpha1.AgenticRunnerDeployment) string {
 	if dep.Spec.Agent.Mode != "" {
 		return dep.Spec.Agent.Mode
@@ -769,6 +800,21 @@ func Render(dep *v1alpha1.AgenticRunnerDeployment, tc *v1alpha1.AgenticRunnerToo
 			return nil, fmt.Errorf("invalid buildCache %q: %w", opts.BuildCache.Metadata.Name, err)
 		}
 		buildCacheName = dep.Spec.BuildCacheRef.Name
+	}
+
+	if dep.Spec.Agent.GitHubAppRef != nil {
+		if opts.GitHubApp == nil {
+			return nil, fmt.Errorf("deployment references githubApp %q, but none was provided", dep.Spec.Agent.GitHubAppRef.Name)
+		}
+		if opts.GitHubApp.Metadata.Name != dep.Spec.Agent.GitHubAppRef.Name {
+			return nil, fmt.Errorf("deployment references githubApp %q, got %q", dep.Spec.Agent.GitHubAppRef.Name, opts.GitHubApp.Metadata.Name)
+		}
+		if err := opts.GitHubApp.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid githubApp %q: %w", opts.GitHubApp.Metadata.Name, err)
+		}
+		if err := validateGitHubAppIntentMode(dep, opts.GitHubApp); err != nil {
+			return nil, err
+		}
 	}
 
 	mcps, err := resolveMCPServers(dep, opts.MCPServers)
@@ -2233,17 +2279,33 @@ func buildAutoscalingRunnerSet(
 		{"name": "gh-token", "mountPath": "/tokens"},
 	}
 	var ghAuthEnv []K8sObject
-	if dep.Spec.Agent.GitHubAppSecretRef != nil {
+	// githubAppRef (issue #417): opts.GitHubApp carries the CR resolved by
+	// Render (name-matched, Validate'd, intent-vs-mode checked); the ref and
+	// the inline githubApp* fields are mutually exclusive (AgentSpec.
+	// Validate), so at most one of the two paths below renders. The CR path
+	// renders the same gh-app-key volume/mount and env shapes as the inline
+	// fields (resolveGitHubAppRefEnv mirrors resolveGitHubAppEnv's shapes).
+	var ghApp *v1alpha1.AgenticRunnerGitHubApp
+	if dep.Spec.Agent.GitHubAppRef != nil {
+		ghApp = opts.GitHubApp
+	}
+	var ghKeyRef *v1alpha1.SecretRef
+	if ghApp != nil {
+		ghKeyRef = ghApp.Spec.PrivateKeySecretRef
+	} else if dep.Spec.Agent.GitHubAppSecretRef != nil {
+		ghKeyRef = dep.Spec.Agent.GitHubAppSecretRef
+	}
+	if ghKeyRef != nil {
 		volumes = append(volumes, K8sObject{
 			"name":   "gh-app-key",
-			"secret": K8sObject{"secretName": dep.Spec.Agent.GitHubAppSecretRef.Name},
+			"secret": K8sObject{"secretName": ghKeyRef.Name},
 		})
 		ghAuthMounts = append(ghAuthMounts, K8sObject{
 			"name":      "gh-app-key",
 			"mountPath": "/run/secrets/gh-app",
 			"readOnly":  true,
 		})
-		keyFile := dep.Spec.Agent.GitHubAppSecretRef.Key
+		keyFile := ghKeyRef.Key
 		if keyFile == "" {
 			keyFile = "private-key.pem"
 		}
@@ -2252,11 +2314,20 @@ func buildAutoscalingRunnerSet(
 			"value": "/run/secrets/gh-app/" + keyFile,
 		})
 	}
-	if envObj, ok := resolveGitHubAppEnv("GITHUB_APP_ID", dep.Spec.Agent.GitHubAppID, "github_app_id", dep.Spec.Agent); ok {
-		ghAuthEnv = append(ghAuthEnv, envObj)
-	}
-	if envObj, ok := resolveGitHubAppEnv("GITHUB_APP_INSTALLATION_ID", dep.Spec.Agent.GitHubInstallID, "github_app_installation_id", dep.Spec.Agent); ok {
-		ghAuthEnv = append(ghAuthEnv, envObj)
+	if ghApp != nil {
+		if envObj, ok := resolveGitHubAppRefEnv("GITHUB_APP_ID", ghApp.Spec.AppID, ghApp.Spec.AppIDRef, "github_app_id"); ok {
+			ghAuthEnv = append(ghAuthEnv, envObj)
+		}
+		if envObj, ok := resolveGitHubAppRefEnv("GITHUB_APP_INSTALLATION_ID", ghApp.Spec.InstallationID, ghApp.Spec.InstallationIDRef, "github_app_installation_id"); ok {
+			ghAuthEnv = append(ghAuthEnv, envObj)
+		}
+	} else {
+		if envObj, ok := resolveGitHubAppEnv("GITHUB_APP_ID", dep.Spec.Agent.GitHubAppID, "github_app_id", dep.Spec.Agent); ok {
+			ghAuthEnv = append(ghAuthEnv, envObj)
+		}
+		if envObj, ok := resolveGitHubAppEnv("GITHUB_APP_INSTALLATION_ID", dep.Spec.Agent.GitHubInstallID, "github_app_installation_id", dep.Spec.Agent); ok {
+			ghAuthEnv = append(ghAuthEnv, envObj)
+		}
 	}
 	if repoName := extractRepoName(dep.Spec.Runner.GitHubConfigURL); repoName != "" {
 		ghAuthEnv = append(ghAuthEnv, K8sObject{"name": "GITHUB_REPO_NAME", "value": repoName})
@@ -2488,6 +2559,36 @@ func resolveGitHubAppEnv(envName, inlineVal, key string, agent v1alpha1.AgentSpe
 			"valueFrom": K8sObject{
 				"secretKeyRef": K8sObject{
 					"name":     agent.GitHubAppSecretRef.Name,
+					"key":      key,
+					"optional": true,
+				},
+			},
+		}, true
+	}
+	return nil, false
+}
+
+// resolveGitHubAppRefEnv renders one github-auth App/Installation ID env
+// entry for an AgenticRunnerGitHubApp CR field (issue #417), mirroring
+// resolveGitHubAppEnv's inline shapes: the literal value wins; otherwise the
+// ConfigMapKeyRef renders the identical configMapKeyRef valueFrom shape
+// (optional: true). defaultKey is the inline-convention key
+// ("github_app_id" / "github_app_installation_id"), used when the CR ref
+// leaves key unset.
+func resolveGitHubAppRefEnv(envName, literal string, ref *v1alpha1.ConfigMapKeyRef, defaultKey string) (K8sObject, bool) {
+	if literal != "" {
+		return K8sObject{"name": envName, "value": literal}, true
+	}
+	if ref != nil && ref.ConfigMapName != "" {
+		key := ref.Key
+		if key == "" {
+			key = defaultKey
+		}
+		return K8sObject{
+			"name": envName,
+			"valueFrom": K8sObject{
+				"configMapKeyRef": K8sObject{
+					"name":     ref.ConfigMapName,
 					"key":      key,
 					"optional": true,
 				},
