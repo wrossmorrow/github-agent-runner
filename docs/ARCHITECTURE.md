@@ -1,6 +1,6 @@
 # Architecture & CRDs
 
-This note covers the security/isolation boundary, the four CRD schemas, the
+This note covers the security/isolation boundary, the five CRD schemas, the
 v0.0.x → v0.1.0 CRD migration path, the token/credential separation model, and a
 compact troubleshooting table. See [README.md](../README.md) for the platform
 overview and [ONBOARDING.md](ONBOARDING.md) for the step-by-step checklist.
@@ -536,7 +536,7 @@ client sends no SNI the hop receives `:authority = -:443`, denied as
 
 ## CRD schema summaries
 
-All four CRDs live in group `agentrunner.wrossmorrow.org/v1alpha1` (storage version
+All five CRDs live in group `agentrunner.wrossmorrow.org/v1alpha1` (storage version
 `v1alpha1`) and are declared in [`config/crd/`](../config/crd/). The bundled
 chart CRDs ([`charts/agentrunner-controller/crds/`](../charts/agentrunner-controller/crds/))
 are kept byte-identical to `config/crd/` via `scripts/sync-chart-crds.sh`
@@ -602,7 +602,43 @@ ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
 | `spec.agent.agentsMd` | no | — | Extra AGENTS.md-style instructions appended as `20-deployment.md`. |
 | `spec.agent.githubAppSecretRef` / `githubAppConfigMapRef` | no | — | Repo-scoped GitHub App App-side wiring (private key, app id / installation id). |
 | `spec.agent.githubAppId` / `githubAppInstallationId` | no | — | Inline App id / installation id (else read from secret/configMap ref). |
+| `spec.agent.githubAppRef` | no | — | Name of a namespace-scoped `AgenticRunnerGitHubApp` carrying the App identity + least-privilege intent (mutually exclusive with the inline `githubApp*` fields above); the controller resolves the CR at render time. See [AgenticRunnerGitHubApp](#agenticrungerrgithubapp-namespaced-argapp-status-subresource). |
 | `status` | no | — | `Ready` condition. |
+
+### AgenticRunnerGitHubApp (namespaced, `argapp`; status subresource)
+
+Declares one GitHub App per namespace: the App private-key PEM Secret reference,
+the App/Installation identifiers, convenience URLs, and the least-privilege
+security intent (`spec.intent`) the App's live GitHub permissions are
+re-verified against. `AgenticRunnerDeployment` resources reference it via
+`spec.agent.githubAppRef` (same namespace only) instead of repeating the inline
+`spec.agent.githubApp*` credential fields.
+
+| Field | Required | Default | Purpose |
+|---|---|---|---|
+| `spec.intent` | yes | — | Least-privilege security intent: `review`, `author`, `release`, `merge`, or `controller` (the per-intent permission matrices are documented in [SECURITY.md](SECURITY.md) and enforced by `EvaluateAppPermissions`). Must be compatible with the referencing deployment's `spec.agent.mode` (read-only deployments take `review`/`controller`; write-branch deployments take `author`/`merge`/`release` — enforced at render time and by `agentrunner-doctor`). |
+| `spec.appId` / `spec.appIdRef` | one of | — | Numeric GitHub App ID, as a literal or a ConfigMap key reference (mutually exclusive). |
+| `spec.installationId` / `spec.installationIdRef` | one of | — | GitHub App installation ID, as a literal or a ConfigMap key reference (mutually exclusive). |
+| `spec.privateKeySecretRef` | yes | — | Secret in the same namespace carrying the App private-key PEM (`key` optional, defaults to `private-key.pem`). Mounted only into the `github-auth` sidecar of referencing pods and the ephemeral verification Job; the controller never reads it. |
+| `spec.clientId` / `spec.clientIdRef` | no | — | Optional OAuth client ID (literal or ConfigMap key reference; convenience). |
+| `spec.urls.settings` / `spec.urls.installation` | no | — | Convenience GitHub settings / installation-selection URLs. |
+| `spec.verify.enabled` / `spec.verify.interval` | no | `false` / `24h` (minimum `5m`) | Live-permission re-verification cadence; the `agentrunner.wrossmorrow.org/verify-now` annotation forces an immediate check. |
+| `status.phase` | — | — | `Pending`, `Ready`, `OverPrivileged`, `UnderPrivileged`, `Suspended`, or `Error`, plus the reported `permissions`, `excessPermissions`/`missingPermissions`, and `lastVerifiedAt`. `agentrunner-doctor` FAILs on `Error`/`Suspended`/`UnderPrivileged`, WARNs on `OverPrivileged` or on a `Pending` phase with verification enabled but never verified (`k8s.githubapp.<deployment>` checks). |
+
+**Check-Job architecture.** The controller (`GitHubAppVerifyReconciler`) never
+dials `api.github.com` and never reads Secret contents: when
+`spec.verify.enabled` is true (or the `verify-now` annotation changes), it
+creates one ephemeral batch Job running `/usr/local/bin/github-app-check`
+(from the github-auth image). The controller creates the Job → the Job calls
+GitHub (exactly one read-only `GET /app/installations/<id>` with an App JWT)
+→ the result travels back via the Job pod's termination message (< 4 KiB
+JSON) → the controller folds the report into the CR `status` via
+`EvaluateAppPermissions` and deletes the Job (`ttlSecondsAfterFinished` as a
+crash backstop). The Job mounts only the single referenced App's PEM Secret and
+runs with `automountServiceAccountToken: false` (zero Kubernetes API
+permissions). The security-boundary write-up and per-intent permission
+matrices live in [SECURITY.md](SECURITY.md); quickstart in
+[ONBOARDING.md](ONBOARDING.md).
 
 ### AgenticRunnerMCPServer (namespaced, `armcp`)
 

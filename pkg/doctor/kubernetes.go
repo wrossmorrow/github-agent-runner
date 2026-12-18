@@ -283,6 +283,7 @@ func checkKubernetes(ctx context.Context, runner CmdRunner, opts Options, ownerR
 		checkEgressNetworkPolicy(kc, dep, report)
 		checkDeploymentGuardrails(dep, report)
 	}
+	checkGitHubAppRefs(kc, matching, report)
 	checkEgressPolicyConfig(kc, opts, report)
 	checkEgressGate(kc, matching, opts, report)
 	checkEgressGateExternalEndpoints(kc, matching, opts, report)

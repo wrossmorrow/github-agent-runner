@@ -25,6 +25,7 @@ CRD_FILES = {
     "AgenticRunnerDeployment": os.path.join(REPO_ROOT, "config", "crd", "agenticrunnerdeployments.yaml"),
     "AgenticRunnerMCPServer": os.path.join(REPO_ROOT, "config", "crd", "agenticrunnermcpservers.yaml"),
     "AgenticRunnerBuildCache": os.path.join(REPO_ROOT, "config", "crd", "agenticrunnerbuildcaches.yaml"),
+    "AgenticRunnerGitHubApp": os.path.join(REPO_ROOT, "config", "crd", "agenticrunnergithubapps.yaml"),
 }
 
 # CRD paths referenced by the docs, mapped to their CRD manifest.
@@ -40,7 +41,7 @@ CRD_FIELDS = {
         "contextWindow", "protectedBranches", "mcpServerRefs", "mcpServers",
         "sessionSink", "systemPromptRef", "githubAppSecretRef",
         "githubAppConfigMapRef", "githubAppId", "githubAppInstallationId",
-        "githubBroker",
+        "githubAppRef", "githubBroker",
         "egressAllowlist", "agentsMd", "authSecretRef",
         "projectedToken", "audience", "expirationSeconds",
         "url", "command", "args", "headers",
@@ -53,6 +54,10 @@ CRD_FIELDS = {
     "agenticrunnerbuildcaches.yaml": [
         "persistentVolumeClaim", "claimName", "storageClassName", "size",
         "accessModes", "hostPath", "subPath", "readOnly",
+    ],
+    "agenticrunnergithubapps.yaml": [
+        "intent", "appId", "appIdRef", "installationId", "installationIdRef",
+        "privateKeySecretRef", "urls", "verify", "enabled", "interval",
     ],
 }
 
@@ -204,6 +209,13 @@ class DocsAccuracyTest(unittest.TestCase):
         self.assertIn("projectedToken", architecture)
         self.assertIn("mcp-gateway", onboarding)
         self.assertIn("projectedToken", onboarding)
+        # the AgenticRunnerGitHubApp architecture + quickstart docs (issue #420)
+        self.assertIn("AgenticRunnerGitHubApp", architecture)
+        self.assertIn("spec.agent.githubAppRef", architecture)
+        self.assertIn("github-app-check", architecture)
+        self.assertIn("termination", architecture)
+        self.assertIn("AgenticRunnerGitHubApp", onboarding)
+        self.assertIn("spec.agent.githubAppRef", onboarding)
 
     def test_onboarding_example_agent_review_grants_write_permissions(self) -> None:
         with open(ONBOARDING, encoding="utf-8") as fh:
@@ -300,23 +312,28 @@ class DocsAccuracyTest(unittest.TestCase):
             rbac = fh.read()
 
         def verbs_for(resource: str) -> list[str]:
+            # verbs may be preceded by explanatory comment lines (issue #419
+            # annotated the least-privilege verbs in place).
             m = re.search(
-                r'resources: \["' + re.escape(resource) + r'"\]\s*\n\s*verbs: \[([^\]]*)\]',
+                r'resources: \["' + re.escape(resource) + r'"\]\s*((?:#[^\n]*\n\s*)*)verbs: \[([^\]]*)\]',
                 rbac,
             )
-            return [v.strip().strip('"') for v in m.group(1).split(",")] if m else []
+            return [v.strip().strip('"') for v in m.group(2).split(",")] if m else []
 
-        self.assertEqual(verbs_for("pods"), ["create", "delete", "get"])
+        # issue #419: pods gained list (termination-message reads) but no
+        # watch; secrets stay without get/list/watch (the controller ClusterRole
+        # must never read Secret contents).
+        self.assertEqual(verbs_for("pods"), ["create", "delete", "get", "list"])
         self.assertEqual(verbs_for("pods/status"), ["get"])
-        self.assertEqual(verbs_for("secrets"), ["create", "delete", "get", "list", "patch", "update"])
+        self.assertEqual(verbs_for("secrets"), ["create", "delete", "patch", "update"])
         self.assertEqual(verbs_for("serviceaccounts"), ["create", "delete", "get", "patch", "update"])
 
         with open(ARCHITECTURE, encoding="utf-8") as fh:
             text = fh.read()
         # pods must stay out of the RW group and keep their exact verb list
         self.assertNotIn("roles/rolebindings, pods, secrets", text)
-        self.assertIn("create/delete/get on pods (plus pods/status get)", text)
-        self.assertIn("create/delete/get/list/patch/update on secrets", text)
+        self.assertIn("create/delete/get/list on pods (plus pods/status get", text)
+        self.assertIn("create/delete/patch/update on secrets", text)
         self.assertIn("create/delete/get/patch/update on serviceaccounts", text)
 
     def test_architecture_diagram_proxy_annotations(self) -> None:

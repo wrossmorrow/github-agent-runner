@@ -53,6 +53,47 @@ Create three App registrations for the loop. The ARC registration App (`arc-gith
 > MCP servers authenticate with a repo-scoped RO token via the Secret they
 > reference, not a GitHub App.
 
+### 1e. (Optional) Declare Apps as `AgenticRunnerGitHubApp` CRs
+
+Instead of wiring each deployment's App inline via `spec.agent.githubApp*`
+fields, you can declare each App once per namespace as an
+`AgenticRunnerGitHubApp` (short name `argapp`) and reference it from every
+deployment in that namespace via `spec.agent.githubAppRef` (mutually exclusive
+with the inline fields). The CR also records the App's least-privilege
+`spec.intent` (see the per-intent permission matrices in
+[SECURITY.md](SECURITY.md)) so live permission drift is detectable.
+
+- [ ] Store the App private key as a Secret in the runner namespace (e.g. `review-bot-app-key`), then declare the App once:
+  ```yaml
+  apiVersion: agentrunner.wrossmorrow.org/v1alpha1
+  kind: AgenticRunnerGitHubApp
+  metadata:
+    name: review-bot
+    namespace: actions-runners
+  spec:
+    intent: review            # review | author | release | merge | controller
+    appId: "111111"
+    installationId: "222222"
+    privateKeySecretRef:
+      name: review-bot-app-key
+  ```
+- [ ] Reference it from the deployment instead of the inline fields:
+  ```yaml
+  spec:
+    agent:
+      mode: read-only
+      githubAppRef:
+        name: review-bot
+  ```
+  The `spec.intent` must fit `spec.agent.mode` (read-only deployments take `review`/`controller` Apps; write-branch deployments take `author`/`merge`/`release` Apps) — both `pkg/render` and `agentrunner-doctor` (`k8s.githubapp.<deployment>`) enforce this and flag missing/misconfigured CRs.
+- [ ] (Recommended) Enable live verification so permission drift is re-checked on the configured cadence (default `24h`, minimum `5m`):
+  ```yaml
+  spec:
+    verify:
+      enabled: true
+  ```
+  The controller runs the check in an isolated, token-less Job (`cmd/github-app-check`: one read-only `GET /app/installations/{id}`, reported via termination message) and writes `status.phase` (`Ready` / `OverPrivileged` / `UnderPrivileged` / `Suspended` / `Error`) — see [ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY.md](SECURITY.md). Annotate the CR with `agentrunner.wrossmorrow.org/verify-now` to force an immediate check.
+
 ## 2. Deploy the CRDs
 
 - [ ] Install the chart (bundled CRDs install at release-creation time; re-apply explicitly to upgrade schemas):
@@ -63,12 +104,13 @@ Create three App registrations for the loop. The ARC registration App (`arc-gith
     --namespace agentrunner-system --create-namespace \
     --version 0.1.0
   ```
-- [ ] Verify all four CRDs are present:
+- [ ] Verify all five CRDs are present:
   ```sh
   kubectl get crd agenticrunnerdeployments.agentrunner.wrossmorrow.org \
     agenticrunnertoolchains.agentrunner.wrossmorrow.org \
     agenticrunnermcpservers.agentrunner.wrossmorrow.org \
-    agenticrunnerbuildcaches.agentrunner.wrossmorrow.org
+    agenticrunnerbuildcaches.agentrunner.wrossmorrow.org \
+    agenticrunnergithubapps.agentrunner.wrossmorrow.org
   ```
   - Upgrading from `v0.0.x` (`agentic.example.io/v1alpha1`)? Follow the [v0.0.x → v0.1.0 migration steps](ARCHITECTURE.md#v00x--v010-crd-migration-steps) to recreate CRs under `agentrunner.wrossmorrow.org/v1alpha1` and remove the old CRDs.
 - [ ] Fork-only: run `just sync-chart-crds` (`config/crd/` ⇄ `charts/agentrunner-controller/crds/` stay byte-identical)
