@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -745,6 +746,276 @@ func TestVerifyFailedJobPreservesHistoryAndBacksOff(t *testing.T) {
 	if len(jobs.Items) != 0 {
 		t.Fatalf("failed check must back off within the verify interval, got %d new Jobs", len(jobs.Items))
 	}
+}
+
+// seedVerifyPriorStatus stamps a prior successful status onto the CR so a
+// failure-path reconcile can be checked for history preservation.
+func seedVerifyPriorStatus(t *testing.T, cl client.Client, ns, name string) {
+	t.Helper()
+	appObj := &unstructured.Unstructured{}
+	appObj.SetGroupVersionKind(GitHubAppGVK)
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: name}, appObj); err != nil {
+		t.Fatal(err)
+	}
+	appObj.Object["status"] = map[string]any{
+		"phase":             "Ready",
+		"slug":              "rev-bot",
+		"permissions":       map[string]any{"issues": "read"},
+		"lastVerifiedAt":    "2026-12-18T11:00:00Z",
+		"lastVerifyTrigger": "run-0",
+	}
+	if err := cl.Status().Update(context.Background(), appObj); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestVerifyInvalidSpecPreservesHistory covers the invalid-spec status path:
+// the Error status must merge with the prior status instead of replacing it,
+// preserving slug/permissions history, lastVerifiedAt (the interval backoff
+// clock) and lastVerifyTrigger (so a consumed verify-now annotation cannot
+// re-fire).
+func TestVerifyInvalidSpecPreservesHistory(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	app := newVerifyApp("actions-runners", "rev-bot", "review",
+		map[string]any{"enabled": true, "interval": "24h"}, nil)
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, now)
+	req := verifyTestRequest("actions-runners", "rev-bot")
+	seedVerifyPriorStatus(t, cl, "actions-runners", "rev-bot")
+
+	// Corrupt the spec so Validate fails.
+	appObj := &unstructured.Unstructured{}
+	appObj.SetGroupVersionKind(GitHubAppGVK)
+	if err := cl.Get(context.Background(), req.NamespacedName, appObj); err != nil {
+		t.Fatal(err)
+	}
+	_ = unstructured.SetNestedField(appObj.Object, "bogus-intent", "spec", "intent")
+	if err := cl.Update(context.Background(), appObj); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := r.Reconcile(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.IsZero() {
+		t.Errorf("invalid spec must not requeue, got %+v", res)
+	}
+
+	st := getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+	if st.Phase != "Error" {
+		t.Fatalf("phase = %q, want Error", st.Phase)
+	}
+	if st.Slug != "rev-bot" {
+		t.Errorf("invalid spec wiped prior history: slug = %q, want rev-bot preserved", st.Slug)
+	}
+	if st.LastVerifiedAt != "2026-12-18T11:00:00Z" {
+		t.Errorf("lastVerifiedAt = %q, want the prior value preserved (interval backoff clock)", st.LastVerifiedAt)
+	}
+	if st.LastVerifyTrigger != "run-0" {
+		t.Errorf("lastVerifyTrigger = %q, want run-0 preserved (consumed annotation must not re-fire)", st.LastVerifyTrigger)
+	}
+}
+
+// TestVerifyConfigErrorPreservesHistory covers the deterministic config-error
+// status path (createCheckJob resolve failure): like the invalid-spec path,
+// it must merge with the prior status rather than replace it.
+func TestVerifyConfigErrorPreservesHistory(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	// The verify-now annotation forces the check attempt past the interval
+	// throttle so the resolve/config-error path is exercised.
+	app := newVerifyApp("actions-runners", "rev-bot", "review",
+		map[string]any{"enabled": true, "interval": "24h"},
+		map[string]string{VerifyNowAnnotation: "run-1"})
+	_ = unstructured.SetNestedMap(app.Object,
+		map[string]any{"configMapName": "missing-ids"},
+		"spec", "installationIdRef")
+	delete(app.Object["spec"].(map[string]any), "installationId")
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, now)
+	seedVerifyPriorStatus(t, cl, "actions-runners", "rev-bot")
+
+	res, err := r.Reconcile(context.Background(), verifyTestRequest("actions-runners", "rev-bot"))
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.IsZero() {
+		t.Errorf("config errors must not requeue, got %+v", res)
+	}
+
+	st := getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+	if st.Phase != "Error" {
+		t.Fatalf("phase = %q, want Error", st.Phase)
+	}
+	if st.Slug != "rev-bot" {
+		t.Errorf("config error wiped prior history: slug = %q, want rev-bot preserved", st.Slug)
+	}
+	if st.LastVerifiedAt != "2026-12-18T11:00:00Z" {
+		t.Errorf("lastVerifiedAt = %q, want the prior value preserved (interval backoff clock)", st.LastVerifiedAt)
+	}
+	if st.LastVerifyTrigger != "run-0" {
+		t.Errorf("lastVerifyTrigger = %q, want run-0 preserved (consumed annotation must not re-fire)", st.LastVerifyTrigger)
+	}
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("no Job may be created on config errors, got %d", len(jobs.Items))
+	}
+}
+
+// TestVerifyErrorReportPreservesHistory covers the report-error path
+// (rep.Error set, e.g. GitHub 5xx/404): the Error status must keep the last
+// known-good slug/permissions/selection/suspended/excess/missing snapshot
+// instead of zeroing it.
+func TestVerifyErrorReportPreservesHistory(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	app := newVerifyApp("actions-runners", "rev-bot", "review",
+		map[string]any{"enabled": true, "interval": "24h"},
+		map[string]string{VerifyNowAnnotation: "run-1"})
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, now)
+	req := verifyTestRequest("actions-runners", "rev-bot")
+
+	appObj := &unstructured.Unstructured{}
+	appObj.SetGroupVersionKind(GitHubAppGVK)
+	if err := cl.Get(context.Background(), req.NamespacedName, appObj); err != nil {
+		t.Fatal(err)
+	}
+	appObj.Object["status"] = map[string]any{
+		"phase":               "Ready",
+		"slug":                "rev-bot",
+		"repositorySelection": "selected",
+		"permissions":         map[string]any{"issues": "read"},
+		"lastVerifiedAt":      "2026-12-18T11:00:00Z",
+		"lastVerifyTrigger":   "run-0",
+	}
+	if err := cl.Status().Update(context.Background(), appObj); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (launch): %v", err)
+	}
+	completeVerifyJob(t, cl, "actions-runners", "rev-bot",
+		`{"error":"github api returned HTTP 500","checkedAt":"2026-12-18T12:00:05Z"}`)
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (fold error report): %v", err)
+	}
+
+	st := getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+	if st.Phase != "Error" {
+		t.Fatalf("phase = %q, want Error", st.Phase)
+	}
+	if st.Message != "github api returned HTTP 500" {
+		t.Errorf("message = %q, want the report error", st.Message)
+	}
+	if st.Slug != "rev-bot" || st.RepositorySelection != "selected" {
+		t.Errorf("error report wiped the last known-good snapshot: %+v", st)
+	}
+	if st.Permissions["issues"] != "read" {
+		t.Errorf("permissions = %v, want the prior issues:read preserved", st.Permissions)
+	}
+	if st.LastVerifyTrigger != "run-1" {
+		t.Errorf("lastVerifyTrigger = %q, want run-1 (the launch-time trigger must be consumed)", st.LastVerifyTrigger)
+	}
+}
+
+// TestVerifyResolveTrimsIDs covers the ID-resolution trimming: ConfigMap
+// values from --from-file almost always carry a trailing newline, and must
+// be trimmed before they are embedded in the Job args; blank-after-trim
+// values are a config error, not an empty argument.
+func TestVerifyResolveTrimsIDs(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+	t.Run("trims ConfigMap values", func(t *testing.T) {
+		app := newVerifyApp("actions-runners", "rev-bot", "review",
+			map[string]any{"enabled": true}, nil)
+		_ = unstructured.SetNestedMap(app.Object,
+			map[string]any{"configMapName": "rev-bot-ids"},
+			"spec", "appIdRef")
+		delete(app.Object["spec"].(map[string]any), "appId")
+		_ = unstructured.SetNestedMap(app.Object,
+			map[string]any{"configMapName": "rev-bot-ids"},
+			"spec", "installationIdRef")
+		delete(app.Object["spec"].(map[string]any), "installationId")
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "rev-bot-ids", Namespace: "actions-runners"},
+			Data:       map[string]string{"github_app_id": "11111\n", "github_app_installation_id": "67890\n"},
+		}
+		cl := newVerifyFakeClient(app, cm)
+		r := newVerifyTestReconciler(cl, now)
+		if _, err := r.Reconcile(context.Background(), verifyTestRequest("actions-runners", "rev-bot")); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		jobs := &batchv1.JobList{}
+		if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+			t.Fatal(err)
+		}
+		if len(jobs.Items) != 1 {
+			t.Fatalf("expected 1 check Job, got %d", len(jobs.Items))
+		}
+		args := map[string]string{}
+		for i := 0; i+1 < len(jobs.Items[0].Spec.Template.Spec.Containers[0].Args); i += 2 {
+			a := jobs.Items[0].Spec.Template.Spec.Containers[0].Args
+			args[a[i]] = a[i+1]
+		}
+		if args["--app-id"] != "11111" {
+			t.Errorf("--app-id = %q, want the trimmed value 11111", args["--app-id"])
+		}
+		if args["--installation-id"] != "67890" {
+			t.Errorf("--installation-id = %q, want the trimmed value 67890", args["--installation-id"])
+		}
+	})
+
+	t.Run("blank-after-trim ConfigMap value is a config error", func(t *testing.T) {
+		app := newVerifyApp("actions-runners", "rev-bot", "review",
+			map[string]any{"enabled": true}, nil)
+		_ = unstructured.SetNestedMap(app.Object,
+			map[string]any{"configMapName": "rev-bot-ids"},
+			"spec", "installationIdRef")
+		delete(app.Object["spec"].(map[string]any), "installationId")
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "rev-bot-ids", Namespace: "actions-runners"},
+			Data:       map[string]string{"github_app_installation_id": "   \n"},
+		}
+		cl := newVerifyFakeClient(app, cm)
+		r := newVerifyTestReconciler(cl, now)
+		if _, err := r.Reconcile(context.Background(), verifyTestRequest("actions-runners", "rev-bot")); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		st := getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+		if st.Phase != "Error" || !strings.Contains(st.Message, "is blank") {
+			t.Fatalf("phase = %q message = %q, want Error/is blank", st.Phase, st.Message)
+		}
+	})
+
+	t.Run("trims literal IDs", func(t *testing.T) {
+		app := newVerifyApp("actions-runners", "rev-bot", "review",
+			map[string]any{"enabled": true}, nil)
+		_ = unstructured.SetNestedField(app.Object, " 11111\n", "spec", "appId")
+		cl := newVerifyFakeClient(app)
+		r := newVerifyTestReconciler(cl, now)
+		if _, err := r.Reconcile(context.Background(), verifyTestRequest("actions-runners", "rev-bot")); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		jobs := &batchv1.JobList{}
+		if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+			t.Fatal(err)
+		}
+		if len(jobs.Items) != 1 {
+			t.Fatalf("expected 1 check Job, got %d", len(jobs.Items))
+		}
+		args := map[string]string{}
+		for i := 0; i+1 < len(jobs.Items[0].Spec.Template.Spec.Containers[0].Args); i += 2 {
+			a := jobs.Items[0].Spec.Template.Spec.Containers[0].Args
+			args[a[i]] = a[i+1]
+		}
+		if args["--app-id"] != "11111" {
+			t.Errorf("--app-id = %q, want the trimmed literal 11111", args["--app-id"])
+		}
+	})
 }
 
 // TestVerifyStaleJobDoesNotSwallowAnnotation covers the finished-but-not-yet-

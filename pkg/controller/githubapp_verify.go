@@ -136,11 +136,18 @@ func (r *GitHubAppVerifyReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	if err := app.Validate(); err != nil {
 		logger.Info("invalid AgenticRunnerGitHubApp spec", "gitHubApp", req.NamespacedName, "error", err)
-		_ = r.updateStatus(ctx, appObj, v1alpha1.AgenticRunnerGitHubAppStatus{
-			Phase:              v1alpha1.GitHubAppPhaseError,
-			ObservedGeneration: appObj.GetGeneration(),
-			Message:            err.Error(),
-		})
+		// Merge with the existing status (like foldFailure): a bare status
+		// here would wipe slug/permissions history, lastVerifiedAt (defeating
+		// the interval backoff) and lastVerifyTrigger (re-firing a consumed
+		// verify-now annotation).
+		st := v1alpha1.AgenticRunnerGitHubAppStatus{}
+		if app.Status != nil {
+			st = *app.Status
+		}
+		st.Phase = v1alpha1.GitHubAppPhaseError
+		st.ObservedGeneration = appObj.GetGeneration()
+		st.Message = err.Error()
+		_ = r.updateStatus(ctx, appObj, st)
 		return ctrl.Result{}, nil
 	}
 
@@ -328,6 +335,18 @@ func (r *GitHubAppVerifyReconciler) evaluateReport(appObj *unstructured.Unstruct
 	}
 	if app.Status != nil {
 		st.LastVerifyTrigger = app.Status.LastVerifyTrigger
+		if strings.TrimSpace(rep.Error) != "" {
+			// Error report (e.g. GitHub 5xx/404): keep the last known-good
+			// verification details instead of zeroing them — the check merely
+			// failed transiently, so the prior permission picture stands until
+			// the next successful report replaces it (same as foldFailure).
+			st.Slug = app.Status.Slug
+			st.Permissions = app.Status.Permissions
+			st.RepositorySelection = app.Status.RepositorySelection
+			st.Suspended = app.Status.Suspended
+			st.ExcessPermissions = app.Status.ExcessPermissions
+			st.MissingPermissions = app.Status.MissingPermissions
+		}
 	}
 	if trigger != "" {
 		st.LastVerifyTrigger = trigger
@@ -460,11 +479,18 @@ func (r *GitHubAppVerifyReconciler) createCheckJob(ctx context.Context, appObj *
 	// apiserver transport failures wrapped in the same messages) propagates
 	// for a normal rate-limited retry.
 	if isConfigError(err) {
-		_ = r.updateStatus(ctx, appObj, v1alpha1.AgenticRunnerGitHubAppStatus{
-			Phase:              v1alpha1.GitHubAppPhaseError,
-			ObservedGeneration: appObj.GetGeneration(),
-			Message:            err.Error(),
-		})
+		// Merge with the existing status (like foldFailure): replacing the
+		// whole status would wipe slug/permissions history, lastVerifiedAt
+		// (defeating the interval backoff) and lastVerifyTrigger (re-firing a
+		// consumed verify-now annotation).
+		st := v1alpha1.AgenticRunnerGitHubAppStatus{}
+		if app.Status != nil {
+			st = *app.Status
+		}
+		st.Phase = v1alpha1.GitHubAppPhaseError
+		st.ObservedGeneration = appObj.GetGeneration()
+		st.Message = err.Error()
+		_ = r.updateStatus(ctx, appObj, st)
 		return nil
 	}
 	return err
@@ -523,7 +549,9 @@ func (r *GitHubAppVerifyReconciler) createJobObject(ctx context.Context, appObj 
 
 	// Optional ConfigMap refs from the CR spec: mounted read-only alongside
 	// the single Secret volume (their data is ConfigMap-class, so it may also
-	// be resolved into --app-id/--installation-id args).
+	// be resolved into --app-id/--installation-id args). The mounts are kept
+	// intentionally so the resolved inputs can be inspected inside the
+	// ephemeral check pod; nothing in cmd/github-app-check reads these files.
 	cfgRefs := []*v1alpha1.ConfigMapKeyRef{app.Spec.AppIDRef, app.Spec.InstallationIDRef, app.Spec.ClientIDRef}
 	seen := map[string]bool{}
 	var cfgIdx int
@@ -636,8 +664,11 @@ func verifyJobName(crName string) string {
 // names). ConfigMap data is ConfigMap-class (not Secret-class), so it may be
 // passed through Job args; the PEM key is only ever mounted as a file.
 func (r *GitHubAppVerifyReconciler) resolveGitHubAppID(ctx context.Context, ns, literal string, ref *v1alpha1.ConfigMapKeyRef, defaultKey, field string) (string, error) {
-	if strings.TrimSpace(literal) != "" {
-		return literal, nil
+	// Trim: stray whitespace in a literal would pass Validate's blank check
+	// but be embedded verbatim in the Job args, where github-app-check
+	// rejects it (e.g. --installation-id must match ^[0-9]+$).
+	if v := strings.TrimSpace(literal); v != "" {
+		return v, nil
 	}
 	if ref != nil && ref.ConfigMapName != "" {
 		cm := &corev1.ConfigMap{}
@@ -657,7 +688,14 @@ func (r *GitHubAppVerifyReconciler) resolveGitHubAppID(ctx context.Context, ns, 
 		if !ok {
 			return "", newConfigErrorf("ConfigMap %s/%s has no key %q for %s", ns, ref.ConfigMapName, key, field)
 		}
-		return v, nil
+		// Trim: ConfigMap data from --from-file almost always carries a
+		// trailing newline; untrimmed values fail github-app-check's
+		// ^[0-9]+$ id patterns on every run.
+		value := strings.TrimSpace(v)
+		if value == "" {
+			return "", newConfigErrorf("ConfigMap %s/%s key %q for %s is blank", ns, ref.ConfigMapName, key, field)
+		}
+		return value, nil
 	}
 	return "", newConfigErrorf("%s is required (literal or ConfigMap ref)", field)
 }
