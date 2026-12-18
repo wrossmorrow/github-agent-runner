@@ -147,7 +147,9 @@ metadata:
   labels:
     {{- include "agentrunner-controller.labels" . | nindent 4 }}
 rules:
-  - apiGroups: ["rbac.authorization.k8s.io"]
+  # ServiceAccounts are core-group resources (apiGroups: [""]); the
+  # rbac.authorization.k8s.io group holds only roles/rolebindings/clusterroles.
+  - apiGroups: [""]
     resources: ["serviceaccounts"]
     resourceNames:
       - {{ include "agentrunner-controller.rbacDelegatorName" . }}

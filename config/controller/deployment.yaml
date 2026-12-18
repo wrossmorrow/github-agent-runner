@@ -136,7 +136,8 @@ kind: ClusterRole
 metadata:
   name: agentrunner-controller-rbac-impersonator
 rules:
-  - apiGroups: ["rbac.authorization.k8s.io"]
+  # ServiceAccounts are core-group resources (apiGroups: [""]).
+  - apiGroups: [""]
     resources: ["serviceaccounts"]
     resourceNames:
       - agentrunner-controller-rbac-delegator
