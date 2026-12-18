@@ -15,9 +15,17 @@
 // JWT, or the Authorization header.
 //
 // Exit code is 0 on both success and reported failure: the JSON payload in
-// --out is the report, and the termination message is the transport. A
-// non-zero exit only happens for configuration errors or when the report
-// itself cannot be written.
+// --out is the report, and the termination message is the transport. Every
+// failure mode — including configuration problems like a missing --app-id or
+// an unreadable key file — is folded into the report payload and still
+// exits 0; only a failure to write the report itself exits non-zero.
+//
+// Note on the default --out: /dev/termination-log is bind-mounted by the
+// kubelet rather than delivered as a projected volume, so fsGroup does not
+// relax its ownership and the file may not be writable by a non-root
+// (e.g. uid 1000) container. Deployments running this binary as non-root
+// should confirm the termination-log file is writable or pass an explicit
+// --out.
 package main
 
 import (
@@ -31,6 +39,7 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"regexp"
@@ -47,6 +56,13 @@ const (
 	// the termination message budget is small, so oversized payloads are
 	// truncated safely rather than rejected.
 	maxPayloadBytes = 4096
+
+	// maxResponseBytes bounds the API response body decoded into memory.
+	// The valid installation object is far smaller; anything past this cap
+	// fails the decode and lands in the normal error-report path instead of
+	// growing memory unboundedly (defense in depth for a misconfigured or
+	// hostile --api-url).
+	maxResponseBytes = 1 << 20
 )
 
 // installationIDPattern guards the URL path segment derived from the
@@ -81,21 +97,24 @@ func main() {
 
 // report is the compact JSON payload written to --out. Exactly one shape is
 // emitted: success fields (slug/permissions/repositorySelection/suspended)
-// or the error field, always with checkedAt.
+// or the error field, always with checkedAt. Suspended is a pointer with
+// omitempty so failure payloads never assert "not suspended" for a check
+// that never contacted GitHub; consumers must treat a missing suspended as
+// "unknown" and check error first.
 type report struct {
 	Slug                string          `json:"slug,omitempty"`
 	Permissions         json.RawMessage `json:"permissions,omitempty"`
 	RepositorySelection string          `json:"repositorySelection,omitempty"`
-	Suspended           bool            `json:"suspended"`
+	Suspended           *bool           `json:"suspended,omitempty"`
 	Error               string          `json:"error,omitempty"`
 	CheckedAt           string          `json:"checkedAt"`
 }
 
 // check performs the verification and always writes a report to opts.out
-// (success or failure payload). It returns an error only for configuration
-// problems or when the report itself cannot be written; a reported failure
-// (bad key, HTTP error, transport error) is written as the payload and exits
-// successfully.
+// (success or failure payload). Every failure — configuration problems
+// (bad flags, unreadable key file) as well as HTTP/transport failures — is
+// written as the payload and exits 0; it returns an error only when the
+// report itself cannot be written.
 func check(opts options) error {
 	rep, err := verify(opts)
 	if err != nil {
@@ -168,7 +187,7 @@ func verify(opts options) (report, error) {
 	}
 
 	var ir installationResponse
-	if err := json.NewDecoder(resp.Body).Decode(&ir); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&ir); err != nil {
 		return report{}, fmt.Errorf("decoding github api response: %w", err)
 	}
 
@@ -181,7 +200,7 @@ func verify(opts options) (report, error) {
 		Slug:                ir.Slug,
 		Permissions:         ir.Permissions,
 		RepositorySelection: ir.RepositorySelection,
-		Suspended:           suspended,
+		Suspended:           &suspended,
 		CheckedAt:           time.Now().UTC().Format(time.RFC3339),
 	}, nil
 }

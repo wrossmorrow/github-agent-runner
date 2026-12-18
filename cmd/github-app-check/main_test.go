@@ -131,7 +131,10 @@ func TestCheckValidInstallation(t *testing.T) {
 	if rep.RepositorySelection != "selected" {
 		t.Errorf("repositorySelection = %q, want selected", rep.RepositorySelection)
 	}
-	if rep.Suspended {
+	if rep.Suspended == nil {
+		t.Fatal("suspended = nil on success payload, want explicit bool")
+	}
+	if *rep.Suspended {
 		t.Error("suspended = true, want false")
 	}
 	if rep.Error != "" {
@@ -203,8 +206,8 @@ func TestCheckSuspended(t *testing.T) {
 			}))
 			defer srv.Close()
 			rep := runCheck(t, srv.URL, keyPath)
-			if !rep.Suspended {
-				t.Errorf("suspended = false, want true")
+			if rep.Suspended == nil || !*rep.Suspended {
+				t.Errorf("suspended = %v, want true", rep.Suspended)
 			}
 		})
 	}
@@ -244,6 +247,15 @@ func TestCheckHTTPErrorStatuses(t *testing.T) {
 			}
 			if rep.Slug != "" || rep.Permissions != nil {
 				t.Errorf("failure payload carries success fields: %s", data)
+			}
+			// Failure payloads must not assert suspended at all: a check
+			// that never contacted GitHub cannot claim the installation is
+			// not suspended.
+			if rep.Suspended != nil {
+				t.Errorf("failure payload asserts suspended=%v, want field omitted", *rep.Suspended)
+			}
+			if strings.Contains(string(data), `"suspended"`) {
+				t.Errorf("failure payload serializes a suspended key: %s", data)
 			}
 			if rep.CheckedAt == "" {
 				t.Errorf("checkedAt is empty")
@@ -334,6 +346,48 @@ func TestCheckOversizedPermissions(t *testing.T) {
 	var generic map[string]json.RawMessage
 	if err := json.Unmarshal(data, &generic); err != nil {
 		t.Fatalf("report is not valid JSON (%q): %v", data, err)
+	}
+}
+
+func TestCheckOversizedResponseBody(t *testing.T) {
+	_, keyPath := generateTestKey(t)
+	// A syntactically valid but enormous JSON value (a string far past the
+	// decode cap). With the LimitReader in place the decode fails mid-value
+	// and lands in the normal error-report path instead of buffering the
+	// whole body in memory.
+	body := `{"slug": "acme-runner", "repository_selection": "all", "permissions": {"metadata": "read"}, "padding": "` +
+		strings.Repeat("a", maxResponseBytes) + `"}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	out := writeOut(t)
+	opts := options{
+		privateKeyFile: keyPath,
+		appID:          "12345",
+		installationID: "6789",
+		apiURL:         srv.URL,
+		out:            out,
+		timeout:        10 * time.Second,
+	}
+	if err := check(opts); err != nil {
+		t.Fatalf("check returned %v, want nil (oversized body is a reported failure)", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("reading report: %v", err)
+	}
+	rep := mustDecodeReport(t, data)
+	if rep.Error == "" {
+		t.Errorf("oversized response should produce an error payload: %s", data)
+	}
+	if !strings.Contains(rep.Error, "decoding github api response") {
+		t.Errorf("error = %q, want decode failure", rep.Error)
+	}
+	if rep.Suspended != nil {
+		t.Errorf("failure payload asserts suspended=%v, want field omitted", *rep.Suspended)
 	}
 }
 
