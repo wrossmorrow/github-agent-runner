@@ -137,13 +137,18 @@ subjects:
     namespace: {{ .Release.Namespace }}
 ---
 # Impersonation grant: the controller ServiceAccount may impersonate ONLY the
-# delegator ServiceAccount (resourceNames-scoped). Created by the chart
-# installer, so the escalation check is satisfied at install time by the admin
-# identity that applies this manifest.
+# delegator ServiceAccount (resourceNames-scoped). ServiceAccounts are a
+# namespaced resource, and Kubernetes permits granting `impersonate` on one
+# from a namespace-scoped Role in that resource's namespace with resourceNames
+# still working — so the grant stays inside the chart's own namespace boundary
+# (issue #433) instead of being cluster-wide. Created by the chart installer,
+# so the escalation check is satisfied at install time by the admin identity
+# that applies this manifest.
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
-  name: {{ include "agentrunner-controller.rbacImpersonatorClusterRoleName" . }}
+  name: {{ include "agentrunner-controller.rbacImpersonatorName" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "agentrunner-controller.labels" . | nindent 4 }}
 rules:
@@ -156,15 +161,16 @@ rules:
     verbs: ["impersonate"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
-  name: {{ include "agentrunner-controller.rbacImpersonatorClusterRoleName" . }}
+  name: {{ include "agentrunner-controller.rbacImpersonatorName" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "agentrunner-controller.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: {{ include "agentrunner-controller.rbacImpersonatorClusterRoleName" . }}
+  kind: Role
+  name: {{ include "agentrunner-controller.rbacImpersonatorName" . }}
 subjects:
   - kind: ServiceAccount
     name: {{ include "agentrunner-controller.serviceAccountName" . }}

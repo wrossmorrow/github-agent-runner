@@ -55,6 +55,13 @@ the arc-manager Role's verbs, which the controller ServiceAccount must never hol
 {{- printf "%s-rbac-delegator" (include "agentrunner-controller.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{- define "agentrunner-controller.rbacImpersonatorClusterRoleName" -}}
+{{- /*
+Impersonation grant (issue #433): namespace-scoped Role/RoleBinding in the
+controller's own namespace — the delegator ServiceAccount always lives there,
+and `impersonate` on a namespaced resource can be granted from a Role in that
+resource's namespace with resourceNames still working. The name is unchanged
+from the ClusterRole era, so a helm upgrade only churns the object kinds once.
+*/ -}}
+{{- define "agentrunner-controller.rbacImpersonatorName" -}}
 {{- printf "%s-rbac-impersonator" (include "agentrunner-controller.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
