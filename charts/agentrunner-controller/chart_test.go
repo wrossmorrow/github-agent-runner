@@ -302,3 +302,57 @@ func TestRBACDelegatorInstall(t *testing.T) {
 		t.Error("explicit rbac.delegatorServiceAccountName must flow into the --rbac-impersonate-as arg")
 	}
 }
+
+// TestRBACDelegatorArgBYO validates the BYO-RBAC escape hatch (review of #428):
+// with rbac.create=false the chart installs no RBAC objects, but it still
+// renders --rbac-impersonate-as. Without the arg the controller applies the
+// arc-manager Role as itself and fails the privilege-escalation check (the
+// v0.12.0 regression), so operators hand-wiring the delegator objects via
+// rbac.create=false must still get the flag.
+func TestRBACDelegatorArgBYO(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+
+	// Default derived delegator name.
+	out := runHelm(t, "template", "test-release", chartDir, "--namespace", "agentrunner-system",
+		"--set", "rbac.create=false")
+	want := "--rbac-impersonate-as=system:serviceaccount:agentrunner-system:" +
+		"test-release-agentrunner-controller-rbac-delegator"
+	var found bool
+	for _, a := range renderedManagerArgs(t, "--set", "rbac.create=false") {
+		if a == want {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("rbac.create=false must still render %q (BYO-RBAC installs hand-wire the delegator objects)", want)
+	}
+
+	// No chart RBAC objects are installed in BYO mode.
+	docs := renderedDocs(t, out)
+	for _, doc := range docs {
+		if doc["kind"] != "ClusterRole" && doc["kind"] != "ClusterRoleBinding" && doc["kind"] != "ServiceAccount" {
+			continue
+		}
+		meta, _ := doc["metadata"].(map[string]any)
+		name, _ := meta["name"].(string)
+		// The controller's own ServiceAccount is gated on serviceAccount.create
+		// (unrelated, defaults true), so only cluster-scoped RBAC objects and the
+		// delegator ServiceAccount count here.
+		if strings.Contains(name, "rbac-delegator") || strings.Contains(name, "rbac-impersonator") ||
+			((doc["kind"] == "ClusterRole" || doc["kind"] == "ClusterRoleBinding") &&
+				name == "test-release-agentrunner-controller") {
+			t.Errorf("rbac.create=false must not render %s/%s", doc["kind"], name)
+		}
+	}
+
+	// An explicit rbac.delegatorServiceAccountName pins the flag even in BYO mode.
+	for _, a := range renderedManagerArgs(t, "--set", "rbac.create=false",
+		"--set", "rbac.delegatorServiceAccountName=byo-delegator") {
+		if a == "--rbac-impersonate-as=system:serviceaccount:agentrunner-system:byo-delegator" {
+			return
+		}
+	}
+	t.Error("rbac.create=false + explicit rbac.delegatorServiceAccountName must flow into the --rbac-impersonate-as arg")
+}
