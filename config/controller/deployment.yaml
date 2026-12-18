@@ -130,11 +130,15 @@ subjects:
     namespace: agentrunner-system
 ---
 # Impersonation grant: the controller ServiceAccount may impersonate ONLY the
-# delegator ServiceAccount (resourceNames-scoped).
+# delegator ServiceAccount (resourceNames-scoped). Namespaced Role/RoleBinding
+# in the controller namespace (issue #433): the delegator SA always lives
+# there, and `impersonate` on a namespaced resource can be granted from a Role
+# in that resource's namespace with resourceNames still working.
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
   name: agentrunner-controller-rbac-impersonator
+  namespace: agentrunner-system
 rules:
   # ServiceAccounts are core-group resources (apiGroups: [""]).
   - apiGroups: [""]
@@ -144,12 +148,13 @@ rules:
     verbs: ["impersonate"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
   name: agentrunner-controller-rbac-impersonator
+  namespace: agentrunner-system
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
+  kind: Role
   name: agentrunner-controller-rbac-impersonator
 subjects:
   - kind: ServiceAccount

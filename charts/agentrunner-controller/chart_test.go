@@ -244,8 +244,18 @@ func TestRBACDelegatorInstall(t *testing.T) {
 		t.Fatalf("unexpected delegator ClusterRoleBinding roleRef: %#v", binding["roleRef"])
 	}
 
-	// Impersonate grant is resourceNames-scoped to the delegator SA only.
-	imp := namedDoc(t, docs, "ClusterRole", impersonator)
+	// Impersonate grant is a namespace-scoped Role (issue #433), bound by a
+	// RoleBinding in the chart namespace, and resourceNames-scoped to the
+	// delegator SA only.
+	imp := namedDoc(t, docs, "Role", impersonator)
+	if ns, _ := imp["metadata"].(map[string]any)["namespace"].(string); ns != "agentrunner-system" {
+		t.Fatalf("impersonator Role must live in the chart namespace, got %q", ns)
+	}
+	impBinding := namedDoc(t, docs, "RoleBinding", impersonator)
+	impRoleRef, _ := impBinding["roleRef"].(map[string]any)
+	if impRoleRef["name"] != impersonator || impRoleRef["kind"] != "Role" {
+		t.Fatalf("unexpected impersonator RoleBinding roleRef: %#v", impBinding["roleRef"])
+	}
 	rawImp, err := yaml.Marshal(imp["rules"])
 	if err != nil {
 		t.Fatalf("marshal impersonator rules: %v", err)
@@ -263,6 +273,13 @@ func TestRBACDelegatorInstall(t *testing.T) {
 		!reflect.DeepEqual(impRules[0].ResourceNames, []string{delegator}) ||
 		!reflect.DeepEqual(impRules[0].Verbs, []string{"impersonate"}) {
 		t.Fatalf("impersonate grant must be on the core-group (apiGroups [\"\"]) and scoped to exactly %q: %+v", delegator, impRules)
+	}
+	for _, doc := range docs {
+		if doc["kind"] == "ClusterRole" {
+			if meta, _ := doc["metadata"].(map[string]any); meta != nil && meta["name"] == impersonator {
+				t.Error("the impersonator grant must be a namespaced Role, not a ClusterRole (issue #433)")
+			}
+		}
 	}
 
 	// Deployment arg names the same ServiceAccount.
@@ -282,7 +299,7 @@ func TestRBACDelegatorInstall(t *testing.T) {
 		"--set", "rbac.delegatorServiceAccountName=pinned-delegator")
 	custom := renderedDocs(t, outCustom)
 	namedDoc(t, custom, "ServiceAccount", "pinned-delegator")
-	customImp := namedDoc(t, custom, "ClusterRole", impersonator)
+	customImp := namedDoc(t, custom, "Role", impersonator)
 	rawCustom, _ := yaml.Marshal(customImp["rules"])
 	var customRules []struct {
 		ResourceNames []string `json:"resourceNames"`
@@ -333,14 +350,17 @@ func TestRBACDelegatorArgBYO(t *testing.T) {
 	// No chart RBAC objects are installed in BYO mode.
 	docs := renderedDocs(t, out)
 	for _, doc := range docs {
-		if doc["kind"] != "ClusterRole" && doc["kind"] != "ClusterRoleBinding" && doc["kind"] != "ServiceAccount" {
+		switch doc["kind"] {
+		case "ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding", "ServiceAccount":
+		default:
 			continue
 		}
 		meta, _ := doc["metadata"].(map[string]any)
 		name, _ := meta["name"].(string)
 		// The controller's own ServiceAccount is gated on serviceAccount.create
-		// (unrelated, defaults true), so only cluster-scoped RBAC objects and the
-		// delegator ServiceAccount count here.
+		// (unrelated, defaults true), so only cluster- and namespace-scoped RBAC
+		// objects and the delegator ServiceAccount count here (the impersonator
+		// grant is a namespace-scoped Role/RoleBinding since issue #433).
 		if strings.Contains(name, "rbac-delegator") || strings.Contains(name, "rbac-impersonator") ||
 			((doc["kind"] == "ClusterRole" || doc["kind"] == "ClusterRoleBinding") &&
 				name == "test-release-agentrunner-controller") {

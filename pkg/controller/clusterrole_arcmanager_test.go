@@ -60,7 +60,9 @@ const (
 	// name (and therefore the impersonator resourceNames entry) resolves through.
 	chartDelegatorNameClamp = "agentrunner-controller.rbacDelegatorName"
 	chartDelegatorCRClamp   = "agentrunner-controller.rbacDelegatorClusterRoleName"
-	chartImpersonatorClamp  = "agentrunner-controller.rbacImpersonatorClusterRoleName"
+	// The impersonator grant is a namespace-scoped Role/RoleBinding (issue #433);
+	// the helper keeps the ClusterRole-era name.
+	chartImpersonatorClamp = "agentrunner-controller.rbacImpersonatorName"
 )
 
 // devManifestDocs splits config/controller/deployment.yaml into documents.
@@ -135,39 +137,73 @@ func sanitizeChartDoc(doc string) string {
 // unrendered name.
 func clusterRoleNamed(t *testing.T, docs []string, source string, match func(name string) bool) []arcRule {
 	t.Helper()
+	return kindNamed(t, docs, source, "ClusterRole", match)
+}
+
+// roleNamed is the kind-aware sibling of clusterRoleNamed: it selects namespaced
+// Role documents instead (the impersonator grant became a Role in issue #433).
+func roleNamed(t *testing.T, docs []string, source string, match func(name string) bool) []arcRule {
+	t.Helper()
+	return kindNamed(t, docs, source, "Role", match)
+}
+
+// kindNamed parses the document of the given kind (ClusterRole or Role) whose
+// metadata.name matches predicate, returning its rules.
+func kindNamed(t *testing.T, docs []string, source, kind string, match func(name string) bool) []arcRule {
+	t.Helper()
+	kindMarker := "kind: " + kind + "\n"
 	for _, doc := range docs {
-		if !strings.Contains(doc, "kind: ClusterRole\n") {
+		if !strings.Contains(doc, kindMarker) {
 			continue
 		}
 		var cr arcClusterRole
 		if err := yaml.Unmarshal([]byte(doc), &cr); err != nil {
-			t.Fatalf("parse %s ClusterRole doc: %v", source, err)
+			t.Fatalf("parse %s %s doc: %v", source, kind, err)
 		}
-		if cr.Kind != "ClusterRole" {
+		if cr.Kind != kind {
 			continue
 		}
 		if match(cr.Metadata.Name) {
 			if len(cr.Rules) == 0 {
-				t.Fatalf("%s: ClusterRole %q has no rules", source, cr.Metadata.Name)
+				t.Fatalf("%s: %s %q has no rules", source, kind, cr.Metadata.Name)
 			}
 			return cr.Rules
 		}
 	}
-	t.Fatalf("%s: no ClusterRole matched; objects: %v", source, clusterRoleNames(docs))
+	t.Fatalf("%s: no %s matched; objects: %v", source, kind, namesOfKind(docs, kind))
 	return nil
 }
 
-func clusterRoleNames(docs []string) []string {
-	var names []string
+// hasKindNamed reports whether any document of the given kind has a name
+// matching predicate.
+func hasKindNamed(docs []string, kind string, match func(name string) bool) bool {
+	kindMarker := "kind: " + kind + "\n"
 	for _, doc := range docs {
-		if !strings.Contains(doc, "kind: ClusterRole\n") {
+		if !strings.Contains(doc, kindMarker) {
 			continue
 		}
 		var cr arcClusterRole
 		if err := yaml.Unmarshal([]byte(doc), &cr); err != nil {
 			continue
 		}
-		names = append(names, cr.Metadata.Name)
+		if cr.Kind == kind && match(cr.Metadata.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// namesOfKind returns the metadata.name of every document of the given kind.
+func namesOfKind(docs []string, kind string) []string {
+	var names []string
+	for _, doc := range docs {
+		var cr arcClusterRole
+		if err := yaml.Unmarshal([]byte(doc), &cr); err != nil {
+			continue
+		}
+		if cr.Kind == kind {
+			names = append(names, cr.Metadata.Name)
+		}
 	}
 	return names
 }
@@ -343,9 +379,15 @@ func TestMainClusterRoleSecretsInvariantWithDelegator(t *testing.T) {
 			"Role must be applied through the RBAC delegator instead", grants)
 	}
 	assertImpersonateScopedToDelegator(t,
-		clusterRoleNamed(t, devDocs, "config/controller/deployment.yaml", func(name string) bool {
+		roleNamed(t, devDocs, "config/controller/deployment.yaml", func(name string) bool {
 			return name == devImpersonatorName
 		}), devDelegatorName, "config/controller/deployment.yaml")
+	// Issue #433: the impersonate grant must be namespace-scoped — a ClusterRole
+	// impersonator would widen the grant past the controller namespace.
+	if hasKindNamed(devDocs, "ClusterRole", func(name string) bool { return name == devImpersonatorName }) {
+		t.Fatalf("config/controller/deployment.yaml still carries a ClusterRole impersonator grant; " +
+			"it must be a namespace-scoped Role/RoleBinding (issue #433)")
+	}
 
 	// Chart: same checks against the templates. The main ClusterRole is the first
 	// rules block in rbac.yaml (same extraction as the egress/github-app tests).
@@ -360,7 +402,7 @@ func TestMainClusterRoleSecretsInvariantWithDelegator(t *testing.T) {
 		t.Fatalf("chart rbac.yaml: main ClusterRole grants %v verbs on secrets (issue #417 invariant)", grants)
 	}
 	assertImpersonateScopedToDelegator(t,
-		clusterRoleNamed(t, chartManifestDocs(t), "chart rbac.yaml", func(name string) bool {
+		roleNamed(t, chartManifestDocs(t), "chart rbac.yaml", func(name string) bool {
 			return strings.Contains(name, chartImpersonatorClamp)
 		}),
 		// The chart resolves the delegator ServiceAccount name through
@@ -369,6 +411,12 @@ func TestMainClusterRoleSecretsInvariantWithDelegator(t *testing.T) {
 		// and the --rbac-impersonate-as Deployment arg (asserted below), so the
 		// two cannot diverge.
 		chartDelegatorNameClamp, "chart rbac.yaml")
+	if hasKindNamed(chartManifestDocs(t), "ClusterRole", func(name string) bool {
+		return strings.Contains(name, chartImpersonatorClamp)
+	}) {
+		t.Fatalf("chart rbac.yaml still carries a ClusterRole impersonator grant; it must be a " +
+			"namespace-scoped Role/RoleBinding (issue #433)")
+	}
 }
 
 func assertImpersonateScopedToDelegator(t *testing.T, rules []arcRule, wantName, source string) {
@@ -429,7 +477,7 @@ func TestChartDeploymentImpersonatesDelegatorServiceAccount(t *testing.T) {
 	// The impersonator grant must scope the same helper expression, so the grant
 	// and the impersonated identity resolve to one ServiceAccount.
 	if !strings.Contains(chartTemplateData(t), `- {{ include "`+chartDelegatorNameClamp+`" . }}`) {
-		t.Fatalf("chart rbac.yaml impersonator ClusterRole must scope resourceNames to the "+
+		t.Fatalf("chart rbac.yaml impersonator Role must scope resourceNames to the "+
 			"%s helper (the delegator ServiceAccount name)", chartDelegatorNameClamp)
 	}
 }
