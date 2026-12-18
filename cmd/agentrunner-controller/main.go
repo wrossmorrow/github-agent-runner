@@ -8,7 +8,9 @@ import (
 	"os"
 	"strings"
 
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -45,6 +47,7 @@ func main() {
 		egressSinkAddress        string
 		egressSinkNamespace      string
 		ghBroker                 bool
+		rbacImpersonateAs        string
 	)
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "Address the metrics endpoint binds to.")
@@ -75,6 +78,7 @@ func main() {
 	flag.StringVar(&egressSinkAddress, "egress-sink-address", "", "host:port of the optional Envoy ALS (AccessLogService) egress sink (docs/notes/future-addons.md §3.4). Empty disables the sink (default off). Fail-open: Envoy drops ALS logs when the sink is unreachable; egress is never blocked by sink health.")
 	flag.StringVar(&egressSinkNamespace, "egress-sink-namespace", render.DefaultEgressSinkNamespace, "Namespace hosting the egress-sink, used for the NetworkPolicy sink egress rule. A namespace embedded in a cluster-scoped --egress-sink-address (<svc>.<ns>.svc) wins over this flag.")
 	flag.BoolVar(&ghBroker, "gh-broker", false, "Opt every rendered deployment into the EGR-15b GitHub broker rewiring (issue #352): the agent container's gh-token mount is dropped, the agent is pointed at the in-pod gh-broker loopback URL (AGENTRUNNER_GH_BROKER_URL), and GH_BROKER_MODE is wired into the github-auth sidecar. Off by default: broker-off renders stay byte-identical. Deployments can also opt in individually via spec.agent.githubBroker.")
+	flag.StringVar(&rbacImpersonateAs, "rbac-impersonate-as", "", "Identity to impersonate when applying the bundle's namespace-scoped Role/RoleBinding objects (issue #428), e.g. system:serviceaccount:<namespace>:<release>-rbac-delegator. The controller ServiceAccount must not hold secrets read verbs (issue #417), so it cannot itself grant the arc-manager Role's secrets [get list]; the chart installs the RBAC delegator ServiceAccount plus a resourceNames-scoped impersonate grant for it. Empty (default) keeps the single-identity behavior and every object is applied as the controller's own ServiceAccount.")
 
 	zapOpts := zap.Options{Development: true}
 	zapOpts.BindFlags(flag.CommandLine)
@@ -94,8 +98,22 @@ func main() {
 		os.Exit(1)
 	}
 
+	var rbacClient client.Client
+	if principal := strings.TrimSpace(rbacImpersonateAs); principal != "" {
+		rbacCfg := rest.CopyConfig(ctrl.GetConfigOrDie())
+		rbacCfg.Impersonate = rest.ImpersonationConfig{UserName: principal}
+		ru, err := client.New(rbacCfg, client.Options{})
+		if err != nil {
+			setupLog.Error(err, "unable to create RBAC delegator client", "impersonate", principal)
+			os.Exit(1)
+		}
+		rbacClient = ru
+		setupLog.Info("arc-manager RBAC objects will be applied as the RBAC delegator", "impersonate", principal)
+	}
+
 	reconciler := &controller.DeploymentReconciler{
 		Client:               mgr.GetClient(),
+		RBACClient:           rbacClient,
 		AutoDetectARCVersion: true,
 		RenderOptions: render.Options{
 			ARCVersion:                  arcVersion,

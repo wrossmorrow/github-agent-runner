@@ -37,6 +37,12 @@ spec:
           args:
             - --health-probe-bind-address={{ .Values.controller.healthProbeBindAddress }}
             - --metrics-bind-address={{ .Values.controller.metricsBindAddress }}
+            {{- if .Values.rbac.create }}
+            # The arc-manager Role/RoleBinding objects are applied as the RBAC
+            # delegator (issue #428); same ServiceAccount name the delegator
+            # templates create in rbac.yaml.
+            - --rbac-impersonate-as=system:serviceaccount:{{ .Release.Namespace }}:{{ include "agentrunner-controller.rbacDelegatorName" . }}
+            {{- end }}
             - --arc-controller-namespace={{ .Values.controller.arcControllerNamespace }}
             - --arc-controller-sa={{ .Values.controller.arcControllerServiceAccount }}
             - --github-auth-image={{ .Values.controller.githubAuthImage }}

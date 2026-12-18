@@ -3158,33 +3158,7 @@ func buildARCRBAC(dep *v1alpha1.AgenticRunnerDeployment, ns string, opts Options
 			"namespace": ns,
 			"labels":    labels,
 		},
-		"rules": []K8sObject{
-			{
-				"apiGroups": []string{""},
-				"resources": []string{"pods"},
-				"verbs":     []string{"create", "delete", "get"},
-			},
-			{
-				"apiGroups": []string{""},
-				"resources": []string{"pods/status"},
-				"verbs":     []string{"get"},
-			},
-			{
-				"apiGroups": []string{""},
-				"resources": []string{"secrets"},
-				"verbs":     []string{"create", "delete", "get", "list", "patch", "update"},
-			},
-			{
-				"apiGroups": []string{""},
-				"resources": []string{"serviceaccounts"},
-				"verbs":     []string{"create", "delete", "get", "patch", "update"},
-			},
-			{
-				"apiGroups": []string{"rbac.authorization.k8s.io"},
-				"resources": []string{"roles", "rolebindings"},
-				"verbs":     []string{"create", "delete", "get", "list", "patch", "update", "watch"},
-			},
-		},
+		"rules": arcManagerRoleRuleObjects(),
 	}
 
 	binding := K8sObject{
@@ -3210,6 +3184,57 @@ func buildARCRBAC(dep *v1alpha1.AgenticRunnerDeployment, ns string, opts Options
 	}
 
 	return role, binding
+}
+
+// PolicyRule mirrors one rbac.authorization.k8s.io/v1 PolicyRule: the shape
+// shared by the rendered arc-manager Role and the chart-installed RBAC
+// delegator ClusterRole.
+type PolicyRule struct {
+	APIGroups []string `json:"apiGroups,omitempty"`
+	Resources []string `json:"resources,omitempty"`
+	Verbs     []string `json:"verbs,omitempty"`
+}
+
+// ARCManagerRoleRules is the single source of truth for the RBAC rule set of
+// the per-deployment Role/<runnerScaleSetName>-arc-manager (and, by contract,
+// of the chart-installed <fullname>-rbac-delegator ClusterRole that the
+// controller impersonates when it applies that Role — issue #428).
+//
+// The verbs mirror upstream ARC v2's manager_role.yaml, which genuinely needs
+// secrets [create delete get list patch update] in the runner namespace to
+// manage per-runner token Secrets. The controller ClusterRole deliberately
+// holds no secrets read verbs (issue #417), so the controller cannot create or
+// update this Role itself: Kubernetes' privilege-escalation check rejects any
+// Role granting verbs its creator lacks. The chart therefore installs the
+// delegator identity holding exactly this rule set, and the controller applies
+// only Role/RoleBinding objects through it (--rbac-impersonate-as).
+//
+// pkg/controller/clusterrole_arcmanager_test.go is the drift gate: it fails if
+// this rule set grows a verb the delegator ClusterRole does not hold in either
+// manifest copy.
+func ARCManagerRoleRules() []PolicyRule {
+	return []PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"create", "delete", "get"}},
+		{APIGroups: []string{""}, Resources: []string{"pods/status"}, Verbs: []string{"get"}},
+		{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"create", "delete", "get", "list", "patch", "update"}},
+		{APIGroups: []string{""}, Resources: []string{"serviceaccounts"}, Verbs: []string{"create", "delete", "get", "patch", "update"}},
+		{APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"roles", "rolebindings"}, Verbs: []string{"create", "delete", "get", "list", "patch", "update", "watch"}},
+	}
+}
+
+// arcManagerRoleRuleObjects renders ARCManagerRoleRules as the []K8sObject rule
+// list embedded in the arc-manager Role manifest.
+func arcManagerRoleRuleObjects() []K8sObject {
+	rules := ARCManagerRoleRules()
+	out := make([]K8sObject, 0, len(rules))
+	for _, rule := range rules {
+		out = append(out, K8sObject{
+			"apiGroups": append([]string(nil), rule.APIGroups...),
+			"resources": append([]string(nil), rule.Resources...),
+			"verbs":     append([]string(nil), rule.Verbs...),
+		})
+	}
+	return out
 }
 
 func commonLabels(dep *v1alpha1.AgenticRunnerDeployment) map[string]string {

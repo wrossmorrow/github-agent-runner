@@ -73,6 +73,10 @@
       "properties": {
         "create": {
           "type": "boolean"
+        },
+        "delegatorServiceAccountName": {
+          "description": "RBAC delegator ServiceAccount name (issue #428). Empty (default) derives \"<fullname>-rbac-delegator\"; the chart installs that ServiceAccount, the ClusterRole holding the arc-manager rule set, and the resourceNames-scoped impersonate grant for the controller ServiceAccount.",
+          "type": "string"
         }
       }
     },

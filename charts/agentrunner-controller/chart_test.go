@@ -10,10 +10,13 @@ package agentrunnercontroller
 import (
 	"bytes"
 	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 
 	"sigs.k8s.io/yaml"
+
+	"github.com/wrossmorrow/github-agent-runner/pkg/render"
 )
 
 const chartDir = "."
@@ -161,5 +164,141 @@ func TestRenderedDeploymentEnableServiceLinks(t *testing.T) {
 	podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 	if podSpec["enableServiceLinks"] != false {
 		t.Errorf("podSpec enableServiceLinks = %#v, want false (no namespace Service env injection)", podSpec["enableServiceLinks"])
+	}
+}
+
+// renderedDocs splits `helm template` output into untyped documents.
+func renderedDocs(t *testing.T, out string) []map[string]any {
+	t.Helper()
+	var docs []map[string]any
+	for _, chunk := range strings.Split(out, "\n---") {
+		if strings.TrimSpace(chunk) == "" {
+			continue
+		}
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(chunk), &doc); err != nil || doc == nil {
+			continue
+		}
+		docs = append(docs, doc)
+	}
+	return docs
+}
+
+func namedDoc(t *testing.T, docs []map[string]any, kind, name string) map[string]any {
+	t.Helper()
+	for _, doc := range docs {
+		if doc["kind"] != kind {
+			continue
+		}
+		meta, _ := doc["metadata"].(map[string]any)
+		if meta != nil && meta["name"] == name {
+			return doc
+		}
+	}
+	t.Fatalf("no %s/%q in rendered chart output", kind, name)
+	return nil
+}
+
+// TestRBACDelegatorInstall validates the issue #428 chart objects: the RBAC
+// delegator ServiceAccount, the ClusterRole holding exactly the arc-manager
+// rule set (render.ARCManagerRoleRules), the resourceNames-scoped impersonate
+// grant for the controller ServiceAccount, and the matching
+// --rbac-impersonate-as Deployment arg. Without them, applying the rendered
+// arc-manager Role (secrets get/list) as the controller's own ServiceAccount is
+// rejected by Kubernetes' RBAC privilege-escalation check and every reconcile
+// fails with ApplyFailed.
+func TestRBACDelegatorInstall(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	out := runHelm(t, "template", "test-release", chartDir, "--namespace", "agentrunner-system")
+	docs := renderedDocs(t, out)
+
+	const (
+		delegator    = "test-release-agentrunner-controller-rbac-delegator"
+		impersonator = "test-release-agentrunner-controller-rbac-impersonator"
+	)
+	if namedDoc(t, docs, "ServiceAccount", delegator) == nil {
+		return
+	}
+
+	// Delegator ClusterRole rules == render.ARCManagerRoleRules().
+	cr := namedDoc(t, docs, "ClusterRole", delegator)
+	raw, err := yaml.Marshal(cr["rules"])
+	if err != nil {
+		t.Fatalf("marshal delegator ClusterRole rules: %v", err)
+	}
+	var rules []render.PolicyRule
+	if err := yaml.Unmarshal(raw, &rules); err != nil {
+		t.Fatalf("unmarshal delegator ClusterRole rules: %v", err)
+	}
+	if !reflect.DeepEqual(rules, render.ARCManagerRoleRules()) {
+		t.Fatalf("delegator ClusterRole rules must equal render.ARCManagerRoleRules():\n chart:   %+v\n renderer: %+v",
+			rules, render.ARCManagerRoleRules())
+	}
+
+	// Delegator ClusterRoleBinding binds that role to the delegator SA.
+	binding := namedDoc(t, docs, "ClusterRoleBinding", delegator)
+	roleRef, _ := binding["roleRef"].(map[string]any)
+	if roleRef["name"] != delegator || roleRef["kind"] != "ClusterRole" {
+		t.Fatalf("unexpected delegator ClusterRoleBinding roleRef: %#v", binding["roleRef"])
+	}
+
+	// Impersonate grant is resourceNames-scoped to the delegator SA only.
+	imp := namedDoc(t, docs, "ClusterRole", impersonator)
+	rawImp, err := yaml.Marshal(imp["rules"])
+	if err != nil {
+		t.Fatalf("marshal impersonator rules: %v", err)
+	}
+	var impRules []struct {
+		APIGroups     []string `json:"apiGroups"`
+		Resources     []string `json:"resources"`
+		ResourceNames []string `json:"resourceNames"`
+		Verbs         []string `json:"verbs"`
+	}
+	if err := yaml.Unmarshal(rawImp, &impRules); err != nil {
+		t.Fatalf("unmarshal impersonator rules: %v", err)
+	}
+	if len(impRules) != 1 || !reflect.DeepEqual(impRules[0].ResourceNames, []string{delegator}) ||
+		!reflect.DeepEqual(impRules[0].Verbs, []string{"impersonate"}) {
+		t.Fatalf("impersonate grant must be scoped to exactly %q: %+v", delegator, impRules)
+	}
+
+	// Deployment arg names the same ServiceAccount.
+	want := "--rbac-impersonate-as=system:serviceaccount:agentrunner-system:" + delegator
+	var found bool
+	for _, a := range renderedManagerArgs(t) {
+		if a == want {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("rendered Deployment must pass %q", want)
+	}
+
+	// An explicit rbac.delegatorServiceAccountName renames the SA everywhere.
+	outCustom := runHelm(t, "template", "test-release", chartDir, "--namespace", "agentrunner-system",
+		"--set", "rbac.delegatorServiceAccountName=pinned-delegator")
+	custom := renderedDocs(t, outCustom)
+	namedDoc(t, custom, "ServiceAccount", "pinned-delegator")
+	customImp := namedDoc(t, custom, "ClusterRole", impersonator)
+	rawCustom, _ := yaml.Marshal(customImp["rules"])
+	var customRules []struct {
+		ResourceNames []string `json:"resourceNames"`
+	}
+	if err := yaml.Unmarshal(rawCustom, &customRules); err != nil {
+		t.Fatalf("unmarshal custom impersonator rules: %v", err)
+	}
+	if len(customRules) != 1 || !reflect.DeepEqual(customRules[0].ResourceNames, []string{"pinned-delegator"}) {
+		t.Fatalf("explicit delegatorServiceAccountName must scope the impersonate grant to it: %+v", customRules)
+	}
+	var foundCustom bool
+	for _, a := range renderedManagerArgs(t, "--set", "rbac.delegatorServiceAccountName=pinned-delegator") {
+		if a == "--rbac-impersonate-as=system:serviceaccount:agentrunner-system:pinned-delegator" {
+			foundCustom = true
+		}
+	}
+	if !foundCustom {
+		t.Error("explicit rbac.delegatorServiceAccountName must flow into the --rbac-impersonate-as arg")
 	}
 }
