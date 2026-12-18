@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -539,15 +540,30 @@ func ownerConflict(existing *unstructured.Unstructured, desired metav1.OwnerRefe
 	return "", false
 }
 
-// applyClientFor routes namespace-scoped RBAC objects through the impersonated
-// RBAC delegator client when one is configured (issue #428); everything else —
-// and everything when --rbac-impersonate-as is unset — stays on the main client.
-// Both Create and Update need the delegator: the escalation check fires on both.
+// arcManagerRoleSuffix is the name suffix of the arc-manager Role/RoleBinding
+// the RBAC delegator is authorized to apply (see buildARCRBAC in pkg/render:
+// the Role is named `<scaleSetName>-arc-manager` and the RoleBinding shares
+// the name).
+const arcManagerRoleSuffix = "-arc-manager"
+
+// applyClientFor routes the arc-manager Role/RoleBinding through the
+// impersonated RBAC delegator client when one is configured (issue #428);
+// everything else — and everything when --rbac-impersonate-as is unset —
+// stays on the main client. Both Create and Update need the delegator: the
+// escalation check fires on both. Routing is by name, not just kind: the
+// dynamic-egress bundle also carries the decision-point Role/RoleBinding
+// (`<dep>-agentrunner-envoyegress-decision-point`), which grants egressgrants
+// get/list/watch — a rule the delegator ClusterRole does NOT hold (it holds
+// exactly the arc-manager rule set), so routing it through the delegator would
+// trip Kubernetes' privilege-escalation check. The controller's own
+// ClusterRole does hold egressgrants get/list/watch, so the decision-point
+// objects must stay on the main client.
 func (r *DeploymentReconciler) applyClientFor(obj *unstructured.Unstructured) client.Client {
 	if r.RBACClient != nil {
-		switch obj.GetKind() {
-		case "Role", "RoleBinding":
-			return r.RBACClient
+		if kind := obj.GetKind(); kind == "Role" || kind == "RoleBinding" {
+			if name := obj.GetName(); strings.HasSuffix(name, arcManagerRoleSuffix) {
+				return r.RBACClient
+			}
 		}
 	}
 	return r.Client
