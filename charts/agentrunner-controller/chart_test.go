@@ -259,9 +259,10 @@ func TestRBACDelegatorInstall(t *testing.T) {
 	if err := yaml.Unmarshal(rawImp, &impRules); err != nil {
 		t.Fatalf("unmarshal impersonator rules: %v", err)
 	}
-	if len(impRules) != 1 || !reflect.DeepEqual(impRules[0].ResourceNames, []string{delegator}) ||
+	if len(impRules) != 1 || !reflect.DeepEqual(impRules[0].APIGroups, []string{""}) ||
+		!reflect.DeepEqual(impRules[0].ResourceNames, []string{delegator}) ||
 		!reflect.DeepEqual(impRules[0].Verbs, []string{"impersonate"}) {
-		t.Fatalf("impersonate grant must be scoped to exactly %q: %+v", delegator, impRules)
+		t.Fatalf("impersonate grant must be on the core-group (apiGroups [\"\"]) and scoped to exactly %q: %+v", delegator, impRules)
 	}
 
 	// Deployment arg names the same ServiceAccount.

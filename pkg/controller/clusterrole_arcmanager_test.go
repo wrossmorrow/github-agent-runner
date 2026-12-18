@@ -380,20 +380,19 @@ func assertImpersonateScopedToDelegator(t *testing.T, rules []arcRule, wantName,
 				continue
 			}
 			sawImpersonate = true
-			grantOnSA := false
-			for _, g := range r.APIGroups {
-				if g == "rbac.authorization.k8s.io" {
-					grantOnSA = true
-				}
-			}
+			// ServiceAccounts are core-group resources: the grant must be on
+			// apiGroups [""] exactly (rbac.authorization.k8s.io holds only
+			// roles/rolebindings/clusterroles), or the grant is inert.
+			coreGroup := reflect.DeepEqual(r.APIGroups, []string{""})
 			saResource := false
 			for _, res := range r.Resources {
 				if res == "serviceaccounts" {
 					saResource = true
 				}
 			}
-			if !grantOnSA || !saResource {
-				t.Fatalf("%s: impersonate grant is not on rbac.authorization.k8s.io serviceaccounts: %+v", source, r)
+			if !coreGroup || !saResource {
+				t.Fatalf("%s: impersonate grant must be exactly on the core-group (apiGroups [\"\"]) "+
+					"serviceaccounts resource: %+v", source, r)
 			}
 			if len(r.ResourceNames) != 1 || r.ResourceNames[0] != wantName {
 				t.Fatalf("%s: impersonate grant resourceNames = %v, want exactly [%s]; a wider grant "+
