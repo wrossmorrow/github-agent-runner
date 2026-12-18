@@ -11,10 +11,11 @@ import (
 
 // Issue #419: the controller ClusterRole gains batch/jobs
 // get/list/watch/create/delete (the ephemeral AgenticRunnerGitHubApp
-// verification Jobs) and pods list/watch (reading the check pod's
-// termination message), while STILL granting zero get/list/watch on secrets
-// — the live check runs in the Job pod, never in the controller. Both
-// manifest copies (dev manifest and chart template) must stay in sync.
+// verification Jobs — delete folds finished Jobs away once their result is
+// in status) and pods list (reading the check pod's termination message),
+// while STILL granting zero get/list/watch on secrets — the live check runs
+// in the Job pod, never in the controller. Both manifest copies (dev
+// manifest and chart template) must stay in sync.
 
 // ruleFor returns the first rule granting all of the given verbs on the
 // given resource in the given API group.
@@ -68,9 +69,14 @@ func assertVerifyJobRBAC(t *testing.T, source string, rules []policyRule) {
 		t.Fatalf("%s: ClusterRole lacks a batch/jobs get/list/watch/create/delete rule; "+
 			"the ephemeral AgenticRunnerGitHubApp verification loop cannot manage check Jobs", source)
 	}
-	if _, ok := ruleFor(rules, "", "pods", []string{"get", "list", "watch"}); !ok {
-		t.Fatalf("%s: ClusterRole lacks a pods get/list/watch rule; "+
+	if _, ok := ruleFor(rules, "", "pods", []string{"get", "list"}); !ok {
+		t.Fatalf("%s: ClusterRole lacks a pods get/list rule; "+
 			"the verification result is read from the check pod's termination message", source)
+	}
+	// Least privilege: pods "watch" is never exercised (the reconciler Lists
+	// check pods and watches only CRs and Jobs) — keep it off.
+	if rule, ok := ruleFor(rules, "", "pods", []string{"watch"}); ok {
+		t.Fatalf("%s: ClusterRole grants pods watch (%v); the verification loop never watches pods", source, rule.Verbs)
 	}
 	// Re-assert the standing invariant: ZERO controller get/list/watch on
 	// secrets (issues #417/#419 — the private keys are only ever mounted into

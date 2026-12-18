@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -37,6 +38,13 @@ const (
 	// recorded in status.lastVerifyTrigger so the same value never fires
 	// twice.
 	VerifyNowAnnotation = "agentrunner.wrossmorrow.org/verify-now"
+
+	// verifyJobTriggerAnnotation records the VerifyNowAnnotation value that
+	// LAUNCHED this Job (absent for scheduled checks). Folding a finished
+	// Job's report echoes THAT value into status.lastVerifyTrigger, so a
+	// verify-now bump that lands while the previous (finished) Job is still
+	// present is never swallowed by the stale report.
+	verifyJobTriggerAnnotation = "agentrunner.wrossmorrow.org/verify-trigger"
 
 	// verifyJobNameSuffix is appended to the CR name for the ephemeral check
 	// Job (one Job per CR at a time; TTL seconds deletes it after finish).
@@ -227,55 +235,102 @@ func (r *GitHubAppVerifyReconciler) processJobs(ctx context.Context, appObj *uns
 	}
 
 	gen := appObj.GetGeneration()
+	// trigger is the verify-now value recorded on the Job AT LAUNCH time:
+	// echoing THAT into status (never the CR's current annotation) keeps a
+	// verify-now bump that lands while this finished Job is still present
+	// from being consumed by the stale report.
+	trigger := job.GetAnnotations()[verifyJobTriggerAnnotation]
+
 	if job.Status.Failed > 0 {
 		msg, _ := r.jobTerminationMessage(ctx, job)
 		if strings.TrimSpace(msg) == "" {
 			msg = fmt.Sprintf("verification Job %q failed", job.GetName())
 		}
-		err := r.updateStatus(ctx, appObj, v1alpha1.AgenticRunnerGitHubAppStatus{
-			Phase:              v1alpha1.GitHubAppPhaseError,
-			ObservedGeneration: gen,
-			Message:            msg,
-		})
-		return ctrl.Result{}, err
+		st := r.foldFailure(app, gen, trigger, msg)
+		if err := r.updateStatus(ctx, appObj, st); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.deleteJob(ctx, job)
 	}
 
 	// Succeeded: parse the termination-message report and evaluate it.
 	message, err := r.jobTerminationMessage(ctx, job)
 	if err != nil {
-		err = r.updateStatus(ctx, appObj, v1alpha1.AgenticRunnerGitHubAppStatus{
-			Phase:              v1alpha1.GitHubAppPhaseError,
-			ObservedGeneration: gen,
-			Message:            fmt.Sprintf("reading verification Job pod termination message: %v", err),
-		})
-		return ctrl.Result{}, err
+		st := r.foldFailure(app, gen, trigger, fmt.Sprintf("reading verification Job pod termination message: %v", err))
+		if uerr := r.updateStatus(ctx, appObj, st); uerr != nil {
+			return ctrl.Result{}, uerr
+		}
+		return ctrl.Result{}, r.deleteJob(ctx, job)
 	}
 	rep, perr := parseAppCheckReport(message)
 	if perr != nil {
-		err = r.updateStatus(ctx, appObj, v1alpha1.AgenticRunnerGitHubAppStatus{
-			Phase:              v1alpha1.GitHubAppPhaseError,
-			ObservedGeneration: gen,
-			Message:            fmt.Sprintf("parsing verification report: %v", perr),
-		})
-		return ctrl.Result{}, err
+		st := r.foldFailure(app, gen, trigger, fmt.Sprintf("parsing verification report: %v", perr))
+		if uerr := r.updateStatus(ctx, appObj, st); uerr != nil {
+			return ctrl.Result{}, uerr
+		}
+		return ctrl.Result{}, r.deleteJob(ctx, job)
 	}
 
-	st := r.evaluateReport(appObj, app, rep)
+	st := r.evaluateReport(appObj, app, rep, trigger)
 	if err := r.updateStatus(ctx, appObj, st); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, r.deleteJob(ctx, job)
+}
+
+// foldFailure builds the Error status for a Job that failed (or whose report
+// could not be read/parsed) WITHOUT wiping the prior verification history:
+// the existing status is merged in, lastVerifiedAt is stamped with the
+// attempt time so spec.verify.interval throttles retries — a persistently
+// failing check backs off by the interval instead of re-creating a Job on
+// every Job-delete/TTL event — and the launch-time trigger is consumed.
+func (r *GitHubAppVerifyReconciler) foldFailure(app *v1alpha1.AgenticRunnerGitHubApp, gen int64, trigger, msg string) v1alpha1.AgenticRunnerGitHubAppStatus {
+	st := v1alpha1.AgenticRunnerGitHubAppStatus{}
+	if app.Status != nil {
+		// Shallow merge: only the scalar bookkeeping fields below are
+		// overwritten; slug/permissions/etc. from the last successful check
+		// survive until the next successful report replaces them.
+		st = *app.Status
+	}
+	st.Phase = v1alpha1.GitHubAppPhaseError
+	st.ObservedGeneration = gen
+	st.Message = msg
+	st.LastVerifiedAt = r.now().UTC().Format(time.RFC3339)
+	if trigger != "" {
+		st.LastVerifyTrigger = trigger
+	}
+	return st
+}
+
+// deleteJob removes a finished check Job once its result has been folded
+// into the CR status: the next scheduled/manual check is no longer blocked
+// by the TTL window, stale reports can never be re-folded, and
+// ttlSecondsAfterFinished degrades to a crash backstop only.
+func (r *GitHubAppVerifyReconciler) deleteJob(ctx context.Context, job *batchv1.Job) error {
+	if err := r.Client.Delete(ctx, job); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
 }
 
 // evaluateReport maps a parsed github-app-check report plus the intent
-// permission matrix onto an AgenticRunnerGitHubAppStatus.
-func (r *GitHubAppVerifyReconciler) evaluateReport(appObj *unstructured.Unstructured, app *v1alpha1.AgenticRunnerGitHubApp, rep *appCheckReport) v1alpha1.AgenticRunnerGitHubAppStatus {
+// permission matrix onto an AgenticRunnerGitHubAppStatus. trigger is the
+// verify-now value recorded on the Job at launch ("" for scheduled checks);
+// it is echoed into status.lastVerifyTrigger so the consumed value is the
+// one that actually ran, never a newer annotation the user bumped while the
+// Job was in flight.
+func (r *GitHubAppVerifyReconciler) evaluateReport(appObj *unstructured.Unstructured, app *v1alpha1.AgenticRunnerGitHubApp, rep *appCheckReport, trigger string) v1alpha1.AgenticRunnerGitHubAppStatus {
 	st := v1alpha1.AgenticRunnerGitHubAppStatus{
 		Slug:                rep.Slug,
 		Permissions:         rep.Permissions,
 		RepositorySelection: rep.RepositorySelection,
 		ObservedGeneration:  appObj.GetGeneration(),
-		LastVerifyTrigger:   appObj.GetAnnotations()[VerifyNowAnnotation],
+	}
+	if app.Status != nil {
+		st.LastVerifyTrigger = app.Status.LastVerifyTrigger
+	}
+	if trigger != "" {
+		st.LastVerifyTrigger = trigger
 	}
 	if checkedAt := strings.TrimSpace(rep.CheckedAt); checkedAt != "" {
 		st.LastVerifiedAt = checkedAt
@@ -399,9 +454,11 @@ func (r *GitHubAppVerifyReconciler) createCheckJob(ctx context.Context, appObj *
 	if err == nil {
 		return nil
 	}
-	// Configuration problems (missing/unreadable ConfigMap, missing key) are
-	// recorded as an Error status without requeueing; anything else (e.g.
-	// transient API failures) propagates for a normal backoff retry.
+	// Deterministic configuration problems (verifyConfigError: missing
+	// ConfigMap, missing key, missing literal field) are recorded as an
+	// Error status without requeueing; anything else (e.g. transient
+	// apiserver transport failures wrapped in the same messages) propagates
+	// for a normal rate-limited retry.
 	if isConfigError(err) {
 		_ = r.updateStatus(ctx, appObj, v1alpha1.AgenticRunnerGitHubAppStatus{
 			Phase:              v1alpha1.GitHubAppPhaseError,
@@ -413,16 +470,27 @@ func (r *GitHubAppVerifyReconciler) createCheckJob(ctx context.Context, appObj *
 	return err
 }
 
+// verifyConfigError marks a deterministic configuration problem (missing
+// ConfigMap, missing key, missing literal field) as opposed to a transient
+// API/transport failure. Only these fold into a terminal Error status;
+// transient failures must propagate so the workqueue retries them.
+type verifyConfigError struct{ err error }
+
+func (e *verifyConfigError) Error() string { return e.err.Error() }
+func (e *verifyConfigError) Unwrap() error { return e.err }
+
+func newConfigErrorf(format string, args ...any) error {
+	return &verifyConfigError{err: fmt.Errorf(format, args...)}
+}
+
 // isConfigError reports whether err is a deterministic configuration problem
-// (unresolvable inputs) rather than a transient API failure.
+// (unresolvable inputs) rather than a transient API failure. It keys on the
+// error TYPE, never on message text: resolveGitHubAppID also wraps transient
+// apiserver failures (connection refused, i/o timeout) in "resolving spec.*
+// from ConfigMap ..." messages that must retry, not latch an Error phase.
 func isConfigError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var msg = err.Error()
-	return strings.HasPrefix(msg, "resolving spec.") ||
-		strings.HasPrefix(msg, "ConfigMap ") ||
-		strings.Contains(msg, "is required (literal or ConfigMap ref)")
+	var target *verifyConfigError
+	return errors.As(err, &target)
 }
 
 func (r *GitHubAppVerifyReconciler) createJobObject(ctx context.Context, appObj *unstructured.Unstructured, app *v1alpha1.AgenticRunnerGitHubApp, appID, installID string) error {
@@ -435,8 +503,12 @@ func (r *GitHubAppVerifyReconciler) createJobObject(ctx context.Context, appObj 
 	volumes := []corev1.Volume{{
 		Name: "github-app-key",
 		VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
-			SecretName:  keyRef.Name,
-			DefaultMode: int32Ptr(0o400),
+			SecretName: keyRef.Name,
+			// 0440 (not 0400): the kubelet writes Secret volumes root:root, and
+			// the pod fsGroup below makes them group-owned by the check uid —
+			// 0400 (owner-only) alone would EACCES every run for uid 1000.
+			// This mirrors the repo's 0440+fsGroup convention (egress-gate).
+			DefaultMode: int32Ptr(0o440),
 			Items: []corev1.KeyToPath{{
 				Key:  secretKey,
 				Path: "private-key.pem",
@@ -472,6 +544,14 @@ func (r *GitHubAppVerifyReconciler) createJobObject(ctx context.Context, appObj 
 		cfgIdx++
 	}
 
+	// Record the verify-now value that launched THIS Job so folding its
+	// report later consumes exactly that value (never a newer one bumped
+	// while the Job was running).
+	var jobAnnotations map[string]string
+	if trigger := strings.TrimSpace(appObj.GetAnnotations()[VerifyNowAnnotation]); trigger != "" {
+		jobAnnotations = map[string]string{verifyJobTriggerAnnotation: trigger}
+	}
+
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      verifyJobName(appObj.GetName()),
@@ -479,6 +559,7 @@ func (r *GitHubAppVerifyReconciler) createJobObject(ctx context.Context, appObj 
 			Labels: map[string]string{
 				managedByLabel: managedByValue,
 			},
+			Annotations: jobAnnotations,
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion:         GitHubAppGVK.GroupVersion().String(),
 				Kind:               GitHubAppGVK.Kind,
@@ -507,7 +588,12 @@ func (r *GitHubAppVerifyReconciler) createJobObject(ctx context.Context, appObj 
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot: boolPtr(true),
 						RunAsUser:    int64Ptr(verifyJobRunAsUser),
-						RunAsGroup:   int64Ptr(verifyJobRunAsUser),
+						// fsGroup makes the kubelet-written root:root volume files
+						// (Secret + ConfigMap mounts) group-owned by the check uid,
+						// so the 0440 secret mount is readable; OnRootMismatch
+						// skips the recursive chown when ownership already matches.
+						FSGroup:             int64Ptr(verifyJobRunAsUser),
+						FSGroupChangePolicy: &fsGroupChangePolicyOnRootMismatch,
 					},
 					Volumes: volumes,
 					Containers: []corev1.Container{{
@@ -537,6 +623,10 @@ func (r *GitHubAppVerifyReconciler) createJobObject(ctx context.Context, appObj 
 	return r.Client.Create(ctx, job)
 }
 
+// fsGroupChangePolicyOnRootMismatch is the pod-level policy paired with
+// fsGroup on the verification Job (see createJobObject).
+var fsGroupChangePolicyOnRootMismatch = corev1.PodFSGroupChangePolicy("OnRootMismatch")
+
 func verifyJobName(crName string) string {
 	return crName + verifyJobNameSuffix
 }
@@ -552,6 +642,11 @@ func (r *GitHubAppVerifyReconciler) resolveGitHubAppID(ctx context.Context, ns, 
 	if ref != nil && ref.ConfigMapName != "" {
 		cm := &corev1.ConfigMap{}
 		if err := r.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.ConfigMapName}, cm); err != nil {
+			if apierrors.IsNotFound(err) {
+				return "", newConfigErrorf("resolving %s: ConfigMap %s/%s not found", field, ns, ref.ConfigMapName)
+			}
+			// Transient apiserver failure (transport, timeouts, unavailable):
+			// propagate unwrapped-as-config so the reconciler retries.
 			return "", fmt.Errorf("resolving %s from ConfigMap %s/%s: %w", field, ns, ref.ConfigMapName, err)
 		}
 		key := ref.Key
@@ -560,11 +655,11 @@ func (r *GitHubAppVerifyReconciler) resolveGitHubAppID(ctx context.Context, ns, 
 		}
 		v, ok := cm.Data[key]
 		if !ok {
-			return "", fmt.Errorf("ConfigMap %s/%s has no key %q for %s", ns, ref.ConfigMapName, key, field)
+			return "", newConfigErrorf("ConfigMap %s/%s has no key %q for %s", ns, ref.ConfigMapName, key, field)
 		}
 		return v, nil
 	}
-	return "", fmt.Errorf("%s is required (literal or ConfigMap ref)", field)
+	return "", newConfigErrorf("%s is required (literal or ConfigMap ref)", field)
 }
 
 // updateStatus patches the CR's status subresource from the given status

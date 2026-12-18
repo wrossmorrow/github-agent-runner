@@ -3,11 +3,14 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -185,6 +188,10 @@ func TestVerifyJobSpecHardening(t *testing.T) {
 	if len(job.OwnerReferences) != 1 || job.OwnerReferences[0].Kind != "AgenticRunnerGitHubApp" || job.OwnerReferences[0].Name != "review-bot" {
 		t.Errorf("Job must be owned by the CR, got %+v", job.OwnerReferences)
 	}
+	// Scheduled (non-annotation) checks must not carry a launch trigger.
+	if got := job.GetAnnotations()[verifyJobTriggerAnnotation]; got != "" {
+		t.Errorf("scheduled check Job trigger annotation = %q, want none", got)
+	}
 
 	podSpec := job.Spec.Template.Spec
 	// Pod hardening (non-negotiable).
@@ -203,6 +210,14 @@ func TestVerifyJobSpecHardening(t *testing.T) {
 	if podSpec.SecurityContext == nil || podSpec.SecurityContext.RunAsUser == nil || *podSpec.SecurityContext.RunAsUser != verifyJobRunAsUser {
 		t.Errorf("pod runAsUser = %+v, want 1000", podSpec.SecurityContext)
 	}
+	// fsGroup + 0440 pair: the kubelet writes Secret volumes root:root, so
+	// owner-only 0400 without fsGroup EACCESes the uid-1000 check process.
+	if podSpec.SecurityContext == nil || podSpec.SecurityContext.FSGroup == nil || *podSpec.SecurityContext.FSGroup != verifyJobRunAsUser {
+		t.Errorf("pod fsGroup = %+v, want %d (group-readable secret mount under fsGroup)", podSpec.SecurityContext, verifyJobRunAsUser)
+	}
+	if podSpec.SecurityContext == nil || podSpec.SecurityContext.FSGroupChangePolicy == nil || *podSpec.SecurityContext.FSGroupChangePolicy != "OnRootMismatch" {
+		t.Errorf("pod fsGroupChangePolicy = %+v, want OnRootMismatch", podSpec.SecurityContext)
+	}
 
 	// Exactly one Secret volume (the CR's private-key Secret), read-only,
 	// plus the referenced ConfigMap volume. No ServiceAccount token volume.
@@ -215,6 +230,9 @@ func TestVerifyJobSpecHardening(t *testing.T) {
 			}
 			if len(v.Secret.Items) != 1 || v.Secret.Items[0].Key != "private-key.pem" || v.Secret.Items[0].Path != "private-key.pem" {
 				t.Errorf("secret items = %+v, want single private-key.pem", v.Secret.Items)
+			}
+			if v.Secret.DefaultMode == nil || *v.Secret.DefaultMode != 0o440 {
+				t.Errorf("secret defaultMode = %+v, want 0440 (owner-only 0400 EACCESes uid 1000; the repo convention is 0440+fsGroup)", v.Secret.DefaultMode)
 			}
 		}
 		if v.ConfigMap != nil {
@@ -518,10 +536,14 @@ func TestVerifyNowAnnotationTrigger(t *testing.T) {
 		t.Errorf("lastVerifyTrigger = %q, want run-1", st.LastVerifyTrigger)
 	}
 
-	// The same annotation value must never fire twice: delete the (TTL'd)
-	// Job and reconcile again — no new Job.
+	// The same annotation value must never fire twice. The finished Job is
+	// deleted by the reconciler once folded (TTL is only a backstop); any
+	// lingering copy is deleted here too, then reconcile again — no new Job.
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
 	for i := range jobs.Items {
-		if err := cl.Delete(context.Background(), &jobs.Items[i]); err != nil {
+		if err := cl.Delete(context.Background(), &jobs.Items[i]); err != nil && !apierrors.IsNotFound(err) {
 			t.Fatal(err)
 		}
 	}
@@ -626,5 +648,218 @@ func TestVerifyMissingConfigMapSetsError(t *testing.T) {
 	}
 	if len(jobs.Items) != 0 {
 		t.Fatalf("no Job may be created on config errors, got %d", len(jobs.Items))
+	}
+}
+
+// transientErrClient fails ConfigMap gets with a transport-style error,
+// standing in for a transient apiserver failure (connection refused, i/o
+// timeout) during ID resolution.
+type transientErrClient struct{ client.Client }
+
+func (c transientErrClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.ConfigMap); ok {
+		return errors.New("connection refused")
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// TestVerifyFailedJobPreservesHistoryAndBacksOff covers the failed-Job path:
+// the Error status must merge with (not wipe) the prior status history, the
+// launch-time trigger must be consumed, and the attempt must reset the
+// throttle clock so a persistently failing check does not spin a new Job on
+// every Job-delete/TTL event.
+func TestVerifyFailedJobPreservesHistoryAndBacksOff(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	app := newVerifyApp("actions-runners", "rev-bot", "review",
+		map[string]any{"enabled": true, "interval": "24h"},
+		map[string]string{VerifyNowAnnotation: "run-1"})
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, now)
+	req := verifyTestRequest("actions-runners", "rev-bot")
+
+	// Seed a prior successful status: a failing Job must not wipe it.
+	appObj := &unstructured.Unstructured{}
+	appObj.SetGroupVersionKind(GitHubAppGVK)
+	if err := cl.Get(context.Background(), req.NamespacedName, appObj); err != nil {
+		t.Fatal(err)
+	}
+	appObj.Object["status"] = map[string]any{
+		"phase":             "Ready",
+		"slug":              "rev-bot",
+		"lastVerifiedAt":    "2026-12-18T11:00:00Z",
+		"lastVerifyTrigger": "run-0",
+	}
+	if err := cl.Status().Update(context.Background(), appObj); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (launch): %v", err)
+	}
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("expected 1 check Job, got %d", len(jobs.Items))
+	}
+	if got := jobs.Items[0].GetAnnotations()[verifyJobTriggerAnnotation]; got != "run-1" {
+		t.Errorf("job trigger annotation = %q, want run-1", got)
+	}
+	jobs.Items[0].Status.Failed = 1
+	if err := cl.Status().Update(context.Background(), &jobs.Items[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (failure): %v", err)
+	}
+
+	st := getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+	if st.Phase != "Error" {
+		t.Fatalf("phase = %q, want Error", st.Phase)
+	}
+	if st.Slug != "rev-bot" {
+		t.Errorf("failed Job wiped prior status history: slug = %q, want rev-bot preserved", st.Slug)
+	}
+	if st.LastVerifyTrigger != "run-1" {
+		t.Errorf("lastVerifyTrigger = %q, want run-1 (the launch-time trigger must be consumed on failure)", st.LastVerifyTrigger)
+	}
+	if st.LastVerifiedAt != now.Format(time.RFC3339) {
+		t.Errorf("lastVerifiedAt = %q, want the attempt time %q (retry backoff clock)", st.LastVerifiedAt, now.Format(time.RFC3339))
+	}
+
+	// The finished failed Job is deleted once folded, and the attempt just
+	// reset the throttle clock: no immediate re-create spin loop.
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("finished failed Job must be deleted after folding, got %d", len(jobs.Items))
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (post-failure): %v", err)
+	}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("failed check must back off within the verify interval, got %d new Jobs", len(jobs.Items))
+	}
+}
+
+// TestVerifyStaleJobDoesNotSwallowAnnotation covers the finished-but-not-yet-
+// TTL'd Job window: bumping verify-now while the previous (finished) Job is
+// still present must NOT let the stale report consume the new annotation
+// value. The fold echoes the JOB's launch-time trigger, deletes the finished
+// Job, and the new annotation then launches a fresh Job.
+func TestVerifyStaleJobDoesNotSwallowAnnotation(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	app := newVerifyApp("actions-runners", "rev-bot", "review", nil,
+		map[string]string{VerifyNowAnnotation: "run-1"})
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, now)
+	req := verifyTestRequest("actions-runners", "rev-bot")
+
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (launch): %v", err)
+	}
+	completeVerifyJob(t, cl, "actions-runners", "rev-bot",
+		`{"slug":"rev-bot","suspended":false,"permissions":{"issues":"read"},"checkedAt":"2026-12-18T12:00:05Z"}`)
+
+	// Bump verify-now while the finished run-1 Job still lingers.
+	appObj := &unstructured.Unstructured{}
+	appObj.SetGroupVersionKind(GitHubAppGVK)
+	if err := cl.Get(context.Background(), req.NamespacedName, appObj); err != nil {
+		t.Fatal(err)
+	}
+	appObj.SetAnnotations(map[string]string{VerifyNowAnnotation: "run-2"})
+	if err := cl.Update(context.Background(), appObj); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fold the STALE report: it must consume run-1 (the job's own launch
+	// trigger), never the newer run-2 value, and delete the finished Job.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (stale fold): %v", err)
+	}
+	st := getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+	if st.LastVerifyTrigger != "run-1" {
+		t.Errorf("lastVerifyTrigger = %q, want run-1 (stale report must not consume the newer annotation)", st.LastVerifyTrigger)
+	}
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("finished Job must be deleted after folding, got %d lingering", len(jobs.Items))
+	}
+
+	// The pending run-2 annotation now launches the fresh Job.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (run-2): %v", err)
+	}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("changed verify-now annotation must re-trigger, got %d Jobs", len(jobs.Items))
+	}
+	if got := jobs.Items[0].GetAnnotations()[verifyJobTriggerAnnotation]; got != "run-2" {
+		t.Errorf("new job trigger annotation = %q, want run-2", got)
+	}
+}
+
+// TestVerifyTransientResolveErrorRetries covers the classification fix: a
+// transport-style apiserver failure during ID resolution must propagate for
+// the workqueue's rate-limited retry, never latch a terminal Error status.
+func TestVerifyTransientResolveErrorRetries(t *testing.T) {
+	app := newVerifyApp("actions-runners", "rev-bot", "review",
+		map[string]any{"enabled": true}, nil)
+	_ = unstructured.SetNestedMap(app.Object,
+		map[string]any{"configMapName": "rev-bot-ids"},
+		"spec", "appIdRef")
+	delete(app.Object["spec"].(map[string]any), "appId")
+
+	fc := newVerifyFakeClient(app)
+	cl := transientErrClient{Client: fc}
+	r := newVerifyTestReconciler(cl, time.Now())
+	res, err := r.Reconcile(context.Background(), verifyTestRequest("actions-runners", "rev-bot"))
+	if err == nil {
+		t.Fatal("transient apiserver failure must propagate for a rate-limited retry, not fold a terminal Error status")
+	}
+	if !res.IsZero() {
+		t.Errorf("transient errors use the workqueue backoff, got %+v", res)
+	}
+	st := getVerifyAppStatus(t, fc, "actions-runners", "rev-bot")
+	if st.Phase == "Error" {
+		t.Errorf("transient failure must not latch an Error status, got %+v", st)
+	}
+}
+
+// TestIsConfigErrorClassification pins the permanent-vs-transient split: only
+// verifyConfigError-typed problems (missing ConfigMap, missing key, missing
+// literal) are permanent; message-shaped transport errors must retry.
+func TestIsConfigErrorClassification(t *testing.T) {
+	if isConfigError(nil) {
+		t.Error("nil is not a config error")
+	}
+	if !isConfigError(newConfigErrorf("ConfigMap ns/ids has no key %q for spec.appId", "app_id")) {
+		t.Error("missing ConfigMap key must classify as permanent")
+	}
+	if !isConfigError(newConfigErrorf("resolving spec.appId: ConfigMap ns/ids not found")) {
+		t.Error("missing ConfigMap must classify as permanent")
+	}
+	if !isConfigError(newConfigErrorf("spec.appId is required (literal or ConfigMap ref)")) {
+		t.Error("missing literal field must classify as permanent")
+	}
+	if isConfigError(fmt.Errorf("resolving spec.appId from ConfigMap ns/ids: %w", errors.New("connection refused"))) {
+		t.Error("transport errors wrapped in resolving-spec messages must retry, not latch Error")
+	}
+	if isConfigError(errors.New("ConfigMap ns/ids has no key")) {
+		t.Error("message-shaped errors alone must not classify as permanent")
+	}
+	// Wrapped permanent errors stay permanent through intermediate wrapping.
+	if !isConfigError(fmt.Errorf("launching check: %w", newConfigErrorf("boom"))) {
+		t.Error("wrapped verifyConfigError must stay permanent")
 	}
 }
