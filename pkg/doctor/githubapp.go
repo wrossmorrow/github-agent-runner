@@ -28,13 +28,21 @@ const githubAppResource = "agenticrunnergithubapps"
 //   - FAIL when the referenced AgenticRunnerGitHubApp is missing (or not
 //     queryable) in the deployment's namespace, cannot be parsed, fails
 //     CR-level Validate() (e.g. missing spec.privateKeySecretRef, unknown
-//     spec.intent), or carries an intent incompatible with the deployment's
-//     spec.agent.mode (same matrix as pkg/render's render-time enforcement);
+//     spec.intent), the referenced spec.privateKeySecretRef Secret is absent
+//     from the namespace, or the CR carries an intent incompatible with the
+//     deployment's spec.agent.mode (same matrix as pkg/render's render-time
+//     enforcement);
 //   - FAIL when status.phase is Error, Suspended, or UnderPrivileged, and
 //     WARN when it is OverPrivileged or Pending with live verification
 //     enabled but never verified (status.lastVerifiedAt empty);
 //   - PASS otherwise (including Ready, unverified Pending without
 //     spec.verify.enabled, and an unset status).
+//
+// The referenced privateKeySecretRef Secret is existence-checked here (not via
+// checkDeploymentRefs, which only sees the deployment's own refs): a ref-based
+// deployment carries no secretName on the deployment itself, so without this
+// check a missing/misnamed PEM Secret would only surface as a pod mount error
+// after rollout.
 func checkGitHubAppRefs(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment, report *Report) {
 	for i := range deps {
 		dep := &deps[i]
@@ -81,6 +89,21 @@ func checkGitHubAppRefs(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDeployment,
 			})
 			continue
 		}
+		// Existence-check the App's private-key PEM Secret: unlike the inline
+		// githubAppSecretRef path (covered by checkDeploymentRefs), a ref-based
+		// deployment carries no secretName, so a missing Secret would otherwise
+		// only surface as a pod mount error after rollout.
+		if pemName := strings.TrimSpace(app.Spec.PrivateKeySecretRef.Name); pemName != "" && !kc.namespacedExists("secret", ns, pemName) {
+			report.Add(Check{
+				Category: CategoryKubernetes,
+				ID:       checkID,
+				Status:   StatusFail,
+				Message:  fmt.Sprintf("AgenticRunnerGitHubApp/%s referenced by %s/%s points at spec.privateKeySecretRef.name %q, but Secret/%s was not found in namespace %s", dep.Metadata.Namespace, dep.Metadata.Name, name, pemName, pemName, ns),
+				Hint:     fmt.Sprintf("Create the Secret in namespace %s (kubectl create secret generic %s --from-file=private-key.pem=...) or fix spec.privateKeySecretRef on AgenticRunnerGitHubApp/%s.", ns, pemName, name),
+			})
+			continue
+		}
+
 		if err := render.ValidateGitHubAppIntentMode(dep, &app); err != nil {
 			report.Add(Check{
 				Category: CategoryKubernetes,

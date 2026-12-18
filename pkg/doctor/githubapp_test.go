@@ -56,6 +56,20 @@ func githubAppMockRunnerFor(t *testing.T, depName, appName, crJSON string) *mock
 	}
 	m.responses[depsKey] = mockResp{stdout: string(out)}
 	m.responses[githubAppCRKey] = mockResp{stdout: crJSON}
+	// Existence mock for the CR's private-key PEM Secret: the githubapp
+	// check existence-checks spec.privateKeySecretRef.name in the CR's
+	// namespace, and the mock runner errors on unregistered commands.
+	// (Some callers pass an empty/erroring CR JSON; skip in that case.)
+	var cr map[string]any
+	if json.Unmarshal([]byte(crJSON), &cr) == nil {
+		if spec, _ := cr["spec"].(map[string]any); spec != nil {
+			if ref, _ := spec["privateKeySecretRef"].(map[string]any); ref != nil {
+				if name, _ := ref["name"].(string); name != "" {
+					m.responses["kubectl get secret "+name+" -n actions-runners -o name"] = mockResp{stdout: "secret/" + name + "\n"}
+				}
+			}
+		}
+	}
 	return m
 }
 
@@ -83,6 +97,27 @@ func runDoctorWithGitHubApp(t *testing.T, m *mockRunner) *Report {
 		t.Fatalf("Run: %v", err)
 	}
 	return report
+}
+
+func TestDoctorGitHubAppMissingPrivateKeySecret(t *testing.T) {
+	// The referenced CR passes Validate(), but its spec.privateKeySecretRef
+	// Secret is absent from the namespace: doctor must FAIL k8s.githubapp.*
+	// instead of letting the failure surface as a pod mount error post-rollout.
+	m := githubAppMockRunner(t, validGitHubAppCRJSON("Ready", "review", ""))
+	m.responses["kubectl get secret team-reviewer-app-pem -n actions-runners -o name"] = mockResp{
+		stderr: `Error from server (NotFound): secrets "team-reviewer-app-pem" not found`,
+		err:    errors.New("exit status 1"),
+	}
+	report := runDoctorWithGitHubApp(t, m)
+	check := findCheck(t, report, "k8s.githubapp.review-runner")
+	if check.Status != StatusFail {
+		t.Fatalf("expected FAIL, got %s: %s", check.Status, check.Message)
+	}
+	for _, want := range []string{"privateKeySecretRef", "team-reviewer-app-pem"} {
+		if !strings.Contains(check.Message, want) {
+			t.Fatalf("expected message to mention %q, got %q", want, check.Message)
+		}
+	}
 }
 
 func TestDoctorGitHubAppMissingCR(t *testing.T) {
@@ -160,6 +195,7 @@ func TestDoctorGitHubAppIntentModeMismatch(t *testing.T) {
 	m2.responses["kubectl get agenticrunnergithubapps read-only-app -n actions-runners -o json"] = mockResp{
 		stdout: `{"metadata": {"name": "read-only-app", "namespace": "actions-runners"}, "spec": {"intent": "review", "appId": "222222", "installationId": "333333", "privateKeySecretRef": {"name": "read-only-app-pem"}}}`,
 	}
+	m2.responses["kubectl get secret read-only-app-pem -n actions-runners -o name"] = mockResp{stdout: "secret/read-only-app-pem\n"}
 	report2 := runDoctorWithGitHubApp(t, m2)
 	check2 := findCheck(t, report2, "k8s.githubapp.author-runner")
 	if check2.Status != StatusFail {
@@ -241,6 +277,40 @@ func TestDoctorGitHubAppUnsetPhasePasses(t *testing.T) {
 	check := findCheck(t, report, "k8s.githubapp.review-runner")
 	if check.Status != StatusPass {
 		t.Fatalf("expected PASS for unset phase, got %s: %s", check.Status, check.Message)
+	}
+}
+
+func TestDoctorGitHubAppRefOnlyOrgLevelTokenScopeWarning(t *testing.T) {
+	// A deployment whose only App credential is spec.agent.githubAppRef must
+	// still be covered by k8s.github_token_scope: deploymentAppIdentity has to
+	// recognize the ref ("appRef:<ns>/<name>"), otherwise an org-level
+	// githubConfigUrl renders an installation-wide token silently.
+	m := githubAppMockRunnerFor(t, "review-runner", "team-reviewer-app", validGitHubAppCRJSON("Ready", "review", ""))
+	const depsKey = "kubectl get agenticrunnerdeployments -A -o json"
+	var deps map[string]any
+	if err := json.Unmarshal([]byte(m.responses[depsKey].stdout), &deps); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range deps["items"].([]any) {
+		item := raw.(map[string]any)
+		if item["metadata"].(map[string]any)["name"] != "review-runner" {
+			continue
+		}
+		item["spec"].(map[string]any)["runner"].(map[string]any)["githubConfigUrl"] = "https://github.com/acme"
+	}
+	out, err := json.Marshal(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.responses[depsKey] = mockResp{stdout: string(out)}
+
+	report := runDoctorWithGitHubApp(t, m)
+	got := findCheck(t, report, "k8s.github_token_scope.review-runner")
+	if got.Status != StatusWarn {
+		t.Fatalf("expected k8s.github_token_scope.review-runner WARN for githubAppRef-only deployment, got %s (msg=%q)", got.Status, got.Message)
+	}
+	if !strings.Contains(got.Message, "installation-wide token") {
+		t.Fatalf("expected installation-wide token warning, got %q", got.Message)
 	}
 }
 

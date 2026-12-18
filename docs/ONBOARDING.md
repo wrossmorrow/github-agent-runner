@@ -85,7 +85,7 @@ with the inline fields). The CR also records the App's least-privilege
       githubAppRef:
         name: review-bot
   ```
-  The `spec.intent` must fit `spec.agent.mode` (read-only deployments take `review`/`controller` Apps; write-branch deployments take `author`/`merge`/`release` Apps) — both `pkg/render` and `agentrunner-doctor` (`k8s.githubapp.<deployment>`) enforce this and flag missing/misconfigured CRs.
+  The `spec.intent` must fit `spec.agent.mode` (read-only deployments reject write-intent `author`/`merge` Apps; write-branch deployments reject read-intent `review` Apps; `controller` and `release` fit both modes) — both `pkg/render` and `agentrunner-doctor` (`k8s.githubapp.<deployment>`) enforce this and flag missing/misconfigured CRs.
 - [ ] (Recommended) Enable live verification so permission drift is re-checked on the configured cadence (default `24h`, minimum `5m`):
   ```yaml
   spec:

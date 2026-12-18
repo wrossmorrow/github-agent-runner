@@ -602,7 +602,7 @@ ConfigMaps + ARC controller Role/Binding + NetworkPolicy.
 | `spec.agent.agentsMd` | no | — | Extra AGENTS.md-style instructions appended as `20-deployment.md`. |
 | `spec.agent.githubAppSecretRef` / `githubAppConfigMapRef` | no | — | Repo-scoped GitHub App App-side wiring (private key, app id / installation id). |
 | `spec.agent.githubAppId` / `githubAppInstallationId` | no | — | Inline App id / installation id (else read from secret/configMap ref). |
-| `spec.agent.githubAppRef` | no | — | Name of a namespace-scoped `AgenticRunnerGitHubApp` carrying the App identity + least-privilege intent (mutually exclusive with the inline `githubApp*` fields above); the controller resolves the CR at render time. See [AgenticRunnerGitHubApp](#agenticrungerrgithubapp-namespaced-argapp-status-subresource). |
+| `spec.agent.githubAppRef` | no | — | Name of a namespace-scoped `AgenticRunnerGitHubApp` carrying the App identity + least-privilege intent (mutually exclusive with the inline `githubApp*` fields above); the controller resolves the CR at render time. See [AgenticRunnerGitHubApp](#agenticrunnergithubapp-namespaced-argapp-status-subresource). |
 | `status` | no | — | `Ready` condition. |
 
 ### AgenticRunnerGitHubApp (namespaced, `argapp`; status subresource)
@@ -616,7 +616,7 @@ re-verified against. `AgenticRunnerDeployment` resources reference it via
 
 | Field | Required | Default | Purpose |
 |---|---|---|---|
-| `spec.intent` | yes | — | Least-privilege security intent: `review`, `author`, `release`, `merge`, or `controller` (the per-intent permission matrices are documented in [SECURITY.md](SECURITY.md) and enforced by `EvaluateAppPermissions`). Must be compatible with the referencing deployment's `spec.agent.mode` (read-only deployments take `review`/`controller`; write-branch deployments take `author`/`merge`/`release` — enforced at render time and by `agentrunner-doctor`). |
+| `spec.intent` | yes | — | Least-privilege security intent: `review`, `author`, `release`, `merge`, or `controller` (the per-intent permission matrices are documented in [SECURITY.md](SECURITY.md) and enforced by `EvaluateAppPermissions`). Must be compatible with the referencing deployment's `spec.agent.mode` — read-only deployments reject write-intent Apps (`author`/`merge`) and write-branch deployments reject read-intent Apps (`review`); `controller` and `release` intents pass in both modes (this is the matrix enforced at render time and by `agentrunner-doctor`, `ValidateGitHubAppIntentMode`). |
 | `spec.appId` / `spec.appIdRef` | one of | — | Numeric GitHub App ID, as a literal or a ConfigMap key reference (mutually exclusive). |
 | `spec.installationId` / `spec.installationIdRef` | one of | — | GitHub App installation ID, as a literal or a ConfigMap key reference (mutually exclusive). |
 | `spec.privateKeySecretRef` | yes | — | Secret in the same namespace carrying the App private-key PEM (`key` optional, defaults to `private-key.pem`). Mounted only into the `github-auth` sidecar of referencing pods and the ephemeral verification Job; the controller never reads it. |
