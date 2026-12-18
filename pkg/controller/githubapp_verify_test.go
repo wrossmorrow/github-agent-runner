@@ -1185,3 +1185,92 @@ func TestIsConfigErrorClassification(t *testing.T) {
 		t.Error("wrapped verifyConfigError must stay permanent")
 	}
 }
+
+// Issue #426: the ClusterRole grants pods get/list but pins pods "watch" off
+// (issue #419 least privilege). The cached client (mgr.GetClient) lazily
+// starts a pods informer on List — informer startup needs list+watch, so a
+// cache read either 403s or serves an empty/stale indexer. jobTerminationMessage
+// must therefore read through APIReader (the manager's direct client) when set,
+// and only fall back to Client when APIReader is unset (tests with a fake).
+func TestVerifyJobTerminationMessageUsesAPIReader(t *testing.T) {
+	const message = `{"slug":"wrossmorrow/rev-bot","permissions":{"checks":"read"}}`
+
+	// full holds the finished Job and its pod with the termination message;
+	// cache simulates the controller-runtime cache client whose pods indexer
+	// is empty/never synced (List returns no pods).
+	full := newVerifyFakeClient()
+	cache := newVerifyFakeClient()
+	r := newVerifyTestReconciler(cache, time.Now())
+	ctx := context.Background()
+
+	// Identical Job UID on both clients so the pod's Job-owner reference
+	// matches the job passed to jobTerminationMessage.
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "rev-bot-verify", Namespace: "actions-runners", UID: types.UID("job-uid-fixed")}}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "rev-bot-verify-pod",
+			Namespace:       "actions-runners",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: job.Name, UID: job.UID}},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: verifyJobContainer,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Message: message},
+				},
+			}},
+		},
+	}
+	for _, obj := range []client.Object{job, pod} {
+		if err := full.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The cache client knows the Job but its pods indexer is empty.
+	cachedJob := job.DeepCopyObject().(*batchv1.Job)
+	cachedJob.ResourceVersion = ""
+	cachedJob.Status = batchv1.JobStatus{}
+	if err := cache.Create(ctx, cachedJob); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without APIReader the read falls back to Client (the cache client):
+	// against an empty pods indexer this is exactly the issue #426 failure
+	// mode — the report cannot be folded.
+	got, err := r.jobTerminationMessage(ctx, job)
+	if err == nil || !strings.Contains(err.Error(), "no terminated container status") {
+		t.Errorf("empty-cache fallback: want 'no terminated container status' error, got %q, %v", got, err)
+	}
+
+	// With APIReader set, the one-shot read goes straight to the API server
+	// and finds the terminated pod's message — no pods informer needed.
+	r.APIReader = full
+	got, err = r.jobTerminationMessage(ctx, job)
+	if err != nil {
+		t.Fatalf("APIReader read: %v", err)
+	}
+	if got != message {
+		t.Errorf("termination message = %q, want %q", got, message)
+	}
+}
+
+// TestVerifyJobTerminationMessagePropagatesAPIReaderError pins that an APIReader
+// failure surfaces as a retryable error rather than being swallowed.
+func TestVerifyJobTerminationMessagePropagatesAPIReaderError(t *testing.T) {
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "rev-bot-verify", Namespace: "actions-runners"}}
+	r := newVerifyTestReconciler(newVerifyFakeClient(), time.Now())
+	r.APIReader = fakeErrReader{err: errors.New("pods is forbidden: User cannot list resource \"pods\"")}
+	if _, err := r.jobTerminationMessage(context.Background(), job); err == nil {
+		t.Fatal("want error from failing APIReader, got nil")
+	}
+}
+
+// fakeErrReader is a client.Reader that always fails.
+type fakeErrReader struct{ err error }
+
+func (f fakeErrReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return f.err
+}
+func (f fakeErrReader) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return f.err
+}
