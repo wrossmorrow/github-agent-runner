@@ -1131,6 +1131,234 @@ func TestVerifyStaleJobDoesNotSwallowAnnotation(t *testing.T) {
 	}
 }
 
+// TestVerifyDeletingSucceededJobNotFolded covers issue #436 gap 1: the
+// deleteJob window. After a successful fold the finished Job lingers briefly
+// (graceful deletion / cached-client staleness); a reconcile in that window
+// still sees the succeeded Job — often with a deletionTimestamp — and must
+// leave it alone: no re-fold into status, no new Job decision, no rewrite of
+// the fresh Ready status.
+func TestVerifyDeletingSucceededJobNotFolded(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	app := newVerifyApp("actions-runners", "rev-bot", "review",
+		map[string]any{"enabled": true, "interval": "5m"}, nil)
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, now)
+	req := verifyTestRequest("actions-runners", "rev-bot")
+	seedVerifyPriorStatus(t, cl, "actions-runners", "rev-bot")
+
+	// Launch (due: lastVerifiedAt 11:00, interval 5m) and succeed the Job.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (launch): %v", err)
+	}
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("expected 1 check Job, got %d", len(jobs.Items))
+	}
+	jobs.Items[0].Status.Succeeded = 1
+	if err := cl.Status().Update(context.Background(), &jobs.Items[0]); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mark the Job for deletion (finalizer keeps the object alive with a
+	// deletionTimestamp, mirroring the real graceful-delete window).
+	latest := &batchv1.Job{}
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(&jobs.Items[0]), latest); err != nil {
+		t.Fatal(err)
+	}
+	latest.Finalizers = append(latest.Finalizers, "agentrunner.wrossmorrow.org/test-finalizer")
+	if err := cl.Update(context.Background(), latest); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Delete(context.Background(), latest); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reconcile inside the deletion window: the deleting Job must be
+	// skipped entirely — no Error fold, no status rewrite, no new Job.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (deleting job): %v", err)
+	}
+	st := getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+	if st.Phase != "Ready" {
+		t.Errorf("phase = %q (message %q), want the prior Ready status untouched", st.Phase, st.Message)
+	}
+	if st.LastVerifiedAt != "2026-12-18T11:00:00Z" {
+		t.Errorf("lastVerifiedAt = %q, want the prior value untouched", st.LastVerifiedAt)
+	}
+	if st.Permissions["issues"] != "read" {
+		t.Errorf("permissions = %v, want the prior snapshot preserved", st.Permissions)
+	}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 || jobs.Items[0].DeletionTimestamp.IsZero() {
+		t.Fatalf("expected the single deleting Job still present, got %d jobs", len(jobs.Items))
+	}
+}
+
+// TestVerifySucceededJobPodNotReadyRequeues covers issue #436 gap 2: a
+// succeeded Job whose pod has not settled a terminated container status is a
+// NOT-YET-READABLE condition, not a failure — reconcile must return a short
+// RequeueAfter and leave status.phase=Ready (and lastVerifiedAt) intact
+// instead of folding phase=Error. Once the pod settles, the real report folds
+// normally.
+func TestVerifySucceededJobPodNotReadyRequeues(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	app := newVerifyApp("actions-runners", "rev-bot", "review",
+		map[string]any{"enabled": true, "interval": "24h"}, nil)
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, now)
+	req := verifyTestRequest("actions-runners", "rev-bot")
+	seedVerifyPriorStatus(t, cl, "actions-runners", "rev-bot")
+
+	// verify-now launches the Job past the 24h throttle.
+	appObj := &unstructured.Unstructured{}
+	appObj.SetGroupVersionKind(GitHubAppGVK)
+	if err := cl.Get(context.Background(), req.NamespacedName, appObj); err != nil {
+		t.Fatal(err)
+	}
+	appObj.SetAnnotations(map[string]string{VerifyNowAnnotation: "run-1"})
+	if err := cl.Update(context.Background(), appObj); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (launch): %v", err)
+	}
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("expected 1 check Job, got %d", len(jobs.Items))
+	}
+	job := &jobs.Items[0]
+	job.Status.Succeeded = 1
+	if err := cl.Status().Update(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	// Pod exists but its container status is still RUNNING: no terminated
+	// container status yet.
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      job.Name + "-pod",
+			Namespace: "actions-runners",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "batch/v1",
+				Kind:       "Job",
+				Name:       job.Name,
+				UID:        job.UID,
+			}},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  verifyJobContainer,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			}},
+		},
+	}
+	if err := cl.Create(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Status().Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+
+	// The pod is not readable yet: short requeue, status untouched.
+	res, err := r.Reconcile(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Reconcile (pod not ready): %v", err)
+	}
+	if res.RequeueAfter != verifyJobSettleRetry {
+		t.Errorf("RequeueAfter = %v, want %v (pod settling window)", res.RequeueAfter, verifyJobSettleRetry)
+	}
+	st := getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+	if st.Phase != "Ready" {
+		t.Errorf("phase = %q (message %q), want Ready preserved while the pod settles", st.Phase, st.Message)
+	}
+	if st.LastVerifiedAt != "2026-12-18T11:00:00Z" {
+		t.Errorf("lastVerifiedAt = %q, want the prior value untouched", st.LastVerifiedAt)
+	}
+
+	// The pod now settles with the real report: the next reconcile folds it
+	// (Ready, fresh checkedAt) and deletes the Job.
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(pod), pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{
+		Terminated: &corev1.ContainerStateTerminated{
+			ExitCode: 0,
+			Message:  `{"slug":"rev-bot","suspended":false,"permissions":{"issues":"read"},"checkedAt":"2026-12-18T12:00:05Z"}`,
+		},
+	}
+	if err := cl.Status().Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (settled fold): %v", err)
+	}
+	st = getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+	if st.Phase != "Ready" || st.LastVerifiedAt != "2026-12-18T12:00:05Z" {
+		t.Errorf("after settle: phase = %q lastVerifiedAt = %q, want Ready / 2026-12-18T12:00:05Z", st.Phase, st.LastVerifiedAt)
+	}
+	if st.LastVerifyTrigger != "run-1" {
+		t.Errorf("lastVerifyTrigger = %q, want run-1 (the launch-time trigger must be consumed)", st.LastVerifyTrigger)
+	}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("settled Job must be deleted after folding, got %d lingering", len(jobs.Items))
+	}
+}
+
+// TestVerifyNoSecondJobAfterFoldWithinInterval covers issue #436 gap 3: the
+// interval throttle stays authoritative after a successful fold + delete — a
+// reconcile inside spec.verify.interval must not create a second check Job,
+// neither via a transient Error fold nor via the pod-not-ready requeue path.
+func TestVerifyNoSecondJobAfterFoldWithinInterval(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	app := newVerifyApp("actions-runners", "rev-bot", "review",
+		map[string]any{"enabled": true, "interval": "24h"}, nil)
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, now)
+	req := verifyTestRequest("actions-runners", "rev-bot")
+
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (launch): %v", err)
+	}
+	completeVerifyJob(t, cl, "actions-runners", "rev-bot",
+		`{"slug":"rev-bot","suspended":false,"permissions":{"issues":"read"},"checkedAt":"2026-12-18T12:00:05Z"}`)
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (fold): %v", err)
+	}
+
+	// The fold deleted the Job and stamped lastVerifiedAt=12:00:05: within
+	// the 24h interval no second Job may launch — just an interval requeue.
+	res, err := r.Reconcile(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Reconcile (post-fold): %v", err)
+	}
+	if res.RequeueAfter <= 23*time.Hour || res.RequeueAfter > 24*time.Hour+verifyJobSettleRetry {
+		// elapsed may be a few seconds negative (checkedAt just stamped after
+		// the fake clock), so the remaining interval is ~24h within seconds.
+		t.Errorf("RequeueAfter = %v, want the remaining verify interval", res.RequeueAfter)
+	}
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("no second check Job within the verify interval, got %d", len(jobs.Items))
+	}
+	st := getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+	if st.Phase != "Ready" || st.LastVerifiedAt != "2026-12-18T12:00:05Z" {
+		t.Errorf("post-fold status drift: phase = %q lastVerifiedAt = %q", st.Phase, st.LastVerifiedAt)
+	}
+}
+
 // TestVerifyTransientResolveErrorRetries covers the classification fix: a
 // transport-style apiserver failure during ID resolution must propagate for
 // the workqueue's rate-limited retry, never latch a terminal Error status.

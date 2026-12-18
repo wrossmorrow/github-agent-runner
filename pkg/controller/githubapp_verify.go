@@ -75,6 +75,12 @@ const (
 	verifyJobTTLSeconds            = 60
 	verifyJobRunAsUser             = 1000
 
+	// verifyJobSettleRetry is the short requeue used while a finished
+	// check Job's result is not yet readable/foldable: the pod of a
+	// succeeded Job has not settled a terminated container status yet, or
+	// the Job is still inside its graceful deletion window (issue #436).
+	verifyJobSettleRetry = 5 * time.Second
+
 	// managedByLabel identifies the controller-managed check Jobs.
 	managedByLabel = "app.kubernetes.io/managed-by"
 	managedByValue = "agentrunner-controller"
@@ -241,9 +247,24 @@ func (r *GitHubAppVerifyReconciler) verifyInterval(app *v1alpha1.AgenticRunnerGi
 
 // processJobs handles the single Job owned by the CR: a completed Job is
 // parsed and folded into the CR status, a failed Job yields an Error phase,
-// and a still-running Job requeues until activeDeadlineSeconds.
+// and a still-running Job requeues until activeDeadlineSeconds. Jobs already
+// marked for deletion are skipped: their report must never be folded into
+// status (the deleteJob TTL/graceful window would otherwise re-fold a stale
+// report and corrupt a fresh Ready status), and they must not trigger a new
+// Job decision while still deleting (issue #436).
 func (r *GitHubAppVerifyReconciler) processJobs(ctx context.Context, appObj *unstructured.Unstructured, app *v1alpha1.AgenticRunnerGitHubApp, jobs []*batchv1.Job) (ctrl.Result, error) {
-	job := jobs[0]
+	var job *batchv1.Job
+	for _, candidate := range jobs {
+		if candidate.DeletionTimestamp.IsZero() {
+			job = candidate
+			break
+		}
+	}
+	if job == nil {
+		// Every owned Job is inside its graceful deletion window: wait it
+		// out without folding or launching anything.
+		return ctrl.Result{RequeueAfter: verifyJobSettleRetry}, nil
+	}
 	active := job.Status.Active > 0
 	succeeded := job.Status.Succeeded > 0
 	failed := job.Status.Failed > 0
@@ -273,6 +294,16 @@ func (r *GitHubAppVerifyReconciler) processJobs(ctx context.Context, appObj *uns
 	// Succeeded: parse the termination-message report and evaluate it.
 	message, err := r.jobTerminationMessage(ctx, job)
 	if err != nil {
+		if errors.Is(err, errVerifyPodNotReady) {
+			// The check pod has not settled a terminated container status
+			// yet (or is still terminating): the report is merely not
+			// readable YET, not a verification failure. Keep the existing
+			// status untouched and retry shortly (issue #436); the
+			// interval throttle in checkDue still guards the next launch.
+			log.FromContext(ctx).Info("verification Job pod not readable yet; requeueing",
+				"gitHubApp", client.ObjectKeyFromObject(appObj), "job", job.GetName())
+			return ctrl.Result{RequeueAfter: verifyJobSettleRetry}, nil
+		}
 		st := r.foldFailure(app, gen, trigger, fmt.Sprintf("reading verification Job pod termination message: %v", err))
 		if uerr := r.updateStatus(ctx, appObj, st); uerr != nil {
 			return ctrl.Result{}, uerr
@@ -415,9 +446,18 @@ func parseAppCheckReport(message string) (*appCheckReport, error) {
 	return &rep, nil
 }
 
+// errVerifyPodNotReady marks a check pod that has not (yet) reported a
+// terminated container status. It is a NOT-YET-AVAILABLE condition (issue
+// #436): callers must distinguish it — by error TYPE via errors.Is, never by
+// message text — from genuinely failed/unreadable Jobs so a transient pod
+// settling window cannot fold a terminal Error status.
+var errVerifyPodNotReady = errors.New("verification Job pod not ready")
+
 // jobTerminationMessage reads
 // pod.status.containerStatuses[0].state.terminated.message from the (single)
-// pod owned by the Job.
+// pod owned by the Job. A missing/unsettled terminated container status is
+// reported as errVerifyPodNotReady (wrapped); List/transport failures and
+// any other terminal unreadability return plain errors.
 //
 // The read goes through APIReader (the manager's direct client) when set, so
 // it never triggers a cluster-wide pods informer: starting an informer needs
@@ -443,7 +483,7 @@ func (r *GitHubAppVerifyReconciler) jobTerminationMessage(ctx context.Context, j
 			}
 		}
 	}
-	return "", fmt.Errorf("no terminated container status found for pod of Job %q", job.GetName())
+	return "", fmt.Errorf("%w: no terminated container status found for pod of Job %q", errVerifyPodNotReady, job.GetName())
 }
 
 // apiReader returns the direct (uncached) reader for one-shot reads, falling
