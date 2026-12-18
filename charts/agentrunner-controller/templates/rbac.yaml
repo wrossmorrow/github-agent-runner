@@ -13,6 +13,12 @@ rules:
     resources: ["agenticrunnerdeployments/status"]
     verbs: ["get", "patch", "update"]
   - apiGroups: ["agentrunner.wrossmorrow.org"]
+    resources: ["agenticrunnergithubapps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["agentrunner.wrossmorrow.org"]
+    resources: ["agenticrunnergithubapps/status"]
+    verbs: ["update", "patch"]
+  - apiGroups: ["agentrunner.wrossmorrow.org"]
     resources: ["egressgrants"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
@@ -29,7 +35,10 @@ rules:
     verbs: ["get"]
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["create", "delete", "get", "list", "patch", "update"]
+    # No get/list/watch: the controller ClusterRole must never read Secret
+    # contents (issue #417 security invariant — the GitHub App private keys
+    # live in Secrets the controller only proxies by reference).
+    verbs: ["create", "delete", "patch", "update"]
   - apiGroups: [""]
     resources: ["serviceaccounts"]
     verbs: ["create", "delete", "get", "patch", "update"]
