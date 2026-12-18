@@ -1,0 +1,162 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: agenticrunnergithubapps.agentrunner.wrossmorrow.org
+spec:
+  group: agentrunner.wrossmorrow.org
+  names:
+    kind: AgenticRunnerGitHubApp
+    listKind: AgenticRunnerGitHubAppList
+    plural: agenticrunnergithubapps
+    singular: agenticrunnergithubapp
+    shortNames:
+      - argapp
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Intent
+          type: string
+          jsonPath: .spec.intent
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: AppID
+          type: string
+          jsonPath: .spec.appId
+        - name: Slug
+          type: string
+          jsonPath: .status.slug
+        - name: LastVerified
+          type: string
+          jsonPath: .status.lastVerifiedAt
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [intent, privateKeySecretRef]
+              # Admission parity with AgenticRunnerGitHubApp.Validate(): the
+              # App ID and Installation ID must be supplied exactly one way
+              # (literal or ConfigMap ref), so only that shape is admitted.
+              x-kubernetes-validations:
+                - rule: "has(self.appId) || has(self.appIdRef)"
+                  message: spec.appId or spec.appIdRef is required
+                - rule: "!(has(self.appId) && has(self.appIdRef))"
+                  message: spec.appId and spec.appIdRef are mutually exclusive
+                - rule: "has(self.installationId) || has(self.installationIdRef)"
+                  message: spec.installationId or spec.installationIdRef is required
+                - rule: "!(has(self.installationId) && has(self.installationIdRef))"
+                  message: spec.installationId and spec.installationIdRef are mutually exclusive
+              properties:
+                intent:
+                  description: "Least-privilege security intent of this App: one of review, author, release, merge, controller (see EvaluateAppPermissions in api/v1alpha1 for the permission matrix each intent enforces)."
+                  type: string
+                  enum: [review, author, release, merge, controller]
+                appId:
+                  description: Numeric GitHub App ID. Required unless appIdRef is set; the two are mutually exclusive.
+                  type: string
+                appIdRef:
+                  description: ConfigMap reference carrying the App ID (mutually exclusive with appId).
+                  type: object
+                  required: [configMapName]
+                  properties:
+                    configMapName:
+                      type: string
+                    key:
+                      type: string
+                clientId:
+                  description: GitHub App OAuth client ID (optional convenience).
+                  type: string
+                clientIdRef:
+                  description: ConfigMap reference carrying the client ID.
+                  type: object
+                  required: [configMapName]
+                  properties:
+                    configMapName:
+                      type: string
+                    key:
+                      type: string
+                installationId:
+                  description: GitHub App installation ID. Required unless installationIdRef is set; the two are mutually exclusive.
+                  type: string
+                installationIdRef:
+                  description: ConfigMap reference carrying the installation ID (mutually exclusive with installationId).
+                  type: object
+                  required: [configMapName]
+                  properties:
+                    configMapName:
+                      type: string
+                    key:
+                      type: string
+                privateKeySecretRef:
+                  description: Secret carrying the App private-key PEM (key defaults to "private-key.pem").
+                  type: object
+                  required: [name]
+                  properties:
+                    name:
+                      type: string
+                    key:
+                      type: string
+                      default: private-key.pem
+                urls:
+                  description: Convenience URLs for this App. Each set value must be an http(s) URL without userinfo (validated in api/v1alpha1).
+                  type: object
+                  properties:
+                    settings:
+                      description: GitHub App settings URL, e.g. https://github.com/settings/apps/<slug>.
+                      type: string
+                    installation:
+                      description: Installation selection URL, e.g. https://github.com/apps/<slug>/installations/new.
+                      type: string
+                verify:
+                  description: Live GitHub App permission re-verification configuration.
+                  type: object
+                  properties:
+                    enabled:
+                      description: Whether live verification is enabled for this App.
+                      type: boolean
+                    interval:
+                      description: Minimum spacing between verification runs (a duration of at least 5m; unset defaults to "24h", validated in api/v1alpha1).
+                      type: string
+                      default: "24h"
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                  enum: [Pending, Ready, OverPrivileged, UnderPrivileged, Suspended, Error]
+                slug:
+                  type: string
+                repositorySelection:
+                  type: string
+                suspended:
+                  type: boolean
+                permissions:
+                  description: "Live permission map as reported by GitHub: permission name to level, e.g. {\"contents\": \"write\"}."
+                  type: object
+                  additionalProperties:
+                    type: string
+                excessPermissions:
+                  description: "Excess \"<permission>:<level>\" entries beyond the least-privilege matrix for spec.intent."
+                  type: array
+                  items:
+                    type: string
+                missingPermissions:
+                  description: "Missing \"<permission>:<level>\" entries required by the matrix for spec.intent."
+                  type: array
+                  items:
+                    type: string
+                observedGeneration:
+                  type: integer
+                  format: int64
+                lastVerifiedAt:
+                  type: string
+                message:
+                  type: string

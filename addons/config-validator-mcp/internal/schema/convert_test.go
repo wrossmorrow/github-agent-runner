@@ -149,6 +149,11 @@ func TestCRDConvertRepoCRDs(t *testing.T) {
 		if e.Name() == "toolgrants.yaml" && len(schemas) == 1 && schemas[0].Name != "toolgrant_agentrunner.wrossmorrow.org_v1alpha1.json" {
 			t.Errorf("toolgrants.yaml: schema name = %q", schemas[0].Name)
 		}
+		// agenticrunnergithubapps.yaml specifically: assert it registers the
+		// expected AgenticRunnerGitHubApp schema (issue #416).
+		if e.Name() == "agenticrunnergithubapps.yaml" && len(schemas) == 1 && schemas[0].Name != "agenticrunnergithubapp_agentrunner.wrossmorrow.org_v1alpha1.json" {
+			t.Errorf("agenticrunnergithubapps.yaml: schema name = %q", schemas[0].Name)
+		}
 		checked++
 	}
 	if checked == 0 {

@@ -148,6 +148,7 @@ sync-chart-crds:
     cp config/crd/agenticrunnertoolchains.yaml charts/agentrunner-controller/crds/agenticrunnertoolchains.yaml
     cp config/crd/agenticrunnermcpservers.yaml charts/agentrunner-controller/crds/agenticrunnermcpservers.yaml
     cp config/crd/agenticrunnerbuildcaches.yaml charts/agentrunner-controller/crds/agenticrunnerbuildcaches.yaml
+    cp config/crd/agenticrunnergithubapps.yaml charts/agentrunner-controller/crds/agenticrunnergithubapps.yaml
     cp config/crd/egressgrants.yaml charts/agentrunner-egress-proctor/crds/egressgrants.yaml
     cp config/crd/toolgrants.yaml charts/agentrunner-mcp-gateway/crds/toolgrants.yaml
 
