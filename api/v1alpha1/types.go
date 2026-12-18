@@ -1170,19 +1170,26 @@ type githubAppIntentPolicy struct {
 	required map[string]string
 	// maxTier is the highest tier allowed for ANY granted permission: grants
 	// above it are excess (e.g. review caps at read, so every write-tier grant
-	// — including contents:write and workflows:write — is excess).
+	// — including contents:write and workflows:write — is excess, with the
+	// narrow allowedWrites exception below).
 	maxTier string
 	// forbidden lists "<permission>:<tier>" pairs that are excess even when
 	// within maxTier (e.g. workflows:write for intents that may write).
 	forbidden []string
+	// allowedWrites lists "<permission>:<tier>" pairs that are exempt from
+	// the maxTier excess test (e.g. pull_requests:write for review, which
+	// needs it to post PR reviews via gh-broker while every other write-tier
+	// grant stays excess).
+	allowedWrites []string
 }
 
 // githubAppIntentPolicies is the least-privilege matrix implemented by
 // EvaluateAppPermissions.
 var githubAppIntentPolicies = map[string]githubAppIntentPolicy{
 	GitHubAppIntentReview: {
-		required: map[string]string{},
-		maxTier:  "read",
+		required:      map[string]string{},
+		maxTier:       "read",
+		allowedWrites: []string{"pull_requests:write"},
 	},
 	GitHubAppIntentAuthor: {
 		required:  map[string]string{"contents": "write", "pull_requests": "write"},
@@ -1211,10 +1218,12 @@ var githubAppIntentPolicies = map[string]githubAppIntentPolicy{
 // security intent.
 //
 // The chosen matrix:
-//   - review: read-tier triage and review only. Requires no specific
-//     permissions; any write-tier grant (including contents:write and
-//     workflows:write) is excess because review needs read-tier permissions
-//     only.
+//   - review: read-tier triage and review only, with one exception:
+//     pull_requests:write is allowed because posting PR reviews and inline
+//     review comments (via gh-broker) requires it. Requires no specific
+//     permissions; every other write-tier grant (including contents:write
+//     and workflows:write) is excess because review needs read-tier
+//     permissions otherwise.
 //   - author: opens and pushes pull requests. Requires contents:write and
 //     pull_requests:write; forbids workflows:write so the App cannot amend
 //     the CI pipelines it is being reviewed/produced by; write is the maximum
@@ -1246,6 +1255,10 @@ func EvaluateAppPermissions(intent string, perms map[string]string) (excess, mis
 	for _, f := range policy.forbidden {
 		forbidden[f] = struct{}{}
 	}
+	allowedWrites := make(map[string]struct{}, len(policy.allowedWrites))
+	for _, a := range policy.allowedWrites {
+		allowedWrites[a] = struct{}{}
+	}
 	excessSet := map[string]struct{}{}
 	names := make([]string, 0, len(perms))
 	for name := range perms {
@@ -1260,6 +1273,9 @@ func EvaluateAppPermissions(intent string, perms map[string]string) (excess, mis
 		case !known:
 			excessSet[key] = struct{}{}
 		default:
+			if _, allowed := allowedWrites[key]; allowed {
+				continue
+			}
 			if _, bad := forbidden[key]; bad || tier > capTier {
 				excessSet[key] = struct{}{}
 			}

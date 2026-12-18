@@ -289,6 +289,25 @@ func TestGitHubAppEvaluateAppPermissions(t *testing.T) {
 			perms:      map[string]string{"contents": "read", "workflows": "write"},
 			wantExcess: []string{"workflows:write"},
 		},
+		// pull_requests:write is the one allowed write-tier grant for review
+		// (posting PR reviews requires it); every other write grant stays excess.
+		{
+			name:   "review clean with pull_requests:write (posting reviews)",
+			intent: GitHubAppIntentReview,
+			perms:  map[string]string{"contents": "read", "pull_requests": "write", "metadata": "read"},
+		},
+		{
+			name:       "review excess workflows:write despite pull_requests:write",
+			intent:     GitHubAppIntentReview,
+			perms:      map[string]string{"contents": "read", "pull_requests": "write", "workflows": "write"},
+			wantExcess: []string{"workflows:write"},
+		},
+		{
+			name:       "review excess contents:write despite pull_requests:write",
+			intent:     GitHubAppIntentReview,
+			perms:      map[string]string{"contents": "write", "pull_requests": "write"},
+			wantExcess: []string{"contents:write"},
+		},
 
 		// author: contents:write + pull_requests:write, no workflows:write.
 		{

@@ -105,7 +105,7 @@ An autonomous runner pod runs untrusted, prompt-driven LLM tool execution (`pi`)
 
 | `spec.intent` | Required permissions | Max tier (any permission) | Forbidden grants | Typical use |
 |---|---|---|---|---|
-| `review` | — | `read` | any `write` grant (including `contents:write`, `workflows:write`) | read-only PR reviewers |
+| `review` | — | `read` | any `write` grant other than `pull_requests:write` (which is allowed for posting PR reviews; `contents:write`, `workflows:write`, etc. remain excess) | read-only PR reviewers |
 | `author` | `contents:write`, `pull_requests:write` | `write` | `workflows:write` | write-branch authors |
 | `release` | `contents:write` | `write` | `workflows:write` | release-notes jobs |
 | `merge` | `contents:write`, `pull_requests:write`, `issues:write`, `actions:read` | `write` | `workflows:write` | automerge approvals |
