@@ -23,6 +23,10 @@ controller:
   arcControllerNamespace: arc-systems
   arcControllerServiceAccount: arc-gha-rs-controller
   githubAuthImage: ghcr.io/wrossmorrow/agentrunner-github-auth:latest
+  # Image running /usr/local/bin/github-app-check for the ephemeral
+  # AgenticRunnerGitHubApp verification Jobs (issue #419). Empty (default)
+  # falls back to controller.githubAuthImage, which bakes the binary in.
+  githubAppCheckImage: ""
   imagePullPolicy: IfNotPresent
   leaderElect: false
   metricsBindAddress: ":8080"

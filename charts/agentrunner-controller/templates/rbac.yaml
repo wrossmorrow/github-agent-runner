@@ -29,10 +29,19 @@ rules:
     verbs: ["create", "get", "list", "watch"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["create", "delete", "get"]
+    # No "watch": the controller Lists check pods for their termination
+    # messages and watches only CRs and Jobs (issue #419 least privilege).
+    verbs: ["create", "delete", "get", "list"]
   - apiGroups: [""]
     resources: ["pods/status"]
     verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    # The ephemeral AgenticRunnerGitHubApp verification Jobs (issue #419):
+    # create/list/watch the check Jobs, read their pod termination messages,
+    # and delete finished Jobs once folded into the CR status (TTL only
+    # backstops crashes).
+    verbs: ["get", "list", "watch", "create", "delete"]
   - apiGroups: [""]
     resources: ["secrets"]
     # No get/list/watch: the controller ClusterRole must never read Secret

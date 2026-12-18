@@ -158,5 +158,8 @@ spec:
                   format: int64
                 lastVerifiedAt:
                   type: string
+                lastVerifyTrigger:
+                  description: "Value of the last processed agentrunner.wrossmorrow.org/verify-now annotation (manual re-check trigger dedupe)."
+                  type: string
                 message:
                   type: string

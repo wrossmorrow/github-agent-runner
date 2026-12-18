@@ -26,6 +26,7 @@ func main() {
 		arcControllerNS          string
 		arcControllerSA          string
 		githubAuthImage          string
+		githubAppCheckImage      string
 		imagePullPolicy          string
 		envoyImage               string
 		decisionPointImage       string
@@ -53,6 +54,7 @@ func main() {
 	flag.StringVar(&arcControllerNS, "arc-controller-namespace", render.DefaultARCControllerNamespace, "Namespace of the ARC controller ServiceAccount.")
 	flag.StringVar(&arcControllerSA, "arc-controller-sa", render.DefaultARCControllerSA, "ARC controller ServiceAccount name.")
 	flag.StringVar(&githubAuthImage, "github-auth-image", render.DefaultGitHubAuthImage, "Image used for the github-auth sidecar.")
+	flag.StringVar(&githubAppCheckImage, "github-app-check-image", "", "Image running /usr/local/bin/github-app-check for the ephemeral AgenticRunnerGitHubApp verification Jobs (issue #419). Empty (default) falls back to --github-auth-image, which bakes the binary in.")
 	flag.StringVar(&imagePullPolicy, "image-pull-policy", render.DefaultImagePullPolicy, "ImagePullPolicy applied to agentrunner sidecars.")
 	flag.StringVar(&envoyImage, "envoy-image", render.DefaultEnvoyImage, "Image used for the Envoy egress forward proxy sidecar (all egress modes).")
 	flag.StringVar(&decisionPointImage, "decision-point-image", render.DefaultDecisionPointImage, "Image used for the decision-point ext_proc sidecar when spec.agent.egress.mode=dynamic.")
@@ -123,6 +125,19 @@ func main() {
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller")
+		os.Exit(1)
+	}
+
+	checkImage := strings.TrimSpace(githubAppCheckImage)
+	if checkImage == "" {
+		checkImage = githubAuthImage
+	}
+	verifyReconciler := &controller.GitHubAppVerifyReconciler{
+		Client:     mgr.GetClient(),
+		CheckImage: checkImage,
+	}
+	if err := verifyReconciler.SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create GitHub App verification controller")
 		os.Exit(1)
 	}
 

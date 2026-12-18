@@ -20,12 +20,14 @@
 // an unreadable key file — is folded into the report payload and still
 // exits 0; only a failure to write the report itself exits non-zero.
 //
-// Note on the default --out: /dev/termination-log is bind-mounted by the
-// kubelet rather than delivered as a projected volume, so fsGroup does not
-// relax its ownership and the file may not be writable by a non-root
-// (e.g. uid 1000) container. Deployments running this binary as non-root
-// should confirm the termination-log file is writable or pass an explicit
-// --out.
+// Note on the default --out: /dev/termination-log is a kubelet-created
+// host file bind-mounted into the container (not a projected volume), so
+// fsGroup does not apply to it. The kubelet creates it world-writable
+// (it chmods the file 0666 regardless of umask before mounting, see
+// pkg/kubelet/kuberuntime makeTerminationMessagePathMounts), so a non-root
+// (e.g. uid 1000) container CAN write it; the ephemeral verification Job
+// (pkg/controller) relies on that. Only if a runtime departs from the CRI
+// contract should a deployment pass an explicit --out.
 package main
 
 import (
