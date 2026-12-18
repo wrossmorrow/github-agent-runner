@@ -40,6 +40,7 @@ spec:
             - --arc-controller-namespace={{ .Values.controller.arcControllerNamespace }}
             - --arc-controller-sa={{ .Values.controller.arcControllerServiceAccount }}
             - --github-auth-image={{ .Values.controller.githubAuthImage }}
+            - --github-app-check-image={{ .Values.controller.githubAppCheckImage | default .Values.controller.githubAuthImage }}
             - --image-pull-policy={{ .Values.controller.imagePullPolicy }}
             {{- if .Values.controller.arcVersion }}
             - --arc-version={{ .Values.controller.arcVersion }}

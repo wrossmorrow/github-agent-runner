@@ -103,6 +103,10 @@
           "type": "string",
           "minLength": 1
         },
+        "githubAppCheckImage": {
+          "description": "Image running /usr/local/bin/github-app-check for the ephemeral AgenticRunnerGitHubApp verification Jobs. Empty (default) falls back to githubAuthImage.",
+          "type": "string"
+        },
         "imagePullPolicy": {
           "type": "string",
           "enum": ["Always", "IfNotPresent", "Never"]

@@ -422,9 +422,10 @@ type SessionSinkSpec struct {
 // Installation identifiers, convenience URLs, and the least-privilege security
 // intent the App's live permissions are checked against. AgenticRunnerDeployment
 // resources reference it via spec.agent.githubAppRef instead of repeating the
-// inline githubApp* credential fields. The status subresource is reserved for
-// the future isolated live-permission verification (no controller behavior is
-// driven by this resource yet).
+// inline githubApp* credential fields. The status subresource is written by
+// the ephemeral verification loop in pkg/controller (GitHubAppVerifyReconciler),
+// which launches a hardened github-app-check Job and never reads Secret
+// contents or dials api.github.com from the controller itself.
 type AgenticRunnerGitHubApp struct {
 	TypeMeta `json:",inline"`
 	Metadata ObjectMeta                    `json:"metadata"`
@@ -515,6 +516,12 @@ type AgenticRunnerGitHubAppStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 	// LastVerifiedAt is the RFC 3339 timestamp of the last verification.
 	LastVerifiedAt string `json:"lastVerifiedAt,omitempty"`
+	// LastVerifyTrigger is the last processed
+	// "agentrunner.wrossmorrow.org/verify-now" annotation value. A changed
+	// annotation value re-triggers the live check even when
+	// spec.verify.enabled is false or the verify interval has not elapsed;
+	// the same value never fires twice.
+	LastVerifyTrigger string `json:"lastVerifyTrigger,omitempty"`
 	// Message carries a human-readable detail about the last verification.
 	Message string `json:"message,omitempty"`
 }

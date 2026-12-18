@@ -1,0 +1,630 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
+)
+
+// Issue #419: the ephemeral verification Job loop. Tests cover Job spec
+// hardening, termination-log JSON parsing, all five status phases, interval
+// throttling, the verify-now annotation trigger, and single-active-Job
+// deduplication.
+
+const verifyCheckImage = "ghcr.io/wrossmorrow/agentrunner-github-auth:latest"
+
+func newVerifyTestReconciler(cl client.Client, now time.Time) *GitHubAppVerifyReconciler {
+	return &GitHubAppVerifyReconciler{
+		Client:     cl,
+		CheckImage: verifyCheckImage,
+		Now:        func() time.Time { return now },
+	}
+}
+
+// newVerifyApp builds an AgenticRunnerGitHubApp unstructured with the given
+// verify spec and annotations.
+func newVerifyApp(ns, name, intent string, verify map[string]any, annotations map[string]string) *unstructured.Unstructured {
+	spec := map[string]any{
+		"intent":         intent,
+		"appId":          "11111",
+		"installationId": "67890",
+		"privateKeySecretRef": map[string]any{
+			"name": name + "-key",
+		},
+	}
+	if verify != nil {
+		spec["verify"] = verify
+	}
+	obj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": v1alpha1.Group + "/" + v1alpha1.Version,
+			"kind":       "AgenticRunnerGitHubApp",
+			"metadata": map[string]any{
+				"name":      name,
+				"namespace": ns,
+			},
+			"spec": spec,
+		},
+	}
+	if annotations != nil {
+		obj.SetAnnotations(annotations)
+	}
+	return obj
+}
+
+func newVerifyFakeClient(objs ...client.Object) client.Client {
+	statusTarget := &unstructured.Unstructured{}
+	statusTarget.SetGroupVersionKind(GitHubAppGVK)
+	return fake.NewClientBuilder().WithObjects(objs...).WithStatusSubresource(statusTarget).Build()
+}
+
+func getVerifyAppStatus(t *testing.T, cl client.Client, ns, name string) v1alpha1.AgenticRunnerGitHubAppStatus {
+	t.Helper()
+	appObj := &unstructured.Unstructured{}
+	appObj.SetGroupVersionKind(GitHubAppGVK)
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: name}, appObj); err != nil {
+		t.Fatalf("get AgenticRunnerGitHubApp: %v", err)
+	}
+	var st v1alpha1.AgenticRunnerGitHubAppStatus
+	if raw, ok := appObj.Object["status"]; ok && raw != nil {
+		data, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatalf("marshal status: %v", err)
+		}
+		if err := json.Unmarshal(data, &st); err != nil {
+			t.Fatalf("unmarshal status: %v", err)
+		}
+	}
+	return st
+}
+
+// completeVerifyJob marks the CR's owned Job succeeded and attaches a pod
+// with the given termination message, mirroring a finished check pod.
+func completeVerifyJob(t *testing.T, cl client.Client, ns, name, message string) {
+	t.Helper()
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace(ns)); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("expected exactly 1 job, got %d", len(jobs.Items))
+	}
+	job := &jobs.Items[0]
+	succeeded := int32(1)
+	job.Status.Succeeded = succeeded
+	if err := cl.Status().Update(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      job.Name + "-pod",
+			Namespace: ns,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "batch/v1",
+				Kind:       "Job",
+				Name:       job.Name,
+				UID:        job.UID,
+			}},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: verifyJobContainer,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode: 0,
+						Message:  message,
+					},
+				},
+			}},
+		},
+	}
+	if err := cl.Create(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Status().Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func verifyTestRequest(ns, name string) ctrl.Request {
+	return ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: name}}
+}
+
+func TestVerifyJobSpecHardening(t *testing.T) {
+	app := newVerifyApp("actions-runners", "review-bot", "review",
+		map[string]any{"enabled": true, "interval": "24h"}, nil)
+	// appId comes from a ConfigMap ref (allowed: ConfigMap data is not
+	// secret-class), which must also be mounted read-only.
+	_ = unstructured.SetNestedMap(app.Object,
+		map[string]any{"configMapName": "review-bot-ids", "key": "app_id"},
+		"spec", "appIdRef")
+	delete(app.Object["spec"].(map[string]any), "appId")
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "review-bot-ids", Namespace: "actions-runners"},
+		Data:       map[string]string{"app_id": "11111"},
+	}
+
+	cl := newVerifyFakeClient(app, cm)
+	r := newVerifyTestReconciler(cl, time.Now())
+	if _, err := r.Reconcile(context.Background(), verifyTestRequest("actions-runners", "review-bot")); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("expected exactly 1 check Job, got %d", len(jobs.Items))
+	}
+	job := jobs.Items[0]
+
+	// Job-level policy.
+	if job.Spec.BackoffLimit == nil || *job.Spec.BackoffLimit != verifyJobBackoffLimit {
+		t.Errorf("backoffLimit = %v, want 0", job.Spec.BackoffLimit)
+	}
+	if job.Spec.ActiveDeadlineSeconds == nil || *job.Spec.ActiveDeadlineSeconds != verifyJobActiveDeadlineSeconds {
+		t.Errorf("activeDeadlineSeconds = %v, want 60", job.Spec.ActiveDeadlineSeconds)
+	}
+	if job.Spec.TTLSecondsAfterFinished == nil || *job.Spec.TTLSecondsAfterFinished != verifyJobTTLSeconds {
+		t.Errorf("ttlSecondsAfterFinished = %v, want 60", job.Spec.TTLSecondsAfterFinished)
+	}
+	if len(job.OwnerReferences) != 1 || job.OwnerReferences[0].Kind != "AgenticRunnerGitHubApp" || job.OwnerReferences[0].Name != "review-bot" {
+		t.Errorf("Job must be owned by the CR, got %+v", job.OwnerReferences)
+	}
+
+	podSpec := job.Spec.Template.Spec
+	// Pod hardening (non-negotiable).
+	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
+		t.Errorf("automountServiceAccountToken = %v, want false", podSpec.AutomountServiceAccountToken)
+	}
+	if podSpec.EnableServiceLinks == nil || *podSpec.EnableServiceLinks {
+		t.Errorf("enableServiceLinks = %v, want false", podSpec.EnableServiceLinks)
+	}
+	if podSpec.RestartPolicy != corev1.RestartPolicyNever {
+		t.Errorf("restartPolicy = %q, want Never", podSpec.RestartPolicy)
+	}
+	if podSpec.SecurityContext == nil || podSpec.SecurityContext.RunAsNonRoot == nil || !*podSpec.SecurityContext.RunAsNonRoot {
+		t.Errorf("pod runAsNonRoot must be true, got %+v", podSpec.SecurityContext)
+	}
+	if podSpec.SecurityContext == nil || podSpec.SecurityContext.RunAsUser == nil || *podSpec.SecurityContext.RunAsUser != verifyJobRunAsUser {
+		t.Errorf("pod runAsUser = %+v, want 1000", podSpec.SecurityContext)
+	}
+
+	// Exactly one Secret volume (the CR's private-key Secret), read-only,
+	// plus the referenced ConfigMap volume. No ServiceAccount token volume.
+	var secretVols, cfgVols int
+	for _, v := range podSpec.Volumes {
+		if v.Secret != nil {
+			secretVols++
+			if v.Secret.SecretName != "review-bot-key" {
+				t.Errorf("secret volume name = %q, want review-bot-key", v.Secret.SecretName)
+			}
+			if len(v.Secret.Items) != 1 || v.Secret.Items[0].Key != "private-key.pem" || v.Secret.Items[0].Path != "private-key.pem" {
+				t.Errorf("secret items = %+v, want single private-key.pem", v.Secret.Items)
+			}
+		}
+		if v.ConfigMap != nil {
+			cfgVols++
+			if v.ConfigMap.Name != "review-bot-ids" {
+				t.Errorf("configmap volume = %q, want review-bot-ids", v.ConfigMap.Name)
+			}
+		}
+		if v.Projected != nil || v.DownwardAPI != nil {
+			t.Errorf("unexpected volume %q (kind %+v): only the Secret and referenced ConfigMaps may be mounted", v.Name, v)
+		}
+	}
+	if secretVols != 1 {
+		t.Errorf("secret volume count = %d, want exactly 1", secretVols)
+	}
+	if cfgVols != 1 {
+		t.Errorf("configmap volume count = %d, want 1 (appIdRef)", cfgVols)
+	}
+
+	if len(podSpec.Containers) != 1 {
+		t.Fatalf("expected 1 container, got %d", len(podSpec.Containers))
+	}
+	c := podSpec.Containers[0]
+	if c.Image != verifyCheckImage {
+		t.Errorf("image = %q, want %q", c.Image, verifyCheckImage)
+	}
+	if len(c.Command) != 1 || c.Command[0] != "/usr/local/bin/github-app-check" {
+		t.Errorf("command = %v, want [/usr/local/bin/github-app-check]", c.Command)
+	}
+	arg := map[string]string{}
+	for i := 0; i+1 < len(c.Args); i += 2 {
+		arg[c.Args[i]] = c.Args[i+1]
+	}
+	if arg["--app-id"] != "11111" || arg["--installation-id"] != "67890" {
+		t.Errorf("args missing resolved ids: %v", c.Args)
+	}
+	if arg["--private-key-file"] != "/etc/github-app/private-key.pem" {
+		t.Errorf("--private-key-file = %q, want the mounted key path", arg["--private-key-file"])
+	}
+	sc := c.SecurityContext
+	if sc == nil || sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
+		t.Errorf("container readOnlyRootFilesystem must be true, got %+v", sc)
+	}
+	if sc == nil || sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
+		t.Errorf("container runAsNonRoot must be true")
+	}
+	if sc == nil || sc.RunAsUser == nil || *sc.RunAsUser != verifyJobRunAsUser {
+		t.Errorf("container runAsUser = %+v, want 1000", sc)
+	}
+	if sc == nil || sc.Capabilities == nil || len(sc.Capabilities.Drop) != 1 || sc.Capabilities.Drop[0] != "ALL" {
+		t.Errorf("container capabilities drop = %+v, want [ALL]", sc)
+	}
+	var keyMount *corev1.VolumeMount
+	for i := range c.VolumeMounts {
+		if c.VolumeMounts[i].Name == "github-app-key" {
+			keyMount = &c.VolumeMounts[i]
+		}
+	}
+	if keyMount == nil || !keyMount.ReadOnly || keyMount.MountPath != "/etc/github-app" {
+		t.Errorf("secret mount = %+v, want read-only /etc/github-app", keyMount)
+	}
+	// No SA token mount anywhere.
+	for _, m := range c.VolumeMounts {
+		if m.MountPath == "/var/run/secrets/kubernetes.io/serviceaccount" {
+			t.Errorf("no ServiceAccount token mount allowed, found %+v", m)
+		}
+	}
+}
+
+func TestVerifyStatusPhases(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	checkedAt := now.Format(time.RFC3339)
+
+	cases := []struct {
+		name       string
+		intent     string
+		report     string
+		jobFailed  bool
+		wantPhase  string
+		wantExcess []string
+		wantMiss   []string
+	}{
+		{
+			name:      "Ready: permissions match the review matrix",
+			intent:    "review",
+			report:    `{"slug":"rev-bot","repositorySelection":"all","suspended":false,"permissions":{"issues":"read"},"checkedAt":"` + checkedAt + `"}`,
+			wantPhase: "Ready",
+		},
+		{
+			name:       "OverPrivileged: write grant under review intent",
+			intent:     "review",
+			report:     `{"slug":"rev-bot","repositorySelection":"all","suspended":false,"permissions":{"contents":"write"},"checkedAt":"` + checkedAt + `"}`,
+			wantPhase:  "OverPrivileged",
+			wantExcess: []string{"contents:write"},
+		},
+		{
+			name:      "UnderPrivileged: author intent missing pull_requests:write",
+			intent:    "author",
+			report:    `{"slug":"rev-bot","repositorySelection":"all","suspended":false,"permissions":{"contents":"write"},"checkedAt":"` + checkedAt + `"}`,
+			wantPhase: "UnderPrivileged",
+			wantMiss:  []string{"pull_requests:write"},
+		},
+		{
+			name:      "Suspended: installation suspended",
+			intent:    "review",
+			report:    `{"slug":"rev-bot","repositorySelection":"all","suspended":true,"permissions":{},"checkedAt":"` + checkedAt + `"}`,
+			wantPhase: "Suspended",
+		},
+		{
+			name:      "Error: report error payload",
+			intent:    "review",
+			report:    `{"error":"github api returned HTTP 404 Not Found","checkedAt":"` + checkedAt + `"}`,
+			wantPhase: "Error",
+		},
+		{
+			name:      "Error: unparseable termination message",
+			intent:    "review",
+			report:    `not json at all`,
+			wantPhase: "Error",
+		},
+		{
+			name:      "Error: Job failed",
+			intent:    "review",
+			report:    `{}`,
+			jobFailed: true,
+			wantPhase: "Error",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := newVerifyApp("actions-runners", "rev-bot", tc.intent,
+				map[string]any{"enabled": true}, nil)
+			cl := newVerifyFakeClient(app)
+			r := newVerifyTestReconciler(cl, now)
+			req := verifyTestRequest("actions-runners", "rev-bot")
+
+			if _, err := r.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("Reconcile (create job): %v", err)
+			}
+			if tc.jobFailed {
+				jobs := &batchv1.JobList{}
+				if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+					t.Fatal(err)
+				}
+				job := &jobs.Items[0]
+				job.Status.Failed = 1
+				if err := cl.Status().Update(context.Background(), job); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				completeVerifyJob(t, cl, "actions-runners", "rev-bot", tc.report)
+			}
+			if _, err := r.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("Reconcile (process result): %v", err)
+			}
+
+			st := getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+			if st.Phase != tc.wantPhase {
+				t.Fatalf("phase = %q, want %q (message %q)", st.Phase, tc.wantPhase, st.Message)
+			}
+			if !equalStrings(st.ExcessPermissions, tc.wantExcess) {
+				t.Errorf("excessPermissions = %v, want %v", st.ExcessPermissions, tc.wantExcess)
+			}
+			if !equalStrings(st.MissingPermissions, tc.wantMiss) {
+				t.Errorf("missingPermissions = %v, want %v", st.MissingPermissions, tc.wantMiss)
+			}
+			if st.ObservedGeneration != liveGeneration(t, cl, "actions-runners", "rev-bot") {
+				t.Errorf("observedGeneration = %d, want the CR's current generation", st.ObservedGeneration)
+			}
+			if tc.wantPhase == "Error" && st.Message == "" {
+				t.Errorf("Error phase must carry a message")
+			}
+			if tc.wantPhase != "Error" && st.LastVerifiedAt == "" {
+				t.Errorf("non-error phases must set lastVerifiedAt")
+			}
+			if tc.wantPhase == "Ready" {
+				if st.Slug != "rev-bot" || st.RepositorySelection != "all" || st.Suspended {
+					t.Errorf("status fields = %+v, want slug/repositorySelection/suspended populated", st)
+				}
+				if st.Permissions["issues"] != "read" {
+					t.Errorf("permissions = %v, want issues:read", st.Permissions)
+				}
+			}
+			if tc.wantPhase == "Suspended" && !st.Suspended {
+				t.Errorf("suspended must be true for Suspended phase")
+			}
+		})
+	}
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func liveGeneration(t *testing.T, cl client.Client, ns, name string) int64 {
+	t.Helper()
+	appObj := &unstructured.Unstructured{}
+	appObj.SetGroupVersionKind(GitHubAppGVK)
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: name}, appObj); err != nil {
+		t.Fatal(err)
+	}
+	return appObj.GetGeneration()
+}
+
+func TestVerifyIntervalThrottling(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	app := newVerifyApp("actions-runners", "rev-bot", "review",
+		map[string]any{"enabled": true, "interval": "24h"}, nil)
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, now)
+	req := verifyTestRequest("actions-runners", "rev-bot")
+
+	// First check runs immediately (never verified before).
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	completeVerifyJob(t, cl, "actions-runners", "rev-bot",
+		`{"slug":"rev-bot","suspended":false,"permissions":{"issues":"read"},"checkedAt":"2026-12-18T11:00:00Z"}`)
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (result): %v", err)
+	}
+	// Let the TTL delete the finished Job.
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	for i := range jobs.Items {
+		if err := cl.Delete(context.Background(), &jobs.Items[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// One hour later: within the 24h interval, so no new Job and the result
+	// requeues at the remaining interval.
+	res, err := r.Reconcile(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Reconcile (throttled): %v", err)
+	}
+	if res.RequeueAfter != 23*time.Hour {
+		t.Errorf("RequeueAfter = %v, want 23h (interval throttle)", res.RequeueAfter)
+	}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("expected no re-check Job within the verify interval, got %d", len(jobs.Items))
+	}
+
+	// 25 hours later: the interval elapsed, so the next check launches.
+	later := now.Add(25 * time.Hour)
+	r.Now = func() time.Time { return later }
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (due): %v", err)
+	}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("expected the scheduled re-check Job after the interval, got %d", len(jobs.Items))
+	}
+}
+
+func TestVerifyNowAnnotationTrigger(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	annotations := map[string]string{VerifyNowAnnotation: "run-1"}
+	// Verification disabled: only the annotation may trigger a check.
+	app := newVerifyApp("actions-runners", "rev-bot", "review", nil, annotations)
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, now)
+	req := verifyTestRequest("actions-runners", "rev-bot")
+
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (annotation trigger): %v", err)
+	}
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("expected the verify-now annotation to launch a Job, got %d", len(jobs.Items))
+	}
+
+	// Process the result: status.lastVerifyTrigger must record the consumed
+	// annotation value.
+	completeVerifyJob(t, cl, "actions-runners", "rev-bot",
+		`{"slug":"rev-bot","suspended":false,"permissions":{"issues":"read"},"checkedAt":"2026-12-18T12:00:05Z"}`)
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (result): %v", err)
+	}
+	st := getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+	if st.LastVerifyTrigger != "run-1" {
+		t.Errorf("lastVerifyTrigger = %q, want run-1", st.LastVerifyTrigger)
+	}
+
+	// The same annotation value must never fire twice: delete the (TTL'd)
+	// Job and reconcile again — no new Job.
+	for i := range jobs.Items {
+		if err := cl.Delete(context.Background(), &jobs.Items[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (consumed annotation): %v", err)
+	}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("unchanged verify-now annotation must not re-trigger, got %d Jobs", len(jobs.Items))
+	}
+
+	// A changed annotation value re-triggers immediately.
+	appObj := &unstructured.Unstructured{}
+	appObj.SetGroupVersionKind(GitHubAppGVK)
+	if err := cl.Get(context.Background(), req.NamespacedName, appObj); err != nil {
+		t.Fatal(err)
+	}
+	appObj.SetAnnotations(map[string]string{VerifyNowAnnotation: "run-2"})
+	if err := cl.Update(context.Background(), appObj); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("Reconcile (new annotation): %v", err)
+	}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("changed verify-now annotation must re-trigger, got %d Jobs", len(jobs.Items))
+	}
+}
+
+func TestVerifySingleActiveJobDedup(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	app := newVerifyApp("actions-runners", "rev-bot", "review",
+		map[string]any{"enabled": true, "interval": "5m"},
+		map[string]string{VerifyNowAnnotation: "run-1"})
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, now)
+	req := verifyTestRequest("actions-runners", "rev-bot")
+
+	for i := range 3 {
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("Reconcile %d: %v", i, err)
+		}
+	}
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 {
+		t.Fatalf("deduplication violated: %d Jobs for one CR", len(jobs.Items))
+	}
+}
+
+func TestVerifyDisabledNoJob(t *testing.T) {
+	app := newVerifyApp("actions-runners", "rev-bot", "review", nil, nil)
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, time.Now())
+	res, err := r.Reconcile(context.Background(), verifyTestRequest("actions-runners", "rev-bot"))
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.IsZero() {
+		t.Errorf("disabled verify must not requeue, got %+v", res)
+	}
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("verify disabled must not create a Job, got %d", len(jobs.Items))
+	}
+}
+
+func TestVerifyMissingConfigMapSetsError(t *testing.T) {
+	app := newVerifyApp("actions-runners", "rev-bot", "review",
+		map[string]any{"enabled": true}, nil)
+	_ = unstructured.SetNestedMap(app.Object,
+		map[string]any{"configMapName": "missing-ids"},
+		"spec", "installationIdRef")
+	delete(app.Object["spec"].(map[string]any), "installationId")
+
+	cl := newVerifyFakeClient(app)
+	r := newVerifyTestReconciler(cl, time.Now())
+	res, err := r.Reconcile(context.Background(), verifyTestRequest("actions-runners", "rev-bot"))
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.IsZero() {
+		t.Errorf("config errors must not requeue, got %+v", res)
+	}
+	st := getVerifyAppStatus(t, cl, "actions-runners", "rev-bot")
+	if st.Phase != "Error" {
+		t.Fatalf("phase = %q, want Error", st.Phase)
+	}
+	jobs := &batchv1.JobList{}
+	if err := cl.List(context.Background(), jobs, client.InNamespace("actions-runners")); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 0 {
+		t.Fatalf("no Job may be created on config errors, got %d", len(jobs.Items))
+	}
+}
