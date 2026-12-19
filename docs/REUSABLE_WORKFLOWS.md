@@ -81,7 +81,7 @@ Read-only PR review; skips the agent run when the commit message contains
 | `output` | no | `suggest` | `suggest` \| `pr-review` \| `comment` \| `stdout` |
 | `fail-on` | no | `error` | `none` \| `warning` \| `error` |
 | `model` | no | `""` | Per-run model override (must match `spec.agent.allowedModels`) |
-| `timeout-minutes` | no | `15` | Job timeout in minutes |
+| `timeout-minutes` | no | `60` | Job timeout in minutes (outer safety net; prefer `spec.agent.limits.maxDuration` on the CRD) |
 | `pr-number` | no | `""` | Pull request number override (defaults to event PR number) |
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on PR |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
@@ -158,7 +158,7 @@ the caller's responsibility (e.g. `/solve` comment from a trusted author).
 | `extra-instructions` / `comment-body` | no | `""` | Extra guidance / triggering comment body |
 | `verify-command` | no | `just check` | Validation command the agent runs before finishing |
 | `model` | no | `""` | Per-run model override |
-| `timeout-minutes` | no | `20` | Job timeout in minutes |
+| `timeout-minutes` | no | `60` | Job timeout in minutes (outer safety net; prefer `spec.agent.limits.maxDuration` on the CRD) |
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on issue |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 | `resume-run-id` | no | `""` | Optional workflow run ID whose WIP patch artifact to restore before solving |
@@ -214,7 +214,7 @@ pushes.
 | `max-iterations` | no | `"3"` | Max fix rounds on this PR |
 | `verify-command` | no | `just check` | Validation command |
 | `model` | no | `""` | Per-run model override |
-| `timeout-minutes` | no | `20` | Job timeout in minutes |
+| `timeout-minutes` | no | `60` | Job timeout in minutes (outer safety net; prefer `spec.agent.limits.maxDuration` on the CRD) |
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on PR |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 | `resume-run-id` | no | `""` | Optional workflow run ID whose WIP patch artifact to restore before fixing |
@@ -435,7 +435,7 @@ run, the workflow logs a warning and falls back to `github.token`.
 | `max-conflict-rounds` | no | `"2"` | Maximum autonomous conflict-resolution rounds per PR before skipping |
 | `verify-command` | no | `just check` | Validation command the conflict-fix agent runs after rebasing |
 | `model` | no | `""` | Per-run model override for conflict-fix runs |
-| `timeout-minutes` | no | `20` | Job timeout in minutes for each conflict-fix run |
+| `timeout-minutes` | no | `60` | Job timeout in minutes for each conflict-fix run (outer safety net; prefer `spec.agent.limits.maxDuration` on the CRD) |
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comments for conflict-fix runs |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 
@@ -494,7 +494,7 @@ via `spec.agent.egressAllowlist` without widening the shared toolchain.
 | `extra-instructions` | no | `""` | Repository-specific guidance appended to the audit prompt |
 | `fail-on` | no | `error` | Severity threshold that fails the audit job (`none` \| `warning` \| `error`) |
 | `model` | no | `""` | Per-run model override (must match `spec.agent.allowedModels`) |
-| `timeout-minutes` | no | `20` | Audit job timeout in minutes |
+| `timeout-minutes` | no | `60` | Audit job timeout in minutes (outer safety net; prefer `spec.agent.limits.maxDuration` on the CRD) |
 | `marker-key` | no | `security-audit` | Key identifying the rolling tracking issue marker |
 | `issue-title` | no | `Scheduled Security & Vulnerability Audit` | Title for the rolling tracking issue |
 | `issue-labels` | no | `security-audit` | Comma-separated labels applied to the rolling tracking issue |
@@ -552,7 +552,7 @@ Automatically advances dependent issue chains (`1A → 1B → 1C`) when an upstr
 | `dry-run` | no | `true` | Log ready dependents without removing labels or starting solves |
 | `verify-command` | no | `just check` | Validation command the agent runs before opening a PR |
 | `model` | no | `""` | Optional per-run model override for chained solve runs |
-| `timeout-minutes` | no | `20` | Job timeout in minutes for each chained solve run |
+| `timeout-minutes` | no | `60` | Job timeout in minutes for each chained solve run (outer safety net; prefer `spec.agent.limits.maxDuration` on the CRD) |
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comments on claimed issues |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
 

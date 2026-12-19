@@ -69,10 +69,10 @@ on:
         type: string
         default: ""
       timeout-minutes:
-        description: Job timeout in minutes for each conflict-fix run
+        description: Job timeout in minutes for each conflict-fix run (outer safety net; prefer spec.agent.limits.maxDuration on the CRD)
         required: false
         type: number
-        default: 20
+        default: 60
       status-comments:
         description: Post/update sticky status timeline comments for conflict-fix runs
         required: false

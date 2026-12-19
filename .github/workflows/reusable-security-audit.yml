@@ -28,10 +28,10 @@ on:
         type: string
         default: ""
       timeout-minutes:
-        description: Audit job timeout in minutes
+        description: Audit job timeout in minutes (outer safety net; prefer spec.agent.limits.maxDuration on the CRD)
         required: false
         type: number
-        default: 20
+        default: 60
       marker-key:
         description: Marker key identifying the rolling tracking issue
         required: false
