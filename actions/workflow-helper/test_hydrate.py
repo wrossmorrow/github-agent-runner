@@ -985,7 +985,9 @@ class TestConflictsMode(unittest.TestCase):
         self.assertIn("Resolve merge conflicts", instructions)
         self.assertIn("git fetch origin main && git rebase origin/main", instructions)
         self.assertIn("Resolve ONLY the merge conflicts", instructions)
-        self.assertIn("Run `just check`", instructions.replace("run `just check`", "Run `just check`"))
+        self.assertIn("formatting/compile checks", instructions)
+        self.assertIn("targeted package tests", instructions)
+        self.assertIn("run the full `just check`", instructions)
         self.assertIn("--force-with-lease", instructions)
         self.assertIn("keep both sides", instructions)
 

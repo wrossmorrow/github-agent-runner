@@ -471,7 +471,10 @@ def build_conflict_prompt(*, pr_number: str | int, pr_url: str, pr_title: str, h
         "- Resolve ONLY the merge conflicts, preserving the intent of both sides; do not make unrelated edits or refactors.\n"
         "- If the `session-history` MCP server is available, call `list_sessions` and `get_session_summary` "
         "for this repo/PR so you have context on earlier attempts before making edits.\n"
-        f"- After the rebase completes, run `{verify_command}`.\n"
+        "- After the rebase completes, validate your changes consistent with the diff: "
+        "for docs/comments run only formatting/compile checks; "
+        "for localized code conflicts run targeted package tests; "
+        f"for shared/cross-package code run the full `{verify_command}`.\n"
         "- Do NOT commit, push, or open a PR manually; `agentrunnerd` validates the diff and pushes with `--force-with-lease`.\n"
     )
     return "".join(parts)
