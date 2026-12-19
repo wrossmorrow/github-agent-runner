@@ -171,6 +171,12 @@ type RemoteHTTPBuildCacheSpec struct {
 	Endpoint string `json:"endpoint"`
 	// Prefix optionally namespaces remote action keys.
 	Prefix string `json:"prefix,omitempty"`
+	// Protocol selects which cache protocol the remote endpoint speaks and
+	// therefore which toolchain-specific env injection applies:
+	// "" (default) selects "bazel-remote" (Go GOCACHEPROG, current
+	// behavior); "webdav" enables Rust sccache WebDAV env injection;
+	// "http" enables Java/Gradle HttpBuildCache env injection.
+	Protocol string `json:"protocol,omitempty"`
 	// AuthSecretRef optionally references a Secret in the same namespace
 	// holding the write/auth credential (key defaults to "token"). On
 	// read-write deployments the Secret mounts into the Envoy sidecar only and
@@ -634,6 +640,12 @@ func validateRelativeSubPath(field, subPath string) error {
 	if strings.ContainsAny(subPath, " \t\n\r") {
 		return fmt.Errorf("%s must not contain whitespace", field)
 	}
+	// Quotes would break the shell command string built from these paths
+	// (e.g. the rendered `gocacheprog --endpoint ... --prefix <prefix>`
+	// GOCACHEPROG command line must never contain quotes).
+	if strings.ContainsAny(subPath, "\"'") {
+		return fmt.Errorf("%s must not contain quote characters", field)
+	}
 	if strings.HasPrefix(subPath, "/") {
 		return fmt.Errorf("%s must be a relative path", field)
 	}
@@ -754,6 +766,11 @@ func (c *AgenticRunnerBuildCache) Validate() error {
 		}
 		if err := validateRelativeSubPath("spec.remote.http.prefix", rh.Prefix); err != nil {
 			errs = append(errs, err)
+		}
+		switch rh.Protocol {
+		case "", "bazel-remote", "webdav", "http":
+		default:
+			errs = append(errs, fmt.Errorf("unsupported spec.remote.http.protocol %q (supported: bazel-remote, webdav, http)", rh.Protocol))
 		}
 		if rh.AuthSecretRef != nil {
 			if !isDNS1123Subdomain(rh.AuthSecretRef.Name) {

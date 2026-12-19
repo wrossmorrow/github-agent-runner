@@ -161,6 +161,63 @@ func TestCRDConvertRepoCRDs(t *testing.T) {
 	}
 }
 
+func TestBuildCacheProtocolEnumInConvertedSchema(t *testing.T) {
+	// Locate the repo's config/crd/agenticrunnerbuildcaches.yaml relative to
+	// this test file and assert the converted JSON schema exposes the
+	// spec.remote.http.protocol enum (issue #442), so kubeconform-based
+	// manifest validation accepts bazel-remote/webdav/http and rejects
+	// anything else.
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Skip("cannot locate test file")
+	}
+	crdPath := filepath.Join(filepath.Dir(thisFile), "..", "..", "..", "..", "config", "crd", "agenticrunnerbuildcaches.yaml")
+	data, err := os.ReadFile(crdPath)
+	if err != nil {
+		t.Skipf("repo config/crd not available: %v", err)
+	}
+	schemas, err := Convert(data)
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	if len(schemas) != 1 || schemas[0].Name != "agenticrunnerbuildcache_agentrunner.wrossmorrow.org_v1alpha1.json" {
+		t.Fatalf("expected single agenticrunnerbuildcache schema, got %+v", schemas)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(schemas[0].JSON, &doc); err != nil {
+		t.Fatalf("converted schema is not valid JSON: %v", err)
+	}
+	props := digMap(digMap(doc, "properties"), "spec")
+	props = digMap(props, "properties")
+	remote := digMap(props, "remote")
+	remote = digMap(remote, "properties")
+	http := digMap(remote, "http")
+	http = digMap(http, "properties")
+	protocol, ok := http["protocol"].(map[string]any)
+	if !ok {
+		t.Fatalf("no protocol property in converted schema: %s", schemas[0].JSON)
+	}
+	if got := protocol["type"]; got != "string" {
+		t.Errorf("protocol type = %v, want string", got)
+	}
+	if def, exists := protocol["default"]; exists {
+		t.Errorf("protocol must not carry a default (got %v)", def)
+	}
+	enum, ok := protocol["enum"].([]any)
+	if !ok || len(enum) != 3 || enum[0] != "bazel-remote" || enum[1] != "webdav" || enum[2] != "http" {
+		t.Fatalf("protocol enum = %v, want [bazel-remote webdav http]", protocol["enum"])
+	}
+}
+
+func digMap(node any, key string) map[string]any {
+	m, _ := node.(map[string]any)
+	if m == nil {
+		return map[string]any{}
+	}
+	child, _ := m[key].(map[string]any)
+	return child
+}
+
 func TestFileName(t *testing.T) {
 	// FileName takes (kind, group, version): kind is lowercased and the
 	// result is a flat file matching kubeconform's template data.
