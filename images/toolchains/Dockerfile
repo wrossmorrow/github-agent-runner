@@ -308,10 +308,17 @@ RUN printf 'export JAVA_HOME=/opt/jdk GRADLE_HOME=/opt/gradle-%s\nexport PATH="/
 # spec.remote.http injection: inert unless the controller sets
 # AGENTRUNNER_GRADLE_CACHE_URL (read-only mode via AGENTRUNNER_GRADLE_CACHE_READONLY).
 # Gradle auto-loads init scripts only from $GRADLE_HOME/init.d/ or
-# $GRADLE_USER_HOME/init.d/, so the script is also copied into the baked
-# Gradle distribution's init.d/ below. GRADLE_OPTS cannot be used to pass
-# "-I": the gradle/gradlew launchers hand GRADLE_OPTS straight to the JVM as
-# JVM arguments, where "-I" is fatal ("Unrecognized option: -I").
+# $GRADLE_USER_HOME/init.d/, so the script is installed into both below.
+# Caveats: only the baked `gradle` binary reads $GRADLE_HOME/init.d; the
+# `./gradlew` wrapper resolves its own distribution under
+# $GRADLE_USER_HOME/wrapper/dists and honors only $GRADLE_USER_HOME/init.d,
+# which is shadowed when a pod mounts the shared cache volume at
+# /home/runner/_work/_cache. On wrapper-based repos with that mount the
+# hook is inert (fail-open) unless the job installs the script itself
+# (e.g. `gradle -I /opt/agentrunner/gradle-init/cache.init.gradle`).
+# GRADLE_OPTS cannot be used to pass "-I": the gradle/gradlew launchers hand
+# GRADLE_OPTS straight to the JVM as JVM arguments, where "-I" is fatal
+# ("Unrecognized option: -I").
 RUN <<'AGENTRUNNER_GRADLE_INIT_EOF'
 set -eu
 mkdir -p /opt/agentrunner/gradle-init
@@ -351,6 +358,14 @@ AGENTRUNNER_GRADLE_INIT_SCRIPT_EOF
 chmod 0644 /opt/agentrunner/gradle-init/cache.init.gradle
 mkdir -p "${GRADLE_HOME}/init.d"
 cp /opt/agentrunner/gradle-init/cache.init.gradle "${GRADLE_HOME}/init.d/agentrunner-cache.init.gradle"
+# Also install into $GRADLE_USER_HOME/init.d so the `./gradlew` wrapper path
+# (own distribution under wrapper/dists) auto-loads the hook when the cache
+# volume is not mounted over $GRADLE_USER_HOME. node-owned so the directory
+# stays usable by the node user, and chowned so the created _cache tree is
+# not root-owned.
+mkdir -p "${GRADLE_USER_HOME}/init.d"
+install -o node -g node -m 0644 /opt/agentrunner/gradle-init/cache.init.gradle "${GRADLE_USER_HOME}/init.d/agentrunner-cache.init.gradle"
+chown -R node:node "${GRADLE_USER_HOME}"
 AGENTRUNNER_GRADLE_INIT_EOF
 
 USER node
