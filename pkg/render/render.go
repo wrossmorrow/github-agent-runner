@@ -2232,12 +2232,13 @@ func buildAutoscalingRunnerSet(
 				// Java/Gradle: HttpBuildCache via the fail-open init script baked
 				// into the java toolchain image at
 				// /opt/agentrunner/gradle-init/cache.init.gradle and installed
-				// into both $GRADLE_HOME/init.d (auto-loaded by the baked
-				// `gradle` binary) and $GRADLE_USER_HOME/init.d (the only
-				// auto-load location the `./gradlew` wrapper honors; it is
-				// shadowed when the shared cache volume is mounted at
-				// /home/runner/_work/_cache, so the hook is fail-open there
-				// unless the job passes the script via -I). No GRADLE_OPTS
+				// into $GRADLE_HOME/init.d, which the baked `gradle` binary
+				// auto-loads. The `./gradlew` wrapper resolves its own
+				// distribution and does not read $GRADLE_HOME/init.d (and
+				// /home/runner/_work is mounted at runtime), so wrapper-based
+				// jobs must pass the script explicitly, e.g.
+				// `gradle -I /opt/agentrunner/gradle-init/cache.init.gradle`.
+				// No GRADLE_OPTS
 				// wiring: GRADLE_OPTS is handed to the JVM as JVM arguments by
 				// gradle/gradlew, so an "-I" flag there is JVM-fatal; Gradle has
 				// no env-var-based init-script discovery. The init script enables
