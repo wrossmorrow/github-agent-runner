@@ -1144,7 +1144,7 @@ func checkEgressGateExternalEndpoints(kc *k8sChecker, deps []v1alpha1.AgenticRun
 				var cache v1alpha1.AgenticRunnerBuildCache
 				if json.Unmarshal(out, &cache) == nil && cache.Spec.Remote != nil && cache.Spec.Remote.HTTP != nil && strings.TrimSpace(cache.Spec.Remote.HTTP.Endpoint) != "" {
 					endpoints = append(endpoints, endpoint{
-						label: fmt.Sprintf("buildCacheRef[%s].remote.http.endpoint", name),
+						label: fmt.Sprintf("buildCacheRef[%s].remote.http (%s).endpoint", name, remoteHTTPProtocolLabel(cache.Spec.Remote.HTTP)),
 						raw:   cache.Spec.Remote.HTTP.Endpoint,
 					})
 				}
@@ -1261,7 +1261,7 @@ func checkEgressGateCredentialedEndpoints(kc *k8sChecker, deps []v1alpha1.Agenti
 						readOnly = *ref.ReadOnly
 					}
 					if !readOnly {
-						endpoints = append(endpoints, credEndpoint{fmt.Sprintf("buildCacheRef[%s].remote.http.endpoint", name), cache.Spec.Remote.HTTP.Endpoint})
+						endpoints = append(endpoints, credEndpoint{fmt.Sprintf("buildCacheRef[%s].remote.http (%s).endpoint", name, remoteHTTPProtocolLabel(cache.Spec.Remote.HTTP)), cache.Spec.Remote.HTTP.Endpoint})
 					}
 				}
 			}
@@ -1289,6 +1289,17 @@ func checkEgressGateCredentialedEndpoints(kc *k8sChecker, deps []v1alpha1.Agenti
 			})
 		}
 	}
+}
+
+// remoteHTTPProtocolLabel names the protocol a remote build cache speaks for
+// doctor diagnostics (issue #443): "" defaults to "bazel-remote", matching
+// the API's effective default so messages read unambiguously (e.g.
+// "remote.http (webdav)").
+func remoteHTTPProtocolLabel(rh *v1alpha1.RemoteHTTPBuildCacheSpec) string {
+	if proto := strings.TrimSpace(rh.Protocol); proto != "" {
+		return proto
+	}
+	return "bazel-remote"
 }
 
 // projectedTokenSharedSAWarningCheckID is the check ID of the WARN for
@@ -2004,7 +2015,7 @@ func checkBuildCacheWritability(kc *k8sChecker, deps []v1alpha1.AgenticRunnerDep
 			backends = append(backends, "persistentVolumeClaim")
 		}
 		if cache.Spec.Remote != nil && cache.Spec.Remote.HTTP != nil {
-			backends = append(backends, "remote.http")
+			backends = append(backends, fmt.Sprintf("remote.http (%s)", remoteHTTPProtocolLabel(cache.Spec.Remote.HTTP)))
 		}
 		backend := strings.Join(backends, "+")
 		if backend == "" {
