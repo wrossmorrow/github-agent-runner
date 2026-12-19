@@ -2218,15 +2218,23 @@ func buildAutoscalingRunnerSet(
 					K8sObject{"name": "SCCACHE_WEBDAV_KEY_PREFIX", "value": prefix},
 				)
 				if cacheReadOnly {
-					agentEnv = append(agentEnv, K8sObject{"name": "SCCACHE_READ_ONLY", "value": "true"})
+					// sccache reads only SCCACHE_WEBDAV_RW_MODE for the WebDAV
+					// backend cache mode (default READ_WRITE); there is no
+					// SCCACHE_READ_ONLY setting (see sccache docs/Webdav.md).
+					agentEnv = append(agentEnv, K8sObject{"name": "SCCACHE_WEBDAV_RW_MODE", "value": "READ_ONLY"})
 				}
 			case "http":
 				// Java/Gradle: HttpBuildCache via the fail-open init script baked
-				// into the java toolchain image at
-				// /opt/agentrunner/gradle-init/cache.init.gradle (issue #441).
-				// The init script enables org.gradle.caching and the
-				// buildCache.remote(HttpBuildCache) block from these env vars,
-				// so no separate --build-cache flag is needed. HttpBuildCache
+				// into the java toolchain image both at
+				// /opt/agentrunner/gradle-init/cache.init.gradle and inside the
+				// Gradle distribution's init.d/ directory, so Gradle auto-discovers
+				// and loads it without any GRADLE_OPTS wiring (GRADLE_OPTS is
+				// handed to the JVM as JVM arguments by gradle/gradlew, so an
+				// "-I" flag there is JVM-fatal; Gradle has no env-var-based
+				// init-script discovery). The init script enables
+				// org.gradle.caching and the buildCache.remote(HttpBuildCache)
+				// block from these env vars, so no separate --build-cache flag is
+				// needed. HttpBuildCache
 				// requires a trailing-slash namespace, so join the endpoint and
 				// prefix cleanly (endpoint is already slash-trimmed) instead of
 				// path.Join, which would collapse the URL's "//".
@@ -2238,7 +2246,6 @@ func buildAutoscalingRunnerSet(
 				agentEnv = append(agentEnv,
 					K8sObject{"name": "AGENTRUNNER_GRADLE_CACHE_URL", "value": cacheURL},
 					K8sObject{"name": "AGENTRUNNER_GRADLE_CACHE_READONLY", "value": strconv.FormatBool(cacheReadOnly)},
-					K8sObject{"name": "GRADLE_OPTS", "value": "-I /opt/agentrunner/gradle-init/cache.init.gradle"},
 				)
 			}
 		}

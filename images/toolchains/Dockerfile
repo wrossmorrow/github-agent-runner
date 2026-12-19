@@ -307,6 +307,11 @@ RUN printf 'export JAVA_HOME=/opt/jdk GRADLE_HOME=/opt/gradle-%s\nexport PATH="/
 # Fail-open Gradle remote build cache init script for the platform's future
 # spec.remote.http injection: inert unless the controller sets
 # AGENTRUNNER_GRADLE_CACHE_URL (read-only mode via AGENTRUNNER_GRADLE_CACHE_READONLY).
+# Gradle auto-loads init scripts only from $GRADLE_HOME/init.d/ or
+# $GRADLE_USER_HOME/init.d/, so the script is also copied into the baked
+# Gradle distribution's init.d/ below. GRADLE_OPTS cannot be used to pass
+# "-I": the gradle/gradlew launchers hand GRADLE_OPTS straight to the JVM as
+# JVM arguments, where "-I" is fatal ("Unrecognized option: -I").
 RUN <<'AGENTRUNNER_GRADLE_INIT_EOF'
 set -eu
 mkdir -p /opt/agentrunner/gradle-init
@@ -317,9 +322,9 @@ cat > /opt/agentrunner/gradle-init/cache.init.gradle <<'AGENTRUNNER_GRADLE_INIT_
 // Both error paths are guarded: the outer try/catch covers evaluation and
 // beforeSettings registration, and the inner try/catch covers the callback body,
 // which Gradle invokes later during settings evaluation (outside the outer
-// catch's scope). NOTE: this file only runs when Gradle loads it explicitly
-// (copied/symlinked into $GRADLE_USER_HOME/init.d/ or passed via -I); Gradle
-// has no env-var-based init-script discovery.
+// catch's scope). NOTE: this file only runs when Gradle loads it (auto-discovered
+// from $GRADLE_HOME/init.d/ or $GRADLE_USER_HOME/init.d/, or passed via -I);
+// Gradle has no env-var-based init-script discovery.
 try {
     String cacheUrl = System.getenv("AGENTRUNNER_GRADLE_CACHE_URL")
     if (cacheUrl != null && !cacheUrl.isEmpty()) {
@@ -344,6 +349,8 @@ try {
 }
 AGENTRUNNER_GRADLE_INIT_SCRIPT_EOF
 chmod 0644 /opt/agentrunner/gradle-init/cache.init.gradle
+mkdir -p "${GRADLE_HOME}/init.d"
+cp /opt/agentrunner/gradle-init/cache.init.gradle "${GRADLE_HOME}/init.d/agentrunner-cache.init.gradle"
 AGENTRUNNER_GRADLE_INIT_EOF
 
 USER node

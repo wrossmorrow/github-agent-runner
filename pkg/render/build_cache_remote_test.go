@@ -205,7 +205,6 @@ func TestRenderBuildCacheRemoteProtocolMatrix(t *testing.T) {
 		subPath         = "repo-a"
 		proxyEndpoint   = "http://127.0.0.1:10001/build-cache"
 		fullPrefix      = "go/repo-a"
-		gradleInitOpts  = "-I /opt/agentrunner/gradle-init/cache.init.gradle"
 		gradleCacheURL  = proxyEndpoint + "/" + fullPrefix + "/"
 		directCacheURL  = cacheEndpoint + "/" + fullPrefix + "/"
 		gradleCacheProg = "GOCACHEPROG"
@@ -326,7 +325,7 @@ func TestRenderBuildCacheRemoteProtocolMatrix(t *testing.T) {
 				if got := env[gradleCacheProg]; got != wantProg {
 					t.Fatalf("GOCACHEPROG = %q, want %q", got, wantProg)
 				}
-				for _, forbidden := range []string{"RUSTC_WRAPPER", "SCCACHE_WEBDAV_ENDPOINT", "SCCACHE_WEBDAV_KEY_PREFIX", "SCCACHE_READ_ONLY", "AGENTRUNNER_GRADLE_CACHE_URL", "GRADLE_OPTS"} {
+				for _, forbidden := range []string{"RUSTC_WRAPPER", "SCCACHE_WEBDAV_ENDPOINT", "SCCACHE_WEBDAV_KEY_PREFIX", "SCCACHE_WEBDAV_RW_MODE", "AGENTRUNNER_GRADLE_CACHE_URL", "GRADLE_OPTS"} {
 					if _, ok := env[forbidden]; ok {
 						t.Fatalf("bazel-remote protocol must not inject %s", forbidden)
 					}
@@ -344,8 +343,8 @@ func TestRenderBuildCacheRemoteProtocolMatrix(t *testing.T) {
 				if got := env["SCCACHE_WEBDAV_KEY_PREFIX"]; got != fullPrefix {
 					t.Fatalf("SCCACHE_WEBDAV_KEY_PREFIX = %q, want %q", got, fullPrefix)
 				}
-				if _, ok := env["SCCACHE_READ_ONLY"]; ok {
-					t.Fatal("read-write webdav cache must not set SCCACHE_READ_ONLY")
+				if _, ok := env["SCCACHE_WEBDAV_RW_MODE"]; ok {
+					t.Fatal("read-write webdav cache must not set SCCACHE_WEBDAV_RW_MODE")
 				}
 			case "http":
 				if _, ok := env[gradleCacheProg]; ok {
@@ -357,8 +356,11 @@ func TestRenderBuildCacheRemoteProtocolMatrix(t *testing.T) {
 				if got := env["AGENTRUNNER_GRADLE_CACHE_READONLY"]; got != "false" {
 					t.Fatalf("AGENTRUNNER_GRADLE_CACHE_READONLY = %q, want false", got)
 				}
-				if got := env["GRADLE_OPTS"]; got != gradleInitOpts {
-					t.Fatalf("GRADLE_OPTS = %q, want %q", got, gradleInitOpts)
+				// The init script is auto-discovered from the Gradle
+				// distribution's init.d/; GRADLE_OPTS goes to the JVM verbatim,
+				// so it must never carry an "-I" flag.
+				if _, ok := env["GRADLE_OPTS"]; ok {
+					t.Fatal("http protocol must not set GRADLE_OPTS (gradlew passes it to the JVM, where -I is fatal)")
 				}
 			}
 
@@ -395,8 +397,8 @@ func TestRenderBuildCacheRemoteProtocolMatrix(t *testing.T) {
 				if got := env["SCCACHE_WEBDAV_KEY_PREFIX"]; got != fullPrefix {
 					t.Fatalf("SCCACHE_WEBDAV_KEY_PREFIX = %q, want %q", got, fullPrefix)
 				}
-				if got := env["SCCACHE_READ_ONLY"]; got != "true" {
-					t.Fatalf("SCCACHE_READ_ONLY = %q, want true", got)
+				if got := env["SCCACHE_WEBDAV_RW_MODE"]; got != "READ_ONLY" {
+					t.Fatalf("SCCACHE_WEBDAV_RW_MODE = %q, want READ_ONLY", got)
 				}
 			case "http":
 				if _, ok := env[gradleCacheProg]; ok {
@@ -408,8 +410,8 @@ func TestRenderBuildCacheRemoteProtocolMatrix(t *testing.T) {
 				if got := env["AGENTRUNNER_GRADLE_CACHE_READONLY"]; got != "true" {
 					t.Fatalf("AGENTRUNNER_GRADLE_CACHE_READONLY = %q, want true", got)
 				}
-				if got := env["GRADLE_OPTS"]; got != gradleInitOpts {
-					t.Fatalf("GRADLE_OPTS = %q, want %q", got, gradleInitOpts)
+				if _, ok := env["GRADLE_OPTS"]; ok {
+					t.Fatal("http protocol must not set GRADLE_OPTS (gradlew passes it to the JVM, where -I is fatal)")
 				}
 			}
 
