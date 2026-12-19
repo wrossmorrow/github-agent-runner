@@ -16,6 +16,7 @@ ARG PYTHON_VERSION=3.13.18
 ARG GO_VERSION=1.27.4
 ARG GOLANGCI_LINT_VERSION=2.15.0
 ARG RUST_VERSION=1.99.1
+ARG SCCACHE_VERSION=0.21.0
 ARG JAVA_VERSION=21
 
 ARG PROTOC_VERSION=36.2
@@ -24,7 +25,9 @@ ARG PROTOC_GEN_GO_VERSION=1.36.12
 ARG PROTOC_GEN_GO_GRPC_VERSION=1.6.2
 ARG PROTOC_GEN_CONNECT_GO_VERSION=1.21.1
 
-ARG GRADLE_VERSION=8.0.2
+# Gradle 8.14 is a Java-21-compatible 8.x release (also supports Java 17),
+# so the java-17/java-21 toolchain stages can compile Gradle init scripts.
+ARG GRADLE_VERSION=8.14
 
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 
@@ -222,7 +225,9 @@ FROM agent AS rust
 USER root
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
+ARG TARGETARCH
 ARG RUST_VERSION
+ARG SCCACHE_VERSION
 LABEL io.agentrunner.toolchain="rust-${RUST_VERSION}"
 
 ENV RUSTUP_HOME=/usr/local/rustup \
@@ -233,6 +238,21 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --de
     && chown -R node:node /usr/local/cargo /usr/local/rustup \
     && printf 'export RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/home/runner/_work/_cache/cargo\nexport CARGO_TARGET_DIR=/home/runner/_work/_cargo_target\nexport PATH="/usr/local/cargo/bin:/usr/local/rustup/bin:${PATH}"\n' > /etc/profile.d/rust.sh \
     && chmod 644 /etc/profile.d/rust.sh
+
+# Pinned sccache compiler-wrapper cache client for the platform's future
+# spec.remote.http injection (RUSTC_WRAPPER). Inert unless RUSTC_WRAPPER is set:
+# no RUSTC_WRAPPER or SCCACHE_* env var is baked into the image.
+RUN case "${TARGETARCH}" in \
+      amd64) export SCCACHE_TRIPLE=x86_64-unknown-linux-musl ;; \
+      arm64) export SCCACHE_TRIPLE=aarch64-unknown-linux-musl ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-${SCCACHE_TRIPLE}.tar.gz" \
+        -o /tmp/sccache.tar.gz \
+    && tar -xzf /tmp/sccache.tar.gz -C /tmp \
+    && mv "/tmp/sccache-v${SCCACHE_VERSION}-${SCCACHE_TRIPLE}/sccache" /usr/local/bin/sccache \
+    && chmod 755 /usr/local/bin/sccache \
+    && rm -rf /tmp/sccache.tar.gz "/tmp/sccache-v${SCCACHE_VERSION}-${SCCACHE_TRIPLE}"
 
 # Shared crate/index cache under /home/runner/_work/_cache; keep CARGO_TARGET_DIR pod-local so concurrent Rust runners never lock-contend.
 ENV CARGO_HOME=/home/runner/_work/_cache/cargo \
@@ -283,6 +303,48 @@ ENV GRADLE_USER_HOME=/home/runner/_work/_cache/gradle \
 
 RUN printf 'export JAVA_HOME=/opt/jdk GRADLE_HOME=/opt/gradle-%s\nexport PATH="/opt/jdk/bin:/opt/gradle-%s/bin:${PATH}"\n' "${GRADLE_VERSION}" "${GRADLE_VERSION}" > /etc/profile.d/java.sh \
     && chmod 644 /etc/profile.d/java.sh
+
+# Fail-open Gradle remote build cache init script for the platform's future
+# spec.remote.http injection: inert unless the controller sets
+# AGENTRUNNER_GRADLE_CACHE_URL (read-only mode via AGENTRUNNER_GRADLE_CACHE_READONLY).
+RUN <<'AGENTRUNNER_GRADLE_INIT_EOF'
+set -eu
+mkdir -p /opt/agentrunner/gradle-init
+cat > /opt/agentrunner/gradle-init/cache.init.gradle <<'AGENTRUNNER_GRADLE_INIT_SCRIPT_EOF'
+// agentrunner: remote Gradle build cache hook (inert without controller injection).
+// Enabled only when AGENTRUNNER_GRADLE_CACHE_URL is set; fails open on any error
+// so an unsupported Gradle API can never fail the build (like cmd/gocacheprog).
+// Both error paths are guarded: the outer try/catch covers evaluation and
+// beforeSettings registration, and the inner try/catch covers the callback body,
+// which Gradle invokes later during settings evaluation (outside the outer
+// catch's scope). NOTE: this file only runs when Gradle loads it explicitly
+// (copied/symlinked into $GRADLE_USER_HOME/init.d/ or passed via -I); Gradle
+// has no env-var-based init-script discovery.
+try {
+    String cacheUrl = System.getenv("AGENTRUNNER_GRADLE_CACHE_URL")
+    if (cacheUrl != null && !cacheUrl.isEmpty()) {
+        boolean readOnly = "true".equals(System.getenv("AGENTRUNNER_GRADLE_CACHE_READONLY"))
+        gradle.startParameter.buildCacheEnabled = true
+        gradle.beforeSettings { settings ->
+            try {
+                settings.buildCache {
+                    remote(org.gradle.caching.http.HttpBuildCache) {
+                        url = cacheUrl
+                        allowInsecureProtocol = cacheUrl.startsWith("http://")
+                        push = !readOnly
+                    }
+                }
+            } catch (Throwable t) {
+                System.err.println("agentrunner: gradle remote build cache config skipped: " + t)
+            }
+        }
+    }
+} catch (Throwable t) {
+    System.err.println("agentrunner: gradle remote build cache init script skipped: " + t)
+}
+AGENTRUNNER_GRADLE_INIT_SCRIPT_EOF
+chmod 0644 /opt/agentrunner/gradle-init/cache.init.gradle
+AGENTRUNNER_GRADLE_INIT_EOF
 
 USER node
 WORKDIR /home/runner/_work

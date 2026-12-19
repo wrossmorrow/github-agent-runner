@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -95,6 +97,152 @@ func TestGolangMatrixSmokeCmdsVerifyHelm(t *testing.T) {
 	}
 	if count == 0 {
 		t.Fatal("matrix.json has no golang entries")
+	}
+}
+
+func loadMatrixEntries(t *testing.T) []matrixEntry {
+	t.Helper()
+	raw, err := os.ReadFile("../../images/toolchains/matrix.json")
+	if err != nil {
+		t.Fatalf("reading matrix.json: %v", err)
+	}
+	var entries []matrixEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatalf("matrix.json is not valid JSON: %v", err)
+	}
+	return entries
+}
+
+func TestGolangMatrixSmokeCmdsVerifyGocacheprog(t *testing.T) {
+	count := 0
+	for _, e := range loadMatrixEntries(t) {
+		if e.Name != "golang" {
+			continue
+		}
+		count++
+		if !strings.Contains(e.SmokeCmd, "test -x /usr/local/bin/gocacheprog") {
+			t.Errorf("golang (%s) smoke_cmd missing gocacheprog check: %q", e.Minor, e.SmokeCmd)
+		}
+	}
+	if count == 0 {
+		t.Fatal("matrix.json has no golang entries")
+	}
+}
+
+func TestRustMatrixSmokeCmdsVerifySccache(t *testing.T) {
+	count := 0
+	for _, e := range loadMatrixEntries(t) {
+		if e.Name != "rust" {
+			continue
+		}
+		count++
+		if !strings.Contains(e.SmokeCmd, "/usr/local/bin/sccache --version") {
+			t.Errorf("rust (%s) smoke_cmd missing sccache check: %q", e.Minor, e.SmokeCmd)
+		}
+	}
+	if count == 0 {
+		t.Fatal("matrix.json has no rust entries")
+	}
+}
+
+func TestJavaMatrixSmokeCmdsVerifyGradleInitScript(t *testing.T) {
+	// The smoke check must actually load the init script (not just assert its
+	// existence) so a syntactically broken or non-loading script fails CI, and
+	// must fail if the init script silently skipped the remote cache config
+	// (the fail-open try/catch would otherwise hide broken APIs behind exit 0).
+	const loadCheck = "AGENTRUNNER_GRADLE_CACHE_URL=http://127.0.0.1:9/ gradle help -I /opt/agentrunner/gradle-init/cache.init.gradle"
+	const skipCheck = "! grep -q 'agentrunner: gradle remote build cache' /tmp/gradle-init.err"
+	count := 0
+	for _, e := range loadMatrixEntries(t) {
+		if e.Name != "java" {
+			continue
+		}
+		count++
+		if !strings.Contains(e.SmokeCmd, loadCheck) {
+			t.Errorf("java (%s) smoke_cmd missing gradle init script load check %q: %q", e.Minor, loadCheck, e.SmokeCmd)
+		}
+		if !strings.Contains(e.SmokeCmd, skipCheck) {
+			t.Errorf("java (%s) smoke_cmd missing gradle init script skip-marker assertion %q: %q", e.Minor, skipCheck, e.SmokeCmd)
+		}
+	}
+	if count == 0 {
+		t.Fatal("matrix.json has no java entries")
+	}
+}
+
+func TestDockerfileGradleVersionJava21Compatible(t *testing.T) {
+	// The baked Gradle must run on the java-21 toolchain stage: Gradle only
+	// supports Java 21 from 8.5+ (8.14 recommended), so guard against
+	// regressing to an older 8.x pin that cannot compile under Java 21.
+	raw, err := os.ReadFile("../../images/toolchains/Dockerfile")
+	if err != nil {
+		t.Fatalf("reading Dockerfile: %v", err)
+	}
+	m := regexp.MustCompile(`(?m)^ARG GRADLE_VERSION=(\d+)\.(\d+)`).FindStringSubmatch(string(raw))
+	if m == nil {
+		t.Fatal("Dockerfile has no ARG GRADLE_VERSION=<major>.<minor> pin")
+	}
+	major, err1 := strconv.Atoi(m[1])
+	minor, err2 := strconv.Atoi(m[2])
+	if err1 != nil || err2 != nil {
+		t.Fatalf("parsing Gradle version %q: %v / %v", m[0], err1, err2)
+	}
+	if major < 8 || (major == 8 && minor < 5) {
+		t.Errorf("GRADLE_VERSION %s.%s is not Java-21-compatible (need >= 8.5; 8.14 recommended)", m[1], m[2])
+	}
+}
+
+func TestDockerfileGradleInitScriptFailOpen(t *testing.T) {
+	// Regression guard for the baked Gradle cache init script: the
+	// beforeSettings callback runs during settings evaluation, after the
+	// script-level try/catch has returned, so it must carry its own catch; and
+	// the remote cache must be configured with the documented
+	// settings.buildCache { remote(HttpBuildCache) { ... } } DSL shape.
+	raw, err := os.ReadFile("../../images/toolchains/Dockerfile")
+	if err != nil {
+		t.Fatalf("reading Dockerfile: %v", err)
+	}
+	const (
+		startMarker = "<<'AGENTRUNNER_GRADLE_INIT_SCRIPT_EOF'\n"
+		endMarker   = "\nAGENTRUNNER_GRADLE_INIT_SCRIPT_EOF"
+	)
+	start := strings.Index(string(raw), startMarker)
+	if start < 0 {
+		t.Fatal("Dockerfile has no AGENTRUNNER_GRADLE_INIT_SCRIPT_EOF script body")
+	}
+	rest := string(raw)[start+len(startMarker):]
+	end := strings.Index(rest, endMarker)
+	if end < 0 {
+		t.Fatal("Dockerfile has no AGENTRUNNER_GRADLE_INIT_SCRIPT_EOF script end marker")
+	}
+	script := rest[:end]
+
+	if !strings.Contains(script, "gradle.beforeSettings { settings ->") {
+		t.Errorf("gradle init script missing beforeSettings registration:\n%s", script)
+	}
+	if !strings.Contains(script, "gradle.startParameter.buildCacheEnabled = true") {
+		t.Errorf("gradle init script missing buildCacheEnabled activation (StartParameter has no buildCache property):\n%s", script)
+	}
+	if strings.Contains(script, "buildCache = true") {
+		t.Errorf("gradle init script uses the nonexistent StartParameter.buildCache property:\n%s", script)
+	}
+	if !strings.Contains(script, "settings.buildCache {") {
+		t.Errorf("gradle init script missing settings.buildCache { } block:\n%s", script)
+	}
+	if !strings.Contains(script, "remote(org.gradle.caching.http.HttpBuildCache)") {
+		t.Errorf("gradle init script missing remote(org.gradle.caching.http.HttpBuildCache) configuration:\n%s", script)
+	}
+	if strings.Contains(script, "org.gradle.caching.configuration.HttpBuildCache") {
+		t.Errorf("gradle init script references the nonexistent class org.gradle.caching.configuration.HttpBuildCache (real class is org.gradle.caching.http.HttpBuildCache):\n%s", script)
+	}
+	if strings.Contains(script, "buildCache.remote") {
+		t.Errorf("gradle init script still uses the broken settings.buildCache.remote form:\n%s", script)
+	}
+	// The beforeSettings callback body must be wrapped in its own
+	// try/catch, since it executes outside the script-level catch's scope.
+	cb := regexp.MustCompile(`(?s)gradle\.beforeSettings \{ settings ->\s*\n\s*try \{.*\n\s*\} catch \(Throwable t\)`)
+	if !cb.MatchString(script) {
+		t.Errorf("gradle init script beforeSettings callback lacks its own try/catch:\n%s", script)
 	}
 }
 
