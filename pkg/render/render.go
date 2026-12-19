@@ -2211,10 +2211,15 @@ func buildAutoscalingRunnerSet(
 				})
 			case "webdav":
 				// Rust: sccache WebDAV backend (/usr/local/bin/sccache is baked
-				// into the rust toolchain image).
+				// into the rust toolchain image). sccache/opendal builds request
+				// URLs as raw endpoint + '/' + rooted key path, so trim any
+				// trailing slash the credentialed path preserved via
+				// credentialProxyRewriteURL to avoid a doubled slash between the
+				// base path and the key prefix (same defect class as the Gradle
+				// arm below). The direct endpoint is already slash-free.
 				agentEnv = append(agentEnv,
 					K8sObject{"name": "RUSTC_WRAPPER", "value": "/usr/local/bin/sccache"},
-					K8sObject{"name": "SCCACHE_WEBDAV_ENDPOINT", "value": effectiveEndpoint},
+					K8sObject{"name": "SCCACHE_WEBDAV_ENDPOINT", "value": strings.TrimRight(effectiveEndpoint, "/")},
 					K8sObject{"name": "SCCACHE_WEBDAV_KEY_PREFIX", "value": prefix},
 				)
 				if cacheReadOnly {

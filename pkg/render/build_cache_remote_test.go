@@ -450,13 +450,15 @@ func TestRenderBuildCacheRemoteProtocolMatrix(t *testing.T) {
 	}
 }
 
-// TestRenderBuildCacheRemoteHTTPTrailingSlashBase pins that the http
-// protocol's AGENTRUNNER_GRADLE_CACHE_URL never contains a doubled slash,
-// even when the cache endpoint carries a trailing-slash base path and rides
-// the credentialed Envoy proxy: credentialProxyRewriteURL preserves the base
-// path verbatim (including a trailing '/'), so the renderer must trim it
-// before joining the prefix. HttpBuildCache would otherwise request keys
-// under a doubled-slash namespace that the cache typically misses.
+// TestRenderBuildCacheRemoteHTTPTrailingSlashBase pins that neither the http
+// protocol's AGENTRUNNER_GRADLE_CACHE_URL nor the webdav protocol's
+// SCCACHE_WEBDAV_ENDPOINT ever contains a doubled slash, even when the cache
+// endpoint carries a trailing-slash base path and rides the credentialed Envoy
+// proxy: credentialProxyRewriteURL preserves the base path verbatim
+// (including a trailing '/'), so the renderer must trim it before joining the
+// prefix. HttpBuildCache and sccache/opendal (raw endpoint + '/' + rooted key
+// path) would otherwise request keys under a doubled-slash namespace that the
+// cache typically misses.
 func TestRenderBuildCacheRemoteHTTPTrailingSlashBase(t *testing.T) {
 	dep, tc := sampleInputs()
 	dep.Spec.BuildCacheRef = &v1alpha1.BuildCacheRef{
@@ -488,6 +490,25 @@ func TestRenderBuildCacheRemoteHTTPTrailingSlashBase(t *testing.T) {
 	}
 	env := containerEnvByName(agent)
 
+	// WebDAV arm: SCCACHE_WEBDAV_ENDPOINT must drop the trailing slash
+	// credentialProxyRewriteURL preserved, so sccache/opendal (raw endpoint +
+	// '/' + rooted key path) never requests a doubled-slash namespace.
+	cache.Spec.Remote.HTTP.Protocol = "webdav"
+	webdavBundle, err := Render(dep, tc, Options{BuildCache: cache})
+	if err != nil {
+		t.Fatalf("Render failed (webdav): %v", err)
+	}
+	webdavAgent, ok := findContainer(t, webdavBundle.AutoscalingRunnerSet, "agent")
+	if !ok {
+		t.Fatal("agent container not found (webdav)")
+	}
+	webdavEnv := containerEnvByName(webdavAgent)
+	wantWebdav := "http://127.0.0.1:10001/build-cache/webdav"
+	if got := webdavEnv["SCCACHE_WEBDAV_ENDPOINT"]; got != wantWebdav {
+		t.Fatalf("SCCACHE_WEBDAV_ENDPOINT = %q, want %q (no trailing slash from the credentialed base path)", got, wantWebdav)
+	}
+
+	cache.Spec.Remote.HTTP.Protocol = "http"
 	want := "http://127.0.0.1:10001/build-cache/webdav/go/repo-a/"
 	if got := env["AGENTRUNNER_GRADLE_CACHE_URL"]; got != want {
 		t.Fatalf("AGENTRUNNER_GRADLE_CACHE_URL = %q, want %q (no doubled slash between base path and prefix)", got, want)
