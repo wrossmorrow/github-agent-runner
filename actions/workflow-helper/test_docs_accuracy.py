@@ -54,6 +54,8 @@ CRD_FIELDS = {
     "agenticrunnerbuildcaches.yaml": [
         "persistentVolumeClaim", "claimName", "storageClassName", "size",
         "accessModes", "hostPath", "subPath", "readOnly",
+        "remote", "http", "endpoint", "prefix", "protocol",
+        "authSecretRef", "authScheme",
     ],
     "agenticrunnergithubapps.yaml": [
         "intent", "appId", "appIdRef", "installationId", "installationIdRef",
@@ -360,6 +362,46 @@ class DocsAccuracyTest(unittest.TestCase):
             text,
         )
         self.assertNotIn("go into `NO_PROXY` instead", text)
+
+    def test_remote_build_cache_docs_cover_all_three_protocols(self) -> None:
+        # issue #444: remote build caching is no longer Go-only; the docs and
+        # tutorials must document the shipped bazel-remote/webdav/http protocols.
+        with open(os.path.join(REPO_ROOT, "docs", "notes", "build-caching.md"), encoding="utf-8") as fh:
+            build_caching = fh.read()
+        self.assertIn("Implemented for Go, Rust, and Java", build_caching)
+        self.assertIn("protocol: webdav", build_caching)
+        self.assertIn("protocol: http", build_caching)
+        self.assertIn("SCCACHE_WEBDAV_RW_MODE=READ_ONLY", build_caching)
+        self.assertIn("AGENTRUNNER_GRADLE_CACHE_READONLY", build_caching)
+        # GCS/S3 stay listed as future work; the Rust/Gradle injection is settled
+        self.assertIn("spec.remote.gcs", build_caching)
+        self.assertIn("remote cache injection (delivered)", build_caching)
+        self.assertNotIn("planned)", build_caching)
+
+        with open(os.path.join(REPO_ROOT, "docs", "ARCHITECTURE.md"), encoding="utf-8") as fh:
+            architecture = fh.read()
+        self.assertIn("spec.remote.http.protocol", architecture)
+        self.assertIn("`webdav` injects Rust", architecture)
+        self.assertIn("`http` injects Java/Gradle", architecture)
+
+        with open(os.path.join(REPO_ROOT, "docs", "SECURITY.md"), encoding="utf-8") as fh:
+            security = fh.read()
+        for item in (
+            "SCCACHE_WEBDAV_ENDPOINT",
+            "AGENTRUNNER_GRADLE_CACHE_URL",
+            "SCCACHE_WEBDAV_RW_MODE=READ_ONLY",
+            "AGENTRUNNER_GRADLE_CACHE_READONLY=true",
+            "all three remote build-cache protocols",
+        ):
+            self.assertIn(item, security, f"SECURITY.md missing {item}")
+
+        tutorial = os.path.join(REPO_ROOT, "site", "tutorials", "04-fast-builds-and-telemetry.md")
+        with open(tutorial, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("protocol: webdav", text)
+        self.assertIn("protocol: http", text)
+        # the tutorial must no longer frame Rust/Gradle remote caching as future work
+        self.assertNotIn("designed to share the same", text)
 
 
 if __name__ == "__main__":
