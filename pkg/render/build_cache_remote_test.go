@@ -449,3 +449,67 @@ func TestRenderBuildCacheRemoteProtocolMatrix(t *testing.T) {
 		})
 	}
 }
+
+// TestRenderBuildCacheRemoteHTTPTrailingSlashBase pins that the http
+// protocol's AGENTRUNNER_GRADLE_CACHE_URL never contains a doubled slash,
+// even when the cache endpoint carries a trailing-slash base path and rides
+// the credentialed Envoy proxy: credentialProxyRewriteURL preserves the base
+// path verbatim (including a trailing '/'), so the renderer must trim it
+// before joining the prefix. HttpBuildCache would otherwise request keys
+// under a doubled-slash namespace that the cache typically misses.
+func TestRenderBuildCacheRemoteHTTPTrailingSlashBase(t *testing.T) {
+	dep, tc := sampleInputs()
+	dep.Spec.BuildCacheRef = &v1alpha1.BuildCacheRef{
+		Name:    "bazel-remote",
+		SubPath: "repo-a",
+	}
+	cache := &v1alpha1.AgenticRunnerBuildCache{
+		Metadata: v1alpha1.ObjectMeta{Name: "bazel-remote", Namespace: "actions-runners"},
+		Spec: v1alpha1.AgenticRunnerBuildCacheSpec{
+			Remote: &v1alpha1.RemoteBuildCacheSpec{
+				HTTP: &v1alpha1.RemoteHTTPBuildCacheSpec{
+					Endpoint:      "http://bazel-remote.cache-ns.svc:8080/webdav/",
+					Prefix:        "go",
+					Protocol:      "http",
+					AuthSecretRef: &v1alpha1.SecretRef{Name: "bazel-remote-rw", Key: "basic"},
+					AuthScheme:    "basic",
+				},
+			},
+		},
+	}
+
+	bundle, err := Render(dep, tc, Options{BuildCache: cache})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	agent, ok := findContainer(t, bundle.AutoscalingRunnerSet, "agent")
+	if !ok {
+		t.Fatal("agent container not found")
+	}
+	env := containerEnvByName(agent)
+
+	want := "http://127.0.0.1:10001/build-cache/webdav/go/repo-a/"
+	if got := env["AGENTRUNNER_GRADLE_CACHE_URL"]; got != want {
+		t.Fatalf("AGENTRUNNER_GRADLE_CACHE_URL = %q, want %q (no doubled slash between base path and prefix)", got, want)
+	}
+	if strings.Contains(env["AGENTRUNNER_GRADLE_CACHE_URL"], "//go") {
+		t.Fatal("AGENTRUNNER_GRADLE_CACHE_URL contains a doubled slash between base path and prefix")
+	}
+
+	// Empty prefix: the URL must still end in exactly one trailing slash.
+	cache.Spec.Remote.HTTP.Prefix = ""
+	bundle, err = Render(dep, tc, Options{BuildCache: cache})
+	if err != nil {
+		t.Fatalf("Render failed (empty prefix): %v", err)
+	}
+	agent, ok = findContainer(t, bundle.AutoscalingRunnerSet, "agent")
+	if !ok {
+		t.Fatal("agent container not found")
+	}
+	env = containerEnvByName(agent)
+	// An empty spec prefix still keeps the deployment-derived subPath, and the
+	// URL must end in exactly one trailing slash (no ".../repo-a//").
+	if got := env["AGENTRUNNER_GRADLE_CACHE_URL"]; got != "http://127.0.0.1:10001/build-cache/webdav/repo-a/" {
+		t.Fatalf("AGENTRUNNER_GRADLE_CACHE_URL = %q, want %q (single trailing slash, empty spec prefix)", got, "http://127.0.0.1:10001/build-cache/webdav/repo-a/")
+	}
+}

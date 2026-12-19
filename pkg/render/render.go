@@ -2236,9 +2236,12 @@ func buildAutoscalingRunnerSet(
 				// block from these env vars, so no separate --build-cache flag is
 				// needed. HttpBuildCache
 				// requires a trailing-slash namespace, so join the endpoint and
-				// prefix cleanly (endpoint is already slash-trimmed) instead of
-				// path.Join, which would collapse the URL's "//".
-				cacheURL := effectiveEndpoint
+				// prefix cleanly instead of path.Join, which would collapse the
+				// URL's "//". The direct endpoint was slash-trimmed above, but the
+				// credentialed path (credentialProxyRewriteURL) preserves the base
+				// path verbatim including any trailing slash, so trim again here to
+				// avoid a doubled slash between base path and prefix.
+				cacheURL := strings.TrimRight(effectiveEndpoint, "/")
 				if p := strings.Trim(prefix, "/"); p != "" {
 					cacheURL += "/" + p
 				}
