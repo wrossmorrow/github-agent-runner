@@ -147,8 +147,11 @@ func TestRustMatrixSmokeCmdsVerifySccache(t *testing.T) {
 
 func TestJavaMatrixSmokeCmdsVerifyGradleInitScript(t *testing.T) {
 	// The smoke check must actually load the init script (not just assert its
-	// existence) so a syntactically broken or non-loading script fails CI.
+	// existence) so a syntactically broken or non-loading script fails CI, and
+	// must fail if the init script silently skipped the remote cache config
+	// (the fail-open try/catch would otherwise hide broken APIs behind exit 0).
 	const loadCheck = "AGENTRUNNER_GRADLE_CACHE_URL=http://127.0.0.1:9/ gradle help -I /opt/agentrunner/gradle-init/cache.init.gradle"
+	const skipCheck = "! grep -q 'agentrunner: gradle remote build cache' /tmp/gradle-init.err"
 	count := 0
 	for _, e := range loadMatrixEntries(t) {
 		if e.Name != "java" {
@@ -157,6 +160,9 @@ func TestJavaMatrixSmokeCmdsVerifyGradleInitScript(t *testing.T) {
 		count++
 		if !strings.Contains(e.SmokeCmd, loadCheck) {
 			t.Errorf("java (%s) smoke_cmd missing gradle init script load check %q: %q", e.Minor, loadCheck, e.SmokeCmd)
+		}
+		if !strings.Contains(e.SmokeCmd, skipCheck) {
+			t.Errorf("java (%s) smoke_cmd missing gradle init script skip-marker assertion %q: %q", e.Minor, skipCheck, e.SmokeCmd)
 		}
 	}
 	if count == 0 {
@@ -214,11 +220,20 @@ func TestDockerfileGradleInitScriptFailOpen(t *testing.T) {
 	if !strings.Contains(script, "gradle.beforeSettings { settings ->") {
 		t.Errorf("gradle init script missing beforeSettings registration:\n%s", script)
 	}
+	if !strings.Contains(script, "gradle.startParameter.buildCacheEnabled = true") {
+		t.Errorf("gradle init script missing buildCacheEnabled activation (StartParameter has no buildCache property):\n%s", script)
+	}
+	if strings.Contains(script, "buildCache = true") {
+		t.Errorf("gradle init script uses the nonexistent StartParameter.buildCache property:\n%s", script)
+	}
 	if !strings.Contains(script, "settings.buildCache {") {
 		t.Errorf("gradle init script missing settings.buildCache { } block:\n%s", script)
 	}
-	if !strings.Contains(script, "remote(org.gradle.caching.configuration.HttpBuildCache)") {
-		t.Errorf("gradle init script missing remote(org.gradle.caching.configuration.HttpBuildCache) configuration:\n%s", script)
+	if !strings.Contains(script, "remote(org.gradle.caching.http.HttpBuildCache)") {
+		t.Errorf("gradle init script missing remote(org.gradle.caching.http.HttpBuildCache) configuration:\n%s", script)
+	}
+	if strings.Contains(script, "org.gradle.caching.configuration.HttpBuildCache") {
+		t.Errorf("gradle init script references the nonexistent class org.gradle.caching.configuration.HttpBuildCache (real class is org.gradle.caching.http.HttpBuildCache):\n%s", script)
 	}
 	if strings.Contains(script, "buildCache.remote") {
 		t.Errorf("gradle init script still uses the broken settings.buildCache.remote form:\n%s", script)

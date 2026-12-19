@@ -324,11 +324,11 @@ try {
     String cacheUrl = System.getenv("AGENTRUNNER_GRADLE_CACHE_URL")
     if (cacheUrl != null && !cacheUrl.isEmpty()) {
         boolean readOnly = "true".equals(System.getenv("AGENTRUNNER_GRADLE_CACHE_READONLY"))
-        gradle.startParameter.buildCache = true
+        gradle.startParameter.buildCacheEnabled = true
         gradle.beforeSettings { settings ->
             try {
                 settings.buildCache {
-                    remote(org.gradle.caching.configuration.HttpBuildCache) {
+                    remote(org.gradle.caching.http.HttpBuildCache) {
                         url = cacheUrl
                         allowInsecureProtocol = cacheUrl.startsWith("http://")
                         push = !readOnly
