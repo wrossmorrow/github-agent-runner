@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -144,18 +145,66 @@ func TestRustMatrixSmokeCmdsVerifySccache(t *testing.T) {
 }
 
 func TestJavaMatrixSmokeCmdsVerifyGradleInitScript(t *testing.T) {
+	// The smoke check must actually load the init script (not just assert its
+	// existence) so a syntactically broken or non-loading script fails CI.
+	const loadCheck = "AGENTRUNNER_GRADLE_CACHE_URL=http://127.0.0.1:9/ gradle help -I /opt/agentrunner/gradle-init/cache.init.gradle"
 	count := 0
 	for _, e := range loadMatrixEntries(t) {
 		if e.Name != "java" {
 			continue
 		}
 		count++
-		if !strings.Contains(e.SmokeCmd, "test -f /opt/agentrunner/gradle-init/cache.init.gradle") {
-			t.Errorf("java (%s) smoke_cmd missing gradle init script check: %q", e.Minor, e.SmokeCmd)
+		if !strings.Contains(e.SmokeCmd, loadCheck) {
+			t.Errorf("java (%s) smoke_cmd missing gradle init script load check %q: %q", e.Minor, loadCheck, e.SmokeCmd)
 		}
 	}
 	if count == 0 {
 		t.Fatal("matrix.json has no java entries")
+	}
+}
+
+func TestDockerfileGradleInitScriptFailOpen(t *testing.T) {
+	// Regression guard for the baked Gradle cache init script: the
+	// beforeSettings callback runs during settings evaluation, after the
+	// script-level try/catch has returned, so it must carry its own catch; and
+	// the remote cache must be configured with the documented
+	// settings.buildCache { remote(HttpBuildCache) { ... } } DSL shape.
+	raw, err := os.ReadFile("../../images/toolchains/Dockerfile")
+	if err != nil {
+		t.Fatalf("reading Dockerfile: %v", err)
+	}
+	const (
+		startMarker = "<<'AGENTRUNNER_GRADLE_INIT_SCRIPT_EOF'\n"
+		endMarker   = "\nAGENTRUNNER_GRADLE_INIT_SCRIPT_EOF"
+	)
+	start := strings.Index(string(raw), startMarker)
+	if start < 0 {
+		t.Fatal("Dockerfile has no AGENTRUNNER_GRADLE_INIT_SCRIPT_EOF script body")
+	}
+	rest := string(raw)[start+len(startMarker):]
+	end := strings.Index(rest, endMarker)
+	if end < 0 {
+		t.Fatal("Dockerfile has no AGENTRUNNER_GRADLE_INIT_SCRIPT_EOF script end marker")
+	}
+	script := rest[:end]
+
+	if !strings.Contains(script, "gradle.beforeSettings { settings ->") {
+		t.Errorf("gradle init script missing beforeSettings registration:\n%s", script)
+	}
+	if !strings.Contains(script, "settings.buildCache {") {
+		t.Errorf("gradle init script missing settings.buildCache { } block:\n%s", script)
+	}
+	if !strings.Contains(script, "remote(org.gradle.caching.configuration.HttpBuildCache)") {
+		t.Errorf("gradle init script missing remote(org.gradle.caching.configuration.HttpBuildCache) configuration:\n%s", script)
+	}
+	if strings.Contains(script, "buildCache.remote") {
+		t.Errorf("gradle init script still uses the broken settings.buildCache.remote form:\n%s", script)
+	}
+	// The beforeSettings callback body must be wrapped in its own
+	// try/catch, since it executes outside the script-level catch's scope.
+	cb := regexp.MustCompile(`(?s)gradle\.beforeSettings \{ settings ->\s*\n\s*try \{.*\n\s*\} catch \(Throwable t\)`)
+	if !cb.MatchString(script) {
+		t.Errorf("gradle init script beforeSettings callback lacks its own try/catch:\n%s", script)
 	}
 }
 

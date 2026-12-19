@@ -312,16 +312,28 @@ cat > /opt/agentrunner/gradle-init/cache.init.gradle <<'AGENTRUNNER_GRADLE_INIT_
 // agentrunner: remote Gradle build cache hook (inert without controller injection).
 // Enabled only when AGENTRUNNER_GRADLE_CACHE_URL is set; fails open on any error
 // so an unsupported Gradle API can never fail the build (like cmd/gocacheprog).
+// Both error paths are guarded: the outer try/catch covers evaluation and
+// beforeSettings registration, and the inner try/catch covers the callback body,
+// which Gradle invokes later during settings evaluation (outside the outer
+// catch's scope). NOTE: this file only runs when Gradle loads it explicitly
+// (copied/symlinked into $GRADLE_USER_HOME/init.d/ or passed via -I); Gradle
+// has no env-var-based init-script discovery.
 try {
     String cacheUrl = System.getenv("AGENTRUNNER_GRADLE_CACHE_URL")
     if (cacheUrl != null && !cacheUrl.isEmpty()) {
         boolean readOnly = "true".equals(System.getenv("AGENTRUNNER_GRADLE_CACHE_READONLY"))
         gradle.startParameter.buildCache = true
         gradle.beforeSettings { settings ->
-            settings.buildCache.remote { http ->
-                http.url = cacheUrl
-                http.allowInsecureProtocol = cacheUrl.startsWith("http://")
-                http.push = !readOnly
+            try {
+                settings.buildCache {
+                    remote(org.gradle.caching.configuration.HttpBuildCache) {
+                        url = cacheUrl
+                        allowInsecureProtocol = cacheUrl.startsWith("http://")
+                        push = !readOnly
+                    }
+                }
+            } catch (Throwable t) {
+                System.err.println("agentrunner: gradle remote build cache config skipped: " + t)
             }
         }
     }

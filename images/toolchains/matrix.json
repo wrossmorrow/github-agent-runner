@@ -45,7 +45,7 @@
     "minor": "17",
     "is_default": false,
     "build_args": ["JAVA_VERSION=17"],
-    "smoke_cmd": "java -version 2>&1 | grep -F 'version \"17.' && gradle --version && test -f /opt/agentrunner/gradle-init/cache.init.gradle"
+    "smoke_cmd": "java -version 2>&1 | grep -F 'version \"17.' && gradle --version && AGENTRUNNER_GRADLE_CACHE_URL=http://127.0.0.1:9/ gradle help -I /opt/agentrunner/gradle-init/cache.init.gradle"
   },
   {
     "name": "java",
@@ -53,6 +53,6 @@
     "minor": "21",
     "is_default": true,
     "build_args": ["JAVA_VERSION=21"],
-    "smoke_cmd": "java -version 2>&1 | grep -F 'version \"21.' && gradle --version && test -f /opt/agentrunner/gradle-init/cache.init.gradle"
+    "smoke_cmd": "java -version 2>&1 | grep -F 'version \"21.' && gradle --version && AGENTRUNNER_GRADLE_CACHE_URL=http://127.0.0.1:9/ gradle help -I /opt/agentrunner/gradle-init/cache.init.gradle"
   }
 ]
