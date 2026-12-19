@@ -54,21 +54,21 @@ spec:
       endpoint: https://your-model-gateway.example.com/v1
       authSecretRef:
         name: gateway-auth
-    githubAppId: "<AUTHOR_APP_ID>"
-    githubAppInstallationId: "<AUTHOR_INSTALL_ID>"
-    githubAppSecretRef:
-      name: author-app-pem
+    githubAppRef:
+      name: author-bot   # AgenticRunnerGitHubApp with intent: author + privateKeySecretRef: author-app-pem
     limits:
       maxTurns: 60
       maxDuration: 20m
       maxTokens: 16384
 ```
 
+*(Create `AgenticRunnerGitHubApp/author-bot` with `spec.intent: author`, your Author Bot `appId`/`installationId`, `privateKeySecretRef.name: author-app-pem`, and `verify.enabled: true` — mirroring `github-app-review.yaml` from Tutorial 1. Inline `githubApp*` fields remain supported if you prefer.)*
+
 Apply and verify both scale sets exist:
 
 ```bash
-kubectl apply -f deployment-author.yaml
-kubectl -n actions-runners get ard,autoscalingrunnersets
+kubectl apply -f github-app-author.yaml -f deployment-author.yaml
+kubectl -n actions-runners get argapp,ard,autoscalingrunnersets
 ```
 
 ---
@@ -152,6 +152,8 @@ By default, if a PR hits `max-iterations` (3) review/fix rounds, `reusable-fix-p
 ```
 
 The escalation agent runs **read-only** (`output: stdout`), writes a validated JSON fix directive as a workflow artifact (never read from PR comments), and hands it to `my-repo-author` for one targeted fix round — only adding `needs-human` if escalation is exhausted or finds nothing actionable.
+
+Both `/solve` and `/fix` also include a **consecutive-kill circuit breaker** (`max-consecutive-failures`, default `"2"`): if the same issue or PR hits daemon `maxTurns` or `maxDuration` twice in a row, hydration stands down, adds `needs-human`, and posts a one-time scope-split note instead of burning another budget (bypassable once with `/solve force`, `/fix force`, or `force: true` on `workflow_dispatch`).
 :::
 
 ---
