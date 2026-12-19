@@ -801,6 +801,58 @@ func TestBuildCacheValidate(t *testing.T) {
 			wantErr: "unsupported spec.remote.http.authScheme",
 		},
 		{
+			name: "remote http unsupported protocol",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec: AgenticRunnerBuildCacheSpec{
+					Remote: &RemoteBuildCacheSpec{HTTP: &RemoteHTTPBuildCacheSpec{
+						Endpoint: "http://bazel-remote.infra.svc:8080",
+						Protocol: "grpc",
+					}},
+				},
+			},
+			wantErr: "unsupported spec.remote.http.protocol \"grpc\" (supported: bazel-remote, webdav, http)",
+		},
+		{
+			name: "remote http protocol with quotes rejected",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec: AgenticRunnerBuildCacheSpec{
+					Remote: &RemoteBuildCacheSpec{HTTP: &RemoteHTTPBuildCacheSpec{
+						Endpoint: "http://bazel-remote.infra.svc:8080",
+						Protocol: "'webdav'",
+					}},
+				},
+			},
+			wantErr: "unsupported spec.remote.http.protocol",
+		},
+		{
+			name: "remote http prefix with double quotes rejected",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec: AgenticRunnerBuildCacheSpec{
+					Remote: &RemoteBuildCacheSpec{HTTP: &RemoteHTTPBuildCacheSpec{
+						Endpoint: "http://bazel-remote.infra.svc:8080",
+						Prefix:   `go"v1`,
+					}},
+				},
+			},
+			wantErr: "spec.remote.http.prefix must not contain quote characters",
+		},
+		{
+			name: "remote http prefix with single quotes rejected",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec: AgenticRunnerBuildCacheSpec{
+					Remote: &RemoteBuildCacheSpec{HTTP: &RemoteHTTPBuildCacheSpec{
+						Endpoint: "http://bazel-remote.infra.svc:8080",
+						Prefix:   "go'v1",
+					}},
+				},
+			},
+			wantErr: "spec.remote.http.prefix must not contain quote characters",
+		},
+		{
 			name: "pvc both claimName and size",
 			cache: AgenticRunnerBuildCache{
 				Metadata: ObjectMeta{Name: "shared-cache"},
@@ -888,6 +940,14 @@ func TestBuildCacheValidate(t *testing.T) {
 			},
 			wantErr: "spec.subPath",
 		},
+		{
+			name: "subPath with quotes rejected",
+			cache: AgenticRunnerBuildCache{
+				Metadata: ObjectMeta{Name: "shared-cache"},
+				Spec:     AgenticRunnerBuildCacheSpec{HostPath: &HostPathBuildCacheSpec{Path: "/var/cache"}, SubPath: `a"b`},
+			},
+			wantErr: "spec.subPath must not contain quote characters",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -915,6 +975,55 @@ func TestBuildCacheValidate(t *testing.T) {
 	depBadSubPath.Spec.BuildCacheRef = &BuildCacheRef{Name: "shared-cache", SubPath: "../escape"}
 	if err := depBadSubPath.Validate(); err == nil || !strings.Contains(err.Error(), "spec.buildCacheRef.subPath") {
 		t.Fatalf("expected buildCacheRef.subPath error, got %v", err)
+	}
+
+	// Quotes in spec.buildCacheRef.subPath are rejected so the rendered
+	// command strings built from these paths never contain quotes.
+	depQuotedSubPath := validDeployment()
+	depQuotedSubPath.Spec.BuildCacheRef = &BuildCacheRef{Name: "shared-cache", SubPath: `repo"a`}
+	if err := depQuotedSubPath.Validate(); err == nil || !strings.Contains(err.Error(), "spec.buildCacheRef.subPath must not contain quote characters") {
+		t.Fatalf("expected buildCacheRef.subPath quote error, got %v", err)
+	}
+	depSingleQuotedSubPath := validDeployment()
+	depSingleQuotedSubPath.Spec.BuildCacheRef = &BuildCacheRef{Name: "shared-cache", SubPath: "repo'a"}
+	if err := depSingleQuotedSubPath.Validate(); err == nil || !strings.Contains(err.Error(), "spec.buildCacheRef.subPath must not contain quote characters") {
+		t.Fatalf("expected buildCacheRef.subPath quote error, got %v", err)
+	}
+}
+
+// TestBuildCacheRemoteHTTPProtocol guards spec.remote.http.protocol:
+// "" (default, keeps today's bazel-remote/GOCACHEPROG behavior),
+// "bazel-remote", "webdav", and "http" are valid; any other value is
+// rejected with an error naming the field and the supported values.
+func TestBuildCacheRemoteHTTPProtocol(t *testing.T) {
+	for _, protocol := range []string{"", "bazel-remote", "webdav", "http"} {
+		cache := &AgenticRunnerBuildCache{
+			Metadata: ObjectMeta{Name: "shared-cache"},
+			Spec: AgenticRunnerBuildCacheSpec{
+				Remote: &RemoteBuildCacheSpec{HTTP: &RemoteHTTPBuildCacheSpec{
+					Endpoint: "http://bazel-remote.infra.svc:8080",
+					Protocol: protocol,
+				}},
+			},
+		}
+		if err := cache.Validate(); err != nil {
+			t.Fatalf("expected protocol %q to be valid, got %v", protocol, err)
+		}
+	}
+	for _, protocol := range []string{"grpc", "WebDAV", "HTTPS", "bazelremote", "'webdav'", `"http"`} {
+		cache := &AgenticRunnerBuildCache{
+			Metadata: ObjectMeta{Name: "shared-cache"},
+			Spec: AgenticRunnerBuildCacheSpec{
+				Remote: &RemoteBuildCacheSpec{HTTP: &RemoteHTTPBuildCacheSpec{
+					Endpoint: "http://bazel-remote.infra.svc:8080",
+					Protocol: protocol,
+				}},
+			},
+		}
+		err := cache.Validate()
+		if err == nil || !strings.Contains(err.Error(), "unsupported spec.remote.http.protocol") {
+			t.Fatalf("expected protocol %q to be rejected naming the field, got %v", protocol, err)
+		}
 	}
 }
 

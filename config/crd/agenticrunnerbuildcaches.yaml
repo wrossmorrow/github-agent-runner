@@ -82,6 +82,10 @@ spec:
                         prefix:
                           description: Optional key namespace prefix mixed into remote action IDs
                           type: string
+                        protocol:
+                          description: Cache protocol spoken by the remote endpoint (bazel-remote -> Go GOCACHEPROG, default when omitted; webdav -> Rust sccache WebDAV; http -> Java/Gradle HttpBuildCache)
+                          type: string
+                          enum: [bazel-remote, webdav, http]
                         authSecretRef:
                           description: Optional Secret in the same namespace holding the write/auth credential (mounted into Envoy only on read-write deployments; omitted on read-only deployments)
                           type: object
