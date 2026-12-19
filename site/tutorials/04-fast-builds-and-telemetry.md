@@ -4,11 +4,11 @@
 
 **Prerequisite:** Complete [Tutorial 1](/tutorials/01-first-review-bot) (and optionally Tutorials 2–3).
 
-> **Not just for Go:** `AgenticRunnerBuildCache` supports every built-in toolchain out of the box. Mounting a shared PVC or `hostPath` volume automatically caches dependency stores for **Python** (`PIP_CACHE_DIR`, `UV_CACHE_DIR`), **Node** (`npm_config_cache`, `PNPM_STORE_DIR`), **Java** (`GRADLE_USER_HOME`, `MAVEN_OPTS`), **Rust** (`CARGO_HOME`), and **Go** (`GOMODCACHE`) with zero repo changes. Part 1 below focuses on `spec.remote.http` (`bazel-remote` + `GOCACHEPROG`), which adds remote compiled-object caching for Go today (with Rust `sccache` and Gradle remote caching designed to share the same `spec.remote` surface).
+> **Not just for Go:** `AgenticRunnerBuildCache` supports every built-in toolchain out of the box. Mounting a shared PVC or `hostPath` volume automatically caches dependency stores for **Python** (`PIP_CACHE_DIR`, `UV_CACHE_DIR`), **Node** (`npm_config_cache`, `PNPM_STORE_DIR`), **Java** (`GRADLE_USER_HOME`, `MAVEN_OPTS`), **Rust** (`CARGO_HOME`), and **Go** (`GOMODCACHE`) with zero repo changes. Part 1 below focuses on `spec.remote.http` (`bazel-remote` + `GOCACHEPROG`), which adds remote compiled-object caching for Go, Rust (`spec.remote.http.protocol: webdav` + `sccache`), and Java/Gradle (`protocol: http` + `HttpBuildCache`) by selecting `spec.remote.http.protocol`.
 
 ---
 
-## Part 1: Fast Concurrent Builds With `bazel-remote` (`GOCACHEPROG` for Go)
+## Part 1: Fast Concurrent Builds With `bazel-remote` (`GOCACHEPROG` for Go; `sccache` and Gradle `HttpBuildCache` for Rust/Java)
 
 Sharing Go's compiled build cache (`GOCACHE`) over NFS across concurrent runner pods causes heavy small-file metadata latency and contention. In `agentrunner`, `GOCACHE` (`/home/runner/_work/_go_build`) and `GOLANGCI_LINT_CACHE` (`/home/runner/_work/_golangci_lint`) stay pod-local while the `golang` toolchain image ships `/usr/local/bin/gocacheprog` — a zero-dependency, fail-open Go 1.24+ `GOCACHEPROG` client speaking `bazel-remote`'s HTTP CAS/AC API.
 
@@ -188,7 +188,57 @@ Reference it from your `AgenticRunnerDeployment`s:
 Without `--htpasswd_file`, `bazel-remote` accepts unauthenticated `PUT`s from any pod in `actions-runners` — including `readOnly: true` review pods executing untrusted PR code (`--read-only` on `gocacheprog` only stops the Go cache client itself from writing, not arbitrary code in the pod from sending a `PUT` directly to `bazel-remote` to poison action-cache entries). In production, enable `--htpasswd_file` together with `--allow_unauthenticated_reads` on `bazel-remote` and configure `authSecretRef` + `authScheme: basic` above: review pods keep unauthenticated `GET` access, while writes are confined to read-write author pods whose credentials are injected exclusively by Envoy (`:10001`).
 :::
 
-### Step 1.3: Check Cache Hit Rates
+### Step 1.3: Rust & Java — Same `spec.remote` Surface (`webdav` / `http` Protocols)
+
+The same `AgenticRunnerBuildCache` CR drives Rust and Gradle remote caches — only `spec.remote.http.protocol` changes which toolchain env the controller injects on the `agent` sidecar.
+
+**Rust** (`protocol: webdav`): the controller injects `RUSTC_WRAPPER=/usr/local/bin/sccache` + `SCCACHE_WEBDAV_ENDPOINT`/`SCCACHE_WEBDAV_KEY_PREFIX` (the `rust` toolchain image ships `sccache`), pointing `sccache` at any WebDAV endpoint (e.g. Rclone or Wojie backed by S3):
+
+```yaml
+# build-cache-rust.yaml
+apiVersion: agentrunner.wrossmorrow.org/v1alpha1
+kind: AgenticRunnerBuildCache
+metadata:
+  name: rust-sccache-webdav
+  namespace: actions-runners
+spec:
+  remote:
+    http:
+      protocol: webdav
+      endpoint: http://webdav.build-cache.svc:8080/cache
+      prefix: rust-v1
+      # Same credential model as the Go example: Envoy injects the
+      # authSecretRef credential at 127.0.0.1:10001 on read-write
+      # (author) pods only; readOnly review pods talk to the endpoint
+      # directly and get SCCACHE_WEBDAV_RW_MODE=READ_ONLY.
+      # authSecretRef:
+      #   name: webdav-rw
+      # authScheme: basic
+```
+
+**Java/Gradle** (`protocol: http`): the controller injects `AGENTRUNNER_GRADLE_CACHE_URL`/`AGENTRUNNER_GRADLE_CACHE_READONLY`, and the fail-open init script baked into the `java` toolchain image (`/opt/agentrunner/gradle-init/cache.init.gradle`, auto-loaded from `$GRADLE_HOME/init.d/` by the baked `gradle` binary) configures `HttpBuildCache` from those env vars:
+
+```yaml
+# build-cache-java.yaml
+apiVersion: agentrunner.wrossmorrow.org/v1alpha1
+kind: AgenticRunnerBuildCache
+metadata:
+  name: java-gradle-http-cache
+  namespace: actions-runners
+spec:
+  remote:
+    http:
+      protocol: http
+      endpoint: http://build-cache.build-cache.svc:8080
+      prefix: java-v1
+      # authSecretRef / authScheme behave exactly as in the Go example.
+```
+
+> **`./gradlew` caveat:** the Gradle wrapper resolves its own distribution and does not read `$GRADLE_HOME/init.d`, so wrapper-based repos must pass the init script explicitly: `-I /opt/agentrunner/gradle-init/cache.init.gradle`.
+
+Both caches share the Go example's read-only/review-pod behavior: on `readOnly: true` builds the `authSecretRef` is never mounted (no `:10001` hop — the client talks to the endpoint directly) and the cache client runs in its protocol's read-only mode (`SCCACHE_WEBDAV_RW_MODE=READ_ONLY` for sccache, `AGENTRUNNER_GRADLE_CACHE_READONLY=true` for Gradle), so untrusted PR code can never poison compiled artifacts pulled by author builds.
+
+### Step 1.4: Check Cache Hit Rates
 
 Port-forward `:8080` and inspect `/status` after a couple of runs:
 
