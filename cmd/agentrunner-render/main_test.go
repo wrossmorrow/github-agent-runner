@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -160,6 +161,28 @@ func TestJavaMatrixSmokeCmdsVerifyGradleInitScript(t *testing.T) {
 	}
 	if count == 0 {
 		t.Fatal("matrix.json has no java entries")
+	}
+}
+
+func TestDockerfileGradleVersionJava21Compatible(t *testing.T) {
+	// The baked Gradle must run on the java-21 toolchain stage: Gradle only
+	// supports Java 21 from 8.5+ (8.14 recommended), so guard against
+	// regressing to an older 8.x pin that cannot compile under Java 21.
+	raw, err := os.ReadFile("../../images/toolchains/Dockerfile")
+	if err != nil {
+		t.Fatalf("reading Dockerfile: %v", err)
+	}
+	m := regexp.MustCompile(`(?m)^ARG GRADLE_VERSION=(\d+)\.(\d+)`).FindStringSubmatch(string(raw))
+	if m == nil {
+		t.Fatal("Dockerfile has no ARG GRADLE_VERSION=<major>.<minor> pin")
+	}
+	major, err1 := strconv.Atoi(m[1])
+	minor, err2 := strconv.Atoi(m[2])
+	if err1 != nil || err2 != nil {
+		t.Fatalf("parsing Gradle version %q: %v / %v", m[0], err1, err2)
+	}
+	if major < 8 || (major == 8 && minor < 5) {
+		t.Errorf("GRADLE_VERSION %s.%s is not Java-21-compatible (need >= 8.5; 8.14 recommended)", m[1], m[2])
 	}
 }
 

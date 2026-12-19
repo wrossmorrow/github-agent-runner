@@ -25,7 +25,9 @@ ARG PROTOC_GEN_GO_VERSION=1.36.12
 ARG PROTOC_GEN_GO_GRPC_VERSION=1.6.2
 ARG PROTOC_GEN_CONNECT_GO_VERSION=1.21.1
 
-ARG GRADLE_VERSION=8.0.2
+# Gradle 8.14 is a Java-21-compatible 8.x release (also supports Java 17),
+# so the java-17/java-21 toolchain stages can compile Gradle init scripts.
+ARG GRADLE_VERSION=8.14
 
 # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
 
