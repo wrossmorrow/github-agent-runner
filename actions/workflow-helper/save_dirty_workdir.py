@@ -7,9 +7,14 @@ in-progress work from a failed run (maxTurns/maxDuration limits, model/network
 errors, sidecar crashes, job timeouts) can be preserved and recovered later.
 
 The patch is produced by copying ``.git/index`` to a temp file (cleaned up in a
-``finally`` block) and running ``git add -A`` / ``git diff --cached --binary HEAD``
-with ``GIT_INDEX_FILE`` pointed at the temp copy — the real ``.git/index`` is
-never touched, so this works even with a read-only ``.git/``. Every git call
+``finally`` block) and running ``git add -A -- . ":(exclude)metrics.jsonl"`` /
+``git diff --cached --binary HEAD`` with ``GIT_INDEX_FILE`` pointed at the temp
+copy — the real ``.git/index`` is never touched, so this works even with a
+read-only ``.git/``. Telemetry collector artifacts (``metrics.jsonl``) are
+excluded from staging and from the reported status/path lists: they are never a
+dirty-patch input (see ``COLLECTOR_ARTIFACTS`` below), and the snapshot runs
+under the ARC pod's UID/GID gap, so an unreadable ``0600`` collector file owned
+by the agent container must not fail the snapshot. Every git call
 passes ``-c safe.directory=<workdir>`` so the agent (UID 1000) -> runner (UID 1001)
 ownership gap in the ARC pod topology still resolves, plus
 ``-c core.hooksPath=/dev/null -c core.fsmonitor=false`` (EGR-13a) so a
@@ -77,6 +82,14 @@ SANDBOX_GIT_FLAGS = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=fal
 FILTER_DRIVER_KEY_RE = re.compile(r"^filter\.(.+)\.(?:clean|smudge|process|required)$", re.IGNORECASE)
 FILTER_DRIVER_VARS = ("clean", "smudge", "process")
 WIP_PATCH_NAME = "wip.patch"
+# Telemetry collector artifacts that must never be staged, committed, or
+# counted as dirty-patch input. Mirrors the Go-side convention
+# (`collectorArtifactName` in pkg/review/gitops.go, staged around with
+# `git add -A -- . ":(exclude)metrics.jsonl"` in pkg/review/archive.go) and the
+# metrics telemetry row in docs/ARCHITECTURE.md; keep the two sides in sync.
+# The snapshot runs runner-side under the ARC pod's UID/GID gap, so file modes
+# cannot be relied on to skip these files — the exclusion is enforced here.
+COLLECTOR_ARTIFACTS: tuple[str, ...] = ("metrics.jsonl",)
 # Well-known git empty-tree object id (diff base when HEAD cannot resolve).
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 MANIFEST_NAME = "manifest.json"
@@ -608,8 +621,11 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
             config_overrides=driver_overrides,
         )
 
+        add_args: list[str] = ["add", "-A", "--", "."]
+        for artifact in COLLECTOR_ARTIFACTS:
+            add_args.append(f":(exclude){artifact}")
         proc = subprocess.run(
-            _git_cmd(abs_workdir, "add", "-A"),
+            _git_cmd(abs_workdir, *add_args),
             cwd=abs_workdir,
             capture_output=True,
             text=True,
@@ -641,7 +657,9 @@ def snapshot(workdir: str, out_dir: str, max_patch_bytes: int = DEFAULT_MAX_PATC
             )
 
         porcelain_proc = subprocess.run(
-            _git_cmd(abs_workdir, "-c", "core.quotePath=false", "status", "--porcelain"),
+            _git_cmd(abs_workdir, "-c", "core.quotePath=false", "status", "--porcelain", "--", ".", *(
+                f":(exclude){artifact}" for artifact in COLLECTOR_ARTIFACTS
+            )),
             cwd=abs_workdir,
             capture_output=True,
             text=False,
