@@ -205,7 +205,7 @@ jobs:
 
 - [ ] Copy the caller workflow files (the five core callers, plus `agent-chain-issues.yml` if using `queued-solve` chaining) into `.github/workflows/`, swap in the reusable-workflow refs (`@v0`), and set `runner:` / `author-runner:` to your own scale-set name (e.g. `<repo>-review`) — or scaffold the five core callers directly with `agentrunner-doctor --init --apply --write-workflows-dir . --force` (scaffolding/validation for `agent-chain-issues.yml` is manual)
 - [ ] Copy `.github/automerge-policy.json` as-is for now (see ramp-up in §8)
-- [ ] Confirm `inputs.verify-command` / `inputs.timeout-minutes` are appropriate for your repo (defaults: `just check`; timeout-minutes defaults to 15 min review / 20 min solve-issue & fix-pr)
+- [ ] Confirm `inputs.verify-command` / `inputs.timeout-minutes` are appropriate for your repo (defaults: `just check`; `timeout-minutes` defaults to `60` across all agent reusable workflows as an outer safety net so `spec.agent.limits.maxDuration` on the CRD drives the actual run budget)
 - [ ] Round-trip: run each caller by hand (workflow_dispatch) before trusting auto-triggers
 
 ## 6. Kubernetes deployments
@@ -229,7 +229,7 @@ Create the toolchain and deployment manifests (namespaced):
   - `spec.agent.protectedBranches: [main, master, HEAD]` (default)
   - `spec.agent.githubAppSecretRef.name: review-bot-app-key` (review) or `author-bot-app-key` (write-branch)
 - [ ] Apply: `kubectl -n actions-runners apply -f <your-yaml>.yaml`
-- [ ] Keep `spec.agent.limits.maxDuration` strictly below the reusable workflow's `timeout-minutes` (e.g. `10m` review vs the 15-minute default, `15m` write-branch vs the 20-minute default): when the agent-side duration fires first, the agent exits cleanly, the run is marked failed instead of being SIGKILLed mid-write, and `save-dirty-workdir` gets a chance to upload the `[WIP patch]` artifact (`agent-wip-issue-<issue>-<run_id>-<attempt>` / `agent-wip-pr-<pr>-<run_id>-<attempt>`).
+- [ ] Keep `spec.agent.limits.maxDuration` strictly below the reusable workflow's `timeout-minutes` (default `60`; e.g. `10m` review, `15m`–`30m` write-branch): when the agent-side duration fires first, the agent exits cleanly, the run is marked failed instead of being SIGKILLed mid-write, the consecutive-kill breaker records `[end:timeout]`, and `save-dirty-workdir` gets a chance to upload the `[WIP patch]` artifact (`agent-wip-issue-<issue>-<run_id>-<attempt>` / `agent-wip-pr-<pr>-<run_id>-<attempt>`).
 - [ ] Resuming a failed solve/fix run: trigger `/solve resume [run-id]` or `/fix resume [run-id]` in a comment (or pass `resume_run_id` on `workflow_dispatch`). `reusable-solve-issue.yml` and `reusable-fix-pr.yml` list the non-expired `agent-wip-*-<run_id>-*` artifact (paginated), download and apply `wip.patch` fail-open via `actions/download-artifact` + `git apply`, and pass `allow-dirty: "true"` to the agent step. Callers must grant `actions: read` for artifact discovery and download (a 403 fails open with a warning and falls back to clean-slate). See [REUSABLE_WORKFLOWS.md](REUSABLE_WORKFLOWS.md).
 - [ ] Deployments:
   - [ ] **Read-only reviewer** (this checklist's default) — `mode: read-only` (suggest)

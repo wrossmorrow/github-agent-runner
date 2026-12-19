@@ -27,10 +27,10 @@ on:
         type: string
         default: ""
       timeout-minutes:
-        description: Job timeout in minutes
+        description: Job timeout in minutes (outer safety net; prefer spec.agent.limits.maxDuration on the CRD)
         required: false
         type: number
-        default: 15
+        default: 60
       pr-number:
         description: Optional pull request number (defaults to github.event.pull_request.number)
         required: false

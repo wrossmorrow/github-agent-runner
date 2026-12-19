@@ -61,10 +61,10 @@ on:
         type: string
         default: ""
       timeout-minutes:
-        description: Job timeout in minutes
+        description: Job timeout in minutes (outer safety net; prefer spec.agent.limits.maxDuration on the CRD)
         required: false
         type: number
-        default: 20
+        default: 60
       status-comments:
         description: Post/update sticky status timeline comments on the PR
         required: false
