@@ -2559,3 +2559,158 @@ func TestRunProjectedTokenNoneSilent(t *testing.T) {
 		t.Fatalf("authSecretRef/tokenless deployments must not warn, got %+v", warns)
 	}
 }
+
+// ---- remote build-cache protocol reporting (issue #443) ----
+
+// TestRunReadOnlyDeploymentWritableRemoteCacheWarnsWithProtocol pins that the
+// writability check names the cache protocol in its backend label (e.g.
+// "remote.http (webdav)") so diagnostics are unambiguous across the
+// bazel-remote | webdav | http protocols, including the "" -> bazel-remote
+// default.
+func TestRunReadOnlyDeploymentWritableRemoteCacheWarnsWithProtocol(t *testing.T) {
+	for protocol, wantLabel := range map[string]string{"": "remote.http (bazel-remote)", "webdav": "remote.http (webdav)", "http": "remote.http (http)"} {
+		t.Run("protocol "+protocol, func(t *testing.T) {
+			m := healthyMockRunner()
+			withBuildCacheRef(t, m, `"buildCacheRef": {"name": "shared-cache"},`)
+			m.responses["kubectl get agenticrunnerbuildcache shared-cache -n actions-runners -o json"] = mockResp{
+				stdout: `{
+  "metadata": {"name": "shared-cache", "namespace": "actions-runners"},
+  "spec": {
+    "remote": {"http": {"endpoint": "http://cache.cache-ns.svc:8080", "protocol": "` + protocol + `"}}
+  }
+}`,
+			}
+			report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+			if err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+			got := findCheck(t, report, "k8s.build_cache.review-runner")
+			if got.Status != StatusWarn {
+				t.Fatalf("expected k8s.build_cache.review-runner WARN for a writable remote cache, got %s (msg=%q)", got.Status, got.Message)
+			}
+			if !strings.Contains(got.Message, wantLabel) {
+				t.Fatalf("expected backend label %q in warning message, got %q", wantLabel, got.Message)
+			}
+		})
+	}
+}
+
+// TestRunReadOnlyDeploymentReadOnlyRemoteCacheNoWarningForAnyProtocol pins
+// that valid read-only remote caches (spec.readOnly on the cache or
+// spec.buildCacheRef.readOnly on the deployment) produce no writability
+// warning for webdav or http protocols.
+func TestRunReadOnlyDeploymentReadOnlyRemoteCacheNoWarningForAnyProtocol(t *testing.T) {
+	for _, protocol := range []string{"webdav", "http"} {
+		t.Run("cache readOnly protocol "+protocol, func(t *testing.T) {
+			m := healthyMockRunner()
+			withBuildCacheRef(t, m, `"buildCacheRef": {"name": "shared-cache"},`)
+			m.responses["kubectl get agenticrunnerbuildcache shared-cache -n actions-runners -o json"] = mockResp{
+				stdout: `{
+  "metadata": {"name": "shared-cache", "namespace": "actions-runners"},
+  "spec": {
+    "readOnly": true,
+    "remote": {"http": {"endpoint": "http://cache.cache-ns.svc:8080", "protocol": "` + protocol + `"}}
+  }
+}`,
+			}
+			report, err := Run(context.Background(), m, Options{Repo: "acme/demo"})
+			if err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+			if hasCheck(report, "k8s.build_cache.review-runner") {
+				t.Fatalf("expected no build-cache warning for a read-only %s cache, got %+v", protocol, report.Checks)
+			}
+		})
+	}
+}
+
+// mockRemoteBuildCacheRef attaches a remote HTTP build cache to the
+// read-only review-runner deployment and mocks its kubectl response.
+func mockRemoteBuildCacheRef(t *testing.T, m *mockRunner, cacheJSON string) {
+	t.Helper()
+	withBuildCacheRef(t, m, `"buildCacheRef": {"name": "shared-cache"},`)
+	m.responses["kubectl get agenticrunnerbuildcache shared-cache -n actions-runners -o json"] = mockResp{stdout: cacheJSON}
+}
+
+// TestRunEgressGateRemoteCacheEndpointsProtocolAware pins the egress-gate
+// endpoint checks for the webdav | http remote cache protocols (issue #443):
+//   - an in-cluster webdav cache and an external :443 http cache with valid
+//     configs report no findings (the checks are endpoint-based, not
+//     protocol-based), and
+//   - a credentialed read-write webdav cache on an external endpoint FAILs
+//     with the protocol named in the label, regardless of protocol, while a
+//     readOnly override skips the credential.
+func TestRunEgressGateRemoteCacheEndpointsProtocolAware(t *testing.T) {
+	t.Run("in-cluster webdav cache reports cleanly", func(t *testing.T) {
+		m := healthyMockRunner()
+		mockRemoteBuildCacheRef(t, m, `{"metadata":{"name":"shared-cache","namespace":"actions-runners"},"spec":{"remote":{"http":{"endpoint":"http://cache.cache-ns.svc:8080","protocol":"webdav"}}}}`)
+		report, err := Run(context.Background(), m, Options{
+			Repo:              "acme/demo",
+			EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if warns := checksWithID(report, "k8s.egress_gate.external_non443_endpoint"); len(warns) != 0 {
+			t.Fatalf("in-cluster webdav cache must not trip the external-endpoint check, got %+v", warns)
+		}
+		if fails := checksWithID(report, "k8s.egress_gate.credentialed_external_endpoint"); len(fails) != 0 {
+			t.Fatalf("tokenless webdav cache must not trip the credentialed-endpoint check, got %+v", fails)
+		}
+	})
+
+	t.Run("external https http cache reports cleanly", func(t *testing.T) {
+		m := healthyMockRunner()
+		mockRemoteBuildCacheRef(t, m, `{"metadata":{"name":"shared-cache","namespace":"actions-runners"},"spec":{"remote":{"http":{"endpoint":"https://cache.example.com","protocol":"http"}}}}`)
+		report, err := Run(context.Background(), m, Options{
+			Repo:              "acme/demo",
+			EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if warns := checksWithID(report, "k8s.egress_gate.external_non443_endpoint"); len(warns) != 0 {
+			t.Fatalf("external :443 http cache must not trip the external-endpoint check, got %+v", warns)
+		}
+		if fails := checksWithID(report, "k8s.egress_gate.credentialed_external_endpoint"); len(fails) != 0 {
+			t.Fatalf("tokenless http cache must not trip the credentialed-endpoint check, got %+v", fails)
+		}
+	})
+
+	t.Run("credentialed external webdav cache fails with protocol label", func(t *testing.T) {
+		m := healthyMockRunner()
+		mockRemoteBuildCacheRef(t, m, `{"metadata":{"name":"shared-cache","namespace":"actions-runners"},"spec":{"remote":{"http":{"endpoint":"https://cache.example.com","protocol":"webdav","authSecretRef":{"name":"cache-rw"}}}}}`)
+		report, err := Run(context.Background(), m, Options{
+			Repo:              "acme/demo",
+			EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		fails := checksWithID(report, "k8s.egress_gate.credentialed_external_endpoint")
+		if len(fails) != 1 {
+			t.Fatalf("expected 1 credentialed_external_endpoint FAIL (external webdav cache), got %+v", fails)
+		}
+		if !strings.Contains(fails[0].Message, "buildCacheRef[shared-cache].remote.http (webdav).endpoint") {
+			t.Fatalf("expected the protocol in the endpoint label, got %q", fails[0].Message)
+		}
+	})
+
+	t.Run("readOnly credentialed webdav cache is skipped", func(t *testing.T) {
+		m := healthyMockRunner()
+		withBuildCacheRef(t, m, `"buildCacheRef": {"name": "shared-cache", "readOnly": true},`)
+		m.responses["kubectl get agenticrunnerbuildcache shared-cache -n actions-runners -o json"] = mockResp{
+			stdout: `{"metadata":{"name":"shared-cache","namespace":"actions-runners"},"spec":{"remote":{"http":{"endpoint":"https://cache.example.com","protocol":"webdav","authSecretRef":{"name":"cache-rw"}}}}}`,
+		}
+		report, err := Run(context.Background(), m, Options{
+			Repo:              "acme/demo",
+			EgressGateAddress: "egress-gate.egress-gate.svc:8443",
+		})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if fails := checksWithID(report, "k8s.egress_gate.credentialed_external_endpoint"); len(fails) != 0 {
+			t.Fatalf("readOnly webdav cache omits the credential and must not be flagged, got %+v", fails)
+		}
+	})
+}

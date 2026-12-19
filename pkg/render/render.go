@@ -2190,14 +2190,57 @@ func buildAutoscalingRunnerSet(
 				effectiveEndpoint = credentialProxyRewriteURL(ep)
 			}
 			prefix := remoteBuildCachePrefix(dep, opts.BuildCache, ns)
-			cmd := fmt.Sprintf("/usr/local/bin/gocacheprog --endpoint %s --prefix %s", effectiveEndpoint, prefix)
-			if cacheReadOnly {
-				cmd += " --read-only"
+			// spec.remote.http.protocol (issue #441) selects which toolchain
+			// env injection applies. All protocols reuse the same security
+			// boundary computed above: on read-write pods the endpoint rides
+			// the Envoy 127.0.0.1:10001 credential proxy (when the build-cache
+			// credential is registered, mounting authSecretRef into envoy only),
+			// and on readOnly pods effectiveEndpoint stays the direct endpoint
+			// with no credential wiring. EGR-06 NetworkPolicy / NO_PROXY plumbing
+			// is endpoint-based and protocol-independent.
+			switch strings.TrimSpace(rh.Protocol) {
+			case "", "bazel-remote":
+				// Go: GOCACHEPROG against a bazel-remote CAS/AC endpoint.
+				cmd := fmt.Sprintf("/usr/local/bin/gocacheprog --endpoint %s --prefix %s", effectiveEndpoint, prefix)
+				if cacheReadOnly {
+					cmd += " --read-only"
+				}
+				agentEnv = append(agentEnv, K8sObject{
+					"name":  "GOCACHEPROG",
+					"value": cmd,
+				})
+			case "webdav":
+				// Rust: sccache WebDAV backend (/usr/local/bin/sccache is baked
+				// into the rust toolchain image).
+				agentEnv = append(agentEnv,
+					K8sObject{"name": "RUSTC_WRAPPER", "value": "/usr/local/bin/sccache"},
+					K8sObject{"name": "SCCACHE_WEBDAV_ENDPOINT", "value": effectiveEndpoint},
+					K8sObject{"name": "SCCACHE_WEBDAV_KEY_PREFIX", "value": prefix},
+				)
+				if cacheReadOnly {
+					agentEnv = append(agentEnv, K8sObject{"name": "SCCACHE_READ_ONLY", "value": "true"})
+				}
+			case "http":
+				// Java/Gradle: HttpBuildCache via the fail-open init script baked
+				// into the java toolchain image at
+				// /opt/agentrunner/gradle-init/cache.init.gradle (issue #441).
+				// The init script enables org.gradle.caching and the
+				// buildCache.remote(HttpBuildCache) block from these env vars,
+				// so no separate --build-cache flag is needed. HttpBuildCache
+				// requires a trailing-slash namespace, so join the endpoint and
+				// prefix cleanly (endpoint is already slash-trimmed) instead of
+				// path.Join, which would collapse the URL's "//".
+				cacheURL := effectiveEndpoint
+				if p := strings.Trim(prefix, "/"); p != "" {
+					cacheURL += "/" + p
+				}
+				cacheURL += "/"
+				agentEnv = append(agentEnv,
+					K8sObject{"name": "AGENTRUNNER_GRADLE_CACHE_URL", "value": cacheURL},
+					K8sObject{"name": "AGENTRUNNER_GRADLE_CACHE_READONLY", "value": strconv.FormatBool(cacheReadOnly)},
+					K8sObject{"name": "GRADLE_OPTS", "value": "-I /opt/agentrunner/gradle-init/cache.init.gradle"},
+				)
 			}
-			agentEnv = append(agentEnv, K8sObject{
-				"name":  "GOCACHEPROG",
-				"value": cmd,
-			})
 		}
 	}
 

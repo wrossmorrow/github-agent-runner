@@ -1,6 +1,9 @@
 package render
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -185,4 +188,262 @@ func TestRenderBuildCacheRemoteHTTP(t *testing.T) {
 			t.Fatalf("expected cache.example.com in mergedEgressAllowlist, got %v", allow)
 		}
 	})
+}
+
+// TestRenderBuildCacheRemoteProtocolMatrix pins the per-protocol env
+// injection selected by spec.remote.http.protocol (issue #443): "" and
+// "bazel-remote" keep the byte-identical GOCACHEPROG shape, "webdav"
+// injects the sccache WebDAV env, and "http" injects the Gradle
+// HttpBuildCache env. All protocols reuse the same security boundary:
+// the Envoy 127.0.0.1:10001 credential proxy (auth Secret mounted into
+// envoy only) on read-write pods, and the Secret-omitted direct endpoint
+// with read-only env flags on readOnly pods.
+func TestRenderBuildCacheRemoteProtocolMatrix(t *testing.T) {
+	const (
+		cacheEndpoint   = "http://bazel-remote.cache-ns.svc:8080"
+		cachePrefix     = "go"
+		subPath         = "repo-a"
+		proxyEndpoint   = "http://127.0.0.1:10001/build-cache"
+		fullPrefix      = "go/repo-a"
+		gradleInitOpts  = "-I /opt/agentrunner/gradle-init/cache.init.gradle"
+		gradleCacheURL  = proxyEndpoint + "/" + fullPrefix + "/"
+		directCacheURL  = cacheEndpoint + "/" + fullPrefix + "/"
+		gradleCacheProg = "GOCACHEPROG"
+	)
+
+	renderMatrix := func(t *testing.T, protocol string, readOnly bool) *Bundle {
+		t.Helper()
+		dep, tc := sampleInputs()
+		ro := readOnly
+		dep.Spec.BuildCacheRef = &v1alpha1.BuildCacheRef{
+			Name:     "bazel-remote",
+			SubPath:  subPath,
+			ReadOnly: &ro,
+		}
+		cache := &v1alpha1.AgenticRunnerBuildCache{
+			Metadata: v1alpha1.ObjectMeta{Name: "bazel-remote", Namespace: "actions-runners"},
+			Spec: v1alpha1.AgenticRunnerBuildCacheSpec{
+				Remote: &v1alpha1.RemoteBuildCacheSpec{
+					HTTP: &v1alpha1.RemoteHTTPBuildCacheSpec{
+						Endpoint:      cacheEndpoint,
+						Prefix:        cachePrefix,
+						Protocol:      protocol,
+						AuthSecretRef: &v1alpha1.SecretRef{Name: "bazel-remote-rw", Key: "basic"},
+						AuthScheme:    "basic",
+					},
+				},
+			},
+		}
+		bundle, err := Render(dep, tc, Options{BuildCache: cache})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		return bundle
+	}
+
+	// assertCredentialMountsOnlyInEnvoy verifies the build-cache auth Secret
+	// rides the projected egress-creds volume, which mounts into envoy only.
+	assertCredentialMountsOnlyInEnvoy := func(t *testing.T, bundle *Bundle, wantSecret bool) {
+		t.Helper()
+		podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+		for _, name := range []string{"agent", "runner", "github-auth"} {
+			container, ok := findContainer(t, bundle.AutoscalingRunnerSet, name)
+			if !ok {
+				continue
+			}
+			for _, m := range container["volumeMounts"].([]K8sObject) {
+				if m["name"] == credentialVolumeName {
+					t.Fatalf("%s container must not mount the credential volume (Secret in %s container)", name, name)
+				}
+			}
+		}
+		envoy, ok := findContainer(t, bundle.AutoscalingRunnerSet, "envoy")
+		if !ok {
+			t.Fatal("envoy container not found")
+		}
+		envoyMountsCreds := false
+		for _, m := range envoy["volumeMounts"].([]K8sObject) {
+			if m["name"] == credentialVolumeName {
+				envoyMountsCreds = true
+			}
+		}
+		secretSeen := false
+		for _, vol := range podSpec["volumes"].([]K8sObject) {
+			if vol["name"] != credentialVolumeName {
+				continue
+			}
+			proj := vol["projected"].(K8sObject)["sources"].([]K8sObject)
+			for _, src := range proj {
+				if sec, ok := src["secret"].(K8sObject); ok && sec["name"] == "bazel-remote-rw" {
+					secretSeen = true
+				}
+			}
+		}
+		if wantSecret {
+			if !envoyMountsCreds || !secretSeen {
+				t.Fatalf("read-write pod must project bazel-remote-rw into the envoy-only credential volume (envoyMounts=%v secretSeen=%v)", envoyMountsCreds, secretSeen)
+			}
+		} else if envoyMountsCreds || secretSeen {
+			t.Fatal("readOnly pod must not wire the build-cache credential anywhere")
+		}
+	}
+
+	// assertEGR06CacheRule verifies the endpoint-based EGR-06 NetworkPolicy
+	// rule for the cache namespace exists — protocol-independent.
+	assertEGR06CacheRule := func(t *testing.T, bundle *Bundle) {
+		t.Helper()
+		egress := bundle.NetworkPolicy["spec"].(K8sObject)["egress"].([]K8sObject)
+		for _, rule := range egress {
+			toList, _ := rule["to"].([]K8sObject)
+			portsList, _ := rule["ports"].([]K8sObject)
+			for _, to := range toList {
+				nsSel, _ := to["namespaceSelector"].(K8sObject)
+				ml, _ := nsSel["matchLabels"].(map[string]string)
+				if ml["kubernetes.io/metadata.name"] == "cache-ns" {
+					for _, p := range portsList {
+						if p["port"] == 8080 {
+							return
+						}
+					}
+				}
+			}
+		}
+		t.Fatal("expected NetworkPolicy egress rule to cache-ns TCP 8080 for every protocol")
+	}
+
+	for _, protocol := range []string{"", "bazel-remote", "webdav", "http"} {
+		t.Run("read-write protocol "+protocol, func(t *testing.T) {
+			bundle := renderMatrix(t, protocol, false)
+			agent, ok := findContainer(t, bundle.AutoscalingRunnerSet, "agent")
+			if !ok {
+				t.Fatal("agent container not found")
+			}
+			env := containerEnvByName(agent)
+
+			switch protocol {
+			case "", "bazel-remote":
+				wantProg := "/usr/local/bin/gocacheprog --endpoint " + proxyEndpoint + " --prefix " + fullPrefix
+				if got := env[gradleCacheProg]; got != wantProg {
+					t.Fatalf("GOCACHEPROG = %q, want %q", got, wantProg)
+				}
+				for _, forbidden := range []string{"RUSTC_WRAPPER", "SCCACHE_WEBDAV_ENDPOINT", "SCCACHE_WEBDAV_KEY_PREFIX", "SCCACHE_READ_ONLY", "AGENTRUNNER_GRADLE_CACHE_URL", "GRADLE_OPTS"} {
+					if _, ok := env[forbidden]; ok {
+						t.Fatalf("bazel-remote protocol must not inject %s", forbidden)
+					}
+				}
+			case "webdav":
+				if _, ok := env[gradleCacheProg]; ok {
+					t.Fatal("webdav protocol must not inject GOCACHEPROG")
+				}
+				if got := env["RUSTC_WRAPPER"]; got != "/usr/local/bin/sccache" {
+					t.Fatalf("RUSTC_WRAPPER = %q, want /usr/local/bin/sccache", got)
+				}
+				if got := env["SCCACHE_WEBDAV_ENDPOINT"]; got != proxyEndpoint {
+					t.Fatalf("SCCACHE_WEBDAV_ENDPOINT = %q, want %q (Envoy :10001 rewrite)", got, proxyEndpoint)
+				}
+				if got := env["SCCACHE_WEBDAV_KEY_PREFIX"]; got != fullPrefix {
+					t.Fatalf("SCCACHE_WEBDAV_KEY_PREFIX = %q, want %q", got, fullPrefix)
+				}
+				if _, ok := env["SCCACHE_READ_ONLY"]; ok {
+					t.Fatal("read-write webdav cache must not set SCCACHE_READ_ONLY")
+				}
+			case "http":
+				if _, ok := env[gradleCacheProg]; ok {
+					t.Fatal("http protocol must not inject GOCACHEPROG")
+				}
+				if got := env["AGENTRUNNER_GRADLE_CACHE_URL"]; got != gradleCacheURL {
+					t.Fatalf("AGENTRUNNER_GRADLE_CACHE_URL = %q, want %q (trailing slash required by HttpBuildCache)", got, gradleCacheURL)
+				}
+				if got := env["AGENTRUNNER_GRADLE_CACHE_READONLY"]; got != "false" {
+					t.Fatalf("AGENTRUNNER_GRADLE_CACHE_READONLY = %q, want false", got)
+				}
+				if got := env["GRADLE_OPTS"]; got != gradleInitOpts {
+					t.Fatalf("GRADLE_OPTS = %q, want %q", got, gradleInitOpts)
+				}
+			}
+
+			// Read-write + authSecretRef: Envoy carries the build-cache cred hop.
+			envoyYAML := bundle.EnvoyBootstrapConfigMap["data"].(map[string]string)["envoy.yaml"]
+			if !strings.Contains(envoyYAML, "cred_hop_build-cache") {
+				t.Fatal("expected cred_hop_build-cache listener in envoy bootstrap")
+			}
+			assertCredentialMountsOnlyInEnvoy(t, bundle, true)
+			assertEGR06CacheRule(t, bundle)
+		})
+
+		t.Run("read-only protocol "+protocol, func(t *testing.T) {
+			bundle := renderMatrix(t, protocol, true)
+			agent, ok := findContainer(t, bundle.AutoscalingRunnerSet, "agent")
+			if !ok {
+				t.Fatal("agent container not found")
+			}
+			env := containerEnvByName(agent)
+
+			switch protocol {
+			case "", "bazel-remote":
+				wantProg := "/usr/local/bin/gocacheprog --endpoint " + cacheEndpoint + " --prefix " + fullPrefix + " --read-only"
+				if got := env[gradleCacheProg]; got != wantProg {
+					t.Fatalf("GOCACHEPROG = %q, want %q", got, wantProg)
+				}
+			case "webdav":
+				if _, ok := env[gradleCacheProg]; ok {
+					t.Fatal("webdav protocol must not inject GOCACHEPROG")
+				}
+				if got := env["SCCACHE_WEBDAV_ENDPOINT"]; got != cacheEndpoint {
+					t.Fatalf("SCCACHE_WEBDAV_ENDPOINT = %q, want the direct endpoint (no :10001 hop)", got)
+				}
+				if got := env["SCCACHE_WEBDAV_KEY_PREFIX"]; got != fullPrefix {
+					t.Fatalf("SCCACHE_WEBDAV_KEY_PREFIX = %q, want %q", got, fullPrefix)
+				}
+				if got := env["SCCACHE_READ_ONLY"]; got != "true" {
+					t.Fatalf("SCCACHE_READ_ONLY = %q, want true", got)
+				}
+			case "http":
+				if _, ok := env[gradleCacheProg]; ok {
+					t.Fatal("http protocol must not inject GOCACHEPROG")
+				}
+				if got := env["AGENTRUNNER_GRADLE_CACHE_URL"]; got != directCacheURL {
+					t.Fatalf("AGENTRUNNER_GRADLE_CACHE_URL = %q, want %q", got, directCacheURL)
+				}
+				if got := env["AGENTRUNNER_GRADLE_CACHE_READONLY"]; got != "true" {
+					t.Fatalf("AGENTRUNNER_GRADLE_CACHE_READONLY = %q, want true", got)
+				}
+				if got := env["GRADLE_OPTS"]; got != gradleInitOpts {
+					t.Fatalf("GRADLE_OPTS = %q, want %q", got, gradleInitOpts)
+				}
+			}
+
+			// Zero :10001 references for the cache on read-only pods.
+			for name, value := range env {
+				if strings.Contains(value, ":10001") {
+					t.Fatalf("readOnly pod env %s must not reference the :10001 credential proxy, got %q", name, value)
+				}
+			}
+			envoyYAML := bundle.EnvoyBootstrapConfigMap["data"].(map[string]string)["envoy.yaml"]
+			if strings.Contains(envoyYAML, "cred_hop_build-cache") {
+				t.Fatal("readOnly deployment must not wire build-cache write credential into Envoy")
+			}
+			assertCredentialMountsOnlyInEnvoy(t, bundle, false)
+			assertEGR06CacheRule(t, bundle)
+		})
+	}
+
+	// protocol: "" golden output must be byte-identical to explicit
+	// "bazel-remote" (and to the pre-protocol renderer, whose output this
+	// shape pins) in both read-write and read-only modes.
+	for _, readOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("protocol empty is byte-identical to bazel-remote (readOnly=%v)", readOnly), func(t *testing.T) {
+			emptyJSON, err := json.Marshal(renderMatrix(t, "", readOnly))
+			if err != nil {
+				t.Fatalf("marshal empty-protocol bundle: %v", err)
+			}
+			namedJSON, err := json.Marshal(renderMatrix(t, "bazel-remote", readOnly))
+			if err != nil {
+				t.Fatalf("marshal bazel-remote bundle: %v", err)
+			}
+			if !bytes.Equal(emptyJSON, namedJSON) {
+				t.Fatal("protocol: \"\" render differs from protocol: bazel-remote; the default must stay byte-identical")
+			}
+		})
+	}
 }
