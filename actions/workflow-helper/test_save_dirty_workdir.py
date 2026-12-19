@@ -194,6 +194,88 @@ class TestPatchContent(TestHelpers):
             self.assertEqual(fh.read(), binary_payload)
 
 
+class TestCollectorArtifactExclusion(TestHelpers):
+    """metrics.jsonl is a collector artifact: never staged, never in the patch,
+    and never fatal to the snapshot (mirrors pkg/review/gitops.go and
+    docs/ARCHITECTURE.md). Regression tests for issue #451."""
+
+    def _repo_with_edit_and_artifact(self, artifact_mode: int | None = None) -> tuple[str, str]:
+        repo = make_repo(self.tmp)
+        out_dir = os.path.join(self.tmp, "out")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("hello world\nmodified line\n")
+        artifact = os.path.join(repo, save_dirty_workdir.COLLECTOR_ARTIFACTS[0])
+        with open(artifact, "w", encoding="utf-8") as fh:
+            fh.write('{"v": 1}\n')
+        if artifact_mode is not None:
+            os.chmod(artifact, artifact_mode)
+        return repo, out_dir
+
+    def test_unreadable_collector_artifact_excluded_from_patch(self) -> None:
+        repo, out_dir = self._repo_with_edit_and_artifact()
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        self.assertIn("::notice::captured dirty workdir", stdout)
+        patch_path = os.path.join(out_dir, "wip.patch")
+        self.assertTrue(os.path.exists(patch_path))
+        with open(patch_path, "rb") as fh:
+            patch = fh.read()
+        self.assertIn(b"modified line", patch)
+        self.assertNotIn(b"metrics.jsonl", patch)
+        with open(os.path.join(out_dir, "manifest.json")) as fh:
+            manifest = json.load(fh)
+        self.assertEqual(manifest["status"], "ok")
+        self.assertTrue(manifest["has_changes"])
+        self.assertNotIn("metrics.jsonl", manifest["files"])
+        self.assertFalse(
+            any("metrics.jsonl" in ln for ln in manifest["porcelain"]),
+            f"porcelain listed the collector artifact: {manifest['porcelain']}",
+        )
+
+    def test_unreadable_collector_artifact_does_not_fail_snapshot(self) -> None:
+        """Regression for #451: a 0600/000 metrics.jsonl owned by the agent
+        container's UID used to make 'git add -A' fail and lose the WIP patch.
+        """
+        if os.geteuid() == 0:
+            self.skipTest("chmod 000 does not block reads for root (euid 0)")
+        repo, out_dir = self._repo_with_edit_and_artifact(artifact_mode=0o000)
+        self.addCleanup(os.chmod, os.path.join(repo, "metrics.jsonl"), 0o644)
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        self.assertNotIn("::warning::", stdout)
+        self.assertIn("::notice::captured dirty workdir", stdout)
+        with open(os.path.join(out_dir, "wip.patch"), "rb") as fh:
+            patch = fh.read()
+        self.assertIn(b"modified line", patch)
+        self.assertNotIn(b"metrics.jsonl", patch)
+        with open(os.path.join(out_dir, "manifest.json")) as fh:
+            manifest = json.load(fh)
+        self.assertEqual(manifest["status"], "ok")
+
+    def test_unreadable_non_artifact_file_still_fails_snapshot(self) -> None:
+        """Guardrail unchanged: the exclusion applies only to collector
+        artifacts; any other unreadable file still fails open with an error."""
+        if os.geteuid() == 0:
+            self.skipTest("chmod 000 does not block reads for root (euid 0)")
+        repo = make_repo(self.tmp)
+        out_dir = os.path.join(self.tmp, "out")
+        with open(os.path.join(repo, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("hello world\nmodified line\n")
+        unreadable = os.path.join(repo, "secrets.txt")
+        with open(unreadable, "w", encoding="utf-8") as fh:
+            fh.write("do not capture\n")
+        os.chmod(unreadable, 0o000)
+        self.addCleanup(os.chmod, unreadable, 0o644)
+        code, stdout = run_helper(repo, out_dir)
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::", stdout)
+        self.assertIn("Permission denied", stdout)
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "wip.patch")))
+        with open(os.path.join(out_dir, "manifest.json")) as fh:
+            manifest = json.load(fh)
+        self.assertEqual(manifest["status"], "error")
+
+
 class TestCapExceeded(TestHelpers):
     def test_over_cap_fails_open_and_still_writes_manifest(self) -> None:
         repo = make_repo(self.tmp)
