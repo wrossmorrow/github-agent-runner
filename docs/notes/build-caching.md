@@ -61,7 +61,7 @@ We prototyped and benchmarked `actions/cache@v4` over `/home/runner/_work/_cache
 
 ## 3. Platform-Level Remote Blob Store Caching (`spec.remote.http` — Implemented for Go)
 
-> **Status:** `AgenticRunnerBuildCache.spec.remote.http` + `cmd/gocacheprog` (baked into the `golang` toolchain image) are now implemented for opt-in Go `GOCACHEPROG` caching against `bazel-remote`-compatible HTTP CAS/AC caches (pure-remote or hybrid alongside a PVC/hostPath volume; `authSecretRef` + `authScheme: bearer|basic|raw` routed via Envoy `:10001` on read-write pods and omitted on `readOnly: true` pods). GCS/S3 backends and `sccache`/Gradle remote injection remain future work below.
+> **Status:** `AgenticRunnerBuildCache.spec.remote.http` + `cmd/gocacheprog` (baked into the `golang` toolchain image) are now implemented for opt-in Go `GOCACHEPROG` caching against `bazel-remote`-compatible HTTP CAS/AC caches (pure-remote or hybrid alongside a PVC/hostPath volume; `authSecretRef` + `authScheme: bearer|basic|raw` routed via Envoy `:10001` on read-write pods and omitted on `readOnly: true` pods). GCS/S3 backends and `sccache`/Gradle remote injection remain future work below; the inert client hooks they will reuse (`sccache` in the `rust` image, `/opt/agentrunner/gradle-init/cache.init.gradle` in the `java` image) are now baked into the toolchain images and have zero effect unless the controller sets `RUSTC_WRAPPER` / `AGENTRUNNER_GRADLE_CACHE_URL`.)
 
 To get **multi-node scaling without RWX NFS/Filestore**, **no PVC provisioning/GC**, **Rust `rustc` object reuse**, and **sub-second incremental fetches**, the next evolutionary step is injecting **native tool-level remote blob store caches** directly at the platform layer (`AgenticRunnerToolchain` + `AgenticRunnerBuildCache`).
 
@@ -146,4 +146,4 @@ Notice how `reconciler.go` + `render.go` already resolve `AgenticRunnerBuildCach
   - **Per-repo namespace isolation:** `--prefix` is derived from `spec.remote.http.prefix` + `spec.buildCacheRef.subPath` (falling back to the deployment's repo / `<ns>/<name>`).
 - **Remaining future work:**
   1. **Direct GCS / S3 backends (`spec.remote.gcs` / `spec.remote.s3`):** Native cloud-bucket auth (Workload Identity / IRSA vs in-cluster cache proxy) without exposing cloud credentials to untrusted `agent` pods.
-  2. **Rust `sccache` & Gradle remote cache injection:** Reuse `spec.remote.http` (pointing `sccache` / Gradle `HttpBuildCache` at the same `bazel-remote` or compatible endpoint).
+  2. **Rust `sccache` & Gradle remote cache injection:** Reuse `spec.remote.http` (pointing `sccache` / Gradle `HttpBuildCache` at the same `bazel-remote` or compatible endpoint). The client-side hooks are already baked into the toolchain images (`/usr/local/bin/sccache` in the `rust` stage, the fail-open `/opt/agentrunner/gradle-init/cache.init.gradle` in the `java` stage); only the controller-side env-var injection remains.

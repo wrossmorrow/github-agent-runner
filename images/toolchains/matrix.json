@@ -5,7 +5,7 @@
     "minor": "1.26",
     "is_default": false,
     "build_args": ["GO_VERSION=1.26.10"],
-    "smoke_cmd": "go version | grep -F 'go1.26.10' && golangci-lint --version && helm version --short | grep -F 'v3'"
+    "smoke_cmd": "go version | grep -F 'go1.26.10' && golangci-lint --version && helm version --short | grep -F 'v3' && test -x /usr/local/bin/gocacheprog"
   },
   {
     "name": "golang",
@@ -13,7 +13,7 @@
     "minor": "1.27",
     "is_default": true,
     "build_args": ["GO_VERSION=1.27.4"],
-    "smoke_cmd": "go version | grep -F 'go1.27.4' && golangci-lint --version && helm version --short | grep -F 'v3'"
+    "smoke_cmd": "go version | grep -F 'go1.27.4' && golangci-lint --version && helm version --short | grep -F 'v3' && test -x /usr/local/bin/gocacheprog"
   },
   {
     "name": "python",
@@ -37,7 +37,7 @@
     "minor": "1.99",
     "is_default": true,
     "build_args": ["RUST_VERSION=1.99.1"],
-    "smoke_cmd": "rustc --version | grep -F 'rustc 1.99.1' && cargo --version"
+    "smoke_cmd": "rustc --version | grep -F 'rustc 1.99.1' && cargo --version && /usr/local/bin/sccache --version >/dev/null"
   },
   {
     "name": "java",
@@ -45,7 +45,7 @@
     "minor": "17",
     "is_default": false,
     "build_args": ["JAVA_VERSION=17"],
-    "smoke_cmd": "java -version 2>&1 | grep -F 'version \"17.' && gradle --version"
+    "smoke_cmd": "java -version 2>&1 | grep -F 'version \"17.' && gradle --version && test -f /opt/agentrunner/gradle-init/cache.init.gradle"
   },
   {
     "name": "java",
@@ -53,6 +53,6 @@
     "minor": "21",
     "is_default": true,
     "build_args": ["JAVA_VERSION=21"],
-    "smoke_cmd": "java -version 2>&1 | grep -F 'version \"21.' && gradle --version"
+    "smoke_cmd": "java -version 2>&1 | grep -F 'version \"21.' && gradle --version && test -f /opt/agentrunner/gradle-init/cache.init.gradle"
   }
 ]

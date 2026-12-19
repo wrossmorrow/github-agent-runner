@@ -98,6 +98,67 @@ func TestGolangMatrixSmokeCmdsVerifyHelm(t *testing.T) {
 	}
 }
 
+func loadMatrixEntries(t *testing.T) []matrixEntry {
+	t.Helper()
+	raw, err := os.ReadFile("../../images/toolchains/matrix.json")
+	if err != nil {
+		t.Fatalf("reading matrix.json: %v", err)
+	}
+	var entries []matrixEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		t.Fatalf("matrix.json is not valid JSON: %v", err)
+	}
+	return entries
+}
+
+func TestGolangMatrixSmokeCmdsVerifyGocacheprog(t *testing.T) {
+	count := 0
+	for _, e := range loadMatrixEntries(t) {
+		if e.Name != "golang" {
+			continue
+		}
+		count++
+		if !strings.Contains(e.SmokeCmd, "test -x /usr/local/bin/gocacheprog") {
+			t.Errorf("golang (%s) smoke_cmd missing gocacheprog check: %q", e.Minor, e.SmokeCmd)
+		}
+	}
+	if count == 0 {
+		t.Fatal("matrix.json has no golang entries")
+	}
+}
+
+func TestRustMatrixSmokeCmdsVerifySccache(t *testing.T) {
+	count := 0
+	for _, e := range loadMatrixEntries(t) {
+		if e.Name != "rust" {
+			continue
+		}
+		count++
+		if !strings.Contains(e.SmokeCmd, "/usr/local/bin/sccache --version") {
+			t.Errorf("rust (%s) smoke_cmd missing sccache check: %q", e.Minor, e.SmokeCmd)
+		}
+	}
+	if count == 0 {
+		t.Fatal("matrix.json has no rust entries")
+	}
+}
+
+func TestJavaMatrixSmokeCmdsVerifyGradleInitScript(t *testing.T) {
+	count := 0
+	for _, e := range loadMatrixEntries(t) {
+		if e.Name != "java" {
+			continue
+		}
+		count++
+		if !strings.Contains(e.SmokeCmd, "test -f /opt/agentrunner/gradle-init/cache.init.gradle") {
+			t.Errorf("java (%s) smoke_cmd missing gradle init script check: %q", e.Minor, e.SmokeCmd)
+		}
+	}
+	if count == 0 {
+		t.Fatal("matrix.json has no java entries")
+	}
+}
+
 func writeTempFile(t *testing.T, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "mcp.yaml")
