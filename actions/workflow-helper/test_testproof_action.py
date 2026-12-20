@@ -561,7 +561,6 @@ class ActionRunTests(unittest.TestCase):
             capture_output=True,
             check=True,
         ).stdout.strip()
-        proc = self._run_action(TREE="", TP_VERIFY_MODE="miss")
         # The action runs in the test's cwd; point git at the temp repo by
         # running from it instead.
         proc = subprocess.run(
