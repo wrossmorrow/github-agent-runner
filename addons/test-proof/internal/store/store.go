@@ -396,6 +396,57 @@ func (s *Store) ListActiveLeases(ctx context.Context, f Filter) ([]Lease, error)
 	return out, nil
 }
 
+// LatestFailedLeases returns the newest terminal failed lease rows for
+// the lookup key (each non-empty filter field must match), newest-first,
+// capped at limit (<= 0 → DefaultLeaseTTL-free default of 50). Terminal
+// rows are never expunged, so consumers bounding their own scan (the MCP
+// check_claim surface) pass an explicit limit. Expired pending leases and
+// verified rows are not returned; only status = 'failed' rows are.
+func (s *Store) LatestFailedLeases(ctx context.Context, f Filter, limit int) ([]Lease, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	query := `SELECT id, repo, git_tree, kind, command_hash, toolchain, status, run_id, run_url, created_at, lease_expires_at
+		 FROM leases WHERE status = ?`
+	args := []any{LeaseFailed}
+	add := func(col, val string) {
+		if val != "" {
+			query += " AND " + col + " = ?"
+			args = append(args, val)
+		}
+	}
+	add("repo", f.Repo)
+	add("git_tree", f.GitTree)
+	add("kind", f.Kind)
+	add("command_hash", f.CommandHash)
+	add("toolchain", f.Toolchain)
+	query += " ORDER BY created_at DESC, id DESC LIMIT ?"
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: query failed leases: %w", err)
+	}
+	var out []Lease
+	for rows.Next() {
+		var (
+			l                    Lease
+			createdAt, expiresAt int64
+		)
+		if err := rows.Scan(&l.ID, &l.Repo, &l.GitTree, &l.Kind, &l.CommandHash,
+			&l.Toolchain, &l.Status, &l.RunID, &l.RunURL, &createdAt, &expiresAt); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("store: scan failed lease: %w", err)
+		}
+		l.CreatedAt = time.Unix(createdAt, 0).UTC()
+		l.LeaseExpiresAt = time.Unix(expiresAt, 0).UTC()
+		out = append(out, l)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, fmt.Errorf("store: iterate failed leases: %w", err)
+	}
+	return out, nil
+}
+
 // DeleteExpiredLeases removes lease rows whose lease_expires_at is not in the
 // future and returns the number deleted.
 func (s *Store) DeleteExpiredLeases(ctx context.Context) (int64, error) {

@@ -412,3 +412,69 @@ func TestExpiredLeasesReadAsMisses(t *testing.T) {
 		t.Fatalf("TransitionLease on expired lease = (%t, %v), want (false, nil)", transitioned, err)
 	}
 }
+
+func TestLatestFailedLeases(t *testing.T) {
+	st := newStore(t, store.DefaultTTL)
+	ctx := context.Background()
+	const tree = "tree-failed"
+	qf := store.Filter{Repo: "wrossmorrow/github-agent-runner", GitTree: tree}
+	keyFilter := func(hash string) store.Filter {
+		f := qf
+		f.Kind = "test-pass"
+		f.Toolchain = "go1.26.0/linux-amd64"
+		f.CommandHash = hash
+		return f
+	}
+	base := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+	now := base
+	st.SetNow(func() time.Time { return now })
+
+	// A pending lease for the same key must not surface as failed.
+	if _, err := st.UpsertLease(ctx, keyFilter("sha256:other"), "run-p", "https://example.test/p", 10*time.Minute); err != nil {
+		t.Fatalf("UpsertLease: %v", err)
+	}
+	if got, err := st.LatestFailedLeases(ctx, qf, 10); err != nil || len(got) != 0 {
+		t.Fatalf("failed leases with only a pending row = %d (err %v), want 0", len(got), err)
+	}
+
+	// Two failed leases plus a verified row: failed-only, newest-first.
+	for i, hash := range []string{"sha256:old", "sha256:new"} {
+		if _, err := st.UpsertLease(ctx, keyFilter(hash), fmt.Sprintf("run-%d", i), fmt.Sprintf("https://example.test/%d", i), 10*time.Minute); err != nil {
+			t.Fatalf("UpsertLease: %v", err)
+		}
+		now = now.Add(time.Minute)
+		if _, err := st.TransitionLease(ctx, keyFilter(hash), store.LeaseFailed); err != nil {
+			t.Fatalf("TransitionLease: %v", err)
+		}
+	}
+	if _, err := st.UpsertLease(ctx, keyFilter("sha256:verified"), "run-v", "", 10*time.Minute); err != nil {
+		t.Fatalf("UpsertLease: %v", err)
+	}
+	if _, err := st.TransitionLease(ctx, keyFilter("sha256:verified"), store.LeaseVerified); err != nil {
+		t.Fatalf("TransitionLease(verified): %v", err)
+	}
+
+	got, err := st.LatestFailedLeases(ctx, qf, 10)
+	if err != nil {
+		t.Fatalf("LatestFailedLeases: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("LatestFailedLeases = %d rows (err %v), want 2", len(got), err)
+	}
+	if got[0].CommandHash != "sha256:new" || got[1].CommandHash != "sha256:old" {
+		t.Errorf("ordering = [%s %s], want [sha256:new sha256:old]", got[0].CommandHash, got[1].CommandHash)
+	}
+	if got[0].Status != store.LeaseFailed || got[0].RunURL != "https://example.test/1" {
+		t.Errorf("unexpected failed lease shape: %+v", got[0])
+	}
+	// The limit bounds the scan.
+	limited, err := st.LatestFailedLeases(ctx, qf, 1)
+	if err != nil || len(limited) != 1 || limited[0].CommandHash != "sha256:new" {
+		t.Fatalf("LatestFailedLeases(limit=1) = %+v (err %v), want just sha256:new", limited, err)
+	}
+	// A filter on another tree finds nothing.
+	otherTree := store.Filter{Repo: qf.Repo, GitTree: "tree-other"}
+	if got, err := st.LatestFailedLeases(ctx, otherTree, 10); err != nil || len(got) != 0 {
+		t.Fatalf("LatestFailedLeases(other tree) = %d (err %v), want 0", len(got), err)
+	}
+}

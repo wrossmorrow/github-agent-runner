@@ -5,8 +5,9 @@
 // /v1/claims with `Authorization: Bearer <github-oidc-jwt>`, where the server
 // verifies the workflow identity and countersigns with its own Ed25519 key
 // that never leaves the notary), single-flight pending leases
-// (POST /v1/claims/pending, design note §4), publication of the trusted key
-// set for offline verification, and /healthz.
+// (POST /v1/claims/pending, design note §4), the read-only MCP surface
+// mounted at /mcp (design note §5, see internal/mcp), publication of the
+// trusted key set for offline verification, and /healthz.
 package httpapi
 
 import (
@@ -149,6 +150,9 @@ type Options struct {
 	// LeaseTTL is the default single-flight lease TTL (<= 0 →
 	// store.DefaultLeaseTTL).
 	LeaseTTL time.Duration
+	// MCP, when non-nil, is mounted at /mcp: the read-only MCP surface
+	// (design note §5). It carries its own bearer-token authentication.
+	MCP http.Handler
 	// Logger (nil → slog.Default()).
 	Logger *slog.Logger
 }
@@ -160,6 +164,7 @@ type Server struct {
 	published map[string]ed25519.PublicKey // trusted ∪ notary public keys
 	notary    *Notary
 	leaseTTL  time.Duration
+	mcp       http.Handler
 	log       *slog.Logger
 }
 
@@ -193,8 +198,18 @@ func NewServer(opts Options) *Server {
 		published: published,
 		notary:    opts.Notary,
 		leaseTTL:  leaseTTL,
+		mcp:       opts.MCP,
 		log:       log,
 	}
+}
+
+// LookupPublished resolves a keyid against the full published trusted key
+// set (configured trusted keys ∪ the notary's public key — the set
+// /.well-known/test-proof-keys.json publishes). The read-only MCP surface
+// uses it to re-verify stored envelopes before surfacing them.
+func (s *Server) LookupPublished(keyID string) (ed25519.PublicKey, bool) {
+	pub, ok := s.published[keyID]
+	return pub, ok
 }
 
 // lookup resolves a keyid to a pre-signed trusted public key.
@@ -214,6 +229,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/claims", s.handlePostClaim)
 	mux.HandleFunc("POST /v1/claims/pending", s.handlePostPending)
 	mux.HandleFunc("GET /.well-known/test-proof-keys.json", s.handleWellKnownKeys)
+	if s.mcp != nil {
+		// Read-only MCP surface (design note §5); the mounted handler
+		// enforces its own bearer-token authentication and 405s
+		// non-POST requests.
+		mux.Handle("/mcp", s.mcp)
+	}
 	return mux
 }
 
