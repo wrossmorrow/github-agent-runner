@@ -106,3 +106,6 @@ jobs:
       fix-mode: ${{ inputs.fix_mode || 'review' }}
       max-conflict-rounds: ${{ inputs.max_conflict_rounds || '2' }}
       force: ${{ inputs.force || false }}
+      escalation-rounds: "3"
+      escalation-runner: github-agent-runner-review
+      escalation-review-model: gemini-4-neon
