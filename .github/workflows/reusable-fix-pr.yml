@@ -521,6 +521,9 @@ jobs:
           sanitize_inline() {
             printf '%s' "$1" | tr '\r\n|' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' | cut -c1-200
           }
+          sanitize_body() {
+            printf '%s' "$1" | sed -E 's/<!--[^>]*-->//g' | cut -c1-2000
+          }
 
           if [ "$ESCALATED_FIX_RESULT" != "skipped" ]; then
             stage="escalated-fix"
@@ -533,7 +536,14 @@ jobs:
                 if [ -n "$noop_reason" ]; then
                   details="${details} (${noop_reason})"
                 fi
-                printf -v timeline_comment '### Escalated fix completed with no changes (`NOOP`)\n\n%s' "${ESCALATED_FIX_SUMMARY:-${DIRECTIVE_SUMMARY:-No further code changes were required.}}"
+                body_text="$(sanitize_body "${ESCALATED_FIX_SUMMARY:-${DIRECTIVE_SUMMARY:-No further code changes were required.}}")"
+                printf -v timeline_comment "### Escalated fix completed with no changes (\`NOOP\`)\n\n%s" "$body_text"
+              elif [ -n "$ESCALATED_FIX_STATUS" ] && [ "$ESCALATED_FIX_STATUS" != "COMPLETED" ]; then
+                status_reason="$(sanitize_inline "${ESCALATED_FIX_SUMMARY:-$DIRECTIVE_SUMMARY}")"
+                details="Escalated fix ended with status ${ESCALATED_FIX_STATUS} (no push)"
+                if [ -n "$status_reason" ]; then
+                  details="${details} (${status_reason})"
+                fi
               else
                 details="Pushed escalated fix to ${HEAD_REF:-PR branch}"
                 if [ -n "$DIRECTIVE_SUMMARY" ]; then
@@ -567,7 +577,8 @@ jobs:
               if [ -n "$DIRECTIVE_SUMMARY" ]; then
                 details="Escalation found nothing actionable ($(sanitize_inline "$DIRECTIVE_SUMMARY")); added needs-human"
               fi
-              printf -v timeline_comment '### Advisory escalation: nothing actionable (added `needs-human`)\n\n%s' "${DIRECTIVE_SUMMARY:-The escalation reviewer found no actionable code changes to apply and handed this PR off to a human maintainer.}"
+              body_text="$(sanitize_body "${DIRECTIVE_SUMMARY:-The escalation reviewer found no actionable code changes to apply and handed this PR off to a human maintainer.}")"
+              printf -v timeline_comment "### Advisory escalation: nothing actionable (added \`needs-human\`)\n\n%s" "$body_text"
             elif [ "$ESCALATE_RESULT" = "cancelled" ]; then
               outcome="cancelled"
               details="Escalation cancelled; added needs-human"
@@ -595,7 +606,14 @@ jobs:
               if [ -n "$noop_reason" ]; then
                 details="${details} (${noop_reason})"
               fi
-              printf -v timeline_comment '### Agent fix completed with no changes (`NOOP`)\n\n%s' "${FIX_SUMMARY:-No code changes were required for the current review feedback.}"
+              body_text="$(sanitize_body "${FIX_SUMMARY:-No code changes were required for the current review feedback.}")"
+              printf -v timeline_comment "### Agent fix completed with no changes (\`NOOP\`)\n\n%s" "$body_text"
+            elif [ -n "$FIX_STATUS" ] && [ "$FIX_STATUS" != "COMPLETED" ]; then
+              status_reason="$(sanitize_inline "$FIX_SUMMARY")"
+              details="Fix run ended with status ${FIX_STATUS} (no push)"
+              if [ -n "$status_reason" ]; then
+                details="${details} (${status_reason})"
+              fi
             elif [ "$stage" = "conflict-fix" ]; then
               details="Rebased and pushed conflict resolution to ${HEAD_REF:-PR branch}"
             else
@@ -635,7 +653,11 @@ jobs:
             printf 'details<<%s\n%s\n%s\n' "$eof_delim" "$details" "$eof_delim"
             printf 'session_url=%s\n' "$session_url"
             printf 'add_labels=%s\n' "$add_labels"
-            printf 'timeline_comment<<%s\n%s\n%s\n' "$eof_delim" "$timeline_comment" "$eof_delim"
+            if [ -n "$timeline_comment" ]; then
+              printf 'timeline_comment<<%s\n%s\n%s\n' "$eof_delim" "$timeline_comment" "$eof_delim"
+            else
+              printf 'timeline_comment=\n'
+            fi
           } >> "$GITHUB_OUTPUT"
 
       - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main

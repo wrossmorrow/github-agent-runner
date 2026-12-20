@@ -272,8 +272,13 @@ PR itself (in-pod, via the author App) — **only on `COMPLETED` rounds**:
   blank, or duplicate IDs are dropped with a warning in the run log and never
   reach GitHub. Allowed replies post via REST
   (`POST /repos/{repo}/pulls/{n}/comments/{id}/replies`).
-- **NOOP / BLOCKED / FAILED rounds produce no bot comments** — the `status_end`
-  sticky row already covers those outcomes, so nothing is double-reported.
+- **NOOP / BLOCKED / FAILED rounds produce no bot comments** in-pod from the
+  author App — `status_end` records those outcomes in the sticky row (with
+  `NOOP` and non-`COMPLETED` statuses surfaced accurately via `run_status` /
+  `run_summary` instead of claiming a push), and for `NOOP` fix / escalated-fix
+  rounds and non-actionable advisory escalations (`needs-human`), `status_end`
+  also posts a concise fail-open timeline comment (via `github.token`, when
+  `status-comments: true`) so the summary is visible at the bottom of the PR.
 - **Conflict-fix (`force-with-lease`) rounds post no bot PR comments** — the
   workflow's sticky `status_end` (e.g. "Rebased and pushed conflict resolution
   to …") covers those rounds, and a rebase round is not answering review
