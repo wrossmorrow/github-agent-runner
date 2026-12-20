@@ -90,6 +90,23 @@ signingKey:
   # Key within signingKey.existingSecret holding the signing key.
   existingSecretKey: "signing-key"
 
+# --- Read-only MCP surface (/mcp) -------------------------------------------
+# The binary's read-only MCP surface (POST /mcp: list_verified_claims /
+# check_claim) authenticates via a bearer token read from the file named by
+# TESTPROOF_MCP_AUTH_TOKEN_FILE. Token value arrives via an existing Secret
+# ONLY — never plaintext values. With existingSecret unset the env (and the
+# Secret volume) are omitted and the route is never registered: /mcp stays
+# disabled, fail closed by omission.
+#   kubectl -n <ns> create secret generic test-proof-mcp \
+#     --from-literal=token='<bearer-token>'
+mcp:
+  # Name of an existing Secret whose key holds the /mcp bearer token.
+  # "" leaves TESTPROOF_MCP_AUTH_TOKEN_FILE unset and /mcp disabled
+  # (route not registered — fail closed by omission).
+  existingSecret: ""
+  # Key within mcp.existingSecret holding the bearer token.
+  existingSecretKey: "token"
+
 # --- OIDC notary mode (optional) ----------------------------------------------
 # When enabled, the service verifies GitHub Actions OIDC JWTs against
 # GitHub's JWKS and countersigns claims (design note §3). The NetworkPolicy
