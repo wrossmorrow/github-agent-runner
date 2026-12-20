@@ -136,7 +136,7 @@ jobs:
     permissions:
       pull-requests: write
     steps:
-      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.14.2
         with:
           mode: status-comment
           repo: ${{ github.repository }}
@@ -172,7 +172,7 @@ jobs:
       end_reason: ${{ steps.end_reason.outputs.reason }}
     steps:
       - id: hydrate
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.14.2
         with:
           mode: hydrate-pr-fix
           repo: ${{ github.repository }}
@@ -232,7 +232,7 @@ jobs:
 
       - id: run
         if: steps.hydrate.outputs.skip != 'true'
-        uses: wrossmorrow/github-agent-runner/action@main
+        uses: wrossmorrow/github-agent-runner/action@v0.14.2
         with:
           instructions: ${{ steps.hydrate.outputs.instructions }}
           model: ${{ inputs.model }}
@@ -273,7 +273,7 @@ jobs:
 
       - id: snapshot
         if: ${{ always() && steps.hydrate.outputs.skip != 'true' && steps.run.outcome != 'success' && steps.run.outcome != 'skipped' }}
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.14.2
         with:
           mode: save-dirty-workdir
           out-dir: ${{ runner.temp }}/agent-dirty-workdir
@@ -353,7 +353,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - id: run
-        uses: wrossmorrow/github-agent-runner/action@main
+        uses: wrossmorrow/github-agent-runner/action@v0.14.2
         with:
           instructions: ${{ steps.prompt.outputs.instructions }}
           model: ${{ inputs.escalation-review-model }}
@@ -370,7 +370,7 @@ jobs:
           printf '%s' "$AGENT_SUMMARY" > "${RUNNER_TEMP}/escalation-response.json"
 
       - id: directive
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.14.2
         with:
           mode: escalation-directive
           agent-response: ${{ runner.temp }}/escalation-response.json
@@ -415,7 +415,7 @@ jobs:
           path: ${{ runner.temp }}/escalation-directive
 
       - id: directive_prompt
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.14.2
         with:
           mode: escalation-directive
           agent-response: ${{ runner.temp }}/escalation-directive/escalation-directive.json
@@ -432,7 +432,7 @@ jobs:
 
       - id: run
         if: steps.directive_prompt.outputs.directive_valid == 'true' && steps.directive_prompt.outputs.directive_actionable == 'true'
-        uses: wrossmorrow/github-agent-runner/action@main
+        uses: wrossmorrow/github-agent-runner/action@v0.14.2
         with:
           instructions: ${{ steps.directive_prompt.outputs.instructions }}
           model: ${{ inputs.escalation-fix-model || inputs.model }}
@@ -447,7 +447,7 @@ jobs:
 
       - id: snapshot
         if: ${{ always() && steps.run.outcome != 'success' && steps.run.outcome != 'skipped' }}
-        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.14.2
         with:
           mode: save-dirty-workdir
           out-dir: ${{ runner.temp }}/agent-dirty-workdir
@@ -660,7 +660,7 @@ jobs:
             fi
           } >> "$GITHUB_OUTPUT"
 
-      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0.14.2
         with:
           mode: status-comment
           repo: ${{ github.repository }}
