@@ -36,7 +36,7 @@ Lookup by the design-note §2 key `(repo, git_tree, kind, command_hash, toolchai
 
 ### `POST /v1/claims` (pre-signed mode)
 
-Body is a **complete DSSE envelope** (`payloadType: application/vnd.agentrunner.claim.v1+json`, base64 payload, `signatures[]` with `keyid: "ed25519:<sha256-pubkey-prefix>"` where the prefix is the first 16 bytes of `sha256(raw-32-byte-public-key)`). The server verifies every signature against `TESTPROOF_TRUSTED_KEYS` before storing; an invalid signature, unknown keyid, tampered payload, or invalid payload schema is rejected with **4xx and never stored**. On success:
+Body is a **complete DSSE envelope** (`payloadType: application/vnd.agentrunner.claim.v1+json`, base64 payload, `signatures[]` with `keyid: "ed25519:<sha256-pubkey-prefix>"` where the prefix is the first 16 bytes of `sha256(raw-32-byte-public-key)`). Signatures cover the DSSE pre-authentication encoding (PAE) of `payloadType` + payload, so standard DSSE verifiers can verify them. The server verifies every signature against `TESTPROOF_TRUSTED_KEYS` (entries must be keyid/pubkey pairs matching their keyid, else startup fails) before storing; an invalid signature, unknown keyid, tampered payload, or invalid payload schema is rejected with **4xx and never stored**. On success:
 
 ```json
 { "id": 1, "envelope": { "payloadType": "...", "payload": "<base64>", "signatures": [ ... ] } }

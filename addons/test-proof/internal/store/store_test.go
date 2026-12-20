@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -202,5 +203,52 @@ func TestPutRejectsInvalidInputs(t *testing.T) {
 		IssuedAt: time.Now().UTC(),
 	}); err == nil {
 		t.Fatal("Put accepted a payload without kind/command_hash")
+	}
+}
+
+// TestGetSkipsAndDeletesUndecodableRows checks that one corrupted row does not
+// fail the whole lookup (storage is untrusted): the bad row is logged,
+// skipped, and deleted.
+func TestGetSkipsAndDeletesUndecodableRows(t *testing.T) {
+	dbPath := t.TempDir() + "/claims.db"
+	st, err := store.Open(dbPath, time.Hour)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx := context.Background()
+	env, payload := sealSample(t, "tree-bad-row")
+	id, err := st.Put(ctx, env, payload)
+	if err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	// Corrupt the stored row directly, as a bad disk write or manual DB edit
+	// would leave it.
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`UPDATE claims SET envelope = '{"payloadType":' WHERE id = ?`, id); err != nil {
+		t.Fatalf("corrupt row: %v", err)
+	}
+
+	filter := store.Filter{Repo: payload.Subject.Repo, GitTree: "tree-bad-row"}
+	got, err := st.Get(ctx, filter)
+	if err != nil {
+		t.Fatalf("Get with an undecodable row returned an error: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("claims = %d, want 0", len(got))
+	}
+	// The corrupt row was deleted opportunistically.
+	var n int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM claims WHERE id = ?`, id).Scan(&n); err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("undecodable row still present after Get (count = %d)", n)
 	}
 }

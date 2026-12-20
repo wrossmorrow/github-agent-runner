@@ -334,9 +334,51 @@ func TestParseTrustedKeys(t *testing.T) {
 		"not-a-keyid=" + base64.StdEncoding.EncodeToString(h.pub),
 		h.keyID + "=tooshort",
 		h.keyID + "=" + base64.StdEncoding.EncodeToString(make([]byte, 8)),
+		// Well-formed keyid that does not match the pubkey.
+		"ed25519:00000000000000000000000000000000=" + base64.StdEncoding.EncodeToString(h.pub),
 	} {
 		if _, err := httpapi.ParseTrustedKeys(bad); err == nil {
 			t.Fatalf("ParseTrustedKeys accepted %q", bad)
 		}
+	}
+}
+
+// TestPresignedPostRejectsInvalidPayloadSchema checks that a correctly signed
+// envelope whose payload fails ClaimPayload.Validate is rejected with 4xx and
+// never stored (README contract).
+func TestPresignedPostRejectsInvalidPayloadSchema(t *testing.T) {
+	h := newHarness(t)
+	bad := h.payload()
+	bad.Subject.Repo = "" // invalid: subject.repo is required
+	env, err := claims.Seal(bad, h.priv)
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	body, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post(h.srv.URL+"/v1/claims", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST /v1/claims: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for signed-but-invalid payload", resp.StatusCode)
+	}
+	// Nothing was stored: a lookup matching the tree returns zero claims.
+	resp2, err := http.Get(h.srv.URL + "/v1/claims?repo=any&git_tree=9f3c2a1b4e5d6c7a8b9c0d1e2f3a4b5c6d7e8f9a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	var list struct {
+		Claims []claims.Envelope `json:"claims"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Claims) != 0 {
+		t.Fatalf("claims = %d after rejecting invalid payload, want 0", len(list.Claims))
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/wrossmorrow/github-agent-runner/addons/test-proof/internal/claims"
@@ -53,6 +54,7 @@ type Store struct {
 	db         *sql.DB
 	defaultTTL time.Duration
 	now        func() time.Time
+	log        *slog.Logger
 }
 
 // Open opens (creating if needed) the SQLite database at path ("":memory: uses
@@ -79,7 +81,7 @@ func Open(path string, ttl time.Duration) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: create schema: %w", err)
 	}
-	return &Store{db: db, defaultTTL: ttl, now: time.Now}, nil
+	return &Store{db: db, defaultTTL: ttl, now: time.Now, log: slog.Default()}, nil
 }
 
 // Close closes the underlying database.
@@ -92,6 +94,13 @@ func (s *Store) SetNow(fn func() time.Time) {
 		fn = time.Now
 	}
 	s.now = fn
+}
+
+// SetLogger overrides the logger used for storage anomalies (tests).
+func (s *Store) SetLogger(log *slog.Logger) {
+	if log != nil {
+		s.log = log
+	}
 }
 
 var errClosed = errors.New("store: closed")
@@ -133,12 +142,14 @@ func (s *Store) Put(ctx context.Context, env claims.Envelope, payload claims.Cla
 
 // Get returns the non-expired envelopes matching the filter (each non-empty
 // filter field must match), newest-first, and opportunistically deletes
-// expired rows so the table stays bounded.
+// expired rows so the table stays bounded. Storage is untrusted: rows whose
+// envelope fails to decode are logged, skipped, and deleted rather than
+// failing the whole lookup (consumers verify signatures anyway).
 func (s *Store) Get(ctx context.Context, f Filter) ([]claims.Envelope, error) {
 	if _, err := s.DeleteExpired(ctx); err != nil {
 		return nil, err
 	}
-	query := `SELECT envelope FROM claims WHERE expires_at > ?`
+	query := `SELECT id, envelope FROM claims WHERE expires_at > ?`
 	args := []any{s.now().Unix()}
 	add := func(col, val string) {
 		if val != "" {
@@ -156,21 +167,32 @@ func (s *Store) Get(ctx context.Context, f Filter) ([]claims.Envelope, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: query claims: %w", err)
 	}
-	defer rows.Close()
 	var out []claims.Envelope
+	var badIDs []int64
 	for rows.Next() {
+		var id int64
 		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		if err := rows.Scan(&id, &raw); err != nil {
+			_ = rows.Close()
 			return nil, fmt.Errorf("store: scan claim: %w", err)
 		}
 		var env claims.Envelope
 		if err := json.Unmarshal([]byte(raw), &env); err != nil {
-			return nil, fmt.Errorf("store: decode stored envelope: %w", err)
+			s.log.Warn("skipping undecodable stored claim",
+				slog.Int64("id", id), slog.Any("error", err))
+			badIDs = append(badIDs, id)
+			continue
 		}
 		out = append(out, env)
 	}
-	if err := rows.Err(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, fmt.Errorf("store: iterate claims: %w", err)
+	}
+	for _, id := range badIDs {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM claims WHERE id = ?`, id); err != nil {
+			s.log.Warn("failed to delete undecodable claim row",
+				slog.Int64("id", id), slog.Any("error", err))
+		}
 	}
 	return out, nil
 }

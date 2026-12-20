@@ -41,6 +41,13 @@ func ParseTrustedKeys(spec string) (map[string]ed25519.PublicKey, error) {
 		if len(raw) != ed25519.PublicKeySize {
 			return nil, fmt.Errorf("httpapi: trusted key %q: pubkey must be %d bytes, got %d", keyID, ed25519.PublicKeySize, len(raw))
 		}
+		// The configured keyid must match the keyid derived from the pubkey:
+		// a mismatched pair would publish a /.well-known binding that can never
+		// verify anything.
+		derived, err := claims.KeyID(ed25519.PublicKey(raw))
+		if err != nil || derived != keyID {
+			return nil, fmt.Errorf("httpapi: trusted key %q does not match its pubkey (want %q)", keyID, derived)
+		}
 		keys[keyID] = ed25519.PublicKey(raw)
 	}
 	return keys, nil
@@ -141,6 +148,11 @@ func (s *Server) handlePostClaim(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// Invalid signature or unknown keyid: reject with 4xx, never store.
 		writeJSONError(w, http.StatusBadRequest, "envelope verification failed: "+err.Error())
+		return
+	}
+	if err := payload.Validate(); err != nil {
+		// Signed but schema-invalid payload: reject with 4xx, never store.
+		writeJSONError(w, http.StatusBadRequest, "claim payload failed validation: "+err.Error())
 		return
 	}
 	id, err := s.store.Put(r.Context(), env, *payload)

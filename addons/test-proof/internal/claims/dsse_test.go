@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -265,5 +266,67 @@ func trustedLookup(pub ed25519.PublicKey) func(string) (ed25519.PublicKey, bool)
 			return nil, false
 		}
 		return pub, true
+	}
+}
+
+func TestPAEFormat(t *testing.T) {
+	got := string(claims.PAE("application/vnd.agentrunner.claim.v1+json", []byte("hi")))
+	want := "DSSEv1 41 application/vnd.agentrunner.claim.v1+json 2 hi"
+	if got != want {
+		t.Fatalf("PAE = %q, want %q", got, want)
+	}
+}
+
+// TestSealSignsDSSEPAE verifies the signature covers the DSSE Pre-Authentication
+// Encoding of (payloadType, payload), so any standard DSSE verifier (dsse-go,
+// in-toto tooling) accepts the envelope.
+func TestSealSignsDSSEPAE(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	env, err := claims.Seal(testPayload(t), priv)
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	body, err := base64.StdEncoding.DecodeString(env.Payload)
+	if err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(env.Signatures[0].Sig)
+	if err != nil {
+		t.Fatalf("decode signature: %v", err)
+	}
+	tbs := fmt.Sprintf("DSSEv1 %d %s %d ", len(env.PayloadType), env.PayloadType, len(body)) + string(body)
+	if !ed25519.Verify(pub, []byte(tbs), raw) {
+		t.Fatal("signature does not cover PAE(payloadType, payload): a standard DSSE verifier would reject it")
+	}
+	if ed25519.Verify(pub, body, raw) {
+		t.Fatal("signature also verifies over the raw payload; payloadType is not bound")
+	}
+}
+
+// TestVerifyRejectsMalformedTrustedKey ensures a trusted key of the wrong
+// length is an error rather than a panic in ed25519.Verify.
+func TestVerifyRejectsMalformedTrustedKey(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	env, err := claims.Seal(testPayload(t), priv)
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	keyID, err := claims.KeyID(pub)
+	if err != nil {
+		t.Fatalf("keyid: %v", err)
+	}
+	if _, err := claims.Verify(env, func(id string) (ed25519.PublicKey, bool) {
+		if id == keyID {
+			return ed25519.PublicKey(make([]byte, 16)), true
+		}
+		return nil, false
+	}); err == nil {
+		t.Fatal("verify accepted a trusted key of the wrong length")
 	}
 }

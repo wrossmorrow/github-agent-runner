@@ -18,7 +18,25 @@ const (
 	// carried in a keyid: the first 16 bytes (32 hex chars) of sha256(raw 32-byte
 	// Ed25519 public key).
 	keyIDHexLen = 32
+	// paePrefix is the DSSE pre-authentication encoding magic (see PAE).
+	paePrefix = "DSSEv1 "
 )
+
+// PAE returns the DSSE Pre-Authentication Encoding of (payloadType, body):
+//
+//	"DSSEv1" SP <decimal length of payloadType> SP payloadType SP
+//	<decimal length of body> SP body
+//
+// Signatures are computed over PAE(payloadType, body), not the raw payload,
+// so the payloadType is cryptographically bound to the envelope and standard
+// DSSE verifiers (dsse-go, in-toto tooling) can verify these signatures.
+func PAE(payloadType string, body []byte) []byte {
+	header := paePrefix + fmt.Sprintf("%d %s %d ", len(payloadType), payloadType, len(body))
+	out := make([]byte, 0, len(header)+len(body))
+	out = append(out, header...)
+	out = append(out, body...)
+	return out
+}
 
 // Signature is one DSSE signature entry.
 type Signature struct {
@@ -53,8 +71,8 @@ func ValidKeyID(s string) bool {
 	return err == nil
 }
 
-// Seal marshals payload, signs the canonical JSON bytes with key, and returns
-// the DSSE envelope carrying a single Ed25519 signature.
+// Seal marshals payload, signs PAE(payloadType, canonical JSON bytes) with
+// key, and returns the DSSE envelope carrying a single Ed25519 signature.
 func Seal(payload ClaimPayload, key ed25519.PrivateKey) (Envelope, error) {
 	pub, ok := key.Public().(ed25519.PublicKey)
 	if !ok {
@@ -71,7 +89,7 @@ func Seal(payload ClaimPayload, key ed25519.PrivateKey) (Envelope, error) {
 	if err != nil {
 		return Envelope{}, err
 	}
-	sig := ed25519.Sign(key, body)
+	sig := ed25519.Sign(key, PAE(PayloadType, body))
 	return Envelope{
 		PayloadType: PayloadType,
 		Payload:     base64.StdEncoding.EncodeToString(body),
@@ -82,8 +100,9 @@ func Seal(payload ClaimPayload, key ed25519.PrivateKey) (Envelope, error) {
 // Verify checks a DSSE envelope against a trusted key set and returns the
 // decoded ClaimPayload. lookup maps a keyid to the trusted Ed25519 public key;
 // an envelope is rejected unless every signature keyid is trusted and at least
-// one signature verifies over the exact payload bytes. Any tampering with the
-// payload, a signature, or the keyid binding fails verification.
+// one signature verifies over PAE(payloadType, payload). Any tampering with
+// the payload, the payloadType, a signature, or the keyid binding fails
+// verification.
 func Verify(env Envelope, lookup func(keyID string) (ed25519.PublicKey, bool)) (*ClaimPayload, error) {
 	if env.PayloadType != PayloadType {
 		return nil, fmt.Errorf("claims: unexpected payloadType %q", env.PayloadType)
@@ -104,11 +123,14 @@ func Verify(env Envelope, lookup func(keyID string) (ed25519.PublicKey, bool)) (
 		if !ok {
 			return nil, fmt.Errorf("claims: keyid %q is not a trusted key", sig.KeyID)
 		}
+		if len(pub) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("claims: keyid %q maps to a %d-byte public key, want %d", sig.KeyID, len(pub), ed25519.PublicKeySize)
+		}
 		raw, err := base64.StdEncoding.DecodeString(sig.Sig)
 		if err != nil {
 			return nil, fmt.Errorf("claims: signature %q is not valid base64", sig.KeyID)
 		}
-		if len(raw) == ed25519.SignatureSize && ed25519.Verify(pub, body, raw) {
+		if len(raw) == ed25519.SignatureSize && ed25519.Verify(pub, PAE(env.PayloadType, body), raw) {
 			verified = true
 		}
 	}
