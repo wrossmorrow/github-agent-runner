@@ -166,6 +166,8 @@ jobs:
       escalation_available: ${{ steps.hydrate.outputs.escalation-available }}
       prior_escalations: ${{ steps.hydrate.outputs.prior-escalations }}
       session_id: ${{ steps.run.outputs.session-id }}
+      run_status: ${{ steps.run.outputs.status }}
+      run_summary: ${{ steps.run.outputs.summary }}
       wip_artifact_url: ${{ steps.upload_snapshot.outputs.artifact-url }}
       end_reason: ${{ steps.end_reason.outputs.reason }}
     steps:
@@ -396,6 +398,8 @@ jobs:
       actions: read
     outputs:
       session_id: ${{ steps.run.outputs.session-id }}
+      run_status: ${{ steps.run.outputs.status }}
+      run_summary: ${{ steps.run.outputs.summary }}
       wip_artifact_url: ${{ steps.upload_snapshot.outputs.artifact-url }}
     steps:
       - uses: actions/checkout@v7
@@ -484,13 +488,18 @@ jobs:
           DIRECTIVE_SUMMARY: ${{ needs.escalate.outputs.directive_summary }}
           ESCALATE_SESSION_ID: ${{ needs.escalate.outputs.session_id }}
           ESCALATED_FIX_RESULT: ${{ needs.escalated_fix.result }}
+          ESCALATED_FIX_STATUS: ${{ needs.escalated_fix.outputs.run_status }}
+          ESCALATED_FIX_SUMMARY: ${{ needs.escalated_fix.outputs.run_summary }}
           ESCALATED_FIX_SESSION_ID: ${{ needs.escalated_fix.outputs.session_id }}
           ESCALATED_FIX_WIP_URL: ${{ needs.escalated_fix.outputs.wip_artifact_url }}
           HEAD_REF: ${{ needs.fix.outputs.head_ref }}
+          FIX_STATUS: ${{ needs.fix.outputs.run_status }}
+          FIX_SUMMARY: ${{ needs.fix.outputs.run_summary }}
           SESSION_ID: ${{ needs.fix.outputs.session_id }}
           WIP_ARTIFACT_URL: ${{ needs.fix.outputs.wip_artifact_url }}
           END_REASON: ${{ needs.fix.outputs.end_reason }}
           SESSION_HUB_URL: ${{ inputs.session-hub-url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           stage="fix"
@@ -505,17 +514,41 @@ jobs:
           fi
           session_url=""
           add_labels=""
+          timeline_comment=""
           base_hub="${SESSION_HUB_URL%/}"
           active_session_id="$SESSION_ID"
+
+          sanitize_inline() {
+            printf '%s' "$1" | tr '\r\n|' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' | cut -c1-200
+          }
+          sanitize_body() {
+            printf '%s' "$1" | sed -E 's/<!--[^>]*-->//g' | cut -c1-2000
+          }
 
           if [ "$ESCALATED_FIX_RESULT" != "skipped" ]; then
             stage="escalated-fix"
             active_session_id="${ESCALATED_FIX_SESSION_ID:-$ESCALATE_SESSION_ID}"
             if [ "$ESCALATED_FIX_RESULT" = "success" ]; then
               outcome="completed"
-              details="Pushed escalated fix to ${HEAD_REF:-PR branch}"
-              if [ -n "$DIRECTIVE_SUMMARY" ]; then
-                details="${details} (${DIRECTIVE_SUMMARY})"
+              if [ "$ESCALATED_FIX_STATUS" = "NOOP" ]; then
+                noop_reason="$(sanitize_inline "${ESCALATED_FIX_SUMMARY:-$DIRECTIVE_SUMMARY}")"
+                details="Escalated fix made no changes (NOOP)"
+                if [ -n "$noop_reason" ]; then
+                  details="${details} (${noop_reason})"
+                fi
+                body_text="$(sanitize_body "${ESCALATED_FIX_SUMMARY:-${DIRECTIVE_SUMMARY:-No further code changes were required.}}")"
+                printf -v timeline_comment "### Escalated fix completed with no changes (\`NOOP\`)\n\n%s" "$body_text"
+              elif [ -n "$ESCALATED_FIX_STATUS" ] && [ "$ESCALATED_FIX_STATUS" != "COMPLETED" ]; then
+                status_reason="$(sanitize_inline "${ESCALATED_FIX_SUMMARY:-$DIRECTIVE_SUMMARY}")"
+                details="Escalated fix ended with status ${ESCALATED_FIX_STATUS} (no push)"
+                if [ -n "$status_reason" ]; then
+                  details="${details} (${status_reason})"
+                fi
+              else
+                details="Pushed escalated fix to ${HEAD_REF:-PR branch}"
+                if [ -n "$DIRECTIVE_SUMMARY" ]; then
+                  details="${details} ($(sanitize_inline "$DIRECTIVE_SUMMARY"))"
+                fi
               fi
             elif [ "$ESCALATED_FIX_RESULT" = "cancelled" ]; then
               outcome="cancelled"
@@ -542,8 +575,10 @@ jobs:
               outcome="completed"
               details="Escalation found nothing actionable; added needs-human"
               if [ -n "$DIRECTIVE_SUMMARY" ]; then
-                details="Escalation found nothing actionable (${DIRECTIVE_SUMMARY}); added needs-human"
+                details="Escalation found nothing actionable ($(sanitize_inline "$DIRECTIVE_SUMMARY")); added needs-human"
               fi
+              body_text="$(sanitize_body "${DIRECTIVE_SUMMARY:-The escalation reviewer found no actionable code changes to apply and handed this PR off to a human maintainer.}")"
+              printf -v timeline_comment "### Advisory escalation: nothing actionable (added \`needs-human\`)\n\n%s" "$body_text"
             elif [ "$ESCALATE_RESULT" = "cancelled" ]; then
               outcome="cancelled"
               details="Escalation cancelled; added needs-human"
@@ -565,7 +600,21 @@ jobs:
             fi
           elif [ "$FIX_RESULT" = "success" ]; then
             outcome="completed"
-            if [ "$stage" = "conflict-fix" ]; then
+            if [ "$FIX_STATUS" = "NOOP" ]; then
+              noop_reason="$(sanitize_inline "$FIX_SUMMARY")"
+              details="Fix run made no changes (NOOP)"
+              if [ -n "$noop_reason" ]; then
+                details="${details} (${noop_reason})"
+              fi
+              body_text="$(sanitize_body "${FIX_SUMMARY:-No code changes were required for the current review feedback.}")"
+              printf -v timeline_comment "### Agent fix completed with no changes (\`NOOP\`)\n\n%s" "$body_text"
+            elif [ -n "$FIX_STATUS" ] && [ "$FIX_STATUS" != "COMPLETED" ]; then
+              status_reason="$(sanitize_inline "$FIX_SUMMARY")"
+              details="Fix run ended with status ${FIX_STATUS} (no push)"
+              if [ -n "$status_reason" ]; then
+                details="${details} (${status_reason})"
+              fi
+            elif [ "$stage" = "conflict-fix" ]; then
               details="Rebased and pushed conflict resolution to ${HEAD_REF:-PR branch}"
             else
               details="Pushed fix update to ${HEAD_REF:-PR branch}"
@@ -589,13 +638,26 @@ jobs:
           if [ -n "$base_hub" ] && [ -n "$active_session_id" ]; then
             session_url="${base_hub}/s/${active_session_id}"
           fi
+          if [ -n "$timeline_comment" ]; then
+            links="[Workflow run](${RUN_URL})"
+            if [ -n "$session_url" ]; then
+              links="${links} · [Session](${session_url})"
+            fi
+            printf -v timeline_comment '%s\n\n_%s_' "$timeline_comment" "$links"
+          fi
 
+          eof_delim="AGENTRUNNER_EOF_$$_${RANDOM}"
           {
             printf 'stage=%s\n' "$stage"
             printf 'outcome=%s\n' "$outcome"
-            printf 'details<<AGENTRUNNER_STATUS_EOF\n%s\nAGENTRUNNER_STATUS_EOF\n' "$details"
+            printf 'details<<%s\n%s\n%s\n' "$eof_delim" "$details" "$eof_delim"
             printf 'session_url=%s\n' "$session_url"
             printf 'add_labels=%s\n' "$add_labels"
+            if [ -n "$timeline_comment" ]; then
+              printf 'timeline_comment<<%s\n%s\n%s\n' "$eof_delim" "$timeline_comment" "$eof_delim"
+            else
+              printf 'timeline_comment=\n'
+            fi
           } >> "$GITHUB_OUTPUT"
 
       - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
@@ -610,3 +672,15 @@ jobs:
           status-run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           status-session-url: ${{ steps.summary.outputs.session_url }}
           add-labels: ${{ steps.summary.outputs.add_labels }}
+
+      - name: Post timeline comment for escalation/NOOP outcome
+        if: steps.summary.outputs.timeline_comment != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          COMMENT_BODY: ${{ steps.summary.outputs.timeline_comment }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$COMMENT_BODY" | gh pr comment "$PR_NUMBER" --body-file - \
+            || echo "::warning::Failed to post timeline comment on PR #${PR_NUMBER}"
