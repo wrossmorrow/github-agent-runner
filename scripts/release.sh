@@ -6,7 +6,7 @@ usage() {
 Usage: scripts/release.sh <vX.Y.Z[-prerelease]> [--push] [--no-major-tag] [--remote <name>] [--base <ref>]
 
 Creates a detached release commit off <base> (default: origin/main) that pins
-wrossmorrow/github-agent-runner/{action,actions/workflow-helper}@main refs in
+wrossmorrow/github-agent-runner/{action,actions/workflow-helper,actions/testproof}@main refs in
 .github/workflows/reusable-*.yml to <vX.Y.Z[-prerelease]>, tags the detached commit as
 <vX.Y.Z[-prerelease]> and pkg/egresswire/<vX.Y.Z[-prerelease]> (for Go nested-module
 consumers; optionally moves the floating major tag vX for stable releases), and
@@ -165,7 +165,7 @@ import sys
 
 worktree_dir, version = sys.argv[1], sys.argv[2]
 pattern = re.compile(
-    r"""(wrossmorrow/github-agent-runner/(?:action|actions/workflow-helper))@main(?=$|[\s"'#])"""
+    r"""(wrossmorrow/github-agent-runner/(?:action|actions/workflow-helper|actions/testproof))@main(?=$|[\s"'#])"""
 )
 
 files = sorted(glob.glob(os.path.join(worktree_dir, ".github/workflows/reusable-*.yml")))

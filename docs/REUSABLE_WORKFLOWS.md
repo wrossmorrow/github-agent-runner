@@ -85,6 +85,11 @@ Read-only PR review; skips the agent run when the commit message contains
 | `pr-number` | no | `""` | Pull request number override (defaults to event PR number) |
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on PR |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
+| `testproof-backend` | no | `""` | Optional `test-proof` backend to query before review (`http` \| `github`; empty disables) |
+| `testproof-server` | no | `""` | `v1/claims` service URL when `testproof-backend` is `http` (falls back to `TESTPROOF_SERVER`) |
+| `testproof-cmd` | no | `just check` | Verification command hashed for `test-proof` lookup |
+| `testproof-kind` | no | `test-pass` | Claim kind for `test-proof` lookup |
+| `testproof-wait` | no | `"0"` | Optional pending-lease wait duration before review starts (e.g. `30s`) |
 
 Secrets: none. Permissions: `contents: read`, `pull-requests: write` (`review` runner job stays `contents: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
 
