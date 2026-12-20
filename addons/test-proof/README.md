@@ -23,9 +23,10 @@ Every flag has a `TESTPROOF_*` environment fallback; explicit flags win.
 | `TESTPROOF_OIDC_WORKFLOW_REFS` | `-oidc-workflow-refs` | *(empty)* | Comma-separated `job_workflow_ref` allowlist (e.g. `owner/repo/.github/workflows/attest.yml@refs/heads/main`) |
 | `TESTPROOF_OIDC_REFS` | `-oidc-refs` | *(empty)* | Comma-separated `ref` allowlist (e.g. `refs/heads/main`) |
 | `TESTPROOF_OIDC_EVENTS` | `-oidc-events` | *(empty)* | Comma-separated `event_name` allowlist (e.g. `workflow_dispatch`) |
+| `TESTPROOF_OIDC_ALLOW_ANY` | `-oidc-allow-any` | `false` | Allow any GitHub Actions workflow to attest via notary mode. The notary **refuses to start** with an empty allowlist unless this is set explicitly (fail-closed security control); when set, an error-level alert is logged at startup |
 | `TESTPROOF_LEASE_TTL` | `-lease-ttl` | `10m` | Default single-flight pending-lease TTL (design note §4) |
 
-Allowlist rules are enforced independently: a configured (non-empty) list requires an exact match of the corresponding OIDC claim, while an empty list leaves that claim unconstrained. Rejections are logged with the token identity and the failing rule. Without a signing key the server runs read-only + pre-signed (notary endpoints return 501).
+Allowlist rules are enforced independently: a configured (non-empty) list requires an exact match of the corresponding OIDC claim, while an empty list leaves that claim unconstrained. Rejections are logged with the token identity and the failing rule. Because an empty allowlist would let *any* workflow in *any* repository mint notary claims, the notary fails closed: it exits at startup unless at least one allowlist entry is configured or `-oidc-allow-any` (TESTPROOF_OIDC_ALLOW_ANY) is passed explicitly. Without a signing key the server runs read-only + pre-signed (notary endpoints return 501).
 
 ---
 
@@ -34,6 +35,8 @@ Allowlist rules are enforced independently: a configured (non-empty) list requir
 ### `GET /v1/claims?repo=&git_tree=&kind=&command_hash=&toolchain=`
 
 Lookup by the design-note §2 key `(repo, git_tree, kind, command_hash, toolchain)`. `repo` and `git_tree` are required; the other three are optional equality filters (omitted = match anything). Returns only non-expired claims, newest-first, plus the **active** single-flight leases (design note §4) — expired leases read as misses and are never listed:
+
+> **Exposure note:** `GET /v1/claims` is unauthenticated and lists active pending leases, including in-flight `run_id`/`run_url` identifiers. Treat it as an information-disclosure surface for in-progress CI runs: deploy behind trusted infrastructure (network policy / reverse-proxy auth) or gate it if the service is reachable beyond trusted infra.
 
 ```json
 {
@@ -46,15 +49,16 @@ Lookup by the design-note §2 key `(repo, git_tree, kind, command_hash, toolchai
 
 `Authorization: Bearer <github-oidc-jwt>`; the body is a bare `ClaimPayload` (no envelope). The server:
 
-1. Verifies the JWT against the configured JWKS (RS256, `iss`, `aud`, expiry) and enforces the operator allowlist of `repository`, `job_workflow_ref`, `ref`, and `event_name` — invalid tokens get **401**, non-allowlisted workflows get **403** (both logged with the token identity and failing rule).
-2. Countersigns the payload into a DSSE envelope with the notary's Ed25519 key (`TESTPROOF_SIGNING_KEY`), which **never leaves the notary** — only its public half is published at `/.well-known/test-proof-keys.json`.
-3. Persists the claim and transitions any matching live `pending` lease to `verified`, responding:
+1. Verifies the JWT against the configured JWKS (RS256, `iss`, `aud`, expiry) and enforces the operator allowlist of `repository`, `job_workflow_ref`, `ref`, and `event_name` — invalid tokens get **401**, non-allowlisted workflows get **403** (both logged with the token identity and failing rule). JWKS fetches are cached and rate-limited (at most one fetch attempt per 30s, including failures); a refresh failure serves already-cached keys stale rather than failing verification closed.
+2. **Binds the payload to the verified identity** before sealing: `subject.repo`, `issuer.workflow_ref`, and `issuer.run_id` must match the token (missing fields are filled from it; mismatches are rejected with **403**), and `issuer.run_url` is derived from the token when omitted. The allowlist therefore constrains not just *who* signs but *what* is asserted — an allowlisted workflow cannot mint claims naming another repository or run.
+3. Countersigns the payload into a DSSE envelope with the notary's Ed25519 key (`TESTPROOF_SIGNING_KEY`), which **never leaves the notary** — only its public half is published at `/.well-known/test-proof-keys.json`.
+4. Persists the claim and transitions any matching live `pending` lease to `verified`, responding:
 
 ```json
 { "id": 1, "envelope": { "payloadType": "...", "payload": "<base64>", "signatures": [ ... ] }, "lease_status": "verified" }
 ```
 
-(`lease_status` is omitted when no matching pending lease existed.) If `claim.exit_code != 0` the run is **not** stored as a verified claim: the matching pending lease transitions to `failed` and the server responds `200` with `{"lease_status": "failed"}`. With no signing key configured, notary requests get **501**.
+(`lease_status` is omitted when no matching pending lease existed; `id` is omitted on the failed-submission response, so clients can key on `id > 0` for stored claims.) If `claim.exit_code != 0` the run is **not** stored as a verified claim: the matching pending lease transitions to `failed` and the server responds `200` with `{"lease_status": "failed"}`. With no signing key configured, notary requests get **501**.
 
 ### `POST /v1/claims/pending` (single-flight lease, design note §4)
 
@@ -71,7 +75,7 @@ Lookup by the design-note §2 key `(repo, git_tree, kind, command_hash, toolchai
 }
 ```
 
-`repo`, `git_tree`, `kind`, and `command_hash` are required; `toolchain` and `run_url` are optional. Registers or refreshes a lease for the key with `state: pending` and `lease_expires_at` (default `TESTPROOF_LEASE_TTL`, 10m): a second live acquire for the same key is an idempotent refresh returning the same lease. Response:
+`repo`, `git_tree`, `kind`, and `command_hash` are required; `toolchain` and `run_url` are optional. `repo` must match the token's `repository` claim (mismatches get **403**). Registers or refreshes a lease for the key with `state: pending` and `lease_expires_at` (default `TESTPROOF_LEASE_TTL`, 10m): a second live acquire for the same key is an idempotent refresh returning the same lease. Acquisition is atomic (partial unique index on live pending leases), so concurrent first-acquires of the same key can never create duplicate pending rows. Response:
 
 ```json
 { "id": 1, "status": "pending", "run_url": "https://...", "lease_expires_at": "2026-12-20T15:20:00Z" }

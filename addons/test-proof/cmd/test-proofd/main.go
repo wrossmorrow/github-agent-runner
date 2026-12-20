@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -37,6 +38,7 @@ func main() {
 		workflowSpec   = flag.String("oidc-workflow-refs", os.Getenv("TESTPROOF_OIDC_WORKFLOW_REFS"), "Comma-separated job_workflow_ref allowlist (e.g. owner/repo/.github/workflows/attest.yml@refs/heads/main)")
 		refSpec        = flag.String("oidc-refs", os.Getenv("TESTPROOF_OIDC_REFS"), "Comma-separated ref allowlist (e.g. refs/heads/main)")
 		eventSpec      = flag.String("oidc-events", os.Getenv("TESTPROOF_OIDC_EVENTS"), "Comma-separated event_name allowlist (e.g. workflow_dispatch)")
+		allowAny       = flag.Bool("oidc-allow-any", envBool("TESTPROOF_OIDC_ALLOW_ANY", false), "Allow any GitHub Actions workflow (any repository) to attest via notary mode. The notary refuses to start with an empty allowlist unless this is set explicitly")
 		leaseTTLFlag   = flag.String("lease-ttl", envOr("TESTPROOF_LEASE_TTL", store.DefaultLeaseTTL.String()), "Default single-flight pending-lease TTL")
 	)
 	flag.Parse()
@@ -83,16 +85,28 @@ func main() {
 			logger.Error("invalid signing key", slog.Any("error", err))
 			os.Exit(1)
 		}
+		allow := oidc.Allowlist{
+			Repositories:    splitList(*reposSpec),
+			JobWorkflowRefs: splitList(*workflowSpec),
+			Refs:            splitList(*refSpec),
+			EventNames:      splitList(*eventSpec),
+		}
+		// Fail closed: an empty allowlist would let ANY GitHub Actions workflow
+		// in ANY repository mint notary claims, so the notary refuses to start
+		// unless the operator explicitly opts in via -oidc-allow-any.
+		if len(allow.Repositories) == 0 && len(allow.JobWorkflowRefs) == 0 &&
+			len(allow.Refs) == 0 && len(allow.EventNames) == 0 {
+			if !*allowAny {
+				logger.Error("notary enabled with an empty OIDC allowlist: refusing to start; configure at least one of -oidc-repositories/-oidc-workflow-refs/-oidc-refs/-oidc-events (or set TESTPROOF_OIDC_ALLOW_ANY=true to allow any workflow explicitly)")
+				os.Exit(1)
+			}
+			logger.Error("notary enabled with no OIDC allowlist configured: any GitHub Actions workflow in any repository with the configured audience may attest claims")
+		}
 		verifier, err := oidc.NewVerifier(oidc.Options{
-			JWKSURL:  *jwksURL,
-			Audience: *audience,
-			Logger:   logger,
-			Allowlist: oidc.Allowlist{
-				Repositories:    splitList(*reposSpec),
-				JobWorkflowRefs: splitList(*workflowSpec),
-				Refs:            splitList(*refSpec),
-				EventNames:      splitList(*eventSpec),
-			},
+			JWKSURL:   *jwksURL,
+			Audience:  *audience,
+			Logger:    logger,
+			Allowlist: allow,
 		})
 		if err != nil {
 			logger.Error("invalid OIDC verifier configuration", slog.Any("error", err))
@@ -102,10 +116,6 @@ func main() {
 		if err != nil {
 			logger.Error("invalid notary configuration", slog.Any("error", err))
 			os.Exit(1)
-		}
-		if len(splitList(*reposSpec)) == 0 && len(splitList(*workflowSpec)) == 0 &&
-			len(splitList(*refSpec)) == 0 && len(splitList(*eventSpec)) == 0 {
-			logger.Warn("notary enabled with no OIDC allowlist configured: any GitHub Actions workflow in any repository with the configured audience may attest claims")
 		}
 	}
 
@@ -168,6 +178,20 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// envBool parses a boolean environment variable, falling back when unset or
+// unparseable (mirrors the lenient envOr pattern for flags).
+func envBool(key string, fallback bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return fallback
+	}
+	return b
 }
 
 // splitList parses a comma-separated allowlist spec into trimmed, non-empty

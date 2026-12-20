@@ -599,6 +599,99 @@ func TestNotaryPostStoresVerifiableClaim(t *testing.T) {
 	}
 }
 
+// TestNotaryPostBindsPayloadToIdentity checks §3.3 identity binding: the
+// notary only seals claims asserting the caller's verified repo/workflow/run.
+// Missing identity fields are filled from the token; mismatches are rejected
+// with 403 and never stored or signed.
+func TestNotaryPostBindsPayloadToIdentity(t *testing.T) {
+	h := newNotaryHarness(t)
+	token := h.oidcToken(nil)
+
+	mismatches := []struct {
+		name   string
+		mutate func(*claims.ClaimPayload)
+	}{
+		{"subject.repo", func(p *claims.ClaimPayload) { p.Subject.Repo = "evil/repo" }},
+		{"issuer.run_id", func(p *claims.ClaimPayload) { p.Issuer.RunID = "999999999" }},
+		{"issuer.workflow_ref", func(p *claims.ClaimPayload) {
+			p.Issuer.WorkflowRef = "evil/repo/.github/workflows/evil.yml@refs/heads/evil"
+		}},
+	}
+	for _, tc := range mismatches {
+		t.Run("rejects mismatched "+tc.name, func(t *testing.T) {
+			p := h.payload()
+			tc.mutate(&p)
+			resp, body := h.postJSON("/v1/claims", p, token)
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403: %s", resp.StatusCode, body)
+			}
+		})
+	}
+	if list := h.listClaims(); len(list.Claims) != 0 {
+		t.Fatalf("claims = %d after identity mismatches, want 0", len(list.Claims))
+	}
+
+	// Missing identity fields are filled from the verified token before
+	// sealing, so the stored envelope proves the notary's own run identity.
+	sparse := h.payload()
+	sparse.Subject.Repo = ""
+	sparse.Issuer = claims.Issuer{}
+	resp, body := h.postJSON("/v1/claims", sparse, token)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("status = %d, want 201: %s", resp.StatusCode, body)
+	}
+	var posted postBody
+	if err := json.Unmarshal([]byte(body), &posted); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if posted.Envelope == nil {
+		t.Fatal("response envelope missing")
+	}
+	published := h.publishedKeys()
+	verified, err := claims.Verify(*posted.Envelope, func(keyID string) (ed25519.PublicKey, bool) {
+		pub, ok := published[keyID]
+		return pub, ok
+	})
+	if err != nil {
+		t.Fatalf("envelope does not verify: %v", err)
+	}
+	if verified.Subject.Repo != testRepo {
+		t.Errorf("subject.repo = %q, want %q", verified.Subject.Repo, testRepo)
+	}
+	if verified.Issuer.RunID != "50522735003" {
+		t.Errorf("issuer.run_id = %q, want 50522735003", verified.Issuer.RunID)
+	}
+	if verified.Issuer.WorkflowRef != testWorkflowRef {
+		t.Errorf("issuer.workflow_ref = %q, want %q", verified.Issuer.WorkflowRef, testWorkflowRef)
+	}
+	if !strings.Contains(verified.Issuer.RunURL, "50522735003") {
+		t.Errorf("issuer.run_url = %q, want a derived run URL", verified.Issuer.RunURL)
+	}
+}
+
+// TestNotaryFailedResponseOmitsID checks that an exit_code != 0 submission
+// (stored as a failed lease transition, not a claim) serializes without an
+// "id" field, so clients can key on id > 0 for stored claims.
+func TestNotaryFailedResponseOmitsID(t *testing.T) {
+	h := newNotaryHarness(t)
+	failed := h.payload()
+	failed.Claim.ExitCode = 1
+	resp, body := h.postJSON("/v1/claims", failed, h.oidcToken(nil))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", resp.StatusCode, body)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if _, ok := doc["id"]; ok {
+		t.Fatalf("failed submission response contains an id field: %s", body)
+	}
+	if doc["lease_status"] != store.LeaseFailed {
+		t.Fatalf("lease_status = %v, want %q", doc["lease_status"], store.LeaseFailed)
+	}
+}
+
 func TestNotaryPostRejectsBadTokens(t *testing.T) {
 	h := newNotaryHarness(t)
 	payload := h.payload()
@@ -826,6 +919,19 @@ func TestNotaryPendingRejectsNonAllowlistedCallers(t *testing.T) {
 	// Untrusted callers could not park any lease.
 	if list := h.listClaims(); len(list.Pending) != 0 {
 		t.Fatalf("pending = %d after rejected acquires, want 0", len(list.Pending))
+	}
+}
+
+func TestNotaryPendingRejectsForeignRepo(t *testing.T) {
+	h := newNotaryHarness(t)
+	req := pendingReq()
+	req["repo"] = "evil/repo" // the token's repository is testRepo
+	resp, body := h.postJSON("/v1/claims/pending", req, h.oidcToken(nil))
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403: %s", resp.StatusCode, body)
+	}
+	if list := h.listClaims(); len(list.Pending) != 0 {
+		t.Fatalf("pending = %d after foreign-repo acquire, want 0", len(list.Pending))
 	}
 }
 

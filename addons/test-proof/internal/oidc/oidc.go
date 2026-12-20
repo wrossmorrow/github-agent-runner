@@ -7,6 +7,7 @@
 package oidc
 
 import (
+	"bytes"
 	"context"
 	"crypto/rsa"
 	"encoding/base64"
@@ -41,8 +42,14 @@ const (
 	// maxJWKSBytes bounds the JWKS document read from the network.
 	maxJWKSBytes = 1 << 20
 	// jwksTTL is how long a fetched key set is reused before a refresh;
-	// an unknown kid always forces exactly one refresh regardless of age.
+	// an unknown kid forces a refresh.
 	jwksTTL = time.Hour
+	// jwksRefreshInterval is the minimum interval between JWKS fetch
+	// attempts (successful or not). Tokens are unauthenticated at this
+	// point, so an unknown or random kid must not be able to drive an
+	// unbounded stream of outbound fetches while the mutex is held across
+	// the network round trip.
+	jwksRefreshInterval = 30 * time.Second
 )
 
 // Errors reported by Verify. The HTTP layer maps ErrUnauthorized to 401 and
@@ -78,14 +85,39 @@ type Allowlist struct {
 }
 
 // Claims is the GitHub Actions OIDC claim set (registered + workflow claims).
+// run_id is decoded tolerantly: GitHub's exact wire spelling for numeric
+// claims has varied, so both "run_id": "123" and "run_id": 123 parse.
 type Claims struct {
 	jwt.RegisteredClaims
-	Repository     string `json:"repository"`
-	JobWorkflowRef string `json:"job_workflow_ref"`
-	Ref            string `json:"ref"`
-	EventName      string `json:"event_name"`
-	RunID          string `json:"run_id"`
-	SHA            string `json:"sha"`
+	Repository     string         `json:"repository"`
+	JobWorkflowRef string         `json:"job_workflow_ref"`
+	Ref            string         `json:"ref"`
+	EventName      string         `json:"event_name"`
+	RunID          flexibleString `json:"run_id"`
+	SHA            string         `json:"sha"`
+}
+
+// flexibleString decodes a JSON claim that may arrive as either a string or
+// a bare number (GitHub Actions OIDC tokens have emitted some *_id claims
+// both ways), normalizing numbers to their plain decimal string form.
+type flexibleString string
+
+func (f *flexibleString) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return fmt.Errorf("claim is not a JSON string: %w", err)
+		}
+		*f = flexibleString(s)
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(trimmed, &n); err != nil {
+		return fmt.Errorf("claim is neither a JSON string nor a number: %w", err)
+	}
+	*f = flexibleString(n.String())
+	return nil
 }
 
 // Options configures a Verifier.
@@ -170,7 +202,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Identity, error) 
 		JobWorkflowRef: claims.JobWorkflowRef,
 		Ref:            claims.Ref,
 		EventName:      claims.EventName,
-		RunID:          claims.RunID,
+		RunID:          string(claims.RunID),
 		SHA:            claims.SHA,
 	}
 	if err := v.enforceAllowlist(id); err != nil {
@@ -212,15 +244,22 @@ func (v *Verifier) enforceAllowlist(id *Identity) error {
 
 // jwksCache is a fetch/cache of a JWKS document keyed by kid. Fresh entries
 // (younger than jwksTTL) are served without a network round trip; an unknown
-// kid forces exactly one refresh so key rotations do not wedge the verifier.
+// kid forces a refresh so key rotations do not wedge the verifier, but fetch
+// attempts (including failed ones) are rate-limited to one per
+// jwksRefreshInterval so unauthenticated callers cannot drive a stream of
+// outbound fetches with random kids. When a refresh is skipped or fails, an
+// already-cached key is served stale rather than failing verification closed
+// (a transient JWKS outage does not invalidate tokens already in flight);
+// unknown kids error fast.
 type jwksCache struct {
 	url    string
 	client *http.Client
 	log    *slog.Logger
 
-	mu        sync.Mutex
-	keys      map[string]*rsa.PublicKey
-	fetchedAt time.Time
+	mu          sync.Mutex
+	keys        map[string]*rsa.PublicKey
+	fetchedAt   time.Time // last successful fetch
+	lastAttempt time.Time // last fetch attempt, successful or failed
 }
 
 func newJWKSCache(url string, client *http.Client, log *slog.Logger) *jwksCache {
@@ -228,16 +267,40 @@ func newJWKSCache(url string, client *http.Client, log *slog.Logger) *jwksCache 
 }
 
 // get returns the RSA public key for kid, fetching/refreshing the JWKS when
-// the cache is stale or the kid is unknown.
+// the cache is stale or the kid is unknown (subject to the refresh rate
+// limit).
 func (c *jwksCache) get(ctx context.Context, kid string) (*rsa.PublicKey, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if pub, ok := c.keys[kid]; ok && time.Since(c.fetchedAt) < jwksTTL {
 		return pub, nil
 	}
+	if !c.lastAttempt.IsZero() && time.Since(c.lastAttempt) < jwksRefreshInterval {
+		// Rate limited: serve an already-cached key stale rather than hammer
+		// the JWKS endpoint (or serialize all verifiers behind a fetch); an
+		// unknown kid fails fast.
+		if pub, ok := c.keys[kid]; ok {
+			c.log.Warn("oidc: JWKS refresh rate-limited; serving stale cached key",
+				slog.String("kid", kid),
+				slog.String("url", c.url),
+				slog.Duration("since_last_attempt", time.Since(c.lastAttempt).Round(time.Second)))
+			return pub, nil
+		}
+		return nil, fmt.Errorf("%w: JWKS refresh for kid %q rate-limited (last attempt %s ago)",
+			ErrUnauthorized, kid, time.Since(c.lastAttempt).Round(time.Second))
+	}
 	if err := c.refreshLocked(ctx); err != nil {
+		c.lastAttempt = time.Now()
+		// Fail open on stale keys: a transient JWKS outage must not fail every
+		// verification closed while keys are already cached.
+		if pub, ok := c.keys[kid]; ok {
+			c.log.Warn("oidc: JWKS refresh failed; serving stale cached key",
+				slog.String("kid", kid), slog.String("url", c.url), slog.Any("error", err))
+			return pub, nil
+		}
 		return nil, err
 	}
+	c.lastAttempt = time.Now()
 	pub, ok := c.keys[kid]
 	if !ok {
 		return nil, fmt.Errorf("%w: JWKS at %s has no RSA key with kid %q", ErrUnauthorized, c.url, kid)

@@ -5,6 +5,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -300,6 +302,46 @@ func TestUpsertLeaseRequiresKeyFields(t *testing.T) {
 	ctx := context.Background()
 	if _, err := st.UpsertLease(ctx, store.Filter{GitTree: "t", Kind: "k", CommandHash: "h"}, "run", "", store.DefaultLeaseTTL); err == nil {
 		t.Fatal("UpsertLease accepted a filter without repo")
+	}
+}
+
+// TestUpsertLeaseConcurrentSingleFlight checks the partial unique index +
+// atomic upsert: concurrent first-acquires of the same key must all resolve
+// to one and the same live pending lease, never duplicate rows.
+func TestUpsertLeaseConcurrentSingleFlight(t *testing.T) {
+	st := newStore(t, store.DefaultTTL)
+	ctx := context.Background()
+	f := leaseFilter("tree-concurrent")
+	const workers = 8
+	ids := make([]int64, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			lease, err := st.UpsertLease(ctx, f, fmt.Sprintf("run-%d", i), fmt.Sprintf("https://example.test/run/%d", i), store.DefaultLeaseTTL)
+			if err != nil {
+				t.Errorf("UpsertLease: %v", err)
+				return
+			}
+			ids[i] = lease.ID
+		}(i)
+	}
+	wg.Wait()
+	for _, id := range ids {
+		if id != ids[0] {
+			t.Fatalf("concurrent acquires returned ids %v, want all the same id", ids)
+		}
+	}
+	active, err := st.ListActiveLeases(ctx, f)
+	if err != nil {
+		t.Fatalf("ListActiveLeases: %v", err)
+	}
+	if len(active) != 1 {
+		t.Fatalf("active leases = %d, want exactly 1 (single-flight)", len(active))
+	}
+	if active[0].ID != ids[0] {
+		t.Fatalf("active lease id = %d, want %d", active[0].ID, ids[0])
 	}
 }
 

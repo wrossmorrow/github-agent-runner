@@ -304,10 +304,11 @@ func (s *Server) handleGetClaims(w http.ResponseWriter, r *http.Request) {
 
 // postResponse is the POST /v1/claims result. On a verified claim, id and
 // envelope are set; a claim submitted with exit_code != 0 is persisted as a
-// failed lease transition instead of a verified claim (envelope omitted,
-// lease_status "failed").
+// failed lease transition instead of a verified claim (id and envelope
+// omitted, lease_status "failed"), so clients can distinguish a stored claim
+// from a non-stored submission by id > 0.
 type postResponse struct {
-	ID          int64            `json:"id"`
+	ID          int64            `json:"id,omitempty"`
 	Envelope    *claims.Envelope `json:"envelope,omitempty"`
 	LeaseStatus string           `json:"lease_status,omitempty"`
 }
@@ -320,10 +321,41 @@ func (s *Server) handlePostClaim(w http.ResponseWriter, r *http.Request) {
 	s.handlePresignedPostClaim(w, r)
 }
 
+// bindIdentity binds a notary-submitted payload to the verified GitHub OIDC
+// identity (§3.3): the notary only countersigns claims asserting the
+// caller's own repository, workflow, and run, so an allowlisted workflow
+// cannot mint signed claims naming an unrelated repo or run. Missing identity
+// fields are filled from the verified token; mismatches are rejected.
+func bindIdentity(payload *claims.ClaimPayload, identity *oidc.Identity) error {
+	bind := func(dst *string, verified, field string) error {
+		if *dst == "" {
+			*dst = verified
+			return nil
+		}
+		if *dst != verified {
+			return fmt.Errorf("%s %q does not match the verified identity %q", field, *dst, verified)
+		}
+		return nil
+	}
+	if err := bind(&payload.Subject.Repo, identity.Repository, "subject.repo"); err != nil {
+		return err
+	}
+	if err := bind(&payload.Issuer.WorkflowRef, identity.JobWorkflowRef, "issuer.workflow_ref"); err != nil {
+		return err
+	}
+	if err := bind(&payload.Issuer.RunID, identity.RunID, "issuer.run_id"); err != nil {
+		return err
+	}
+	if strings.TrimSpace(payload.Issuer.RunURL) == "" && identity.RunID != "" {
+		payload.Issuer.RunURL = fmt.Sprintf("https://github.com/%s/actions/runs/%s", identity.Repository, identity.RunID)
+	}
+	return nil
+}
+
 // handleNotaryPostClaim implements notary mode (§3.3 / §5): the body is a
 // bare ClaimPayload, the caller is authenticated by GitHub OIDC JWT +
-// allowlist, and the server countersigns the DSSE envelope with its own
-// Ed25519 key before persisting.
+// allowlist, the payload is bound to the verified identity, and the server
+// countersigns the DSSE envelope with its own Ed25519 key before persisting.
 func (s *Server) handleNotaryPostClaim(w http.ResponseWriter, r *http.Request) {
 	identity, ok := s.authenticate(w, r)
 	if !ok {
@@ -333,6 +365,17 @@ func (s *Server) handleNotaryPostClaim(w http.ResponseWriter, r *http.Request) {
 	var payload claims.ClaimPayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "request body is not a ClaimPayload: "+err.Error())
+		return
+	}
+	// The notary never seals an identity the caller cannot prove: fill or
+	// reject payload identity fields against the verified OIDC identity
+	// before validating, keying, or signing.
+	if err := bindIdentity(&payload, identity); err != nil {
+		s.log.Warn("notary: rejected payload whose identity does not match the token",
+			slog.String("repository", identity.Repository),
+			slog.String("job_workflow_ref", identity.JobWorkflowRef),
+			slog.Any("error", err))
+		writeJSONError(w, http.StatusForbidden, "claim payload does not match the verified identity: "+err.Error())
 		return
 	}
 	if err := payload.Validate(); err != nil {
@@ -465,6 +508,15 @@ func (s *Server) handlePostPending(w http.ResponseWriter, r *http.Request) {
 	}
 	if filter.Repo == "" || filter.GitTree == "" || filter.Kind == "" || filter.CommandHash == "" {
 		writeJSONError(w, http.StatusBadRequest, "repo, git_tree, kind, and command_hash are required")
+		return
+	}
+	// Same identity binding as claim submission (§3.3): a workflow may only
+	// park leases for its own repository, never for a third party's.
+	if filter.Repo != identity.Repository {
+		s.log.Warn("notary: rejected pending lease for a repository other than the token's",
+			slog.String("token_repository", identity.Repository),
+			slog.String("lease_repo", filter.Repo))
+		writeJSONError(w, http.StatusForbidden, "lease repo does not match the verified identity")
 		return
 	}
 	lease, err := s.store.UpsertLease(r.Context(), filter, identity.RunID, strings.TrimSpace(req.RunURL), s.leaseTTL)

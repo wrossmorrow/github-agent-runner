@@ -132,6 +132,43 @@ func TestVerifyAcceptsAllowlistedToken(t *testing.T) {
 	}
 }
 
+// TestVerifyRunIDAcceptsNumberOrString checks that a token carrying run_id
+// as a bare JSON number (not only a string) still verifies: both spellings
+// must decode, or notary mode would reject every such token with a 401.
+func TestVerifyRunIDAcceptsNumberOrString(t *testing.T) {
+	key := newTestKey(t)
+	jwks := newFakeJWKS(t, key)
+	v := newVerifier(t, jwks.srv.URL, defaultAllowlist())
+	now := time.Now()
+	// run_id as a bare JSON number.
+	numClaims := jwt.MapClaims{
+		"iss":              oidc.DefaultIssuer,
+		"aud":              oidc.DefaultAudience,
+		"exp":              now.Add(10 * time.Minute).Unix(),
+		"iat":              now.Add(-time.Minute).Unix(),
+		"nbf":              now.Add(-time.Minute).Unix(),
+		"repository":       "wrossmorrow/github-agent-runner",
+		"job_workflow_ref": "wrossmorrow/github-agent-runner/.github/workflows/attest.yml@refs/heads/main",
+		"ref":              "refs/heads/main",
+		"event_name":       "workflow_dispatch",
+		"run_id":           50522735003,
+		"sha":              "44ef213",
+	}
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, numClaims)
+	tok.Header["kid"] = testKid
+	signed, err := tok.SignedString(key)
+	if err != nil {
+		t.Fatalf("sign token: %v", err)
+	}
+	id, err := v.Verify(context.Background(), signed)
+	if err != nil {
+		t.Fatalf("Verify with numeric run_id: %v", err)
+	}
+	if id.RunID != "50522735003" {
+		t.Errorf("run_id = %q, want %q", id.RunID, "50522735003")
+	}
+}
+
 func TestVerifyCachesJWKS(t *testing.T) {
 	key := newTestKey(t)
 	jwks := newFakeJWKS(t, key)
@@ -236,6 +273,32 @@ func TestVerifyUnknownKIDForcesRefresh(t *testing.T) {
 	}
 	if got := jwks.fetch.Load(); got != 1 {
 		t.Fatalf("JWKS fetched %d times for unknown kid, want 1 refresh", got)
+	}
+}
+
+// TestVerifyJWKSRefreshRateLimited checks that random unknown kids cannot
+// drive an unbounded stream of outbound JWKS fetches: at most one refresh
+// attempt is made per minimum-refresh interval.
+func TestVerifyJWKSRefreshRateLimited(t *testing.T) {
+	key := newTestKey(t)
+	jwks := newFakeJWKS(t, key)
+	v := newVerifier(t, jwks.srv.URL, defaultAllowlist())
+	if _, err := v.Verify(context.Background(), signToken(t, key, nil)); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if got := jwks.fetch.Load(); got != 1 {
+		t.Fatalf("JWKS fetched %d times, want 1", got)
+	}
+	// A stream of random unknown kids: only the first forces a refresh; the
+	// rest are rate-limited and rejected without touching the network.
+	for i := range 25 {
+		tok := signTokenWithKID(t, key, fmt.Sprintf("random-kid-%d", i))
+		if _, err := v.Verify(context.Background(), tok); !errors.Is(err, oidc.ErrUnauthorized) {
+			t.Fatalf("random kid %d = %v, want ErrUnauthorized", i, err)
+		}
+	}
+	if got := jwks.fetch.Load(); got > 2 {
+		t.Fatalf("JWKS fetched %d times for 25 random kids, want <= 2 (rate limited)", got)
 	}
 }
 

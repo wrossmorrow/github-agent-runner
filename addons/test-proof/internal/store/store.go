@@ -56,6 +56,20 @@ CREATE INDEX IF NOT EXISTS idx_leases_lookup
 	ON leases (repo, git_tree, kind, command_hash, toolchain, status, lease_expires_at);
 `
 
+// migrateLeasesUniqueIndex deduplicates pending lease rows (keeping the
+// newest id per lookup key) and creates the partial unique index backing the
+// atomic UpsertLease upsert. The index only covers live-or-stale pending
+// rows, so terminal (verified/failed) history is unaffected.
+const migrateLeasesUniqueIndex = `
+DELETE FROM leases
+ WHERE status = 'pending'
+   AND id NOT IN (
+	SELECT MAX(id) FROM leases WHERE status = 'pending'
+	GROUP BY repo, git_tree, kind, command_hash, toolchain);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_leases_pending
+	ON leases (repo, git_tree, kind, command_hash, toolchain) WHERE status = 'pending';
+`
+
 // DefaultTTL is the default claim TTL when a payload carries no expires_at.
 const DefaultTTL = 24 * time.Hour
 
@@ -111,6 +125,16 @@ func Open(path string, ttl time.Duration) (*Store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: create schema: %w", err)
+	}
+	// migrateLeasesUniqueIndex upgrades databases created before the
+	// single-flight unique index existed: any duplicate live pending rows
+	// left by the pre-index check-then-act race are collapsed to one row per
+	// key, then the partial unique index that makes UpsertLease atomic is
+	// created (it only covers pending rows, so verified/failed history is
+	// never constrained).
+	if _, err := db.Exec(migrateLeasesUniqueIndex); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: migrate lease unique index: %w", err)
 	}
 	return &Store{db: db, defaultTTL: ttl, now: time.Now, log: slog.Default()}, nil
 }
@@ -259,11 +283,13 @@ type Lease struct {
 
 // UpsertLease registers or refreshes a pending lease for the lookup key.
 // repo, git_tree, kind, and command_hash must be non-empty; toolchain may
-// be empty (exact match, including the empty string). If an active (live,
-// status pending) lease already exists for the key it is refreshed — the
-// lease TTL is extended and run_id/run_url updated — so a re-run of the same
-// workflow is idempotent; otherwise a new pending lease row is inserted.
-// A ttl <= 0 falls back to DefaultLeaseTTL. It returns the live lease.
+// be empty (exact match, including the empty string). It is a single atomic
+// INSERT ... ON CONFLICT statement guarded by the partial unique index
+// idx_leases_pending: if a pending lease already exists for the key it is
+// refreshed in place (TTL extended, run_id/run_url updated), so concurrent
+// first-acquires of the same key can never create duplicate live pending
+// rows and a re-run of the same workflow is idempotent. A ttl <= 0 falls
+// back to DefaultLeaseTTL. It returns the live lease.
 func (s *Store) UpsertLease(ctx context.Context, f Filter, runID, runURL string, ttl time.Duration) (Lease, error) {
 	if strings.TrimSpace(f.Repo) == "" || strings.TrimSpace(f.GitTree) == "" ||
 		strings.TrimSpace(f.Kind) == "" || strings.TrimSpace(f.CommandHash) == "" {
@@ -273,58 +299,28 @@ func (s *Store) UpsertLease(ctx context.Context, f Filter, runID, runURL string,
 		ttl = DefaultLeaseTTL
 	}
 	now := s.now()
+	expiresAt := now.Add(ttl)
 	var (
-		existing             Lease
-		existingCreatedAt    int64
-		existingLeaseExpires int64
+		id        int64
+		createdAt int64
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, repo, git_tree, kind, command_hash, toolchain, status, run_id, run_url, created_at, lease_expires_at
-		 FROM leases
-		 WHERE repo = ? AND git_tree = ? AND kind = ? AND command_hash = ? AND toolchain = ?
-		   AND status = ? AND lease_expires_at > ?
-		 ORDER BY id DESC LIMIT 1`,
-		f.Repo, f.GitTree, f.Kind, f.CommandHash, f.Toolchain,
-		LeasePending, now.Unix()).Scan(
-		&existing.ID, &existing.Repo, &existing.GitTree, &existing.Kind,
-		&existing.CommandHash, &existing.Toolchain, &existing.Status,
-		&existing.RunID, &existing.RunURL, &existingCreatedAt, &existingLeaseExpires)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		// fall through to insert
-	case err != nil:
-		return Lease{}, fmt.Errorf("store: query live lease: %w", err)
-	default:
-		expiresAt := now.Add(ttl)
-		if _, err := s.db.ExecContext(ctx,
-			`UPDATE leases SET lease_expires_at = ?, run_id = ?, run_url = ? WHERE id = ?`,
-			expiresAt.Unix(), runID, runURL, existing.ID); err != nil {
-			return Lease{}, fmt.Errorf("store: refresh lease: %w", err)
-		}
-		existing.RunID = runID
-		existing.RunURL = runURL
-		existing.CreatedAt = time.Unix(existingCreatedAt, 0).UTC()
-		existing.LeaseExpiresAt = expiresAt
-		return existing, nil
-	}
-	expiresAt := now.Add(ttl)
-	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO leases (repo, git_tree, kind, command_hash, toolchain, status, run_id, run_url, created_at, lease_expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT (repo, git_tree, kind, command_hash, toolchain) WHERE status = 'pending'
+		 DO UPDATE SET lease_expires_at = excluded.lease_expires_at, run_id = excluded.run_id, run_url = excluded.run_url
+		 RETURNING id, created_at`,
 		f.Repo, f.GitTree, f.Kind, f.CommandHash, f.Toolchain,
-		LeasePending, runID, runURL, now.Unix(), expiresAt.Unix())
+		LeasePending, runID, runURL, now.Unix(), expiresAt.Unix()).
+		Scan(&id, &createdAt)
 	if err != nil {
-		return Lease{}, fmt.Errorf("store: insert lease: %w", err)
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return Lease{}, fmt.Errorf("store: lease row id: %w", err)
+		return Lease{}, fmt.Errorf("store: upsert lease: %w", err)
 	}
 	return Lease{
 		ID: id, Repo: f.Repo, GitTree: f.GitTree, Kind: f.Kind,
 		CommandHash: f.CommandHash, Toolchain: f.Toolchain,
 		Status: LeasePending, RunID: runID, RunURL: runURL,
-		CreatedAt: now, LeaseExpiresAt: expiresAt,
+		CreatedAt: time.Unix(createdAt, 0).UTC(), LeaseExpiresAt: expiresAt,
 	}, nil
 }
 
