@@ -26,7 +26,7 @@ Gates the expensive verification step. Computes `command_hash = sha256:<hex(sha2
 | `--server` | `$TESTPROOF_SERVER` | v1/claims service URL |
 | `--backend` | — | `http` (v1); `github` parses but returns a clear "not implemented" error (Sigstore backend is a separate follow-up, §7.8) |
 
-**Exit-code contract (fail-open, §3.5):** exit **0** only on a verified, signature-valid, non-expired hit (skip the suite); exit **1** on any miss — store unreachable, store error, invalid signature, expired TTL, `pending` timeout, or `TESTPROOF_BYPASS=1` — with the reason printed to **stderr**. Only `egress: blocked` claims (§7.4) count as hits; claims with `egress: allowed` **or no egress tag at all** never skip CI.
+**Exit-code contract (fail-open, §3.5):** exit **0** only on a verified, signature-valid, non-expired hit (skip the suite); exit **1** on any miss — store unreachable, store error, invalid signature, expired TTL, `pending` timeout, or `TESTPROOF_BYPASS=1` — with the reason printed to **stderr**. Only `egress: blocked` claims (§7.4) count as hits; claims with `egress: allowed` **or no egress tag at all**, or with a non-zero `exit_code`, never skip CI.
 
 | Env var | Description |
 | :--- | :--- |

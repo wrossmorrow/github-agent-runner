@@ -101,14 +101,20 @@ type VerifyOptions struct {
 func RunVerify(ctx context.Context, w io.Writer, errW io.Writer, opts VerifyOptions) int {
 	getenv := envGetter(opts.Getenv)
 	repo := firstNonEmpty(opts.Repo, getenv("GITHUB_REPOSITORY"))
+	// Normalize the lookup key the way the server trims its query params so
+	// flag values with stray whitespace (e.g. --tree "abc ") do not match
+	// server-side rows but silently fail client-side equality forever.
+	gitTree := strings.TrimSpace(opts.GitTree)
+	kind := strings.TrimSpace(opts.Kind)
+	toolchain := strings.TrimSpace(opts.Toolchain)
 	commandHash := CommandHash(opts.Command)
 
 	miss := func(format string, args ...any) int {
 		reason := fmt.Sprintf(format, args...)
 		finish(opts, errW, w, VerifyResult{
 			Result: "miss", Reason: reason,
-			Repo: repo, GitTree: opts.GitTree, Kind: opts.Kind,
-			CommandHash: commandHash, Toolchain: opts.Toolchain,
+			Repo: repo, GitTree: gitTree, Kind: kind,
+			CommandHash: commandHash, Toolchain: toolchain,
 		})
 		return ExitMiss
 	}
@@ -118,9 +124,9 @@ func RunVerify(ctx context.Context, w io.Writer, errW io.Writer, opts VerifyOpti
 		return miss("no proof-store backend configured")
 	case strings.TrimSpace(repo) == "":
 		return miss("repo is required (pass --repo or set $GITHUB_REPOSITORY)")
-	case strings.TrimSpace(opts.GitTree) == "":
+	case gitTree == "":
 		return miss("--tree is required")
-	case strings.TrimSpace(opts.Kind) == "":
+	case kind == "":
 		return miss("--kind is required")
 	case strings.TrimSpace(opts.Command) == "":
 		return miss("--cmd is required")
@@ -140,10 +146,10 @@ func RunVerify(ctx context.Context, w io.Writer, errW io.Writer, opts VerifyOpti
 
 	query := Query{
 		Repo:        repo,
-		GitTree:     opts.GitTree,
-		Kind:        opts.Kind,
+		GitTree:     gitTree,
+		Kind:        kind,
 		CommandHash: commandHash,
-		Toolchain:   opts.Toolchain,
+		Toolchain:   toolchain,
 	}
 	pollInterval := opts.PollInterval
 	if pollInterval <= 0 {
@@ -177,14 +183,20 @@ func RunVerify(ctx context.Context, w io.Writer, errW io.Writer, opts VerifyOpti
 				// a missing or other egress tag never counts as a hit.
 				continue
 			}
+			if payload.Claim.ExitCode != 0 {
+				// A claim recording a failed run is never evidence the suite
+				// passed (defensive: the notary write path already rejects
+				// exit_code != 0, but pre-signed and foreign producers may not).
+				continue
+			}
 			reason := "verified proof hit"
 			if runURL := strings.TrimSpace(payload.Issuer.RunURL); runURL != "" {
 				reason += " (run_url=" + runURL + ")"
 			}
 			finish(opts, errW, w, VerifyResult{
 				Result: "hit", Reason: reason,
-				Repo: repo, GitTree: opts.GitTree, Kind: opts.Kind,
-				CommandHash: commandHash, Toolchain: opts.Toolchain,
+				Repo: repo, GitTree: gitTree, Kind: kind,
+				CommandHash: commandHash, Toolchain: toolchain,
 				RunURL: payload.Issuer.RunURL, Issuer: payload.Issuer.WorkflowRef,
 			})
 			return ExitHit
@@ -211,7 +223,7 @@ func RunVerify(ctx context.Context, w io.Writer, errW io.Writer, opts VerifyOpti
 			continue
 		}
 		return miss("no verified claim for (%s, %s, kind=%s, command_hash=%s, toolchain=%q)",
-			repo, opts.GitTree, opts.Kind, commandHash, opts.Toolchain)
+			repo, gitTree, kind, commandHash, toolchain)
 	}
 }
 
@@ -259,7 +271,8 @@ func orDash(s string) string {
 // AttestOptions configures RunAttest. Empty fields fall back to GitHub
 // Actions environment variables (see RunAttest).
 type AttestOptions struct {
-	Server      string // --server; defaults to $TESTPROOF_SERVER
+	// The server URL is resolved by the caller into Backend (see
+	// resolveBackend in cmd/testproof); there is no separate Server field.
 	Repo        string // defaults to $GITHUB_REPOSITORY
 	GitTree     string // --tree, required (git tree SHA; claims are tree-keyed)
 	Kind        string // --kind, required
@@ -437,7 +450,8 @@ func ambientOIDCToken(ctx context.Context, getenv getenv, audience string) (stri
 
 // PendingOptions configures RunPending.
 type PendingOptions struct {
-	Server    string
+	// The server URL is resolved by the caller into Backend (see
+	// resolveBackend in cmd/testproof); there is no separate Server field.
 	Repo      string // defaults to $GITHUB_REPOSITORY
 	GitTree   string // --tree, required
 	Kind      string // optional filter
@@ -453,6 +467,10 @@ type PendingOptions struct {
 func RunPending(ctx context.Context, w io.Writer, errW io.Writer, opts PendingOptions) int {
 	getenv := envGetter(opts.Getenv)
 	repo := firstNonEmpty(opts.Repo, getenv("GITHUB_REPOSITORY"))
+	// Trim lookup-key values the way the server trims its query params.
+	gitTree := strings.TrimSpace(opts.GitTree)
+	kind := strings.TrimSpace(opts.Kind)
+	toolchain := strings.TrimSpace(opts.Toolchain)
 
 	fail := func(format string, args ...any) int {
 		fmt.Fprintf(errW, "testproof: pending failed: "+format+"\n", args...)
@@ -465,15 +483,15 @@ func RunPending(ctx context.Context, w io.Writer, errW io.Writer, opts PendingOp
 	if repo == "" {
 		return fail("repo is required (pass --repo or set $GITHUB_REPOSITORY)")
 	}
-	if strings.TrimSpace(opts.GitTree) == "" {
+	if gitTree == "" {
 		return fail("--tree is required")
 	}
 
 	res, err := opts.Backend.Lookup(ctx, Query{
 		Repo:      repo,
-		GitTree:   opts.GitTree,
-		Kind:      opts.Kind,
-		Toolchain: opts.Toolchain,
+		GitTree:   gitTree,
+		Kind:      kind,
+		Toolchain: toolchain,
 	})
 	if err != nil {
 		return fail("%v", err)
@@ -492,7 +510,7 @@ func RunPending(ctx context.Context, w io.Writer, errW io.Writer, opts PendingOp
 	}
 
 	if len(res.Pending) == 0 {
-		fmt.Fprintf(w, "no pending leases for tree %s\n", opts.GitTree)
+		fmt.Fprintf(w, "no pending leases for tree %s\n", gitTree)
 		return 0
 	}
 	for _, lease := range res.Pending {

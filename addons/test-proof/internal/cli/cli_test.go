@@ -96,6 +96,7 @@ type claimOpts struct {
 	repo, tree, kind, cmd, toolchain, egress string
 	issuedAt, expiresAt                      time.Time
 	runURL                                   string
+	exitCode                                 int
 }
 
 func defaultClaimOpts() claimOpts {
@@ -107,7 +108,7 @@ func claimPayloadFor(_ ed25519.PrivateKey, o claimOpts) claims.ClaimPayload {
 		Subject: claims.Subject{Repo: o.repo, GitTree: o.tree, Commit: "44ef213"},
 		Claim: claims.Claim{
 			Kind: o.kind, Command: o.cmd, CommandHash: cli.CommandHash(o.cmd),
-			Toolchain: o.toolchain, Egress: o.egress,
+			Toolchain: o.toolchain, Egress: o.egress, ExitCode: o.exitCode,
 		},
 		Issuer:   claims.Issuer{WorkflowRef: testRepo + "/.github/workflows/ci.yml@refs/heads/main", RunID: "1", RunURL: o.runURL},
 		IssuedAt: o.issuedAt, ExpiresAt: o.expiresAt,
@@ -274,6 +275,47 @@ func TestRunVerifyEgressEmptyDoesNotHit(t *testing.T) {
 	code := cli.RunVerify(context.Background(), &stdout, &stderr, verifyOpts(svc, nil))
 	if code != cli.ExitMiss {
 		t.Fatalf("claim with empty egress must not be a hit, got exit %d", code)
+	}
+}
+
+func TestRunVerifyNonZeroExitCodeDoesNotHit(t *testing.T) {
+	// A signature-valid, egress-blocked claim that records a failed command
+	// (exit_code != 0) is self-contradictory evidence of a pass: the notary
+	// write path never stores one, but the pre-signed path and foreign v1
+	// implementations may, so verify must reject it and run the suite.
+	svc := newFakeService(t, true)
+	o := defaultClaimOpts()
+	o.exitCode = 1
+	svc.putClaim(t, o)
+
+	var stdout, stderr bytes.Buffer
+	code := cli.RunVerify(context.Background(), &stdout, &stderr, verifyOpts(svc, nil))
+	if code != cli.ExitMiss {
+		t.Fatalf("claim with exit_code=1 must not be a hit, got exit %d", code)
+	}
+	if !strings.Contains(stderr.String(), "no verified claim") {
+		t.Fatalf("stderr missing miss reason: %q", stderr.String())
+	}
+}
+
+func TestRunVerifyTrimsLookupKeys(t *testing.T) {
+	// The server trims its query params; the client must trim the lookup key
+	// too, or a flag value with stray whitespace (e.g. --tree "abc ") would
+	// match server-side rows but fail client-side equality forever.
+	svc := newFakeService(t, true)
+	o := defaultClaimOpts()
+	o.toolchain = testToolcha
+	svc.putClaim(t, o)
+
+	var stdout, stderr bytes.Buffer
+	opts := verifyOpts(svc, func(o *cli.VerifyOptions) {
+		o.GitTree = "\t" + testTree + " \n"
+		o.Kind = " " + testKind + " "
+		o.Toolchain = " " + testToolcha + " "
+	})
+	code := cli.RunVerify(context.Background(), &stdout, &stderr, opts)
+	if code != cli.ExitHit {
+		t.Fatalf("lookup keys with stray whitespace should hit, got exit %d (stderr: %s)", code, stderr.String())
 	}
 }
 
@@ -779,6 +821,29 @@ func TestRunPendingListsActiveLeases(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("pending output missing %q: %q", want, out)
 		}
+	}
+}
+
+func TestRunPendingTrimsLookupKeys(t *testing.T) {
+	// pending trims --tree/--kind/--toolchain the way the server trims its
+	// query params, so stray whitespace does not silently hide leases.
+	svc := newFakeService(t, true)
+	if _, err := svc.st.UpsertLease(context.Background(), store.Filter{
+		Repo: testRepo, GitTree: testTree, Kind: testKind, CommandHash: cli.CommandHash(testCmd),
+	}, "77", "https://github.com/wrossmorrow/github-agent-runner/actions/runs/77", 10*time.Minute); err != nil {
+		t.Fatalf("upsert lease: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	opts := cli.PendingOptions{
+		Repo: testRepo, GitTree: " " + testTree + " ", Kind: " " + testKind + " ",
+		Backend: newHTTPBackend(t, svc.server),
+	}
+	if code := cli.RunPending(context.Background(), &stdout, &stderr, opts); code != 0 {
+		t.Fatalf("pending failed: %s", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "actions/runs/77") {
+		t.Fatalf("pending output missing lease for trimmed tree: %q", stdout.String())
 	}
 }
 

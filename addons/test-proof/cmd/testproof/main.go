@@ -148,7 +148,6 @@ func runAttest(args []string, stdout, stderr io.Writer) error {
 		return errors.New("backend does not support the notary write path")
 	}
 	code := cli.RunAttest(context.Background(), stdout, stderr, cli.AttestOptions{
-		Server:      serverURL,
 		Repo:        *repo,
 		GitTree:     *tree,
 		Kind:        *kind,
