@@ -584,6 +584,68 @@ func TestListVerifiedClaimsFailedExitCodeState(t *testing.T) {
 	}
 }
 
+// TestClaimSummaryExpiresAtOmittedWhenZero is the regression test for
+// the zero-time sentinel: encoding/json never omits a zero time.Time
+// under omitempty, so a claim payload that omits expires_at (a
+// documented-legal shape; the store backfills the DB TTL at insert) must
+// not surface "0001-01-01T00:00:00Z" — consumers parsing expires_at
+// would read year 1 as already-expired. The field is omitted entirely
+// when the payload's ExpiresAt is zero, and emitted when it is set.
+func TestClaimSummaryExpiresAtOmittedWhenZero(t *testing.T) {
+	h := newHarness(t)
+	issuedAt := time.Now().UTC().Truncate(time.Second)
+	// Zero-expires_at claim via the standard seeder (payload omits
+	// ExpiresAt, which is the default).
+	h.seedClaim(t, "just check", mcp.HashCommand("just check"), "go1.26", "test-pass", 0, issuedAt)
+
+	// Claim with an explicit expires_at, sealed directly.
+	expiresAt := issuedAt.Add(time.Hour).UTC()
+	payload := claims.ClaimPayload{
+		Subject:   claims.Subject{Repo: testRepo, GitTree: testTree, Commit: "44ef213"},
+		Claim:     claims.Claim{Kind: "test-pass", Command: "just check-expiry", CommandHash: mcp.HashCommand("just check-expiry"), ExitCode: 0},
+		Issuer:    claims.Issuer{RunURL: "https://github.com/" + testRepo + "/actions/runs/2"},
+		IssuedAt:  issuedAt,
+		ExpiresAt: expiresAt,
+	}
+	env, err := claims.Seal(payload, h.priv)
+	if err != nil {
+		t.Fatalf("seal claim: %v", err)
+	}
+	if _, err := h.st.Put(context.Background(), env, payload); err != nil {
+		t.Fatalf("put claim: %v", err)
+	}
+
+	result, rpcErr := h.callTool("list_verified_claims", map[string]any{
+		"repo": testRepo, "git_tree": testTree,
+	})
+	if rpcErr != nil {
+		t.Fatalf("list_verified_claims error: %+v", rpcErr.Error)
+	}
+	claimList, _ := result["claims"].([]any)
+	if len(claimList) != 2 {
+		t.Fatalf("claims = %d, want 2: %v", len(claimList), result)
+	}
+	for _, c := range claimList {
+		cm, ok := c.(map[string]any)
+		if !ok {
+			t.Fatalf("claim is not an object: %v", c)
+		}
+		switch cm["command"] {
+		case "just check":
+			if _, present := cm["expires_at"]; present {
+				t.Errorf("zero-expires_at claim emitted expires_at = %v; field must be omitted, never the zero-time sentinel", cm["expires_at"])
+			}
+		case "just check-expiry":
+			got, _ := cm["expires_at"].(string)
+			if want := expiresAt.Format(time.RFC3339); got != want {
+				t.Errorf("expires_at = %q, want %q", got, want)
+			}
+		default:
+			t.Fatalf("unexpected claim %q in list: %v", cm["command"], result)
+		}
+	}
+}
+
 // TestUnavailableAuthenticatorLogsWarn asserts the authenticator-outage
 // (503) path is logged before returning, so an operator debugging a
 // sudden run of MCP 503s has a signal in the service logs.

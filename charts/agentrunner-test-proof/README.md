@@ -46,6 +46,26 @@ Key material is **never** rendered from plaintext values:
   wires `TESTPROOF_SIGNING_KEY` through a `secretKeyRef`. Required whenever
   `oidc.enabled: true` — the render fails without it.
 
+### Read-only MCP surface: not wired (fail-closed, chart wiring deferred)
+
+The binary's read-only MCP surface (`/mcp`: `list_verified_claims` /
+`check_claim`) is authenticated via a bearer token read from the file named
+by `TESTPROOF_MCP_AUTH_TOKEN_FILE` (`addons/test-proof/README.md`,
+Configuration). This chart deliberately has **no values knob, env rendering,
+or Secret-projected volume** for that flag yet, so a chart install never
+registers the `/mcp` route — fail closed by omission. Enabling it therefore
+requires post-rendering (e.g. a kustomize patch or overlay) that:
+
+1. creates a Secret holding the bearer token (e.g.
+   `kubectl -n <ns> create secret generic test-proof-mcp --from-literal=token='<bearer-token>'`),
+2. mounts it into the container as a read-only volume (e.g. the Secret's
+   `token` key at `/etc/test-proof/mcp/token`), and
+3. sets `TESTPROOF_MCP_AUTH_TOKEN_FILE` to that mounted path (a plain env
+   value — never the token itself).
+
+The file is re-read per request, so a rotated projected Secret takes effect
+without a restart; a missing/empty file fails `/mcp` requests closed with 503.
+
 ## OIDC notary mode (`oidc.enabled`)
 
 When enabled, the allowlist values (`oidc.repositories`,

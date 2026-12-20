@@ -93,20 +93,24 @@ func HashCommand(command string) string {
 }
 
 // claimSummary is one §5-contract entry: a verified claim or an active
-// pending lease. ExitCode is a pointer so a verified exit_code 0 is
-// reported explicitly while pending leases omit it.
+// pending lease. ExitCode and ExpiresAt are pointers so a verified
+// exit_code 0 is reported explicitly while pending leases omit them, and
+// a claim whose payload omits expires_at (a documented-legal shape the
+// store backfills at insert) omits the field instead of emitting the
+// zero time sentinel 0001-01-01T00:00:00Z — encoding/json never omits a
+// zero time.Time under omitempty.
 type claimSummary struct {
-	State       string    `json:"state"`
-	Kind        string    `json:"kind,omitempty"`
-	Command     string    `json:"command,omitempty"`
-	CommandHash string    `json:"command_hash,omitempty"`
-	ExitCode    *int      `json:"exit_code,omitempty"`
-	Toolchain   string    `json:"toolchain,omitempty"`
-	Egress      string    `json:"egress,omitempty"`
-	IssuedAt    time.Time `json:"issued_at"`
-	ExpiresAt   time.Time `json:"expires_at,omitempty"`
-	RunURL      string    `json:"run_url,omitempty"`
-	MatchesTree bool      `json:"matches_tree"`
+	State       string     `json:"state"`
+	Kind        string     `json:"kind,omitempty"`
+	Command     string     `json:"command,omitempty"`
+	CommandHash string     `json:"command_hash,omitempty"`
+	ExitCode    *int       `json:"exit_code,omitempty"`
+	Toolchain   string     `json:"toolchain,omitempty"`
+	Egress      string     `json:"egress,omitempty"`
+	IssuedAt    time.Time  `json:"issued_at"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	RunURL      string     `json:"run_url,omitempty"`
+	MatchesTree bool       `json:"matches_tree"`
 }
 
 type listResult struct {
@@ -387,7 +391,7 @@ func summarizeClaim(payload claims.ClaimPayload) claimSummary {
 		Toolchain:   payload.Claim.Toolchain,
 		Egress:      payload.Claim.Egress,
 		IssuedAt:    payload.IssuedAt.UTC(),
-		ExpiresAt:   payload.ExpiresAt.UTC(),
+		ExpiresAt:   utcTimePtr(payload.ExpiresAt),
 		RunURL:      payload.Issuer.RunURL,
 		MatchesTree: true,
 	}
@@ -400,10 +404,21 @@ func summarizeLease(lease store.Lease) claimSummary {
 		CommandHash: lease.CommandHash,
 		Toolchain:   lease.Toolchain,
 		IssuedAt:    lease.CreatedAt,
-		ExpiresAt:   lease.LeaseExpiresAt,
+		ExpiresAt:   utcTimePtr(lease.LeaseExpiresAt),
 		RunURL:      lease.RunURL,
 		MatchesTree: true,
 	}
+}
+
+// utcTimePtr returns t as a UTC pointer, or nil for the zero time so
+// the field is omitted from the JSON envelope instead of serializing
+// the 0001-01-01T00:00:00Z sentinel.
+func utcTimePtr(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	utc := t.UTC()
+	return &utc
 }
 
 // commandMatches reports whether a stored claim was produced by the
