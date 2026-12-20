@@ -787,11 +787,19 @@ func (p *GhPoster) rebaseOntoBaseAndRetryPush(ctx context.Context, workspace, to
 	// Set the committer identity inline (mirroring the bot commit and
 	// rebaseAndRetryPush) so the rebase succeeds even in workspaces without
 	// git user configuration. Rebase the single local commit onto the updated
-	// base: git rebase --onto FETCH_HEAD HEAD~1 HEAD.
+	// base: git rebase --empty=ask --onto FETCH_HEAD HEAD~1 HEAD. --empty=ask
+	// (git 2.26+; older gits defaulted to stop-with-error, equally safe) stops
+	// the rebase when the commit becomes empty against the updated base (e.g.
+	// upstream landed a byte-identical patch) instead of the default
+	// --empty=drop silently dropping it: a dropped commit would leave
+	// HEAD == FETCH_HEAD, fail rebased-diff validation, and send the rollback
+	// (git reset --mixed HEAD~1) past the new base tip, sweeping upstream's
+	// changes into wip.patch. Stopping here routes the empty-commit case into
+	// the same rebase --abort + rollback path as a conflict.
 	if _, err := runGit(ctx, workspace, "",
 		"-c", "user.name=agentrunner-bot",
 		"-c", "user.email=agentrunner-bot@users.noreply.github.com",
-		"rebase", "--onto", "FETCH_HEAD", "HEAD~1", "HEAD"); err != nil {
+		"rebase", "--empty=ask", "--onto", "FETCH_HEAD", "HEAD~1", "HEAD"); err != nil {
 		// Best-effort cleanup: never leave a rebase in progress.
 		_, _ = runGit(ctx, workspace, "", "rebase", "--abort")
 		return fmt.Errorf("pushing branch %q: replaying onto updated %s conflicted; original push error: %w: %w", branch, upstream, pushErr, err)

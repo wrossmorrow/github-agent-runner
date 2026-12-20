@@ -1732,6 +1732,100 @@ func TestGhPosterBranchCommitWorkflowPermRebaseConflictPreservesWIP(t *testing.T
 	}
 }
 
+// TestGhPosterBranchCommitWorkflowPermEmptyRebasePreservesWIP verifies that
+// when the bot commit becomes empty during the stale-base
+// workflow-permission recovery rebase (upstream landed a byte-identical
+// patch), --empty=ask stops the rebase instead of the default --empty=drop
+// silently dropping the commit. The rebase is aborted cleanly, HEAD is rolled
+// back to the pre-commit SHA, and the agent's edits remain as uncommitted
+// worktree changes without sweeping upstream's new-base changes into wip.patch
+// capture.
+func TestGhPosterBranchCommitWorkflowPermEmptyRebasePreservesWIP(t *testing.T) {
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	branch := "bot/wf-empty"
+	preSHA := runTestGit(t, workDir, "rev-parse", "HEAD")
+
+	// Advance main on the bare remote with a workflow commit plus an app.go
+	// change byte-identical to the local bot edit, so the recovery rebase
+	// makes the bot commit empty against the updated base.
+	second := filepath.Join(filepath.Dir(workDir), "second")
+	mustExec(t, "git", "clone", bareDir, second)
+	runTestGit(t, second, "checkout", "main")
+	wfDir := filepath.Join(second, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wfDir, "foo.yml"), []byte("name: foo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const botEdit = "package app\n\nfunc Fixed() bool { return true }\n"
+	if err := os.WriteFile(filepath.Join(second, "app.go"), []byte(botEdit), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, second, "add", ".github/workflows/foo.yml", "app.go")
+	runTestGit(t, second, "commit", "-m", "chore: add foo workflow")
+	runTestGit(t, second, "push", "origin", "main")
+
+	marker := installWorkflowPermRejectionHook(t, bareDir)
+
+	// The local bot commit applies the byte-identical patch to the updated base.
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte(botEdit), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: branch,
+	}, &Result{Verdict: "APPROVE", Title: "fix: add Fixed helper", Summary: "empty commit during recovery rebase"})
+	if err == nil || !strings.Contains(err.Error(), "pushing branch") {
+		t.Fatalf("expected recovery failure, got %v", err)
+	}
+
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatal("pre-receive hook never rejected the first push; simulation not exercised")
+	}
+	// No half-rebased state may be left behind.
+	for _, dir := range []string{"rebase-merge", "rebase-apply"} {
+		if _, statErr := os.Stat(filepath.Join(workDir, ".git", dir)); !os.IsNotExist(statErr) {
+			t.Fatalf("rebase state %s still present after empty-rebase failure (stat err: %v)", dir, statErr)
+		}
+	}
+	// HEAD is rolled back to the pre-commit SHA: the rollback must not move
+	// the branch ref to the parent of the new base tip.
+	if head := runTestGit(t, workDir, "rev-parse", "HEAD"); head != preSHA {
+		t.Fatalf("HEAD not rolled back to pre-commit SHA: %s, want %s", head, preSHA)
+	}
+	// The agent's edits are preserved as uncommitted worktree changes, and
+	// upstream's new-base changes (e.g. .github/workflows/foo.yml) are NOT
+	// present as unstaged edits that save-dirty-workdir would sweep into
+	// wip.patch.
+	status := runTestGit(t, workDir, "status", "--porcelain")
+	if !strings.Contains(status, "app.go") {
+		t.Fatalf("expected app.go edits preserved for save-dirty-workdir, got:\n%s", status)
+	}
+	if strings.Contains(status, ".github") {
+		t.Fatalf("upstream's new-base changes leaked into the worktree as uncommitted edits:\n%s", status)
+	}
+	if staged := runTestGit(t, workDir, "diff", "--cached", "--name-only"); staged != "" {
+		t.Fatalf("expected no staged changes after rollback, got:\n%s", staged)
+	}
+	if content, readErr := os.ReadFile(filepath.Join(workDir, "app.go")); readErr != nil || string(content) != botEdit {
+		t.Fatalf("worktree app.go must still hold the bot edit, got %q (err: %v)", string(content), readErr)
+	}
+	// No branch was pushed: the empty-commit stop must abort the recovery
+	// before any retry push.
+	if _, statErr := exec.Command("git", "-C", bareDir, "rev-parse", "--verify", "refs/heads/"+branch).CombinedOutput(); statErr == nil {
+		t.Fatal("bot branch must not exist on the remote after empty-rebase failure")
+	}
+}
+
 func TestForbiddenChangedPaths(t *testing.T) {
 	for _, bad := range []string{
 		".github/workflows",
