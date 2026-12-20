@@ -15,6 +15,10 @@ addons/test-proof/README.md and charts/agentrunner-test-proof/README.md:
   (signingKey.existingSecret -> TESTPROOF_SIGNING_KEY,
   trustedKeys.existingSecret -> TESTPROOF_TRUSTED_KEYS secretKeyRef); key
   material is never rendered from plaintext values.
+- The read-only /mcp surface (TESTPROOF_MCP_AUTH_TOKEN_FILE -> the
+  mcp.existingSecret credential file) follows the same Secret-reference-only
+  pattern; with mcp.existingSecret unset the route is never registered
+  (fail closed by omission).
 */}}
 {{- if .Values.oidc.enabled -}}
 {{- if not .Values.signingKey.existingSecret -}}
@@ -122,6 +126,15 @@ spec:
             - name: TESTPROOF_OIDC_EVENTS
               value: {{ join "," .Values.oidc.events | quote }}
             {{- end }}
+            {{- with .Values.mcp.existingSecret }}
+            # Read-only MCP surface (/mcp): the bearer token arrives via the
+            # mounted Secret file (never as a literal env value). The file is
+            # re-read per request, so a rotated Secret takes effect without a
+            # restart. Unset env means the route is never registered — /mcp
+            # stays disabled, fail closed by omission.
+            - name: TESTPROOF_MCP_AUTH_TOKEN_FILE
+              value: /var/run/test-proof/mcp/{{ $.Values.mcp.existingSecretKey }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.httpPort }}
@@ -137,6 +150,13 @@ spec:
             # binary MkdirAll's the parent directory underneath.
             - name: data
               mountPath: /tmp
+            {{- with .Values.mcp.existingSecret }}
+            # /mcp bearer-token credential file (re-read per request, so a
+            # rotated Secret takes effect without a restart).
+            - name: mcp-auth
+              mountPath: /var/run/test-proof/mcp
+              readOnly: true
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /healthz
@@ -168,4 +188,13 @@ spec:
             {{- else }}
             {}
             {{- end }}
+        {{- end }}
+        {{- with .Values.mcp.existingSecret }}
+        # /mcp bearer-token Secret (opt-in; unset leaves the /mcp route
+        # unregistered). Secret volumes re-project on updates, which pairs
+        # with the binary's per-request re-read for rotation.
+        - name: mcp-auth
+          secret:
+            secretName: {{ . }}
+            defaultMode: 0400
         {{- end }}

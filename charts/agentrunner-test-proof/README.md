@@ -46,25 +46,32 @@ Key material is **never** rendered from plaintext values:
   wires `TESTPROOF_SIGNING_KEY` through a `secretKeyRef`. Required whenever
   `oidc.enabled: true` — the render fails without it.
 
-### Read-only MCP surface: not wired (fail-closed, chart wiring deferred)
+### Read-only MCP surface (`mcp.*`)
 
 The binary's read-only MCP surface (`/mcp`: `list_verified_claims` /
 `check_claim`) is authenticated via a bearer token read from the file named
 by `TESTPROOF_MCP_AUTH_TOKEN_FILE` (`addons/test-proof/README.md`,
-Configuration). This chart deliberately has **no values knob, env rendering,
-or Secret-projected volume** for that flag yet, so a chart install never
-registers the `/mcp` route — fail closed by omission. Enabling it therefore
-requires post-rendering (e.g. a kustomize patch or overlay) that:
+Configuration — the binary contract reference for the env table). The chart
+wires it through a Secret reference only, mirroring `trustedKeys` /
+`signingKey`:
 
-1. creates a Secret holding the bearer token (e.g.
-   `kubectl -n <ns> create secret generic test-proof-mcp --from-literal=token='<bearer-token>'`),
-2. mounts it into the container as a read-only volume (e.g. the Secret's
-   `token` key at `/etc/test-proof/mcp/token`), and
-3. sets `TESTPROOF_MCP_AUTH_TOKEN_FILE` to that mounted path (a plain env
-   value — never the token itself).
-
-The file is re-read per request, so a rotated projected Secret takes effect
-without a restart; a missing/empty file fails `/mcp` requests closed with 503.
+- `mcp.existingSecret` (+ `existingSecretKey`, default `token`) mounts the
+  Secret read-only at `/var/run/test-proof/mcp` (`defaultMode: 0400`) and
+  sets `TESTPROOF_MCP_AUTH_TOKEN_FILE=/var/run/test-proof/mcp/<key>` as a
+  plain env value — never the token itself.
+  `kubectl -n <ns> create secret generic test-proof-mcp --from-literal=token='<bearer-token>'`
+- **Default fail closed:** with `mcp.existingSecret` unset (the default) the
+  chart renders no volume, no mount, and no env, so the binary never
+  registers the `/mcp` route — disabled by omission.
+- **Rotation:** the binary re-reads the credential file per request, and the
+  projected Secret volume re-syncs on Secret updates, so a rotated token
+  takes effect without a restart; a missing/empty file fails `/mcp` requests
+  closed with 503.
+- **Topology:** the surface is inbound on the already-permitted `httpPort`
+  (no NetworkPolicy change needed; no egress is involved). When aggregating
+  behind `addons/mcp-gateway`, the gateway's TokenReview remains the
+  caller-auth layer and it forwards its own credential upstream — **runner
+  pods hold zero secrets** and never see the test-proof token.
 
 ## OIDC notary mode (`oidc.enabled`)
 

@@ -7,8 +7,8 @@
 //   - chart identity: name agentrunner-test-proof, and NO crds/ directory,
 //   - values.yaml defaults reproduce the documented binary defaults
 //     (httpPort :8080, dbPath /tmp/test-proof/claims.db, claimTtl 24h,
-//     leaseTtl 10m, empty persistence + trustedKeys + signingKey + oidc
-//     defaults),
+//     leaseTtl 10m, empty persistence + trustedKeys + signingKey + mcp +
+//     oidc defaults),
 //   - template guards: NO RBAC objects of any kind,
 //     automountServiceAccountToken: false, hardened container
 //     (readOnlyRootFilesystem, drop ALL), signing + trusted keys sourced
@@ -132,10 +132,10 @@ func TestValuesDefaults(t *testing.T) {
 		}
 	}
 
-	// Secret-only key wiring: the trustedKeys/signingKey blocks may carry no
-	// key beyond the Secret reference knobs, and no value may look like key
-	// material.
-	for _, block := range []string{"trustedKeys", "signingKey"} {
+	// Secret-only key wiring: the trustedKeys/signingKey/mcp blocks may carry
+	// no key beyond the Secret reference knobs, and no value may look like
+	// key material.
+	for _, block := range []string{"trustedKeys", "signingKey", "mcp"} {
 		b, _ := v[block].(map[string]any)
 		if b == nil {
 			t.Fatalf("values.yaml missing %s block", block)
@@ -233,6 +233,7 @@ func TestNoRBACAnywhere(t *testing.T) {
 	for _, needle := range []string{
 		".Values.trustedKeys.existingSecret",
 		".Values.signingKey.existingSecret",
+		".Values.mcp.existingSecret",
 	} {
 		if !strings.Contains(deployment, needle) {
 			t.Errorf("deployment must wire key env through %s", needle)
@@ -244,6 +245,8 @@ func TestNoRBACAnywhere(t *testing.T) {
 		".Values.signingKey.value",
 		".Values.signingKey.keyMaterial",
 		".Values.signingKey.privateKey",
+		".Values.mcp.token",
+		".Values.mcp.value",
 	} {
 		if strings.Contains(deployment, forbiddenValue) {
 			t.Errorf("deployment must not read plaintext key material from %s (Secret reference only)", forbiddenValue)
@@ -588,6 +591,96 @@ func TestRenderTrustedKeys(t *testing.T) {
 	ref, _ = env["TESTPROOF_TRUSTED_KEYS"]["valueFrom"].(map[string]any)["secretKeyRef"].(map[string]any)
 	if ref == nil || ref["name"] != "other-secret" || ref["key"] != "keys" {
 		t.Errorf("secretKeyRef = %v, want name other-secret key keys", ref)
+	}
+}
+
+func TestRenderMCP(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	docs := renderDocs(t, "--set", "mcp.existingSecret=test-proof-mcp")
+	dep := docs["Deployment/agentrunner-test-proof"]
+	c := containerOf(t, dep)
+	env := envMap(c)
+
+	// The env carries the FILE PATH only — never the token itself, never a
+	// valueFrom reference.
+	e, ok := env["TESTPROOF_MCP_AUTH_TOKEN_FILE"]
+	if !ok {
+		t.Fatal("TESTPROOF_MCP_AUTH_TOKEN_FILE env missing with mcp.existingSecret set")
+	}
+	if got := toString(e["value"]); got != "/var/run/test-proof/mcp/token" {
+		t.Errorf("TESTPROOF_MCP_AUTH_TOKEN_FILE = %q, want /var/run/test-proof/mcp/token", got)
+	}
+	if _, inline := e["valueFrom"]; inline {
+		t.Errorf("TESTPROOF_MCP_AUTH_TOKEN_FILE must be a plain path value, not valueFrom, got %v", e)
+	}
+
+	// A read-only Secret volume mounted at /var/run/test-proof/mcp.
+	podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	var secretName string
+	for _, vol := range podSpec["volumes"].([]any) {
+		v := vol.(map[string]any)
+		if v["name"] == "mcp-auth" {
+			sec, _ := v["secret"].(map[string]any)
+			if sec == nil {
+				t.Fatalf("mcp-auth volume must be a secret volume, got %v", v)
+			}
+			secretName, _ = sec["secretName"].(string)
+		}
+	}
+	if secretName != "test-proof-mcp" {
+		t.Errorf("mcp-auth volume secretName = %q, want test-proof-mcp", secretName)
+	}
+	var mounted bool
+	for _, m := range c["volumeMounts"].([]any) {
+		mv := m.(map[string]any)
+		if mv["name"] == "mcp-auth" {
+			mounted = true
+			if mv["mountPath"] != "/var/run/test-proof/mcp" {
+				t.Errorf("mcp-auth mountPath = %v, want /var/run/test-proof/mcp", mv["mountPath"])
+			}
+			if mv["readOnly"] != true {
+				t.Errorf("mcp-auth mount must be readOnly, got %v", mv)
+			}
+		}
+	}
+	if !mounted {
+		t.Error("mcp-auth volume must be mounted into the container")
+	}
+
+	// Custom key name renders through.
+	docs = renderDocs(t,
+		"--set", "mcp.existingSecret=other-mcp",
+		"--set", "mcp.existingSecretKey=bearer")
+	c = containerOf(t, docs["Deployment/agentrunner-test-proof"])
+	if got := toString(envMap(c)["TESTPROOF_MCP_AUTH_TOKEN_FILE"]["value"]); got != "/var/run/test-proof/mcp/bearer" {
+		t.Errorf("TESTPROOF_MCP_AUTH_TOKEN_FILE = %q, want /var/run/test-proof/mcp/bearer", got)
+	}
+}
+
+func TestRenderMCPDisabledByDefault(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (run locally per chart README)")
+	}
+	docs := renderDocs(t)
+	dep := docs["Deployment/agentrunner-test-proof"]
+	c := containerOf(t, dep)
+
+	// Default (mcp.existingSecret unset): no env, no volume, no mount —
+	// /mcp stays disabled, fail closed by omission.
+	if _, ok := envMap(c)["TESTPROOF_MCP_AUTH_TOKEN_FILE"]; ok {
+		t.Error("default render must omit TESTPROOF_MCP_AUTH_TOKEN_FILE (mcp.existingSecret unset)")
+	}
+	for _, m := range c["volumeMounts"].([]any) {
+		if m.(map[string]any)["name"] == "mcp-auth" {
+			t.Error("default render must not mount the mcp-auth volume")
+		}
+	}
+	for _, vol := range dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["volumes"].([]any) {
+		if vol.(map[string]any)["name"] == "mcp-auth" {
+			t.Error("default render must not carry the mcp-auth volume")
+		}
 	}
 }
 
