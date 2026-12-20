@@ -46,6 +46,36 @@ on:
         required: false
         type: string
         default: ""
+      testproof-backend:
+        description: Optional test-proof backend to query before review (http | github; empty disables)
+        required: false
+        type: string
+        default: ""
+      testproof-server:
+        description: v1/claims service URL when testproof-backend is http (falls back to TESTPROOF_SERVER env)
+        required: false
+        type: string
+        default: ""
+      testproof-cmd:
+        description: Verification command hashed for test-proof lookup (e.g. just check)
+        required: false
+        type: string
+        default: "just check"
+      testproof-kind:
+        description: Claim kind for test-proof lookup (default test-pass)
+        required: false
+        type: string
+        default: "test-pass"
+      testproof-toolchain:
+        description: Optional toolchain fingerprint for test-proof lookup (must match the fingerprint attested by CI, e.g. go1.26.10/linux-amd64)
+        required: false
+        type: string
+        default: ""
+      testproof-wait:
+        description: Optional pending-lease wait duration before review starts (e.g. 0 or 30s)
+        required: false
+        type: string
+        default: "0"
     outputs:
       verdict:
         description: Structured review verdict returned by the agent
@@ -113,11 +143,52 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - id: testproof
+        if: steps.gate.outputs.skip != 'true' && inputs.testproof-backend != ''
+        uses: wrossmorrow/github-agent-runner/actions/testproof@main
+        with:
+          mode: verify
+          backend: ${{ inputs.testproof-backend }}
+          server: ${{ inputs.testproof-server }}
+          kind: ${{ inputs.testproof-kind }}
+          cmd: ${{ inputs.testproof-cmd }}
+          toolchain: ${{ inputs.testproof-toolchain }}
+          wait: ${{ inputs.testproof-wait }}
+          fail-open: "true"
+
+      - id: prompt
+        if: steps.gate.outputs.skip != 'true'
+        shell: bash
+        env:
+          BASE_INSTRUCTIONS: ${{ inputs.instructions }}
+          PROOF_BANNER: ${{ steps.testproof.outputs.banner }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          effective="$BASE_INSTRUCTIONS"
+          if [ -n "$PROOF_BANNER" ]; then
+            caveat=""
+            if [ -n "$BASE_REF" ] && git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+              if git diff --name-only "origin/${BASE_REF}...HEAD" | grep -Eq '(^|/)(justfile|Makefile)$|^\.github/workflows/'; then
+                caveat="Note: this PR modifies build/CI harness files (justfile/Makefile/.github/workflows) — still inspect those harness changes carefully."
+              fi
+            fi
+            if [ -n "$caveat" ]; then
+              printf -v effective '%s\n\n%s\n\n%s' "$PROOF_BANNER" "$caveat" "$BASE_INSTRUCTIONS"
+            else
+              printf -v effective '%s\n\n%s' "$PROOF_BANNER" "$BASE_INSTRUCTIONS"
+            fi
+          fi
+          eof_delim="AGENTRUNNER_PROMPT_$$_${RANDOM}"
+          {
+            printf 'instructions<<%s\n%s\n%s\n' "$eof_delim" "$effective" "$eof_delim"
+          } >> "$GITHUB_OUTPUT"
+
       - id: run
         if: steps.gate.outputs.skip != 'true'
         uses: wrossmorrow/github-agent-runner/action@main
         with:
-          instructions: ${{ inputs.instructions }}
+          instructions: ${{ steps.prompt.outputs.instructions }}
           model: ${{ inputs.model }}
           fail-on: ${{ inputs.fail-on }}
           output: ${{ inputs.output }}
