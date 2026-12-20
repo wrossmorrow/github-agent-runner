@@ -18,7 +18,9 @@
 //     otherwise): the default render carries the emptyDir data volume, no
 //     notary env, and a deny-all egress policy; persistence renders force
 //     replicas: 1 + strategy: Recreate; oidc.enabled renders the allowlist
-//     env + Secret-sourced signing key + DNS/:443 egress.
+//     env + Secret-sourced signing key + DNS/:443 egress,
+//   - env parity with the binary: every TESTPROOF_* env rendered by the
+//     chart templates must actually be read by test-proofd (issue #473).
 package testproof
 
 import (
@@ -27,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -515,7 +518,7 @@ func TestRenderDefaults(t *testing.T) {
 	}
 	for _, forbidden := range []string{
 		"TESTPROOF_TRUSTED_KEYS", "TESTPROOF_SIGNING_KEY", "TESTPROOF_LEASE_TTL",
-		"TESTPROOF_OIDC_REPOSITORIES", "TESTPROOF_OIDC_JOB_WORKFLOW_REFS",
+		"TESTPROOF_OIDC_REPOSITORIES", "TESTPROOF_OIDC_WORKFLOW_REFS",
 		"TESTPROOF_OIDC_REFS", "TESTPROOF_OIDC_EVENTS",
 	} {
 		if _, ok := env[forbidden]; ok {
@@ -618,11 +621,11 @@ func TestRenderOIDCEnabled(t *testing.T) {
 
 	// Lease TTL + allowlist env rendered from values (comma-joined).
 	for name, want := range map[string]string{
-		"TESTPROOF_LEASE_TTL":              "10m",
-		"TESTPROOF_OIDC_REPOSITORIES":      "wrossmorrow/github-agent-runner",
-		"TESTPROOF_OIDC_JOB_WORKFLOW_REFS": "wrossmorrow/github-agent-runner/.github/workflows/ci.yml@refs/heads/main",
-		"TESTPROOF_OIDC_REFS":              "refs/heads/main",
-		"TESTPROOF_OIDC_EVENTS":            "pull_request",
+		"TESTPROOF_LEASE_TTL":          "10m",
+		"TESTPROOF_OIDC_REPOSITORIES":  "wrossmorrow/github-agent-runner",
+		"TESTPROOF_OIDC_WORKFLOW_REFS": "wrossmorrow/github-agent-runner/.github/workflows/ci.yml@refs/heads/main",
+		"TESTPROOF_OIDC_REFS":          "refs/heads/main",
+		"TESTPROOF_OIDC_EVENTS":        "pull_request",
 	} {
 		e, ok := env[name]
 		if !ok {
@@ -827,6 +830,48 @@ func toStringSlice(v any) []string {
 		}
 	}
 	return out
+}
+
+// TestEnvParityWithBinary guards the chart-vs-binary env contract (issue
+// #473): every TESTPROOF_* env name rendered by the chart templates must be
+// read by addons/test-proof/cmd/test-proofd. A chart env the binary never
+// reads is silently dropped — with oidc.enabled that means an operator's
+// allowlist pin (e.g. oidc.jobWorkflowRefs) is ignored while the chart
+// appears to be enforcing it. This test runs unconditionally (no helm
+// required): it scans the raw templates, not rendered output.
+func TestEnvParityWithBinary(t *testing.T) {
+	tmplDir := filepath.Join(chartDir, "templates")
+	entries, err := os.ReadDir(tmplDir)
+	if err != nil {
+		t.Fatalf("read templates dir: %v", err)
+	}
+	envRE := regexp.MustCompile(`(?m)^\s*- name: (TESTPROOF_[A-Z0-9_]+)\s*$`)
+	rendered := map[string]bool{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
+			continue
+		}
+		src, err := os.ReadFile(filepath.Join(tmplDir, e.Name()))
+		if err != nil {
+			t.Fatalf("read template %s: %v", e.Name(), err)
+		}
+		for _, m := range envRE.FindAllSubmatch(src, -1) {
+			rendered[string(m[1])] = true
+		}
+	}
+	if len(rendered) == 0 {
+		t.Fatal("no TESTPROOF_* env names found in chart templates; did the naming convention change?")
+	}
+
+	mainSrc, err := os.ReadFile(filepath.Join(chartDir, "..", "..", "addons", "test-proof", "cmd", "test-proofd", "main.go"))
+	if err != nil {
+		t.Fatalf("read test-proofd main.go: %v", err)
+	}
+	for name := range rendered {
+		if !strings.Contains(string(mainSrc), `"`+name+`"`) {
+			t.Errorf("chart renders env %s but test-proofd never reads it (env would be silently dropped; see issue #473)", name)
+		}
+	}
 }
 
 func containsString(haystack []string, needle string) bool {
