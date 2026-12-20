@@ -904,3 +904,43 @@ func TestHTTPBackendRejectsBadURLs(t *testing.T) {
 		}
 	}
 }
+
+// Plain http:// to a non-loopback host must warn loudly: over plaintext
+// HTTP the trusted-key set and the claims ride the same unauthenticated
+// channel, so a signature check is vacuous against an on-path attacker.
+func TestHTTPBackendWarnsOnNonLoopbackHTTP(t *testing.T) {
+	for _, u := range []string{
+		"http://example.test",
+		"http://example.test:8080/v1",
+		"http://10.0.0.5:8080",
+		"http://[2001:db8::1]:8080",
+	} {
+		var warn bytes.Buffer
+		if _, err := cli.NewHTTPBackendWithWarn(u, nil, &warn); err != nil {
+			t.Fatalf("NewHTTPBackendWithWarn(%q): %v", u, err)
+		}
+		msg := warn.String()
+		if !strings.Contains(msg, "WARNING") || !strings.Contains(msg, "https://") {
+			t.Fatalf("NewHTTPBackendWithWarn(%q) should warn on plain http to a non-loopback host, got %q", u, msg)
+		}
+	}
+}
+
+// Loopback http and any https URL must not warn (legitimate dev setups).
+func TestHTTPBackendNoWarnForLoopbackHTTPAndHTTPS(t *testing.T) {
+	for _, u := range []string{
+		"http://127.0.0.1:8080",
+		"http://localhost:8080",
+		"http://LOCALHOST:8080",
+		"http://[::1]:8080",
+		"https://example.test",
+	} {
+		var warn bytes.Buffer
+		if _, err := cli.NewHTTPBackendWithWarn(u, nil, &warn); err != nil {
+			t.Fatalf("NewHTTPBackendWithWarn(%q): %v", u, err)
+		}
+		if warn.Len() != 0 {
+			t.Fatalf("NewHTTPBackendWithWarn(%q) should not warn, got %q", u, warn.String())
+		}
+	}
+}

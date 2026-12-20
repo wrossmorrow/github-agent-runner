@@ -20,8 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -114,8 +116,21 @@ type HTTPBackend struct {
 
 // NewHTTPBackend builds an http backend for a v1/claims service URL
 // ("http://host:port" or "https://host"). A nil client uses a default with
-// per-request timeouts.
+// per-request timeouts. A plain http:// URL on a non-loopback host emits a
+// prominent warning on stderr (see NewHTTPBackendWithWarn).
 func NewHTTPBackend(serverURL string, client *http.Client) (*HTTPBackend, error) {
+	return NewHTTPBackendWithWarn(serverURL, client, os.Stderr)
+}
+
+// NewHTTPBackendWithWarn behaves like NewHTTPBackend, writing the
+// plaintext-HTTP security warning (if any) to warn instead of os.Stderr
+// (a nil warn suppresses it). The verify trust model (§3 invariant 4)
+// requires the trusted-key set and the claims to ride the same transport:
+// over plaintext HTTP to a non-loopback host, an on-path attacker can serve
+// a forged ed25519 keypair plus a matching forged claim and `verify` would
+// exit 0, so this misconfiguration must never fail silently. Loopback http
+// (local dev, in-cluster sidecars on a trusted network) is not warned about.
+func NewHTTPBackendWithWarn(serverURL string, client *http.Client, warn io.Writer) (*HTTPBackend, error) {
 	serverURL = strings.TrimSpace(serverURL)
 	if serverURL == "" {
 		return nil, errors.New("empty server URL: pass --server or set TESTPROOF_SERVER")
@@ -127,10 +142,24 @@ func NewHTTPBackend(serverURL string, client *http.Client) (*HTTPBackend, error)
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("server URL %q must be an absolute http(s) URL", serverURL)
 	}
+	if warn != nil && u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		fmt.Fprintf(warn, "testproof: WARNING: server URL %q is plain http:// on a non-loopback host: the trusted-key set and the claims ride this same unauthenticated channel, so an on-path attacker can forge signature-valid claims and make verify skip the suite (§3 invariant 4). Use https:// — plain http is only safe on loopback or a fully trusted network.\n", serverURL)
+	}
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
 	return &HTTPBackend{baseURL: strings.TrimRight(serverURL, "/"), client: client}, nil
+}
+
+// isLoopbackHost reports whether host is the localhost name or a loopback
+// IP address (127.0.0.0/8 or ::1); ports are already stripped by
+// url.URL.Hostname.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (b *HTTPBackend) get(ctx context.Context, path string, query url.Values) ([]byte, error) {

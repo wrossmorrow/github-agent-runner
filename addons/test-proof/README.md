@@ -44,6 +44,8 @@ Prints the active single-flight leases (§4) for a tree — `state`, `run_url`, 
 
 All subcommands share `--backend` and `--server` (env `TESTPROOF_SERVER`); `--backend github` parses but reports a clear not-implemented error in v1.
 
+> **Plaintext-HTTP warning:** a plain `http://` server URL on a **non-loopback** host prints a prominent `WARNING` to stderr at startup. The verify trust model (design note §3 invariant 4) has the trusted-key set and the claims riding the same transport, so over plaintext HTTP an on-path attacker can serve a forged keypair plus a matching forged claim and `verify` would exit 0 — the DSSE signature check provides no protection against that. Use `https://` in CI; plain `http://` is only acceptable to `127.0.0.1`/`localhost`/`::1` or a fully trusted network.
+
 ---
 
 ## Configuration
