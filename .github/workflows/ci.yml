@@ -127,7 +127,13 @@ jobs:
     name: Go checks
     needs: changes
     if: needs.changes.outputs.go == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'wrossmorrow/github-agent-runner' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'gar-ci' || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    outputs:
+      tree_sha: ${{ steps.proof.outputs.tree_sha }}
+      toolchain: ${{ steps.proof.outputs.toolchain }}
+      proof_hit: ${{ steps.proof.outputs.hit }}
     steps:
       - uses: actions/checkout@v7
 
@@ -138,11 +144,120 @@ jobs:
 
       - uses: extractions/setup-just@v4
 
+      - name: Check verified test proof
+        id: proof
+        env:
+          TESTPROOF_SERVER: ${{ vars.TESTPROOF_SERVER || 'http://agentrunner-test-proof.test-proof.svc.cluster.local:8080' }}
+          TESTPROOF_VERSION: v0.14.0
+          USE_TESTPROOF: ${{ github.repository == 'wrossmorrow/github-agent-runner' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        run: |
+          set -euo pipefail
+          tree_sha="$(git rev-parse 'HEAD^{tree}')"
+          go_ver="$(go version | awk '{print $3}')"
+          toolchain="${go_ver}/$(go env GOOS)-$(go env GOARCH)"
+          hit="false"
+
+          if [ "$USE_TESTPROOF" = "true" ]; then
+            tp_bin="$(command -v testproof || true)"
+            if [ -z "$tp_bin" ]; then
+              arch="$(go env GOARCH)"
+              base_url="https://github.com/wrossmorrow/github-agent-runner/releases/download/${TESTPROOF_VERSION}"
+              tmp_dir="${RUNNER_TEMP}/testproof"
+              mkdir -p "$tmp_dir"
+              if curl -fsSL "${base_url}/testproof_linux_${arch}" -o "${tmp_dir}/testproof_linux_${arch}" \
+                && curl -fsSL "${base_url}/testproof_SHA256SUMS.txt" -o "${tmp_dir}/testproof_SHA256SUMS.txt" \
+                && (cd "$tmp_dir" && sha256sum -c --ignore-missing testproof_SHA256SUMS.txt); then
+                chmod +x "${tmp_dir}/testproof_linux_${arch}"
+                tp_bin="${tmp_dir}/testproof_linux_${arch}"
+              else
+                echo "::warning::Could not fetch testproof ${TESTPROOF_VERSION}; failing open and running just check"
+              fi
+            fi
+
+            if [ -n "$tp_bin" ]; then
+              if "$tp_bin" verify \
+                --backend http \
+                --server "$TESTPROOF_SERVER" \
+                --repo "$GITHUB_REPOSITORY" \
+                --tree "$tree_sha" \
+                --kind test-pass \
+                --cmd "just check" \
+                --toolchain "$toolchain" \
+                --wait 2m; then
+                hit="true"
+                echo "::notice::Verified test proof hit for tree ${tree_sha} (${toolchain}); skipping just check"
+              fi
+            fi
+          fi
+
+          {
+            printf 'tree_sha=%s\n' "$tree_sha"
+            printf 'toolchain=%s\n' "$toolchain"
+            printf 'hit=%s\n' "$hit"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Run validation suite
+        if: steps.proof.outputs.hit != 'true'
         run: just check
 
       - name: Render example manifests
         run: just render-summary
+
+  attest-go:
+    name: Attest Go checks
+    needs: [go]
+    if: >-
+      ${{
+        success() &&
+        needs.go.outputs.proof_hit != 'true' &&
+        needs.go.outputs.tree_sha != '' &&
+        github.repository == 'wrossmorrow/github-agent-runner' &&
+        (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      }}
+    runs-on: gar-ci
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Attest just check pass (checkout-free, no PR code executed)
+        env:
+          TESTPROOF_SERVER: ${{ vars.TESTPROOF_SERVER || 'http://agentrunner-test-proof.test-proof.svc.cluster.local:8080' }}
+          TESTPROOF_VERSION: v0.14.0
+          TREE_SHA: ${{ needs.go.outputs.tree_sha }}
+          TOOLCHAIN: ${{ needs.go.outputs.toolchain }}
+        run: |
+          set -euo pipefail
+          tp_bin="$(command -v testproof || true)"
+          if [ -z "$tp_bin" ]; then
+            uname_arch="$(uname -m)"
+            case "$uname_arch" in
+              x86_64|amd64) arch="amd64" ;;
+              aarch64|arm64) arch="arm64" ;;
+              *) echo "::warning::Unsupported arch ${uname_arch} for testproof; skipping attest"; exit 0 ;;
+            esac
+            base_url="https://github.com/wrossmorrow/github-agent-runner/releases/download/${TESTPROOF_VERSION}"
+            tmp_dir="${RUNNER_TEMP}/testproof"
+            mkdir -p "$tmp_dir"
+            if ! (curl -fsSL "${base_url}/testproof_linux_${arch}" -o "${tmp_dir}/testproof_linux_${arch}" \
+              && curl -fsSL "${base_url}/testproof_SHA256SUMS.txt" -o "${tmp_dir}/testproof_SHA256SUMS.txt" \
+              && (cd "$tmp_dir" && sha256sum -c --ignore-missing testproof_SHA256SUMS.txt)); then
+              echo "::warning::Could not fetch/verify testproof ${TESTPROOF_VERSION}; skipping attest (non-blocking)"
+              exit 0
+            fi
+            chmod +x "${tmp_dir}/testproof_linux_${arch}"
+            tp_bin="${tmp_dir}/testproof_linux_${arch}"
+          fi
+
+          "$tp_bin" attest \
+            --backend http \
+            --server "$TESTPROOF_SERVER" \
+            --repo "$GITHUB_REPOSITORY" \
+            --tree "$TREE_SHA" \
+            --kind test-pass \
+            --cmd "just check" \
+            --toolchain "$TOOLCHAIN" \
+            --egress blocked \
+            || echo "::warning::testproof attest failed (non-blocking)"
 
   lint:
     name: Lint workflows & YAML

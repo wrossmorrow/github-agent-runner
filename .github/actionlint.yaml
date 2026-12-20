@@ -3,3 +3,4 @@ self-hosted-runner:
     - github-agent-runner-review
     - github-agent-runner-release
     - github-agent-runner-author
+    - gar-ci
