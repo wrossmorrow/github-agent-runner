@@ -12,7 +12,7 @@ RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-$(go env GOARC
 FROM gcr.io/distroless/static-debian12:nonroot
 LABEL org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.title="agentrunner-test-proof" \
-      org.opencontainers.image.description="Verifiable test-proof claims service: SQLite-backed DSSE claim store with v1/claims read + pre-signed write API"
+      org.opencontainers.image.description="Verifiable test-proof claims service: SQLite-backed DSSE claim store with GitHub OIDC notary, single-flight leases, and v1/claims API"
 
 COPY --from=build /test-proofd /test-proofd
 

@@ -6,7 +6,10 @@ module github.com/wrossmorrow/github-agent-runner/addons/test-proof
 
 go 1.26.0
 
-require modernc.org/sqlite v1.64.0
+require (
+	github.com/golang-jwt/jwt/v5 v5.3.1
+	modernc.org/sqlite v1.64.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect

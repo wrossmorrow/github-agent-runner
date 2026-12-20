@@ -1,8 +1,8 @@
 # `test-proof` Reference Add-on
 
-Optional reference **verifiable test-proof claims service** implementing the service side of `docs/notes/test-proofs.md` (issue #456): a standalone Go binary (`test-proofd`) with a SQLite-backed DSSE claim store and the `v1/claims` read + pre-signed-write HTTP contract, so identical code trees (`git_tree`) are verified once and reused instead of re-running the suite 3–4x per PR.
+Optional reference **verifiable test-proof claims service** implementing the service side of `docs/notes/test-proofs.md` (issues #456/#457): a standalone Go binary (`test-proofd`) with a SQLite-backed DSSE claim store, GitHub OIDC notary write path, single-flight pending leases, and the `v1/claims` read + pre-signed-write HTTP contract, so identical code trees (`git_tree`) are verified once and reused instead of re-running the suite 3–4x per PR.
 
-It lives in its own Go module (`addons/test-proof/go.mod`) so its dependencies never touch the core pure-Go `agentrunner` module — and it is **CGO-free** (`CGO_ENABLED=0`/pure-Go, like [`addons/egress-sink`](../egress-sink/README.md)): the store uses the pure-Go [`modernc.org/sqlite`](https://modernc.org/sqlite) driver (not `mattn/go-sqlite3`), so builds need no C toolchain and the image is a trivial `gcr.io/distroless/static-debian12:nonroot`. Postgres is explicitly deferred (design note §5). Build locally with `just containerize-test-proof tag=<tag>`; the `v1/claims/pending` endpoint, OIDC notary mode, `testproof` CLI, Helm chart, and image-pipeline wiring are follow-ups.
+It lives in its own Go module (`addons/test-proof/go.mod`) so its dependencies never touch the core pure-Go `agentrunner` module — and it is **CGO-free** (`CGO_ENABLED=0`/pure-Go, like [`addons/egress-sink`](../egress-sink/README.md)): the store uses the pure-Go [`modernc.org/sqlite`](https://modernc.org/sqlite) driver (not `mattn/go-sqlite3`), so builds need no C toolchain and the image is a trivial `gcr.io/distroless/static-debian12:nonroot`. Postgres is explicitly deferred (design note §5). Build locally with `just containerize-test-proof tag=<tag>`; the `testproof` CLI, Helm chart, and image-pipeline wiring are follow-ups.
 
 ---
 
@@ -15,7 +15,18 @@ Every flag has a `TESTPROOF_*` environment fallback; explicit flags win.
 | `TESTPROOF_HTTP_ADDR` | `-http-addr` | `:8080` | HTTP listen address for `/v1/claims`, `/.well-known/test-proof-keys.json`, and `/healthz` |
 | `TESTPROOF_DB_PATH` | `-db-path` | `/tmp/test-proof/claims.db` | SQLite database file path (parent directories are created) |
 | `TESTPROOF_CLAIM_TTL` | `-claim-ttl` | `24h` | Default claim TTL (Go duration, e.g. `6h`) applied when a payload omits `expires_at`; expired rows always read as misses |
-| `TESTPROOF_TRUSTED_KEYS` | `-trusted-keys` | *(empty)* | Comma-separated `keyid=base64(raw-ed25519-pubkey)` entries trusted for pre-signed claims. With an empty set every `POST /v1/claims` is rejected (4xx) |
+| `TESTPROOF_TRUSTED_KEYS` | `-trusted-keys` | *(empty)* | Comma-separated `keyid=base64(raw-ed25519-pubkey)` entries trusted for pre-signed claims. With an empty set every pre-signed `POST /v1/claims` is rejected (4xx) |
+| `TESTPROOF_SIGNING_KEY` | `-signing-key` | *(empty)* | Notary Ed25519 key: path to a key file (PKCS#8 PEM or raw 32-byte seed) or an inline base64 raw seed. **Enables notary mode**; the private key never leaves the notary and is never serialized into responses |
+| `TESTPROOF_OIDC_JWKS_URL` | `-oidc-jwks-url` | `https://token.actions.githubusercontent.com/.well-known/jwks` | JWKS URL used to verify GitHub Actions OIDC tokens (override for tests / air-gapped installs; fetched once and cached, refreshed on unknown `kid` or staleness) |
+| `TESTPROOF_OIDC_AUDIENCE` | `-oidc-audience` | `sts.amazonaws.com` | Expected OIDC `aud` claim |
+| `TESTPROOF_OIDC_REPOSITORIES` | `-oidc-repositories` | *(empty)* | Comma-separated `repository` allowlist (e.g. `wrossmorrow/github-agent-runner`) |
+| `TESTPROOF_OIDC_WORKFLOW_REFS` | `-oidc-workflow-refs` | *(empty)* | Comma-separated `job_workflow_ref` allowlist (e.g. `owner/repo/.github/workflows/attest.yml@refs/heads/main`) |
+| `TESTPROOF_OIDC_REFS` | `-oidc-refs` | *(empty)* | Comma-separated `ref` allowlist (e.g. `refs/heads/main`) |
+| `TESTPROOF_OIDC_EVENTS` | `-oidc-events` | *(empty)* | Comma-separated `event_name` allowlist (e.g. `workflow_dispatch`) |
+| `TESTPROOF_OIDC_ALLOW_ANY` | `-oidc-allow-any` | `false` | Allow any GitHub Actions workflow to attest via notary mode. The notary **refuses to start** with an empty allowlist unless this is set explicitly (fail-closed security control); when set, an error-level alert is logged at startup |
+| `TESTPROOF_LEASE_TTL` | `-lease-ttl` | `10m` | Default single-flight pending-lease TTL (design note §4) |
+
+Allowlist rules are enforced independently: a configured (non-empty) list requires an exact match of the corresponding OIDC claim, while an empty list leaves that claim unconstrained. Rejections are logged with the token identity and the failing rule. Because an empty allowlist would let *any* workflow in *any* repository mint notary claims, the notary fails closed: it exits at startup unless at least one allowlist entry is configured or `-oidc-allow-any` (TESTPROOF_OIDC_ALLOW_ANY) is passed explicitly. Without a signing key the server runs read-only + pre-signed (notary endpoints return 501).
 
 ---
 
@@ -23,16 +34,54 @@ Every flag has a `TESTPROOF_*` environment fallback; explicit flags win.
 
 ### `GET /v1/claims?repo=&git_tree=&kind=&command_hash=&toolchain=`
 
-Lookup by the design-note §2 key `(repo, git_tree, kind, command_hash, toolchain)`. `repo` and `git_tree` are required; the other three are optional equality filters (omitted = match anything). Returns only non-expired claims, newest-first:
+Lookup by the design-note §2 key `(repo, git_tree, kind, command_hash, toolchain)`. `repo` and `git_tree` are required; the other three are optional equality filters (omitted = match anything). Returns only non-expired claims, newest-first, plus the **active** single-flight leases (design note §4) — expired leases read as misses and are never listed:
+
+> **Exposure note:** `GET /v1/claims` is unauthenticated and lists active pending leases, including in-flight `run_id`/`run_url` identifiers. Treat it as an information-disclosure surface for in-progress CI runs: deploy behind trusted infrastructure (network policy / reverse-proxy auth) or gate it if the service is reachable beyond trusted infra.
 
 ```json
 {
   "claims": [ { "payloadType": "...", "payload": "<base64>", "signatures": [ ... ] } ],
-  "pending": []
+  "pending": [ { "id": 1, "repo": "...", "git_tree": "...", "kind": "test-pass", "command_hash": "sha256:...", "toolchain": "...", "status": "pending", "run_id": "50522735003", "run_url": "https://...", "created_at": "...", "lease_expires_at": "..." } ]
 }
 ```
 
-`pending` carries in-flight single-flight lease states (design note §4) and is wired but empty until the OIDC notary's `POST /v1/claims/pending` lands.
+### `POST /v1/claims` (notary mode, preferred)
+
+`Authorization: Bearer <github-oidc-jwt>`; the body is a bare `ClaimPayload` (no envelope). The server:
+
+1. Verifies the JWT against the configured JWKS (RS256, `iss`, `aud`, expiry) and enforces the operator allowlist of `repository`, `job_workflow_ref`, `ref`, and `event_name` — invalid tokens get **401**, non-allowlisted workflows get **403** (both logged with the token identity and failing rule). JWKS fetches are cached and rate-limited (at most one fetch attempt per 30s, including failures); a refresh failure serves already-cached keys stale rather than failing verification closed.
+2. **Binds the payload to the verified identity** before sealing: `subject.repo`, `issuer.workflow_ref`, and `issuer.run_id` must match the token (missing fields are filled from it; mismatches are rejected with **403**), and `issuer.run_url` is derived from the token when omitted. The allowlist therefore constrains not just *who* signs but *what* is asserted — an allowlisted workflow cannot mint claims naming another repository or run.
+3. Countersigns the payload into a DSSE envelope with the notary's Ed25519 key (`TESTPROOF_SIGNING_KEY`), which **never leaves the notary** — only its public half is published at `/.well-known/test-proof-keys.json`.
+4. Persists the claim and transitions any matching live `pending` lease to `verified`, responding:
+
+```json
+{ "id": 1, "envelope": { "payloadType": "...", "payload": "<base64>", "signatures": [ ... ] }, "lease_status": "verified" }
+```
+
+(`lease_status` is omitted when no matching pending lease existed; `id` is omitted on the failed-submission response, so clients can key on `id > 0` for stored claims.) If `claim.exit_code != 0` the run is **not** stored as a verified claim: the matching pending lease transitions to `failed` and the server responds `200` with `{"lease_status": "failed"}`. With no signing key configured, notary requests get **501**.
+
+### `POST /v1/claims/pending` (single-flight lease, design note §4)
+
+`Authorization: Bearer <github-oidc-jwt>` (same allowlist — untrusted PR code can never park fake locks). Body:
+
+```json
+{
+  "repo": "wrossmorrow/github-agent-runner",
+  "git_tree": "9f3c2a...",
+  "kind": "test-pass",
+  "command_hash": "sha256:...",
+  "toolchain": "go1.26.0/linux-amd64",
+  "run_url": "https://github.com/owner/repo/actions/runs/123"
+}
+```
+
+`repo`, `git_tree`, `kind`, and `command_hash` are required; `toolchain` and `run_url` are optional. `repo` must match the token's `repository` claim (mismatches get **403**). Registers or refreshes a lease for the key with `state: pending` and `lease_expires_at` (default `TESTPROOF_LEASE_TTL`, 10m): a second live acquire for the same key is an idempotent refresh returning the same lease. Acquisition is atomic (partial unique index on live pending leases), so concurrent first-acquires of the same key can never create duplicate pending rows. Response:
+
+```json
+{ "id": 1, "status": "pending", "run_url": "https://...", "lease_expires_at": "2026-12-20T15:20:00Z" }
+```
+
+Notary-mode `POST /v1/claims` then transitions the matching lease to `verified` (or `failed` when `exit_code != 0`); expired leases read as misses in `GET /v1/claims`.
 
 ### `POST /v1/claims` (pre-signed mode)
 
@@ -42,11 +91,9 @@ Body is a **complete DSSE envelope** (`payloadType: application/vnd.agentrunner.
 { "id": 1, "envelope": { "payloadType": "...", "payload": "<base64>", "signatures": [ ... ] } }
 ```
 
-(Notary mode — `Authorization: Bearer <github-oidc-jwt>` with the server countersigning — is a follow-up.)
-
 ### `GET /.well-known/test-proof-keys.json`
 
-Publishes the configured `keyid → base64(raw-ed25519-pubkey)` set for offline verification:
+Publishes the configured `keyid → base64(raw-ed25519-pubkey)` set — including the notary's public key when notary mode is enabled — for offline verification:
 
 ```json
 { "keys": { "ed25519:<hex>": "<base64-pubkey>" } }
@@ -82,7 +129,7 @@ Publishes the configured `keyid → base64(raw-ed25519-pubkey)` set for offline 
 
 ## Trust model (design note §3, invariant 4)
 
-**Storage is untrusted; verification is cryptographic.** This service stores DSSE envelopes verbatim — it does not re-verify or sanitize stored rows on read. Every consumer (`testproof verify`, reviewers, MCP `check_claim`) must verify the envelope signature against pinned public keys (fetchable from `/.well-known/test-proof-keys.json`) before trusting a claim; a tampered row fails verification and falls back to running the suite. The service likewise verifies signatures on pre-signed writes against its configured trusted keys, but a compromised operator with write access to the database can still substitute rows — signature verification on the consumer side is the only real control.
+**Storage is untrusted; verification is cryptographic.** This service stores DSSE envelopes verbatim — it does not re-verify or sanitize stored rows on read. Every consumer (`testproof verify`, reviewers, MCP `check_claim`) must verify the envelope signature against pinned public keys (fetchable from `/.well-known/test-proof-keys.json`) before trusting a claim; a tampered row fails verification and falls back to running the suite. The service likewise verifies signatures on pre-signed writes against its configured trusted keys, but a compromised operator with write access to the database can still substitute rows — signature verification on the consumer side is the only real control. In notary mode only allowlisted, agent-free GitHub Actions workflows can mint claims: the notary verifies the job's OIDC JWT (GitHub JWKS + operator allowlist) and countersigns with an Ed25519 key that never leaves the notary, so no static private key or `id-token: write` grant ever lives in a runner.
 
 ---
 
