@@ -2,7 +2,47 @@
 
 Optional reference **verifiable test-proof claims service** implementing the service side of `docs/notes/test-proofs.md` (issues #456/#457): a standalone Go binary (`test-proofd`) with a SQLite-backed DSSE claim store, GitHub OIDC notary write path, single-flight pending leases, and the `v1/claims` read + pre-signed-write HTTP contract, so identical code trees (`git_tree`) are verified once and reused instead of re-running the suite 3–4x per PR.
 
-It lives in its own Go module (`addons/test-proof/go.mod`) so its dependencies never touch the core pure-Go `agentrunner` module — and it is **CGO-free** (`CGO_ENABLED=0`/pure-Go, like [`addons/egress-sink`](../egress-sink/README.md)): the store uses the pure-Go [`modernc.org/sqlite`](https://modernc.org/sqlite) driver (not `mattn/go-sqlite3`), so builds need no C toolchain and the image is a trivial `gcr.io/distroless/static-debian12:nonroot`. Postgres is explicitly deferred (design note §5). Build locally with `just containerize-test-proof tag=<tag>`; the `testproof` CLI, Helm chart, and image-pipeline wiring are follow-ups.
+It lives in its own Go module (`addons/test-proof/go.mod`) so its dependencies never touch the core pure-Go `agentrunner` module — and it is **CGO-free** (`CGO_ENABLED=0`/pure-Go, like [`addons/egress-sink`](../egress-sink/README.md)): the store uses the pure-Go [`modernc.org/sqlite`](https://modernc.org/sqlite) driver (not `mattn/go-sqlite3`), so builds need no C toolchain and the image is a trivial `gcr.io/distroless/static-debian12:nonroot`. Postgres is explicitly deferred (design note §5). Build locally with `just containerize-test-proof tag=<tag>`; the `testproof` CLI ships in the same module (`addons/test-proof/cmd/testproof`, documented below), while the Helm chart and image-pipeline wiring for the CLI are follow-ups.
+
+---
+
+## `testproof` CLI
+
+`addons/test-proof/cmd/testproof` is the design-note §5–§6 CLI that CI jobs call to consume (and mint) proofs. It shares the `internal/claims` contract with the service.
+
+### `testproof verify --tree <sha> --kind <kind> --cmd <command>`
+
+Gates the expensive verification step. Computes `command_hash = sha256:<hex(sha256(cmd))>`, fetches candidate claims from `GET /v1/claims`, and **verifies every DSSE envelope cryptographically** against the trusted-key set published at `GET /.well-known/test-proof-keys.json` before trusting it (design note §3 invariant 4); a full hit also requires lookup-key equality (including `--toolchain`, §7.3) and a non-expired `expires_at`.
+
+| Flag | Env fallback | Description |
+| :--- | :--- | :--- |
+| `--tree` | — | git tree SHA (`git rev-parse HEAD^{tree}`), required |
+| `--kind` | — | claim kind (e.g. `test-pass`), required |
+| `--cmd` | — | verification command; hashed into `command_hash`, required |
+| `--repo` | `$GITHUB_REPOSITORY` | repository |
+| `--toolchain` | — | toolchain fingerprint (§7.3); must match exactly |
+| `--wait` | — | poll while a lease is `pending` until it flips to `verified` (hit) or `failed`/expired (miss); default `0` = no waiting |
+| `--json` | — | print a machine-readable `{"result": "hit"|"miss", ...}` object to stdout |
+| `--server` | `$TESTPROOF_SERVER` | v1/claims service URL |
+| `--backend` | — | `http` (v1); `github` parses but returns a clear "not implemented" error (Sigstore backend is a separate follow-up, §7.8) |
+
+**Exit-code contract (fail-open, §3.5):** exit **0** only on a verified, signature-valid, non-expired hit (skip the suite); exit **1** on any miss — store unreachable, store error, invalid signature, expired TTL, `pending` timeout, or `TESTPROOF_BYPASS=1` — with the reason printed to **stderr**. Only `egress: blocked` claims (§7.4) count as hits; `egress: allowed` claims never skip CI.
+
+| Env var | Description |
+| :--- | :--- |
+| `TESTPROOF_BYPASS=1` | Force a clean miss (fresh run) regardless of store state (§7.5 override) |
+
+### `testproof attest --tree <sha> --kind <kind> --cmd <command>`
+
+Mints the claim: assembles a `ClaimPayload` from flags plus GitHub Actions env (`$GITHUB_REPOSITORY`, `$GITHUB_SHA`, `$GITHUB_RUN_ID`, `$GITHUB_WORKFLOW_REF`, a `$GITHUB_RUN_ID`-based `run_url`) and POSTs it to the notary endpoint (`POST /v1/claims`) with the ambient OIDC bearer token — exchanged from `$ACTIONS_ID_TOKEN_REQUEST_URL`/`$ACTIONS_ID_TOKEN_REQUEST_TOKEN` per the GitHub Actions contract (`--audience`, default `sts.amazonaws.com`; `--token` for local runs) — and prints the returned envelope + id. Optional flags: `--egress blocked|allowed` (default `blocked`), `--exit-code N` (a non-zero exit code is recorded by the server as a `failed` lease transition, never a claim), `--summary-json '{"passed":…,"failed":…,"skipped":…,"duration_ms":…}'`, `--toolchain`.
+
+> **§3.1/§3.2 rules — read before wiring `attest`:** the **file writer never attests**. Only independent, agent-free CI jobs (`needs: [test]`, `if: success()`, `id-token: write`, executing **zero PR code**) may run `testproof attest`, and a job that executes PR code must **never** be granted `id-token: write` — its test code could read `$ACTIONS_ID_TOKEN_REQUEST_TOKEN` and mint fake claims. See the workflow sketch in `docs/notes/test-proofs.md` §6.
+
+### `testproof pending --tree <sha> [--kind <kind>]`
+
+Prints the active single-flight leases (§4) for a tree — `state`, `run_url`, `lease_expires_at` — from `GET /v1/claims` (`--repo` defaults to `$GITHUB_REPOSITORY`; `--json` prints the raw lease list). Exit 0 on success (empty list included), 1 on store error.
+
+All subcommands share `--backend` and `--server` (env `TESTPROOF_SERVER`); `--backend github` parses but reports a clear not-implemented error in v1.
 
 ---
 
