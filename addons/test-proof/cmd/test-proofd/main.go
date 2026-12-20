@@ -2,7 +2,8 @@
 // (docs/notes/test-proofs.md): a SQLite-backed DSSE claim store exposing the
 // v1/claims read contract, the GitHub OIDC notary write path (POST
 // /v1/claims + POST /v1/claims/pending single-flight leases), the pre-signed
-// DSSE write path, the trusted-key well-known endpoint, and /healthz.
+// DSSE write path, the read-only MCP surface on /mcp (design note §5), the
+// trusted-key well-known endpoint, and /healthz.
 package main
 
 import (
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/wrossmorrow/github-agent-runner/addons/test-proof/internal/httpapi"
+	"github.com/wrossmorrow/github-agent-runner/addons/test-proof/internal/mcp"
 	"github.com/wrossmorrow/github-agent-runner/addons/test-proof/internal/oidc"
 	"github.com/wrossmorrow/github-agent-runner/addons/test-proof/internal/store"
 )
@@ -40,6 +42,7 @@ func main() {
 		eventSpec      = flag.String("oidc-events", os.Getenv("TESTPROOF_OIDC_EVENTS"), "Comma-separated event_name allowlist (e.g. workflow_dispatch)")
 		allowAny       = flag.Bool("oidc-allow-any", envBool("TESTPROOF_OIDC_ALLOW_ANY", false), "Allow any GitHub Actions workflow (any repository) to attest via notary mode. The notary refuses to start with an empty allowlist unless this is set explicitly")
 		leaseTTLFlag   = flag.String("lease-ttl", envOr("TESTPROOF_LEASE_TTL", store.DefaultLeaseTTL.String()), "Default single-flight pending-lease TTL")
+		mcpTokenFile   = flag.String("mcp-auth-token-file", os.Getenv("TESTPROOF_MCP_AUTH_TOKEN_FILE"), "Path to a credential file whose bearer token authenticates the read-only MCP surface on /mcp. Unset disables /mcp entirely (fail closed); the file is re-read per request so a rotated projected Secret takes effect without a restart")
 	)
 	flag.Parse()
 
@@ -126,6 +129,38 @@ func main() {
 	}
 	defer func() { _ = st.Close() }()
 
+	// The HTTP API is built first so the MCP surface can verify stored
+	// envelopes against the full published key set (trusted ∪ notary).
+	api := httpapi.NewServer(httpapi.Options{
+		Store:       st,
+		TrustedKeys: trusted,
+		Notary:      notary,
+		LeaseTTL:    leaseTTL,
+		Logger:      logger,
+	})
+
+	// Read-only MCP surface (design note §5): strictly two read tools
+	// over the GET /v1/claims store read path, behind bearer-token auth
+	// mirroring addons/mcp-gateway's MCP servers. Disabled (route not
+	// registered) unless a token file is configured — the surface never
+	// serves unauthenticated requests.
+	var mcpHandler http.Handler
+	mcpEnabled := false
+	if tokenFile := strings.TrimSpace(*mcpTokenFile); tokenFile != "" {
+		mcpSrv, err := mcp.NewServer(mcp.Options{
+			Store:         st,
+			Lookup:        api.LookupPublished,
+			Authenticator: mcp.NewFileTokenAuthenticator(tokenFile),
+			Logger:        logger,
+		})
+		if err != nil {
+			logger.Error("invalid MCP configuration", slog.Any("error", err))
+			os.Exit(1)
+		}
+		mcpHandler = mcpSrv.Handler()
+		mcpEnabled = true
+	}
+
 	srv := &http.Server{
 		Addr: *httpAddr,
 		Handler: httpapi.NewServer(httpapi.Options{
@@ -133,6 +168,7 @@ func main() {
 			TrustedKeys: trusted,
 			Notary:      notary,
 			LeaseTTL:    leaseTTL,
+			MCP:         mcpHandler,
 			Logger:      logger,
 		}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -152,7 +188,8 @@ func main() {
 			slog.Duration("claim_ttl", claimTTL),
 			slog.Duration("lease_ttl", leaseTTL),
 			slog.Int("trusted_keys", len(trusted)),
-			slog.Bool("notary_enabled", notary != nil))
+			slog.Bool("notary_enabled", notary != nil),
+			slog.Bool("mcp_enabled", mcpEnabled))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
