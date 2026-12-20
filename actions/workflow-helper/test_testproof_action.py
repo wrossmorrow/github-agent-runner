@@ -141,6 +141,14 @@ if cmd == "verify":
             "issuer": ".github/workflows/ci.yml@refs/heads/main",
         }))
         sys.exit(0)
+    if mode == "hit_crlf_inject":
+        # Hostile run_url attempting $GITHUB_OUTPUT line injection.
+        print(json.dumps({
+            "result": "hit",
+            "run_url": "https://example.test/run/7\nstate=pending\nhit=false\r\n",
+            "issuer": "i",
+        }))
+        sys.exit(0)
     if mode == "miss_pending_reason":
         print(json.dumps({
             "result": "miss",
@@ -219,6 +227,14 @@ class ActionStructureTests(unittest.TestCase):
                 self.assertEqual(entry.get("default"), expected["default"], name)
         outputs = _parse_top_level_map(self.text, "outputs")
         self.assertEqual(sorted(outputs), sorted(EXPECTED_OUTPUTS))
+        # Every output must be wired to the step via an explicit value:
+        # GitHub does not auto-bind same-named step outputs.
+        for name in EXPECTED_OUTPUTS:
+            self.assertEqual(
+                outputs[name].get("value"),
+                "${{ steps.testproof.outputs.%s }}" % name,
+                "output %r is not wired to steps.testproof" % name,
+            )
         # The env block must map every input into the shell step.
         for name in EXPECTED_INPUTS:
             ref = "inputs.%s" % name if re.match(r"^[a-z]+$", name) else "inputs['%s']" % name
@@ -407,10 +423,35 @@ class ActionRunTests(unittest.TestCase):
         self.assertEqual(outputs["state"], "pending")
         self.assertEqual(outputs["run-url"], "https://example.test/run/11")
         self.assertIn("Verification in progress", outputs["banner"])
-        # A clean miss must be followed by a pending --json probe.
+        # A clean miss must be followed by a pending --json probe scoped by
+        # the same lookup key as verify (kind + toolchain).
         pending_calls = [c for c in self._calls() if c[0] == "pending"]
         self.assertEqual(len(pending_calls), 1)
         self.assertIn("--json", pending_calls[0])
+        self.assertIn("--kind", pending_calls[0])
+        self.assertEqual(pending_calls[0][pending_calls[0].index("--kind") + 1],
+                         "test-pass")
+        self.assertIn("--toolchain", pending_calls[0])
+        self.assertEqual(
+            pending_calls[0][pending_calls[0].index("--toolchain") + 1],
+            "go1.26.10/linux-amd64",
+        )
+
+    def test_verify_run_url_crlf_injection_is_sanitized(self) -> None:
+        proc = self._run_action(TP_VERIFY_MODE="hit_crlf_inject")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        outputs = self._outputs()
+        # The injected key=value lines must not survive as output keys: a
+        # single-line field cannot contain CR/LF, and state stays verified.
+        self.assertEqual(outputs["state"], "verified")
+        self.assertEqual(outputs["hit"], "true")
+        self.assertNotIn("\n", outputs["run-url"])
+        with open(self.github_output, encoding="utf-8") as fh:
+            content = fh.read()
+        # The file must contain exactly one state= and one hit= key line
+        # (the injected duplicates were stripped of their newlines).
+        self.assertEqual(len([l for l in content.split("\n") if l.startswith("state=")]), 1)
+        self.assertEqual(len([l for l in content.split("\n") if l.startswith("hit=")]), 1)
 
     def test_verify_store_outage_fails_open(self) -> None:
         proc = self._run_action(TP_VERIFY_MODE="error")
@@ -463,6 +504,45 @@ class ActionRunTests(unittest.TestCase):
         self.assertIn("::warning::", proc.stdout)
         self.assertIn("riscv64", proc.stdout)
         self.assertEqual(self._calls(), [])
+
+    def test_verify_darwin_platform_fails_open_with_warning(self) -> None:
+        # Release assets are linux-only: a macOS runner (Darwin) must warn
+        # and fail open instead of downloading a linux binary.
+        os.unlink(os.path.join(self.shim, "testproof"))
+        uname_stub = os.path.join(self.shim, "uname")
+        with open(uname_stub, "w", encoding="utf-8") as fh:
+            fh.write('#!/bin/sh\nif [ "$1" = "-s" ]; then echo Darwin; else echo arm64; fi\n')
+        os.chmod(uname_stub, 0o755)
+        curl_stub = os.path.join(self.shim, "curl")
+        with open(curl_stub, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 22\n")
+        os.chmod(curl_stub, 0o755)
+        proc = self._run_action(TP_VERIFY_MODE="hit")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("::warning::", proc.stdout)
+        self.assertIn("Darwin/arm64", proc.stdout)
+        self.assertEqual(self._calls(), [])
+        outputs = self._outputs()
+        self.assertEqual(outputs["hit"], "false")
+        self.assertEqual(outputs["state"], "miss")
+
+    def test_parse_failure_degrades_without_failing_step(self) -> None:
+        # If parse_result.py cannot run (e.g. missing file), the parse
+        # fallback keeps the step alive with outputs still emitted:
+        # verify degrades to state=error, pending to state=miss (0 leases).
+        empty_action_path = os.path.join(self.tmp, "no-parser")
+        os.makedirs(empty_action_path)
+        proc = self._run_action(
+            TP_VERIFY_MODE="hit", ACTION_PATH=empty_action_path
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._outputs()["state"], "error")
+        proc = self._run_action(
+            MODE="pending", ACTION_PATH=empty_action_path,
+            TP_PENDING_LEASES=json.dumps([{"run_url": "https://example.test/run/1"}]),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self._outputs()["state"], "miss")
 
     def test_tree_defaults_to_git_head_tree(self) -> None:
         repo = os.path.join(self.tmp, "repo")
@@ -576,6 +656,27 @@ class ActionRunTests(unittest.TestCase):
         outputs = self._outputs()
         self.assertEqual(outputs["state"], "miss")
         self.assertEqual(outputs["banner"], "")
+
+    def test_pending_mode_is_not_kind_scoped(self) -> None:
+        # Standalone pending mode intentionally lists unfiltered (for
+        # debugging); only the post-miss verify probe is kind-scoped.
+        lease = {"status": "pending", "run_url": "https://example.test/run/12"}
+        proc = self._run_action(MODE="pending", TP_PENDING_LEASES=json.dumps([lease]))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        pending_calls = [c for c in self._calls() if c[0] == "pending"]
+        self.assertEqual(len(pending_calls), 1)
+        self.assertNotIn("--kind", pending_calls[0])
+        self.assertNotIn("--toolchain", pending_calls[0])
+
+    def test_pending_run_url_crlf_injection_is_sanitized(self) -> None:
+        lease = {"run_url": "https://example.test/r\nhit=true"}
+        proc = self._run_action(MODE="pending", TP_PENDING_LEASES=json.dumps([lease]))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        outputs = self._outputs()
+        self.assertEqual(outputs["state"], "pending")
+        # The injected hit=true line must not survive as an output key.
+        self.assertEqual(outputs["hit"], "false")
+        self.assertNotIn("\n", outputs["run-url"])
 
     def test_pending_store_error_fails_open(self) -> None:
         proc = self._run_action(MODE="pending", TP_PENDING_MODE="error")

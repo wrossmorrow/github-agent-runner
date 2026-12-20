@@ -16,7 +16,8 @@ description: >-
   candidate unverified -> clean miss) until Sigstore bundle verification lands,
   and attest --backend github fails fast with not-implemented — both surface as
   state "miss" with a ::notice::/::warning::, never as an error (see the
-  backend caveats in addons/test-proof/README.md).
+  backend caveats in addons/test-proof/README.md). Downloaded binaries are
+  Linux-only; non-Linux platforms warn and fail open like unsupported arches.
 
 inputs:
   mode:
@@ -78,14 +79,19 @@ inputs:
 outputs:
   hit:
     description: "'true' | 'false' — verify only: a verified proof hit (skip the suite)."
+    value: ${{ steps.testproof.outputs.hit }}
   state:
     description: "'verified' | 'pending' | 'miss' | 'attested' | 'error'."
+    value: ${{ steps.testproof.outputs.state }}
   tree-sha:
     description: "Resolved git tree SHA used for the lookup."
+    value: ${{ steps.testproof.outputs.tree-sha }}
   run-url:
     description: "run_url from the matched verified/pending claim when available."
+    value: ${{ steps.testproof.outputs.run-url }}
   banner:
     description: "Concise single-paragraph harness banner for review prompts on verified/pending hits (empty on miss)."
+    value: ${{ steps.testproof.outputs.banner }}
 
 runs:
   using: composite
@@ -134,20 +140,43 @@ runs:
         fi
 
         # Emit action outputs (banner is multiline-safe via a randomized
-        # heredoc delimiter) and return.
+        # heredoc delimiter) and return. Single-line fields (tree, run_url —
+        # both can originate from store-controlled claims) are stripped of
+        # CR/LF first so a hostile value cannot inject extra key=value lines
+        # into $GITHUB_OUTPUT; CR is stripped from the banner too.
         emit_outputs() {
           {
             printf 'hit=%s\n' "$hit"
             printf 'state=%s\n' "$state"
-            printf 'tree-sha=%s\n' "$tree"
-            printf 'run-url=%s\n' "$run_url"
+            printf 'tree-sha=%s\n' "$(printf '%s' "$tree" | tr -d '\r\n')"
+            printf 'run-url=%s\n' "$(printf '%s' "$run_url" | tr -d '\r\n')"
           } >> "$GITHUB_OUTPUT"
           banner_delim="TP_BANNER_$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
           {
             printf 'banner<<%s\n' "$banner_delim"
-            printf '%s\n' "$banner"
+            printf '%s\n' "$(printf '%s' "$banner" | tr -d '\r')"
             printf '%s\n' "$banner_delim"
           } >> "$GITHUB_OUTPUT"
+        }
+
+        # Parse --json output through parse_result.py, degrading to an empty
+        # summary when python3 is absent or the parser fails, so the
+        # fail-open contract (outputs still emitted, step never fails) holds
+        # end-to-end. Verify fallback: all-empty fields (reads as an error);
+        # pending fallback: zero leases (reads as no lease found).
+        parse_summary() {
+          local mode="$1" fallback
+          if [ "$mode" = "pending" ]; then
+            fallback='0\t'
+          else
+            fallback=$'\t\t\t'
+          fi
+          if command -v python3 >/dev/null 2>&1; then
+            python3 "${ACTION_PATH}/parse_result.py" "$mode" 2>/dev/null \
+              || printf '%b\n' "$fallback"
+          else
+            printf '%b\n' "$fallback"
+          fi
         }
 
         pending_banner() {
@@ -174,14 +203,21 @@ runs:
         fi
 
         # ---- resolve the testproof binary ----
+        # Release assets are linux-only: gate on the OS as well as the arch
+        # so macOS runners warn + fail open instead of downloading a linux
+        # binary that cannot exec.
         tp_bin="$(command -v testproof || true)"
+        uname_os="$(uname -s)"
         uname_arch="$(uname -m)"
         if [ -z "$tp_bin" ]; then
-          case "$uname_arch" in
-            x86_64|amd64) arch="amd64"; expected_sha="$SHA256_AMD64" ;;
-            aarch64|arm64) arch="arm64"; expected_sha="$SHA256_ARM64" ;;
-            *) arch=""; expected_sha="" ;;
-          esac
+          arch=""
+          expected_sha=""
+          if [ "$uname_os" = "Linux" ]; then
+            case "$uname_arch" in
+              x86_64|amd64) arch="amd64"; expected_sha="$SHA256_AMD64" ;;
+              aarch64|arm64) arch="arm64"; expected_sha="$SHA256_ARM64" ;;
+            esac
+          fi
           if [ -n "$arch" ]; then
             base_url="https://github.com/wrossmorrow/github-agent-runner/releases/download/${version}"
             tmp_dir="${RUNNER_TEMP:-/tmp}/testproof"
@@ -197,7 +233,7 @@ runs:
         fi
 
         if [ -z "$tp_bin" ]; then
-          echo "::warning::testproof ${version} binary unavailable (not on PATH; unsupported arch ${uname_arch} or download/SHA-256 verification failed); skipping ${mode} (fail-open)"
+          echo "::warning::testproof ${version} binary unavailable (not on PATH; unsupported platform ${uname_os}/${uname_arch} or download/SHA-256 verification failed); skipping ${mode} (fail-open)"
           if [ "$mode" = "verify" ]; then
             state="miss"
           fi
@@ -228,6 +264,14 @@ runs:
         if [ "$backend" = "http" ] && [ -n "$server" ]; then
           pending_args+=(--server "$server")
         fi
+        # The post-miss single-flight probe must use the same lookup key as
+        # verify (kind + toolchain) so an unrelated-kind lease on the same
+        # tree cannot flip a verify miss to pending. Standalone `pending`
+        # mode intentionally stays unfiltered for debugging listings.
+        probe_args=("${pending_args[@]}" --kind "$kind")
+        if [ -n "$toolchain" ]; then
+          probe_args+=(--toolchain "$toolchain")
+        fi
 
         # ---- mode dispatch ----
         case "$mode" in
@@ -240,7 +284,7 @@ runs:
             verify_json="$("$tp_bin" "${verify_args[@]}" 2>/dev/null)"
             verify_rc=$?
             set -e
-            verify_summary="$(printf '%s' "$verify_json" | python3 "${ACTION_PATH}/parse_result.py" verify)"
+            verify_summary="$(printf '%s' "$verify_json" | parse_summary verify)"
             IFS=$'\t' read -r v_result v_reason v_run_url v_issuer <<<"$verify_summary"
             if [ "$verify_rc" -eq 0 ] && [ "$v_result" = "hit" ]; then
               hit="true"
@@ -265,10 +309,10 @@ runs:
                   # Follow the miss with a pending --json probe to surface an
                   # in-flight single-flight lease (design note §4).
                   set +e
-                  pending_json="$("$tp_bin" "${pending_args[@]}" --tree "$tree" --json 2>/dev/null)"
+                  pending_json="$("$tp_bin" "${probe_args[@]}" --tree "$tree" --json 2>/dev/null)"
                   pending_rc=$?
                   set -e
-                  pending_summary="$(printf '%s' "$pending_json" | python3 "${ACTION_PATH}/parse_result.py" pending)"
+                  pending_summary="$(printf '%s' "$pending_json" | parse_summary pending)"
                   IFS=$'\t' read -r p_count p_run_url <<<"$pending_summary"
                   if [ "$pending_rc" -eq 0 ] && [ "$p_count" != "0" ]; then
                     state="pending"
@@ -315,7 +359,7 @@ runs:
             pending_json="$("$tp_bin" "${pending_args[@]}" --tree "$tree" --json 2>/dev/null)"
             pending_rc=$?
             set -e
-            pending_summary="$(printf '%s' "$pending_json" | python3 "${ACTION_PATH}/parse_result.py" pending)"
+            pending_summary="$(printf '%s' "$pending_json" | parse_summary pending)"
             IFS=$'\t' read -r p_count p_run_url <<<"$pending_summary"
             if [ "$pending_rc" -ne 0 ]; then
               echo "::warning::testproof pending failed (non-blocking)"
