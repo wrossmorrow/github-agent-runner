@@ -14,12 +14,18 @@ import (
 	"github.com/wrossmorrow/github-agent-runner/addons/test-proof/internal/store"
 )
 
+// fixtureNow is the clock the test store is pinned to: it sits inside every
+// fixture payload's validity window (10 minutes before the sample IssuedAt),
+// so expiry-sensitive assertions never depend on the wall clock.
+var fixtureNow = time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+
 func newStore(t *testing.T, ttl time.Duration) *store.Store {
 	t.Helper()
 	st, err := store.Open("", ttl) // in-memory
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
+	st.SetNow(func() time.Time { return fixtureNow })
 	t.Cleanup(func() { _ = st.Close() })
 	return st
 }
@@ -217,6 +223,7 @@ func TestGetSkipsAndDeletesUndecodableRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
+	st.SetNow(func() time.Time { return fixtureNow })
 	t.Cleanup(func() { _ = st.Close() })
 
 	ctx := context.Background()

@@ -191,6 +191,7 @@ func (h *harness) oidcToken(mut func(*oidc.Claims)) string {
 // --- shared request helpers ---
 
 func (h *harness) payload() claims.ClaimPayload {
+	issuedAt := time.Now().UTC().Truncate(time.Second)
 	return claims.ClaimPayload{
 		Subject: claims.Subject{
 			Repo:    testRepo,
@@ -207,8 +208,8 @@ func (h *harness) payload() claims.ClaimPayload {
 			Summary:     claims.Summary{Passed: 534, Skipped: 1, DurationMS: 14200},
 		},
 		Issuer:    claims.Issuer{RunID: "50522735003"},
-		IssuedAt:  time.Date(2026, 12, 20, 15, 10, 0, 0, time.UTC),
-		ExpiresAt: time.Date(2027, 12, 21, 15, 10, 0, 0, time.UTC),
+		IssuedAt:  issuedAt,
+		ExpiresAt: issuedAt.Add(24 * time.Hour),
 	}
 }
 

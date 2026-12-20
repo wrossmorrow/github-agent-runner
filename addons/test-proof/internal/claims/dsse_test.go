@@ -15,6 +15,7 @@ import (
 
 func testPayload(t *testing.T) claims.ClaimPayload {
 	t.Helper()
+	issuedAt := time.Now().UTC().Truncate(time.Second)
 	return claims.ClaimPayload{
 		Subject: claims.Subject{
 			Repo:    "wrossmorrow/github-agent-runner",
@@ -35,8 +36,8 @@ func testPayload(t *testing.T) claims.ClaimPayload {
 			RunID:       "50522735003",
 			RunURL:      "https://github.com/wrossmorrow/github-agent-runner/actions/runs/50522735003",
 		},
-		IssuedAt:  time.Date(2026, 12, 20, 15, 10, 0, 0, time.UTC),
-		ExpiresAt: time.Date(2026, 12, 21, 15, 10, 0, 0, time.UTC),
+		IssuedAt:  issuedAt,
+		ExpiresAt: issuedAt.Add(24 * time.Hour),
 	}
 }
 
