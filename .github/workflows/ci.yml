@@ -339,11 +339,12 @@ jobs:
     name: Action smoke test
     needs: changes
     if: needs.changes.outputs.action_smoke == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'wrossmorrow/github-agent-runner' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'gar-ci' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v7
+        if: runner.environment == 'github-hosted'
         with:
           go-version-file: go.mod
           cache: true
@@ -414,16 +415,18 @@ jobs:
     name: Usage Sink checks
     needs: changes
     if: needs.changes.outputs.usage_sink == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'wrossmorrow/github-agent-runner' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'gar-ci' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v7
+        if: runner.environment == 'github-hosted'
         with:
           go-version-file: addons/usage-sink/go.mod
           cache-dependency-path: addons/usage-sink/go.sum
 
       - uses: extractions/setup-just@v4
+        if: runner.environment == 'github-hosted'
 
       - name: Run usage-sink validation suite
         run: just check-usage-sink
@@ -432,16 +435,18 @@ jobs:
     name: Egress Gate checks
     needs: changes
     if: needs.changes.outputs.egress_gate == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'wrossmorrow/github-agent-runner' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'gar-ci' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v7
+        if: runner.environment == 'github-hosted'
         with:
           go-version-file: addons/egress-gate/go.mod
           cache: false
 
       - uses: extractions/setup-just@v4
+        if: runner.environment == 'github-hosted'
 
       - name: Run egress-gate validation suite
         run: just check-egress-gate
@@ -450,16 +455,18 @@ jobs:
     name: Egress Sink checks
     needs: changes
     if: needs.changes.outputs.egress_sink == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'wrossmorrow/github-agent-runner' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'gar-ci' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v7
+        if: runner.environment == 'github-hosted'
         with:
           go-version-file: addons/egress-sink/go.mod
           cache-dependency-path: addons/egress-sink/go.sum
 
       - uses: extractions/setup-just@v4
+        if: runner.environment == 'github-hosted'
 
       - name: Run egress-sink validation suite
         run: just check-egress-sink
@@ -468,16 +475,18 @@ jobs:
     name: Egress Proctor checks
     needs: changes
     if: needs.changes.outputs.egress_proctor == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'wrossmorrow/github-agent-runner' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'gar-ci' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v7
+        if: runner.environment == 'github-hosted'
         with:
           go-version-file: addons/egress-proctor/go.mod
           cache-dependency-path: addons/egress-proctor/go.sum
 
       - uses: extractions/setup-just@v4
+        if: runner.environment == 'github-hosted'
 
       - name: Run egress-proctor validation suite
         run: just check-egress-proctor
@@ -486,16 +495,18 @@ jobs:
     name: MCP Gateway checks
     needs: changes
     if: needs.changes.outputs.mcp_gateway == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'wrossmorrow/github-agent-runner' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'gar-ci' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v7
+        if: runner.environment == 'github-hosted'
         with:
           go-version-file: addons/mcp-gateway/go.mod
           cache-dependency-path: addons/mcp-gateway/go.sum
 
       - uses: extractions/setup-just@v4
+        if: runner.environment == 'github-hosted'
 
       - name: Run mcp-gateway validation suite
         run: just check-mcp-gateway
@@ -504,16 +515,18 @@ jobs:
     name: Test Proof checks
     needs: changes
     if: needs.changes.outputs.test_proof == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'wrossmorrow/github-agent-runner' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'gar-ci' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v7
+        if: runner.environment == 'github-hosted'
         with:
           go-version-file: addons/test-proof/go.mod
           cache-dependency-path: addons/test-proof/go.sum
 
       - uses: extractions/setup-just@v4
+        if: runner.environment == 'github-hosted'
 
       - name: Run test-proof validation suite
         run: just check-test-proof
@@ -522,16 +535,18 @@ jobs:
     name: Config Validator MCP checks
     needs: changes
     if: needs.changes.outputs.config_validator == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'wrossmorrow/github-agent-runner' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'gar-ci' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v7
+        if: runner.environment == 'github-hosted'
         with:
           go-version-file: addons/config-validator-mcp/go.mod
           cache-dependency-path: addons/config-validator-mcp/go.sum
 
       - uses: extractions/setup-just@v4
+        if: runner.environment == 'github-hosted'
 
       - name: Run config-validator-mcp validation suite
         run: just check-config-validator
@@ -540,16 +555,18 @@ jobs:
     name: Egresswire checks
     needs: changes
     if: needs.changes.outputs.egresswire == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'wrossmorrow/github-agent-runner' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'gar-ci' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v7
+        if: runner.environment == 'github-hosted'
         with:
           go-version-file: pkg/egresswire/go.mod
           cache-dependency-path: pkg/egresswire/go.sum
 
       - uses: extractions/setup-just@v4
+        if: runner.environment == 'github-hosted'
 
       - name: Run egresswire validation suite
         run: just check-egresswire
