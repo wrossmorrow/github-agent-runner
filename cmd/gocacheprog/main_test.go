@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -180,8 +181,13 @@ func TestLocalOnlyRoundTripAndEmptyBody(t *testing.T) {
 	act2 := fakeHash("action-empty")
 	out2 := fakeHash("")
 
+	// Use an ActionID that is never put in this session for the miss check: pipelining
+	// a get and a put for the same ActionID would race between the get's local AC
+	// read and the put's local AC write (see issue #479). The miss path is
+	// identical regardless of key, so coverage is unchanged.
+	neverPut := fakeHash("action-never-put")
 	in := encodeRequests(t,
-		ProgRequest{ID: 1, Command: "get", ActionID: act1},
+		ProgRequest{ID: 1, Command: "get", ActionID: neverPut},
 		ProgRequest{ID: 2, Command: "put", ActionID: act1, OutputID: out1, BodySize: int64(len(body1))},
 		body1,
 		ProgRequest{ID: 3, Command: "put", ActionID: act2, OutputID: out2, BodySize: 0},
@@ -456,5 +462,95 @@ func TestShortOutputIDRejectedAsMiss(t *testing.T) {
 	}
 	if !byID(t, decodeResponses(t, outM.Bytes()), 1).Miss {
 		t.Fatal("mismatched OutputID vs CASKey in AC record must be rejected as a miss")
+	}
+}
+
+// TestConcurrentDistinctActionPipelining pipelines N put requests on disjoint
+// ActionIDs through a single session (with an active upload-worker pool) and
+// verifies a second session hits every object with the correct OutputID/Size.
+// It deliberately never pipelines a get and a put for the same ActionID in one
+// session; that combination races by design (see issue #479).
+func TestConcurrentDistinctActionPipelining(t *testing.T) {
+	remote := newFakeBazelRemote()
+	client := &http.Client{Transport: remote}
+
+	type entry struct {
+		action []byte
+		body   []byte
+		outID  []byte
+	}
+	entries := make([]entry, 4)
+
+	var putItems []any
+	for i := range entries {
+		e := &entries[i]
+		e.action = fakeHash(fmt.Sprintf("concurrent-action-%d", i))
+		e.body = []byte(fmt.Sprintf("concurrent payload %d", i))
+		e.outID = fakeHash(string(e.body))
+		putItems = append(putItems,
+			ProgRequest{ID: int64(i + 1), Command: "put", ActionID: e.action, OutputID: e.outID, BodySize: int64(len(e.body))},
+			e.body,
+		)
+	}
+	putItems = append(putItems, ProgRequest{ID: 100, Command: "close"})
+
+	cfg := config{
+		endpoint: "http://bazel-remote.infra.svc:8080",
+		dir:      t.TempDir(),
+		timeout:  5 * time.Second,
+		workers:  4,
+	}
+	in := encodeRequests(t, putItems...)
+	var out, errBuf bytes.Buffer
+	if err := runWithClient(context.Background(), cfg, client, in, &out, &errBuf); err != nil {
+		t.Fatalf("writer run: %v", err)
+	}
+	resps := decodeResponses(t, out.Bytes())
+	for i := range entries {
+		r := byID(t, resps, int64(i+1))
+		if r.Err != "" || r.DiskPath == "" {
+			t.Fatalf("unexpected put response for entry %d: %+v", i, r)
+		}
+	}
+
+	// Verify the local CAS file was written for one of the puts.
+	diskBytes, err := os.ReadFile(byID(t, resps, 1).DiskPath)
+	if err != nil || !bytes.Equal(diskBytes, entries[0].body) {
+		t.Fatalf("local CAS file mismatch: err=%v got=%q want=%q", err, diskBytes, entries[0].body)
+	}
+
+	// Second session (fresh local dir) against the same remote: every ActionID
+	// must hit with the correct OutputID and Size.
+	readerCfg := config{
+		endpoint: "http://bazel-remote.infra.svc:8080",
+		dir:      t.TempDir(),
+		readOnly: true,
+		timeout:  5 * time.Second,
+		workers:  4,
+	}
+	var getItems []any
+	for i := range entries {
+		getItems = append(getItems, ProgRequest{ID: int64(i + 1), Command: "get", ActionID: entries[i].action})
+	}
+	getItems = append(getItems, ProgRequest{ID: 200, Command: "close"})
+	in2 := encodeRequests(t, getItems...)
+	var out2 bytes.Buffer
+	if err := runWithClient(context.Background(), readerCfg, client, in2, &out2, &errBuf); err != nil {
+		t.Fatalf("reader run: %v", err)
+	}
+	resps2 := decodeResponses(t, out2.Bytes())
+	for i := range entries {
+		r := byID(t, resps2, int64(i+1))
+		if r.Miss || !bytes.Equal(r.OutputID, entries[i].outID) || r.Size != int64(len(entries[i].body)) {
+			t.Fatalf("expected remote hit for entry %d, got %+v", i, r)
+		}
+	}
+
+	// All 4 puts should have been uploaded to the fake remote (CAS + AC each).
+	remote.mu.Lock()
+	putCount := remote.putCount
+	remote.mu.Unlock()
+	if putCount != 8 {
+		t.Fatalf("expected 8 remote PUTs (4 CAS + 4 AC), got %d", putCount)
 	}
 }
