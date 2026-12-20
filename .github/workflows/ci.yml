@@ -25,6 +25,7 @@ jobs:
       egress_gate: ${{ steps.filter.outputs.egress_gate }}
       egress_proctor: ${{ steps.filter.outputs.egress_proctor }}
       mcp_gateway: ${{ steps.filter.outputs.mcp_gateway }}
+      test_proof: ${{ steps.filter.outputs.test_proof }}
       egress_sink: ${{ steps.filter.outputs.egress_sink }}
       config_validator: ${{ steps.filter.outputs.config_validator }}
       egresswire: ${{ steps.filter.outputs.egresswire }}
@@ -48,6 +49,7 @@ jobs:
           egress_gate=false
           egress_proctor=false
           mcp_gateway=false
+          test_proof=false
           egress_sink=false
           config_validator=false
           egresswire=false
@@ -61,6 +63,7 @@ jobs:
             egress_gate=true
             egress_proctor=true
             mcp_gateway=true
+            test_proof=true
             egress_sink=true
             config_validator=true
             egresswire=true
@@ -88,6 +91,9 @@ jobs:
             if printf '%s\n' "$changed" | grep -Eq '^addons/mcp-gateway/|^justfile$|^\.github/workflows/ci\.yml$'; then
               mcp_gateway=true
             fi
+            if printf '%s\n' "$changed" | grep -Eq '^addons/test-proof/|^justfile$|^\.github/workflows/ci\.yml$'; then
+              test_proof=true
+            fi
             if printf '%s\n' "$changed" | grep -Eq '^addons/egress-sink/|^justfile$|^\.github/workflows/ci\.yml$'; then
               egress_sink=true
             fi
@@ -110,6 +116,7 @@ jobs:
             echo "egress_gate=${egress_gate}"
             echo "egress_proctor=${egress_proctor}"
             echo "mcp_gateway=${mcp_gateway}"
+            echo "test_proof=${test_proof}"
             echo "egress_sink=${egress_sink}"
             echo "config_validator=${config_validator}"
             echo "egresswire=${egresswire}"
@@ -363,6 +370,24 @@ jobs:
       - name: Run mcp-gateway validation suite
         run: just check-mcp-gateway
 
+  test-proof:
+    name: Test Proof checks
+    needs: changes
+    if: needs.changes.outputs.test_proof == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: addons/test-proof/go.mod
+          cache-dependency-path: addons/test-proof/go.sum
+
+      - uses: extractions/setup-just@v4
+
+      - name: Run test-proof validation suite
+        run: just check-test-proof
+
   config-validator-mcp:
     name: Config Validator MCP checks
     needs: changes
@@ -415,7 +440,7 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [changes, go, lint, action-smoke, usage-sink, egress-gate, egress-proctor, mcp-gateway, egress-sink, config-validator-mcp, egresswire, workflow-helper]
+    needs: [changes, go, lint, action-smoke, usage-sink, egress-gate, egress-proctor, mcp-gateway, test-proof, egress-sink, config-validator-mcp, egresswire, workflow-helper]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -429,6 +454,7 @@ jobs:
           EGRESS_GATE_RESULT: ${{ needs.egress-gate.result }}
           EGRESS_PROCTOR_RESULT: ${{ needs.egress-proctor.result }}
           MCP_GATEWAY_RESULT: ${{ needs.mcp-gateway.result }}
+          TEST_PROOF_RESULT: ${{ needs.test-proof.result }}
           EGRESS_SINK_RESULT: ${{ needs.egress-sink.result }}
           CONFIG_VALIDATOR_RESULT: ${{ needs.config-validator-mcp.result }}
           EGRESSWIRE_RESULT: ${{ needs.egresswire.result }}
@@ -445,6 +471,7 @@ jobs:
             "egress-gate:${EGRESS_GATE_RESULT}" \
             "egress-proctor:${EGRESS_PROCTOR_RESULT}" \
             "mcp-gateway:${MCP_GATEWAY_RESULT}" \
+            "test-proof:${TEST_PROOF_RESULT}" \
             "egress-sink:${EGRESS_SINK_RESULT}" \
             "config-validator-mcp:${CONFIG_VALIDATOR_RESULT}" \
             "egresswire:${EGRESSWIRE_RESULT}" \
