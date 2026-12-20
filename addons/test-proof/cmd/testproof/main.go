@@ -123,7 +123,7 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 func runAttest(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("attest", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	tree := fs.String("tree", "", "git tree SHA (default $GITHUB_SHA for local runs)")
+	tree := fs.String("tree", "", "git tree SHA (required; git rev-parse HEAD^{tree})")
 	kind := fs.String("kind", "", "claim kind, e.g. test-pass (required)")
 	cmd := fs.String("cmd", "", "verification command; hashed into command_hash (required)")
 	repo := fs.String("repo", "", "repository (default $GITHUB_REPOSITORY)")
@@ -131,7 +131,7 @@ func runAttest(args []string, stdout, stderr io.Writer) error {
 	egress := fs.String("egress", "blocked", "egress mode of the verified run: blocked or allowed (§7.4)")
 	exitCode := fs.Int("exit-code", 0, "exit code of the verified command")
 	summaryJSON := fs.String("summary-json", "", "JSON object for the claim summary {passed,failed,skipped,duration_ms}")
-	token := fs.String("token", "", "explicit OIDC bearer token for local runs (default: ambient GitHub Actions OIDC)")
+	token := fs.String("token", "", "explicit OIDC bearer token for local runs; visible in /proc/*/cmdline and shell history — prefer $TESTPROOF_TOKEN or the ambient GitHub Actions OIDC")
 	audience := fs.String("audience", "", "OIDC audience for the ambient token exchange (default sts.amazonaws.com)")
 	backendName := fs.String("backend", "http", "proof-store backend: http (v1) or github (not implemented)")
 	server := fs.String("server", "", "v1/claims service URL (default $TESTPROOF_SERVER)")

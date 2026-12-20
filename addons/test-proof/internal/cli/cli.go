@@ -172,8 +172,9 @@ func RunVerify(ctx context.Context, w io.Writer, errW io.Writer, opts VerifyOpti
 			if !payload.ExpiresAt.IsZero() && !payload.ExpiresAt.After(time.Now()) {
 				continue // TTL expired: reads as a miss (§2).
 			}
-			if payload.Claim.Egress != "" && payload.Claim.Egress != "blocked" {
-				// §7.4: only deterministic egress-blocked checks may skip CI.
+			if payload.Claim.Egress != "blocked" {
+				// §7.4: only deterministic egress-blocked checks may skip CI;
+				// a missing or other egress tag never counts as a hit.
 				continue
 			}
 			reason := "verified proof hit"
@@ -260,7 +261,7 @@ func orDash(s string) string {
 type AttestOptions struct {
 	Server      string // --server; defaults to $TESTPROOF_SERVER
 	Repo        string // defaults to $GITHUB_REPOSITORY
-	GitTree     string // --tree; defaults to $GITHUB_SHA (local runs)
+	GitTree     string // --tree, required (git tree SHA; claims are tree-keyed)
 	Kind        string // --kind, required
 	Command     string // --cmd, required
 	Toolchain   string // optional toolchain fingerprint (§7.3)
@@ -281,7 +282,7 @@ type AttestOptions struct {
 func RunAttest(ctx context.Context, w io.Writer, errW io.Writer, opts AttestOptions) int {
 	getenv := envGetter(opts.Getenv)
 	repo := firstNonEmpty(opts.Repo, getenv("GITHUB_REPOSITORY"))
-	gitTree := firstNonEmpty(opts.GitTree, getenv("GITHUB_SHA"))
+	gitTree := strings.TrimSpace(opts.GitTree)
 	commit := getenv("GITHUB_SHA")
 	runID := getenv("GITHUB_RUN_ID")
 	workflowRef := getenv("GITHUB_WORKFLOW_REF")
@@ -298,7 +299,9 @@ func RunAttest(ctx context.Context, w io.Writer, errW io.Writer, opts AttestOpti
 		return fail("repo is required (pass --repo or set $GITHUB_REPOSITORY)")
 	}
 	if gitTree == "" {
-		return fail("--tree is required (or set $GITHUB_SHA)")
+		// Claims are keyed by the tree SHA (git rev-parse HEAD^{tree}); a
+		// commit-SHA fallback would mint claims no tree-keyed verify matches.
+		return fail("--tree is required (git tree SHA from git rev-parse HEAD^{tree})")
 	}
 	if strings.TrimSpace(opts.Kind) == "" {
 		return fail("--kind is required")
@@ -318,7 +321,9 @@ func RunAttest(ctx context.Context, w io.Writer, errW io.Writer, opts AttestOpti
 		}
 	}
 
-	token := strings.TrimSpace(opts.Token)
+	// $TESTPROOF_TOKEN keeps the bearer off argv (/proc/*/cmdline, shell
+	// history) for local runs; --token still wins when both are set.
+	token := firstNonEmpty(opts.Token, getenv("TESTPROOF_TOKEN"))
 	if token == "" {
 		resolved, err := ambientOIDCToken(ctx, getenv, opts.Audience)
 		if err != nil {
@@ -386,7 +391,7 @@ func ambientOIDCToken(ctx context.Context, getenv getenv, audience string) (stri
 	requestURL := strings.TrimSpace(getenv("ACTIONS_ID_TOKEN_REQUEST_URL"))
 	requestToken := strings.TrimSpace(getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
 	if requestURL == "" || requestToken == "" {
-		return "", errors.New("no ambient OIDC token: run inside GitHub Actions with id-token: write, or pass --token for local runs")
+		return "", errors.New("no ambient OIDC token: run inside GitHub Actions with id-token: write, or pass --token / set $TESTPROOF_TOKEN for local runs")
 	}
 	if strings.TrimSpace(audience) == "" {
 		audience = oidc.DefaultAudience

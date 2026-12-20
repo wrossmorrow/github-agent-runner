@@ -99,7 +99,7 @@ type claimOpts struct {
 }
 
 func defaultClaimOpts() claimOpts {
-	return claimOpts{repo: testRepo, tree: testTree, kind: testKind, cmd: testCmd, issuedAt: time.Now().UTC()}
+	return claimOpts{repo: testRepo, tree: testTree, kind: testKind, cmd: testCmd, egress: "blocked", issuedAt: time.Now().UTC()}
 }
 
 func claimPayloadFor(_ ed25519.PrivateKey, o claimOpts) claims.ClaimPayload {
@@ -184,7 +184,7 @@ func TestRunVerifyHitJSON(t *testing.T) {
 	svc := newFakeService(t, true)
 	runURL := "https://github.com/wrossmorrow/github-agent-runner/actions/runs/42"
 	svc.putClaim(t, claimOpts{
-		repo: testRepo, tree: testTree, kind: testKind, cmd: testCmd, runURL: runURL,
+		repo: testRepo, tree: testTree, kind: testKind, cmd: testCmd, egress: "blocked", runURL: runURL,
 		issuedAt: time.Now().UTC(),
 	})
 
@@ -259,6 +259,21 @@ func TestRunVerifyEgressAllowedDoesNotHit(t *testing.T) {
 	code := cli.RunVerify(context.Background(), &stdout, &stderr, verifyOpts(svc, nil))
 	if code != cli.ExitMiss {
 		t.Fatalf("egress=allowed claim must not be a hit, got exit %d", code)
+	}
+}
+
+func TestRunVerifyEgressEmptyDoesNotHit(t *testing.T) {
+	// §7.4: a hand-crafted or pre-signed payload that omits the egress tag
+	// must not count as a hit — only an explicit egress: "blocked" does.
+	svc := newFakeService(t, true)
+	o := defaultClaimOpts()
+	o.egress = ""
+	svc.putClaim(t, o)
+
+	var stdout, stderr bytes.Buffer
+	code := cli.RunVerify(context.Background(), &stdout, &stderr, verifyOpts(svc, nil))
+	if code != cli.ExitMiss {
+		t.Fatalf("claim with empty egress must not be a hit, got exit %d", code)
 	}
 }
 
@@ -629,6 +644,77 @@ func TestRunAttestNoTokenFails(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "OIDC") {
 		t.Fatalf("stderr missing OIDC guidance: %q", stderr.String())
+	}
+}
+
+func TestRunAttestTreeRequiredNoCommitFallback(t *testing.T) {
+	// Claims are keyed by the git tree SHA; attest must fail rather than
+	// silently fall back to $GITHUB_SHA (a commit-SHA-keyed claim would
+	// never match a tree-keyed verify).
+	notary := newFakeNotary(t, &recordedAttest{status: http.StatusCreated, result: cli.AttestResult{ID: 1}})
+	var stdout, stderr bytes.Buffer
+	opts := attestOpts(t, notary.URL, map[string]string{"GITHUB_REPOSITORY": testRepo, "GITHUB_SHA": "44ef213abcdef"}, func(o *cli.AttestOptions) {
+		o.Kind = testKind
+		o.Command = testCmd
+		o.Token = "tok"
+	})
+	if code := cli.RunAttest(context.Background(), &stdout, &stderr, opts); code == 0 {
+		t.Fatal("attest without --tree must fail even when $GITHUB_SHA is set")
+	}
+	if !strings.Contains(stderr.String(), "--tree is required") {
+		t.Fatalf("stderr missing required-arg reason: %q", stderr.String())
+	}
+}
+
+func TestRunAttestTokenFromEnv(t *testing.T) {
+	// $TESTPROOF_TOKEN keeps the bearer off argv for local runs.
+	var capturedAuthz string
+	notary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedAuthz = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(cli.AttestResult{ID: 1})
+	}))
+	t.Cleanup(notary.Close)
+
+	var stdout, stderr bytes.Buffer
+	opts := attestOpts(t, notary.URL, map[string]string{"TESTPROOF_TOKEN": "env-token"}, func(o *cli.AttestOptions) {
+		o.Repo = testRepo
+		o.GitTree = testTree
+		o.Kind = testKind
+		o.Command = testCmd
+	})
+	if code := cli.RunAttest(context.Background(), &stdout, &stderr, opts); code != 0 {
+		t.Fatalf("attest failed: %s", stderr.String())
+	}
+	if capturedAuthz != "Bearer env-token" {
+		t.Fatalf("Authorization = %q, want env-provided token", capturedAuthz)
+	}
+}
+
+func TestRunAttestExplicitTokenBeatsEnv(t *testing.T) {
+	var capturedAuthz string
+	notary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedAuthz = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(cli.AttestResult{ID: 1})
+	}))
+	t.Cleanup(notary.Close)
+
+	var stdout, stderr bytes.Buffer
+	opts := attestOpts(t, notary.URL, map[string]string{"TESTPROOF_TOKEN": "env-token"}, func(o *cli.AttestOptions) {
+		o.Repo = testRepo
+		o.GitTree = testTree
+		o.Kind = testKind
+		o.Command = testCmd
+		o.Token = "flag-token"
+	})
+	if code := cli.RunAttest(context.Background(), &stdout, &stderr, opts); code != 0 {
+		t.Fatalf("attest failed: %s", stderr.String())
+	}
+	if capturedAuthz != "Bearer flag-token" {
+		t.Fatalf("Authorization = %q, want --token to win over $TESTPROOF_TOKEN", capturedAuthz)
 	}
 }
 
