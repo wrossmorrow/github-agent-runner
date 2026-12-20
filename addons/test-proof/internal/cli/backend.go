@@ -4,11 +4,12 @@
 // claim through the notary's OIDC write path from an agent-free CI job, and
 // `testproof pending` inspects in-flight single-flight leases.
 //
-// The backends are pluggable (§7.8): only the `http` backend (any service
-// implementing the v1/claims contract) is implemented in v1; the `github`
-// (Sigstore/Check-Runs) backend parses but reports a clear not-implemented
-// error. Verify is fail-open (§3.5): any store outage, unreachable server, or
-// invalid signature is a clean miss, never a CI blocker.
+// The backends are pluggable (§7.8): the `http` backend (any service
+// implementing the v1/claims contract) and the `github` backend (Sigstore
+// attestations + Check Runs, see github.go) are implemented; both plug into
+// the same Backend/Attester abstractions. Verify is fail-open (§3.5): any
+// store outage, unreachable server, or invalid signature is a clean miss,
+// never a CI blocker.
 package cli
 
 import (
@@ -94,11 +95,14 @@ type KeyRing interface {
 
 // AttestResult is the decoded POST /v1/claims response. ID is 0 when the
 // submission was recorded as a failed-lease transition instead of a stored
-// claim (exit_code != 0 submissions).
+// claim (exit_code != 0 submissions). SubjectDigest is set only by backends
+// that mint attestations keyed by a subject digest (the github backend) — it
+// is not part of the http notary response.
 type AttestResult struct {
-	ID          int64            `json:"id,omitempty"`
-	Envelope    *claims.Envelope `json:"envelope,omitempty"`
-	LeaseStatus string           `json:"lease_status,omitempty"`
+	ID            int64            `json:"id,omitempty"`
+	Envelope      *claims.Envelope `json:"envelope,omitempty"`
+	LeaseStatus   string           `json:"lease_status,omitempty"`
+	SubjectDigest string           `json:"-"`
 }
 
 // Attester is a Backend that can submit claims through the notary write path.

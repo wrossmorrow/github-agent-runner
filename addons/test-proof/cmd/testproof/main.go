@@ -56,24 +56,34 @@ Subcommands:
   pending  List active single-flight pending leases for a tree
 
 Common flags:
-  --backend string   proof-store backend: "http" (default) or "github" (not implemented yet)
-  --server string    v1/claims service URL (default $TESTPROOF_SERVER)
+  --backend string   proof-store backend: "http" (default) or "github" (Sigstore attestations + Check Runs)
+  --server string    v1/claims service URL (http backend only; default $TESTPROOF_SERVER)
 
 Run "testproof <subcommand> -h" for subcommand flags.
 `)
 }
 
 // resolveBackend builds the pluggable backend (§7.8). The "github"
-// (Sigstore/Check-Runs) backend parses but is an explicit follow-up.
-func resolveBackend(name, serverURL string) (cli.Backend, error) {
+// (Sigstore attestations + Check Runs) backend reads the ambient GitHub
+// Actions environment ($GITHUB_TOKEN/$GH_TOKEN, $GITHUB_API_URL,
+// $GITHUB_SHA); repo is the already-resolved owner/name lookup key.
+func resolveBackend(name, serverURL, repo string) (cli.Backend, error) {
 	switch strings.TrimSpace(name) {
 	case "", "http":
 		return cli.NewHTTPBackend(serverURL, nil)
 	case "github":
-		return nil, errors.New(`backend "github" is not implemented yet (Sigstore/Fulcio + Check Runs is a separate follow-up issue); use --backend http`)
+		return cli.NewGitHubBackendFromEnv(repo, os.Getenv)
 	default:
 		return nil, fmt.Errorf("unknown backend %q (want \"http\" or \"github\")", name)
 	}
+}
+
+// resolvedRepo returns the repo lookup key: the flag value or $GITHUB_REPOSITORY.
+func resolvedRepo(flagVal string) string {
+	if v := strings.TrimSpace(flagVal); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv("GITHUB_REPOSITORY"))
 }
 
 func envServer(flagVal string) string {
@@ -92,8 +102,8 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	repo := fs.String("repo", "", "repository (default $GITHUB_REPOSITORY)")
 	toolchain := fs.String("toolchain", "", "toolchain fingerprint (§7.3), part of the lookup key")
 	wait := fs.Duration("wait", 0, "poll while a lease is pending, up to this duration (e.g. 3m); 0 = no waiting")
-	backendName := fs.String("backend", "http", "proof-store backend: http (v1) or github (not implemented)")
-	server := fs.String("server", "", "v1/claims service URL (default $TESTPROOF_SERVER)")
+	backendName := fs.String("backend", "http", "proof-store backend: http (v1) or github (Sigstore attestations + Check Runs)")
+	server := fs.String("server", "", "v1/claims service URL (http backend; default $TESTPROOF_SERVER)")
 	jsonOut := fs.Bool("json", false, "print a machine-readable result to stdout")
 	if err := fs.Parse(args); err != nil {
 		// Fail open (§3.5): a verify usage error is a clean miss, exit 1.
@@ -101,7 +111,7 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 		os.Exit(cli.ExitMiss)
 	}
 	serverURL := envServer(*server)
-	backend, err := resolveBackend(*backendName, serverURL)
+	backend, err := resolveBackend(*backendName, serverURL, resolvedRepo(*repo))
 	if err != nil {
 		fmt.Fprintf(stderr, "testproof: %v (fail open, running tests)\n", err)
 		os.Exit(cli.ExitMiss)
@@ -133,13 +143,13 @@ func runAttest(args []string, stdout, stderr io.Writer) error {
 	summaryJSON := fs.String("summary-json", "", "JSON object for the claim summary {passed,failed,skipped,duration_ms}")
 	token := fs.String("token", "", "explicit OIDC bearer token for local runs; visible in /proc/*/cmdline and shell history — prefer $TESTPROOF_TOKEN or the ambient GitHub Actions OIDC")
 	audience := fs.String("audience", "", "OIDC audience for the ambient token exchange (default sts.amazonaws.com)")
-	backendName := fs.String("backend", "http", "proof-store backend: http (v1) or github (not implemented)")
-	server := fs.String("server", "", "v1/claims service URL (default $TESTPROOF_SERVER)")
+	backendName := fs.String("backend", "http", "proof-store backend: http (v1) or github (Sigstore attestations + Check Runs)")
+	server := fs.String("server", "", "v1/claims service URL (http backend; default $TESTPROOF_SERVER)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	serverURL := envServer(*server)
-	backend, err := resolveBackend(*backendName, serverURL)
+	backend, err := resolveBackend(*backendName, serverURL, resolvedRepo(*repo))
 	if err != nil {
 		return err
 	}
@@ -172,13 +182,13 @@ func runPending(args []string, stdout, stderr io.Writer) error {
 	repo := fs.String("repo", "", "repository (default $GITHUB_REPOSITORY)")
 	toolchain := fs.String("toolchain", "", "optional toolchain fingerprint filter")
 	jsonOut := fs.Bool("json", false, "print the lease list as JSON")
-	backendName := fs.String("backend", "http", "proof-store backend: http (v1) or github (not implemented)")
-	server := fs.String("server", "", "v1/claims service URL (default $TESTPROOF_SERVER)")
+	backendName := fs.String("backend", "http", "proof-store backend: http (v1) or github (Sigstore attestations + Check Runs)")
+	server := fs.String("server", "", "v1/claims service URL (http backend; default $TESTPROOF_SERVER)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	serverURL := envServer(*server)
-	backend, err := resolveBackend(*backendName, serverURL)
+	backend, err := resolveBackend(*backendName, serverURL, resolvedRepo(*repo))
 	if err != nil {
 		return err
 	}
