@@ -192,9 +192,18 @@ spec:
         {{- with .Values.mcp.existingSecret }}
         # /mcp bearer-token Secret (opt-in; unset leaves the /mcp route
         # unregistered). Secret volumes re-project on updates, which pairs
-        # with the binary's per-request re-read for rotation.
+        # with the binary's per-request re-read for rotation. The kubelet
+        # writes Secret files root:root; fsGroup: 65532 group-owns them, so
+        # defaultMode 0440 (group read only) is what lets the nonroot 65532
+        # container open the token — with 0400 every read EACCESes and /mcp
+        # fails closed 503 forever (see charts/config-validator-mcp).
+        # items scope the projection to the bearer key alone, matching the
+        # config-validator-mcp least-privilege pattern.
         - name: mcp-auth
           secret:
             secretName: {{ . }}
-            defaultMode: 0400
+            items:
+              - key: {{ $.Values.mcp.existingSecretKey }}
+                path: {{ $.Values.mcp.existingSecretKey }}
+            defaultMode: 0440
         {{- end }}

@@ -56,7 +56,10 @@ wires it through a Secret reference only, mirroring `trustedKeys` /
 `signingKey`:
 
 - `mcp.existingSecret` (+ `existingSecretKey`, default `token`) mounts the
-  Secret read-only at `/var/run/test-proof/mcp` (`defaultMode: 0400`) and
+  Secret read-only at `/var/run/test-proof/mcp` (`defaultMode: 0440` — group
+  read only, paired with `fsGroup: 65532`; 0400 would EACCES the nonroot
+  container and fail `/mcp` closed). Only the `existingSecretKey` is
+  projected (`items`-scoped, least privilege) and the chart
   sets `TESTPROOF_MCP_AUTH_TOKEN_FILE=/var/run/test-proof/mcp/<key>` as a
   plain env value — never the token itself.
   `kubectl -n <ns> create secret generic test-proof-mcp --from-literal=token='<bearer-token>'`

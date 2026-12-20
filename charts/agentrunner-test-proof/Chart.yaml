@@ -20,7 +20,7 @@ description: >-
   :443 egress for GitHub JWKS only when OIDC notary mode (oidc.enabled) is on.
 type: application
 # Chart version. Bump on every chart change.
-version: 0.1.0
+version: 0.2.0
 keywords:
   - test-proofs
   - dsse

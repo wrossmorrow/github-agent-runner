@@ -616,13 +616,18 @@ func TestRenderMCP(t *testing.T) {
 		t.Errorf("TESTPROOF_MCP_AUTH_TOKEN_FILE must be a plain path value, not valueFrom, got %v", e)
 	}
 
-	// A read-only Secret volume mounted at /var/run/test-proof/mcp.
+	// A read-only Secret volume mounted at /var/run/test-proof/mcp, scoped
+	// to the bearer key and mode 0440: the kubelet writes Secret files
+	// root:root, and the pod's fsGroup: 65532 group-owns them, so 0440
+	// (group read) is what lets the nonroot 65532 container open the token —
+	// 0400 alone would EACCES and /mcp would fail closed forever.
 	podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 	var secretName string
+	var sec map[string]any
 	for _, vol := range podSpec["volumes"].([]any) {
 		v := vol.(map[string]any)
 		if v["name"] == "mcp-auth" {
-			sec, _ := v["secret"].(map[string]any)
+			sec, _ = v["secret"].(map[string]any)
 			if sec == nil {
 				t.Fatalf("mcp-auth volume must be a secret volume, got %v", v)
 			}
@@ -631,6 +636,16 @@ func TestRenderMCP(t *testing.T) {
 	}
 	if secretName != "test-proof-mcp" {
 		t.Errorf("mcp-auth volume secretName = %q, want test-proof-mcp", secretName)
+	}
+	if sec["defaultMode"] != float64(288) { // 0440
+		t.Errorf("mcp-auth volume defaultMode = %v, want 0440 (288) paired with fsGroup 65532", sec["defaultMode"])
+	}
+	items, _ := sec["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("mcp-auth volume must project exactly one item (least privilege), got %v", sec["items"])
+	}
+	if it, _ := items[0].(map[string]any); it["key"] != "token" || it["path"] != "token" {
+		t.Errorf("mcp-auth items[0] = %v, want key/token path/token", it)
 	}
 	var mounted bool
 	for _, m := range c["volumeMounts"].([]any) {
@@ -656,6 +671,18 @@ func TestRenderMCP(t *testing.T) {
 	c = containerOf(t, docs["Deployment/agentrunner-test-proof"])
 	if got := toString(envMap(c)["TESTPROOF_MCP_AUTH_TOKEN_FILE"]["value"]); got != "/var/run/test-proof/mcp/bearer" {
 		t.Errorf("TESTPROOF_MCP_AUTH_TOKEN_FILE = %q, want /var/run/test-proof/mcp/bearer", got)
+	}
+	// The items-scoped projection follows the custom key on both key and path.
+	for _, vol := range docs["Deployment/agentrunner-test-proof"]["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["volumes"].([]any) {
+		v := vol.(map[string]any)
+		if v["name"] != "mcp-auth" {
+			continue
+		}
+		items, _ := v["secret"].(map[string]any)["items"].([]any)
+		it, _ := items[0].(map[string]any)
+		if it["key"] != "bearer" || it["path"] != "bearer" {
+			t.Errorf("mcp-auth items[0] = %v, want key/bearer path/bearer", it)
+		}
 	}
 }
 
