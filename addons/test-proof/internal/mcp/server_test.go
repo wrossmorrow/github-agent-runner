@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -526,6 +528,113 @@ func TestListVerifiedClaimsReturnsClaimsAndPendingLeases(t *testing.T) {
 	if len(claimList) != 1 || len(pending) != 0 {
 		t.Fatalf("kind filter: claims=%d pending=%d, want 1/0: %v", len(claimList), len(pending), result)
 	}
+}
+
+// TestListVerifiedClaimsFailedExitCodeState asserts list_verified_claims
+// and check_claim agree on state semantics: a signature-valid stored
+// claim attesting a non-zero exit code surfaces with state "failed" in
+// the listing, never "verified".
+func TestListVerifiedClaimsFailedExitCodeState(t *testing.T) {
+	h := newHarness(t)
+	now := time.Now().UTC()
+	h.seedClaim(t, "just golangci", mcp.HashCommand("just golangci"), "go1.26", "lint", 1, now)
+	h.seedClaim(t, "just check", mcp.HashCommand("just check"), "go1.26", "test-pass", 0, now)
+
+	result, rpcErr := h.callTool("list_verified_claims", map[string]any{
+		"repo": testRepo, "git_tree": testTree,
+	})
+	if rpcErr != nil {
+		t.Fatalf("list_verified_claims error: %+v", rpcErr.Error)
+	}
+	claimList, _ := result["claims"].([]any)
+	if len(claimList) != 2 {
+		t.Fatalf("claims = %d, want 2: %v", len(claimList), result)
+	}
+	wantStates := map[string]string{
+		"just golangci": "failed",
+		"just check":    "verified",
+	}
+	for _, c := range claimList {
+		cm, ok := c.(map[string]any)
+		if !ok {
+			t.Fatalf("claim is not an object: %v", c)
+		}
+		cmd, _ := cm["command"].(string)
+		want, ok := wantStates[cmd]
+		if !ok {
+			t.Fatalf("unexpected claim %q in list: %v", cmd, result)
+		}
+		if cm["state"] != want {
+			t.Errorf("list state for %q = %v, want %q (exit_code=%v)", cmd, cm["state"], want, cm["exit_code"])
+		}
+	}
+
+	// check_claim on the same failed row must return the same state.
+	result, rpcErr = h.callTool("check_claim", map[string]any{
+		"repo": testRepo, "git_tree": testTree, "command": "just golangci",
+	})
+	if rpcErr != nil {
+		t.Fatalf("check_claim error: %+v", rpcErr.Error)
+	}
+	if got := result["state"]; got != "failed" {
+		t.Fatalf("check_claim state = %v, want failed", got)
+	}
+	if claim, ok := result["claim"].(map[string]any); ok && claim["state"] != "failed" {
+		t.Errorf("claim.state = %v, want failed (list and check must agree)", claim["state"])
+	}
+}
+
+// TestUnavailableAuthenticatorLogsWarn asserts the authenticator-outage
+// (503) path is logged before returning, so an operator debugging a
+// sudden run of MCP 503s has a signal in the service logs.
+func TestUnavailableAuthenticatorLogsWarn(t *testing.T) {
+	var logBuf bytes.Buffer
+	srv, err := mcp.NewServer(mcp.Options{
+		Store:         mustOpenStore(t),
+		Lookup:        func(string) (ed25519.PublicKey, bool) { return nil, false },
+		Authenticator: unavailableAuthenticator{},
+		Logger:        slog.New(slog.NewTextHandler(&logBuf, nil)),
+	})
+	if err != nil {
+		t.Fatalf("new mcp server: %v", err)
+	}
+	hs := httptest.NewServer(srv.Handler())
+	defer hs.Close()
+
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	httpReq, err := http.NewRequest(http.MethodPost, hs.URL+"/mcp", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer some-token")
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+	if got := logBuf.String(); !strings.Contains(got, "authenticator unavailable") {
+		t.Errorf("503 path must log the authenticator outage, got logs: %q", got)
+	}
+}
+
+type unavailableAuthenticator struct{}
+
+func (unavailableAuthenticator) Authenticate(context.Context, string) (mcp.Caller, error) {
+	return mcp.Caller{}, fmt.Errorf("token file unreadable: %w", mcp.ErrUnavailable)
+}
+
+func mustOpenStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open("", store.DefaultTTL)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
 }
 
 // TestListVerifiedClaimsRequiresRepoAndTree covers argument validation.

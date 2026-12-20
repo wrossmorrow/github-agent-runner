@@ -166,6 +166,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	caller, err := s.auth.Authenticate(r.Context(), token)
 	if err != nil {
 		if errors.Is(err, ErrUnavailable) {
+			// Operators debugging a sudden run of MCP 503s need a signal
+			// from the service logs: log the authenticator outage before
+			// returning to the client.
+			s.log.Warn("mcp authenticator unavailable", slog.Any("error", err))
 			http.Error(w, "authenticator unavailable", http.StatusServiceUnavailable)
 			return
 		}

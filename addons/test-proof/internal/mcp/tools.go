@@ -44,7 +44,8 @@ func toolDefs() []toolDef {
 			Description: "List verified test-proof claims and active pending leases for a " +
 				"(repo, git_tree) key (docs/notes/test-proofs.md §5). Read-only: stored " +
 				"DSSE envelopes are signature- and TTL-verified before being returned; " +
-				"tampered or untrusted rows are dropped, never surfaced. v1 accepts git_tree " +
+				"tampered or untrusted rows are dropped, never surfaced. Claims attesting a " +
+				"non-zero exit code surface with state \"failed\" (never \"verified\"). v1 accepts git_tree " +
 				"only — pr_number → tree resolution is deferred (pass the tree SHAs you " +
 				"already have from checkout).",
 			InputSchema: json.RawMessage(`{
@@ -64,7 +65,10 @@ func toolDefs() []toolDef {
 				"(repo, git_tree) tree: returns state \"verified\" (a signature-verified claim), " +
 				"\"pending\" (an active single-flight lease, design note §4), \"failed\", or " +
 				"\"miss\". Read-only. `command` matches the claim command, an explicit command " +
-				"hash, or the canonical sha256 command hash (see HashCommand).",
+				"hash, or the canonical sha256 command hash (see HashCommand). Known limitation: the failed-lease " +
+				"scan is bounded to the newest 50 failed leases for the (repo, git_tree, toolchain) key across all " +
+				"commands, so an older failure buried under >50 newer failures for other commands may report " +
+				"\"miss\" instead of \"failed\" (fails safe — re-run rather than trust a stale red).",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -363,10 +367,19 @@ func (s *Server) verifiedPayload(env claims.Envelope, repo, gitTree string, now 
 	return payload, true
 }
 
+// summarizeClaim renders one stored claim payload as a §5 entry. The
+// state is derived from the attested exit code so both read tools agree
+// on its meaning: a signature-valid claim attesting a non-zero exit
+// code is a failed run, never "verified" (check_claim resolves its
+// result state independently, so this stays consistent there too).
 func summarizeClaim(payload claims.ClaimPayload) claimSummary {
 	exitCode := payload.Claim.ExitCode
+	state := store.LeaseVerified
+	if exitCode != 0 {
+		state = store.LeaseFailed
+	}
 	return claimSummary{
-		State:       store.LeaseVerified,
+		State:       state,
 		Kind:        payload.Claim.Kind,
 		Command:     payload.Claim.Command,
 		CommandHash: payload.Claim.CommandHash,
