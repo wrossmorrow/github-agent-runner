@@ -357,10 +357,12 @@ func RunAttest(ctx context.Context, w io.Writer, errW io.Writer, opts AttestOpti
 	payload := claims.ClaimPayload{
 		Subject: claims.Subject{Repo: repo, GitTree: gitTree, Commit: commit},
 		Claim: claims.Claim{
-			Kind:        opts.Kind,
+			// Trim on store so attest→verify matching is symmetric:
+			// RunVerify/RunPending trim their lookup keys.
+			Kind:        strings.TrimSpace(opts.Kind),
 			Command:     opts.Command,
 			CommandHash: CommandHash(opts.Command),
-			Toolchain:   opts.Toolchain,
+			Toolchain:   strings.TrimSpace(opts.Toolchain),
 			Egress:      firstNonEmpty(opts.Egress, "blocked"),
 			ExitCode:    opts.ExitCode,
 			Summary:     summary,

@@ -672,6 +672,32 @@ func TestRunAttestExplicitToken(t *testing.T) {
 	}
 }
 
+func TestRunAttestTrimsKindAndToolchain(t *testing.T) {
+	// RunVerify/RunPending trim their lookup keys, and the notary trims
+	// its query params; attest must trim Kind/Toolchain on store so the
+	// attest→verify round-trip still matches.
+	rec := &recordedAttest{status: http.StatusCreated, result: cli.AttestResult{ID: 7}}
+	notary := newFakeNotary(t, rec)
+	var stdout, stderr bytes.Buffer
+	opts := attestOpts(t, notary.URL, nil, func(o *cli.AttestOptions) {
+		o.Repo = testRepo
+		o.GitTree = testTree
+		o.Kind = " " + testKind + "\t"
+		o.Toolchain = " " + testToolcha + " "
+		o.Command = testCmd
+		o.Token = "tok"
+	})
+	if code := cli.RunAttest(context.Background(), &stdout, &stderr, opts); code != 0 {
+		t.Fatalf("attest failed: %s", stderr.String())
+	}
+	if rec.payload.Claim.Kind != testKind {
+		t.Fatalf("stored kind = %q, want %q", rec.payload.Claim.Kind, testKind)
+	}
+	if rec.payload.Claim.Toolchain != testToolcha {
+		t.Fatalf("stored toolchain = %q, want %q", rec.payload.Claim.Toolchain, testToolcha)
+	}
+}
+
 func TestRunAttestNoTokenFails(t *testing.T) {
 	notary := newFakeNotary(t, &recordedAttest{status: http.StatusCreated, result: cli.AttestResult{ID: 1}})
 	var stdout, stderr bytes.Buffer
