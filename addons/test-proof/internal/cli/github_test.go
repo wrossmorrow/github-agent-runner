@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -162,6 +163,33 @@ func newGitHubTestBackend(t *testing.T, apiURL string) *cli.GitHubBackend {
 	return b
 }
 
+// stubVerifier is a test BundleVerifier: it records every bundle it is
+// asked to verify and returns the scripted error (nil = accept).
+type stubVerifier struct {
+	err  error
+	seen []string
+}
+
+func (v *stubVerifier) VerifyBundle(_ context.Context, bundleB64 string) error {
+	v.seen = append(v.seen, bundleB64)
+	return v.err
+}
+
+// newGitHubVerifiedTestBackend builds a github backend with a scripted
+// BundleVerifier — the only way attestation candidates can become
+// candidates on the verify path (fail closed without a verifier).
+func newGitHubVerifiedTestBackend(t *testing.T, apiURL string, verifier cli.BundleVerifier) *cli.GitHubBackend {
+	t.Helper()
+	b, err := cli.NewGitHubBackend(cli.GitHubOptions{
+		Repo: testRepo, APIURL: apiURL, Token: "read-token", Ref: ghTestRef,
+		BundleVerifier: verifier,
+	})
+	if err != nil {
+		t.Fatalf("new github backend: %v", err)
+	}
+	return b
+}
+
 func githubVerifyOpts(backend *cli.GitHubBackend, mutate func(*cli.VerifyOptions)) cli.VerifyOptions {
 	opts := cli.VerifyOptions{
 		Repo: testRepo, GitTree: testTree, Kind: testKind, Command: testCmd,
@@ -272,7 +300,7 @@ func TestGitHubAttestServer500Fails(t *testing.T) {
 func TestRunVerifyGitHubBackendHit(t *testing.T) {
 	api, srv := newFakeGitHubAPI(t)
 	api.setAttestations(claimPayloadFor(nil, defaultClaimOpts()))
-	backend := newGitHubTestBackend(t, srv.URL)
+	backend := newGitHubVerifiedTestBackend(t, srv.URL, &stubVerifier{})
 
 	var stdout, stderr bytes.Buffer
 	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitHit {
@@ -288,7 +316,7 @@ func TestRunVerifyGitHubBackendCommandHashMismatchIsMiss(t *testing.T) {
 	o := defaultClaimOpts()
 	o.cmd = "some other command"
 	api.setAttestations(claimPayloadFor(nil, o))
-	backend := newGitHubTestBackend(t, srv.URL)
+	backend := newGitHubVerifiedTestBackend(t, srv.URL, &stubVerifier{})
 
 	var stdout, stderr bytes.Buffer
 	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitMiss {
@@ -305,7 +333,7 @@ func TestRunVerifyGitHubBackendExpiredIsMiss(t *testing.T) {
 	o.issuedAt = time.Now().Add(-2 * time.Hour)
 	o.expiresAt = time.Now().Add(-time.Hour)
 	api.setAttestations(claimPayloadFor(nil, o))
-	backend := newGitHubTestBackend(t, srv.URL)
+	backend := newGitHubVerifiedTestBackend(t, srv.URL, &stubVerifier{})
 
 	var stdout, stderr bytes.Buffer
 	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitMiss {
@@ -318,7 +346,7 @@ func TestRunVerifyGitHubBackendEgressAllowedIsMiss(t *testing.T) {
 	o := defaultClaimOpts()
 	o.egress = "allowed"
 	api.setAttestations(claimPayloadFor(nil, o))
-	backend := newGitHubTestBackend(t, srv.URL)
+	backend := newGitHubVerifiedTestBackend(t, srv.URL, &stubVerifier{})
 
 	var stdout, stderr bytes.Buffer
 	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitMiss {
@@ -360,7 +388,7 @@ func TestRunVerifyGitHubBackendUndecodableEntryIsSkipped(t *testing.T) {
 	// skipped (storage is untrusted, §3 invariant 4), reading as a miss.
 	bogusBundle := base64.StdEncoding.EncodeToString([]byte(`{"dsseEnvelope":{"payloadType":"x","payload":"not-json"}}`))
 	api.setAttestItems([]map[string]any{{"bundle": bogusBundle}})
-	backend := newGitHubTestBackend(t, srv.URL)
+	backend := newGitHubVerifiedTestBackend(t, srv.URL, &stubVerifier{})
 
 	var stdout, stderr bytes.Buffer
 	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitMiss {
@@ -411,6 +439,14 @@ func TestRunVerifyGitHubCheckRunInProgressIsPending(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "https://github.example/runs/1") {
 		t.Fatalf("pending listing missing the check-run lease: %q", stdout.String())
+	}
+	// Check-run-derived leases carry no expiry: the zero time must never be
+	// printed as lease_expires_at=0001-01-01T00:00:00Z.
+	if strings.Contains(stdout.String(), "0001-01-01") {
+		t.Fatalf("pending listing must not print a zero lease expiry: %q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "lease_expires_at=-") {
+		t.Fatalf("pending listing missing the no-expiry marker: %q", stdout.String())
 	}
 }
 
@@ -470,7 +506,7 @@ func TestRunVerifyGitHubWaitPollsUntilAttestationAppears(t *testing.T) {
 		}
 		return []map[string]any{{"bundle": good}}
 	}
-	backend := newGitHubTestBackend(t, srv.URL)
+	backend := newGitHubVerifiedTestBackend(t, srv.URL, &stubVerifier{})
 
 	var stdout, stderr bytes.Buffer
 	opts := githubVerifyOpts(backend, func(o *cli.VerifyOptions) { o.Wait = 5 * time.Second })
@@ -483,13 +519,128 @@ func TestRunVerifyGitHubCheckRunsErrorIsFailOpen(t *testing.T) {
 	api, srv := newFakeGitHubAPI(t)
 	api.setAttestations(claimPayloadFor(nil, defaultClaimOpts()))
 	api.checkErr = http.StatusInternalServerError
-	backend := newGitHubTestBackend(t, srv.URL)
+	backend := newGitHubVerifiedTestBackend(t, srv.URL, &stubVerifier{})
 
 	// A failed check-run probe must not discard a successfully fetched
 	// attestation (fail open toward hits).
 	var stdout, stderr bytes.Buffer
 	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitHit {
 		t.Fatalf("attestation must still hit despite a failed check-run probe, got exit %d (stderr: %s)", code, stderr.String())
+	}
+}
+
+// ---------- verification gate (§3 invariant 4) ----------
+
+func TestRunVerifyGitHubFailClosedWithoutVerifier(t *testing.T) {
+	// No BundleVerifier configured: attestation candidates are unverified,
+	// so they are never trusted and verify reads as a clean miss even for a
+	// perfectly well-formed predicate.
+	api, srv := newFakeGitHubAPI(t)
+	api.setAttestations(claimPayloadFor(nil, defaultClaimOpts()))
+	backend := newGitHubTestBackend(t, srv.URL)
+
+	var stdout, stderr bytes.Buffer
+	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitMiss {
+		t.Fatalf("unverified attestation must fail closed to a miss, got exit %d (stderr: %s)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "no verified claim") {
+		t.Fatalf("stderr missing miss reason: %q", stderr.String())
+	}
+}
+
+func TestRunVerifyGitHubVerifierErrorIsMiss(t *testing.T) {
+	// A bundle that fails cryptographic verification is dropped, never
+	// trusted: a well-formed predicate with a rejected bundle must miss.
+	api, srv := newFakeGitHubAPI(t)
+	api.setAttestations(claimPayloadFor(nil, defaultClaimOpts()))
+	backend := newGitHubVerifiedTestBackend(t, srv.URL, &stubVerifier{err: errors.New("bad signature")})
+
+	var stdout, stderr bytes.Buffer
+	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitMiss {
+		t.Fatalf("bundle verification failure must be a miss, got exit %d", code)
+	}
+}
+
+func TestRunVerifyGitHubVerifierReceivesListedBundles(t *testing.T) {
+	// The gate runs per listed bundle: every bundle served by the listing is
+	// passed to the verifier before its predicate can be trusted.
+	api, srv := newFakeGitHubAPI(t)
+	api.setAttestations(claimPayloadFor(nil, defaultClaimOpts()))
+	v := &stubVerifier{}
+	backend := newGitHubVerifiedTestBackend(t, srv.URL, v)
+
+	var stdout, stderr bytes.Buffer
+	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitHit {
+		t.Fatalf("verified attestation must hit, got exit %d (stderr: %s)", code, stderr.String())
+	}
+	if len(v.seen) == 0 {
+		t.Fatal("verifier was never consulted for the listed bundle")
+	}
+}
+
+// ---------- attest TTL ----------
+
+func TestGitHubAttestStampsDefaultTTL(t *testing.T) {
+	api, srv := newFakeGitHubAPI(t)
+	backend := newGitHubTestBackend(t, srv.URL)
+
+	var stdout, stderr bytes.Buffer
+	opts := cli.AttestOptions{
+		Repo: testRepo, GitTree: testTree, Kind: testKind, Command: testCmd,
+		Backend: backend, Token: "oidc-jwt",
+	}
+	if code := cli.RunAttest(context.Background(), &stdout, &stderr, opts); code != 0 {
+		t.Fatalf("attest failed (exit %d): %s", code, stderr.String())
+	}
+
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.posts) != 1 {
+		t.Fatalf("expected 1 attestation POST, got %d", len(api.posts))
+	}
+	raw, err := base64.StdEncoding.DecodeString(api.posts[0].body["predicate"].(string))
+	if err != nil {
+		t.Fatalf("predicate is not valid base64: %v", err)
+	}
+	var got claims.ClaimPayload
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("predicate is not ClaimPayload JSON: %v", err)
+	}
+	// GitHub attestations have no notary-assigned TTL: the backend must
+	// stamp expires_at = issued_at + 24h so the proof cannot live forever.
+	if got.ExpiresAt.IsZero() {
+		t.Fatal("github attestation predicate must carry a stamped expires_at")
+	}
+	if d := got.ExpiresAt.Sub(got.IssuedAt); d != 24*time.Hour {
+		t.Fatalf("stamped TTL = %s, want the 24h default", d)
+	}
+}
+
+func TestGitHubAttestCustomTTL(t *testing.T) {
+	api, srv := newFakeGitHubAPI(t)
+	b, err := cli.NewGitHubBackend(cli.GitHubOptions{
+		Repo: testRepo, APIURL: srv.URL, Token: "read-token", ExpiresIn: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("new github backend: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	opts := cli.AttestOptions{
+		Repo: testRepo, GitTree: testTree, Kind: testKind, Command: testCmd,
+		Backend: b, Token: "oidc-jwt",
+	}
+	if code := cli.RunAttest(context.Background(), &stdout, &stderr, opts); code != 0 {
+		t.Fatalf("attest failed (exit %d): %s", code, stderr.String())
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	raw, _ := base64.StdEncoding.DecodeString(api.posts[0].body["predicate"].(string))
+	var got claims.ClaimPayload
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("predicate is not ClaimPayload JSON: %v", err)
+	}
+	if d := got.ExpiresAt.Sub(got.IssuedAt); d != time.Hour {
+		t.Fatalf("stamped TTL = %s, want the configured 1h", d)
 	}
 }
 
@@ -512,7 +663,7 @@ func TestNewGitHubBackendFromEnv(t *testing.T) {
 		"GITHUB_SHA":     ghTestRef,
 		"GITHUB_API_URL": "https://ghe.example.test/api/v3",
 	}
-	b, err := cli.NewGitHubBackendFromEnv(testRepo, func(k string) string { return env[k] })
+	b, err := cli.NewGitHubBackendFromEnv(testRepo, 0, func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatalf("NewGitHubBackendFromEnv: %v", err)
 	}
@@ -520,7 +671,7 @@ func TestNewGitHubBackendFromEnv(t *testing.T) {
 		t.Fatal("nil backend")
 	}
 	// GH_TOKEN fallback when GITHUB_TOKEN is unset.
-	b2, err := cli.NewGitHubBackendFromEnv(testRepo, func(k string) string {
+	b2, err := cli.NewGitHubBackendFromEnv(testRepo, 0, func(k string) string {
 		if k == "GH_TOKEN" {
 			return "gh-tok"
 		}
@@ -528,5 +679,40 @@ func TestNewGitHubBackendFromEnv(t *testing.T) {
 	})
 	if err != nil || b2 == nil {
 		t.Fatalf("NewGitHubBackendFromEnv (GH_TOKEN fallback): %v", err)
+	}
+}
+
+func TestNewGitHubBackendPlainHTTPWarning(t *testing.T) {
+	// A plain http:// $GITHUB_API_URL on a non-loopback host must print the
+	// same class of warning the http backend prints: attestation listings
+	// and Check Run state ride the unauthenticated channel.
+	var buf bytes.Buffer
+	if _, err := cli.NewGitHubBackendWithWarn(cli.GitHubOptions{
+		Repo: testRepo, APIURL: "http://ghe.example.test/api/v3",
+	}, &buf); err != nil {
+		t.Fatalf("NewGitHubBackendWithWarn: %v", err)
+	}
+	if !strings.Contains(buf.String(), "WARNING") || !strings.Contains(buf.String(), "plain http") {
+		t.Fatalf("non-loopback plain http API URL must warn, got %q", buf.String())
+	}
+
+	// Loopback http (local dev / GHE on localhost) and https are not warned.
+	buf.Reset()
+	if _, err := cli.NewGitHubBackendWithWarn(cli.GitHubOptions{
+		Repo: testRepo, APIURL: "http://127.0.0.1:8080/api/v3",
+	}, &buf); err != nil {
+		t.Fatalf("NewGitHubBackendWithWarn: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("loopback http must not warn, got %q", buf.String())
+	}
+	buf.Reset()
+	if _, err := cli.NewGitHubBackendWithWarn(cli.GitHubOptions{
+		Repo: testRepo, APIURL: "https://api.github.com",
+	}, &buf); err != nil {
+		t.Fatalf("NewGitHubBackendWithWarn: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("https must not warn, got %q", buf.String())
 	}
 }

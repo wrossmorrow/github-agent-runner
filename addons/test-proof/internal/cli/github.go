@@ -40,6 +40,13 @@ const (
 	// test-proof subject can never collide with an artifact digest minted
 	// by some other tool for the same content.
 	subjectNamespace = "agentrunner-testproof:v1:"
+	// defaultGitHubClaimTTL is the default claim lifetime stamped onto
+	// github-backend attestations (§2: a short TTL bounds staleness from
+	// rolling runner images / toolchains). GitHub attestations have no
+	// notary assigning a server-side TTL the way the http backend does, so
+	// the backend stamps expires_at = issued_at + this TTL at mint time
+	// (override with --expires-in / $TESTPROOF_GITHUB_CLAIM_TTL).
+	defaultGitHubClaimTTL = 24 * time.Hour
 )
 
 // SubjectDigest returns the canonical "sha256:<hex>" attestation subject
@@ -73,6 +80,14 @@ type GitHubOptions struct {
 	// CheckFilters restricts Check Runs to those whose name contains one of
 	// these substrings (case-insensitive); empty defaults to ["testproof"].
 	CheckFilters []string
+	// BundleVerifier cryptographically verifies Sigstore bundles before
+	// their predicate payloads are trusted; nil (the default) fails closed
+	// — every attestation candidate is treated as unverified until
+	// verification is implemented (see BundleVerifier).
+	BundleVerifier BundleVerifier
+	// ExpiresIn overrides the github-backend claim TTL stamped onto
+	// expires_at at mint time; values <= 0 use defaultGitHubClaimTTL.
+	ExpiresIn time.Duration
 	// Client is the HTTP client; nil uses a default with per-request timeout.
 	Client *http.Client
 }
@@ -86,10 +101,29 @@ type GitHubBackend struct {
 	ref          string
 	checkFilters []string
 	client       *http.Client
+	// bundleVerifier verifies Sigstore bundles before their predicates are
+	// trusted; nil means no verifier is configured (fail closed).
+	bundleVerifier BundleVerifier
+	// expiresIn is the github-backend claim TTL stamped onto expires_at at
+	// mint time (always > 0).
+	expiresIn time.Duration
 }
 
-// NewGitHubBackend validates options and applies defaults.
+// NewGitHubBackend validates options and applies defaults, writing the
+// plaintext-HTTP security warning (if any) to os.Stderr (see
+// NewGitHubBackendWithWarn).
 func NewGitHubBackend(opts GitHubOptions) (*GitHubBackend, error) {
+	return NewGitHubBackendWithWarn(opts, os.Stderr)
+}
+
+// NewGitHubBackendWithWarn behaves like NewGitHubBackend, writing the
+// plaintext-HTTP warning to warn instead of os.Stderr (a nil warn suppresses
+// it). Attestation listings and Check Run state ride the same unauthenticated
+// channel as $GITHUB_API_URL, so over plain http to a non-loopback host an
+// on-path attacker can forge attestation candidates and arbitrary in-flight
+// Check Run leases and steer verify (§3 invariant 4). Loopback http (local
+// dev, GHE on localhost) is not warned about.
+func NewGitHubBackendWithWarn(opts GitHubOptions, warn io.Writer) (*GitHubBackend, error) {
 	opts.Repo = strings.TrimSpace(opts.Repo)
 	owner, name, ok := strings.Cut(opts.Repo, "/")
 	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
@@ -106,6 +140,9 @@ func NewGitHubBackend(opts GitHubOptions) (*GitHubBackend, error) {
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("GitHub API URL %q must be an absolute http(s) URL", apiURL)
 	}
+	if warn != nil && u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		fmt.Fprintf(warn, "testproof: WARNING: GitHub API URL %q is plain http:// on a non-loopback host: attestation listings and Check Run state ride this same unauthenticated channel, so an on-path attacker can forge attestation candidates and arbitrary in-flight leases and steer verify (§3 invariant 4). Use https:// — plain http is only safe on loopback or a fully trusted network.\n", apiURL)
+	}
 	filters := make([]string, 0, len(opts.CheckFilters))
 	for _, f := range opts.CheckFilters {
 		if s := strings.TrimSpace(f); s != "" {
@@ -118,41 +155,63 @@ func NewGitHubBackend(opts GitHubOptions) (*GitHubBackend, error) {
 	if opts.Client == nil {
 		opts.Client = &http.Client{Timeout: 15 * time.Second}
 	}
+	expiresIn := opts.ExpiresIn
+	if expiresIn <= 0 {
+		expiresIn = defaultGitHubClaimTTL
+	}
 	return &GitHubBackend{
-		baseURL:      strings.TrimRight(apiURL, "/"),
-		owner:        owner,
-		repo:         name,
-		token:        strings.TrimSpace(opts.Token),
-		ref:          strings.TrimSpace(opts.Ref),
-		checkFilters: filters,
-		client:       opts.Client,
+		baseURL:        strings.TrimRight(apiURL, "/"),
+		owner:          owner,
+		repo:           name,
+		token:          strings.TrimSpace(opts.Token),
+		ref:            strings.TrimSpace(opts.Ref),
+		checkFilters:   filters,
+		client:         opts.Client,
+		bundleVerifier: opts.BundleVerifier,
+		expiresIn:      expiresIn,
 	}, nil
 }
 
 // NewGitHubBackendFromEnv builds the github backend from ambient environment
 // variables: repo comes from the caller (already resolved from --repo /
 // $GITHUB_REPOSITORY), and $GITHUB_TOKEN / $GH_TOKEN, $GITHUB_API_URL, and
-// $GITHUB_SHA fill in the rest. A nil getenv uses os.Getenv.
-func NewGitHubBackendFromEnv(repo string, getenv func(string) string) (*GitHubBackend, error) {
+// $GITHUB_SHA fill in the rest. expiresIn overrides the default claim TTL
+// when positive. A nil getenv uses os.Getenv.
+func NewGitHubBackendFromEnv(repo string, expiresIn time.Duration, getenv func(string) string) (*GitHubBackend, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
 	token := firstNonEmpty(getenv("GITHUB_TOKEN"), getenv("GH_TOKEN"))
 	return NewGitHubBackend(GitHubOptions{
-		Repo:   repo,
-		Token:  token,
-		APIURL: getenv("GITHUB_API_URL"),
-		Ref:    getenv("GITHUB_SHA"),
+		Repo:      repo,
+		Token:     token,
+		APIURL:    getenv("GITHUB_API_URL"),
+		Ref:       getenv("GITHUB_SHA"),
+		ExpiresIn: expiresIn,
 	})
 }
 
-// PayloadSource is a Backend whose LookupPayloads candidates are already
-// cryptographically established by the backend itself (§7.8: the github
-// backend's predicates ride inside attestations minted through the
-// authenticated attestations API and verifiable with `gh attestation verify`
-// against GitHub's trusted Sigstore roots). Verify consumes the decoded
-// payloads directly instead of DSSE envelopes checked against a
-// /.well-known key set.
+// BundleVerifier cryptographically verifies a base64 Sigstore bundle returned
+// by the attestations API before its predicate payload is trusted (design
+// note §3 invariant 4 / §7.8): the implementation must validate the DSSE
+// signature, the Fulcio certificate identity/issuer (which workflow/job
+// minted the attestation), and the Rekor tlog entry against GitHub's trusted
+// Sigstore roots. VerifyBundle must return nil only after a real
+// cryptographic check — a no-op verifier would re-open the forgery hole this
+// gate exists to close.
+type BundleVerifier interface {
+	VerifyBundle(ctx context.Context, bundleB64 string) error
+}
+
+// PayloadSource is a Backend whose LookupPayloads returns decoded candidate
+// payloads plus in-flight Check Runs mapped to pending leases (§7.8). The
+// github backend establishes provenance itself: candidates ride inside
+// attestations minted through the authenticated attestations API, and
+// LookupPayloads only returns payloads whose Sigstore bundles passed
+// cryptographic verification by the backend's configured BundleVerifier —
+// with no verifier configured, every candidate is unverified and dropped
+// (fail closed), so exit 0 (skip CI) can never rest on unauthenticated
+// attestations-listing JSON.
 type PayloadSource interface {
 	Backend
 	// LookupPayloads returns decoded candidate payloads for the key plus any
@@ -222,6 +281,18 @@ func (b *GitHubBackend) Attest(ctx context.Context, token string, payload claims
 	if token == "" {
 		return nil, errors.New("attest requires an ambient GitHub Actions OIDC token (id-token: write), $TESTPROOF_TOKEN, or --token")
 	}
+	// GitHub attestations have no notary assigning a server-side TTL the way
+	// the http backend does, so a zero expires_at would keep the proof valid
+	// forever — silently dropping the §2 short-TTL bound on runner-image /
+	// toolchain drift. Stamp issued_at + the configured claim TTL at mint
+	// time so RunVerify's TTL gate can never be bypassed by a zero value.
+	if payload.ExpiresAt.IsZero() {
+		issuedAt := payload.IssuedAt
+		if issuedAt.IsZero() {
+			issuedAt = time.Now().UTC()
+		}
+		payload.ExpiresAt = issuedAt.Add(b.expiresIn)
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal claim payload: %w", err)
@@ -277,9 +348,11 @@ func (b *GitHubBackend) Lookup(ctx context.Context, q Query) (LookupResult, erro
 
 // LookupPayloads implements the PayloadSource contract: candidate payloads
 // are decoded from the attestations minted for the lookup key's subject
-// digest, and in-flight Check Runs map to pending leases.
+// digest — but only after each Sigstore bundle passes cryptographic
+// verification by the configured BundleVerifier (fail closed without one) —
+// and in-flight Check Runs map to pending leases.
 func (b *GitHubBackend) LookupPayloads(ctx context.Context, q Query) ([]claims.ClaimPayload, []PendingLease, error) {
-	payloads, err := b.attestationPayloads(ctx, q.GitTree)
+	payloads, err := b.verifiedAttestationPayloads(ctx, q.GitTree)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -292,12 +365,16 @@ func (b *GitHubBackend) LookupPayloads(ctx context.Context, q Query) ([]claims.C
 	return payloads, pending, nil
 }
 
-// attestationPayloads lists attestations for the subject digest and decodes
-// every well-formed predicate payload. Attestation rows are storage: any
-// entry that does not decode to a valid ClaimPayload is skipped, never
-// trusted (design note §3 invariant 4). A 404 (no attestations yet) is a
-// clean empty result, not an error.
-func (b *GitHubBackend) attestationPayloads(ctx context.Context, gitTree string) ([]claims.ClaimPayload, error) {
+// verifiedAttestationPayloads lists attestations for the subject digest and
+// returns the predicate payloads of every bundle that passes cryptographic
+// verification. Attestation rows are untrusted storage (design note §3
+// invariant 4): an entry is dropped — never trusted — unless its Sigstore
+// bundle verifies via the configured BundleVerifier, and entries carrying no
+// bundle at all are unverifiable. With no verifier configured every
+// candidate is unverified (fail closed), so verify reads as a clean miss
+// until bundle verification lands. A 404 (no attestations yet) is a clean
+// empty result, not an error.
+func (b *GitHubBackend) verifiedAttestationPayloads(ctx context.Context, gitTree string) ([]claims.ClaimPayload, error) {
 	endpoint := b.attestationsEndpoint(gitTree)
 	respBody, status, err := b.do(ctx, http.MethodGet, endpoint, nil, "")
 	if err != nil {
@@ -318,26 +395,36 @@ func (b *GitHubBackend) attestationPayloads(ctx context.Context, gitTree string)
 	}
 	var out []claims.ClaimPayload
 	for _, item := range items {
-		var payloads []claims.ClaimPayload
-		var err error
-		if strings.TrimSpace(item.Bundle) != "" {
-			payloads, err = predicateFromBundle(item.Bundle)
-		} else if strings.TrimSpace(item.Predicate) != "" {
-			var raw []byte
-			raw, err = base64.StdEncoding.DecodeString(item.Predicate)
-			if err == nil {
-				var p claims.ClaimPayload
-				if json.Unmarshal(raw, &p) == nil && p.Validate() == nil {
-					payloads = append(payloads, p)
-				}
-			}
+		bundle := strings.TrimSpace(item.Bundle)
+		if bundle == "" {
+			// Listing rows without a Sigstore bundle carry nothing to verify:
+			// skip, never trust.
+			continue
 		}
+		if err := b.verifyBundle(ctx, bundle); err != nil {
+			continue // unverified bundle: skip, never trust
+		}
+		payloads, err := predicateFromBundle(bundle)
 		if err != nil {
 			continue // undecodable attestation entry: skip, never trust
 		}
 		out = append(out, payloads...)
 	}
 	return out, nil
+}
+
+// verifyBundle cryptographically verifies one Sigstore bundle against the
+// configured BundleVerifier. Full Sigstore verification against GitHub's
+// trusted roots (go-sigstore, or `gh attestation verify` with the expected
+// certificate identity / job_workflow_ref) is not wired in yet, so no
+// production verifier ships with the backend: with none configured every
+// candidate fails closed here rather than being trusted on unauthenticated
+// attestations-listing JSON.
+func (b *GitHubBackend) verifyBundle(ctx context.Context, bundleB64 string) error {
+	if b.bundleVerifier == nil {
+		return errors.New("no Sigstore bundle verifier configured: github-backend attestation candidates are unverified (fail closed) until bundle verification is implemented")
+	}
+	return b.bundleVerifier.VerifyBundle(ctx, bundleB64)
 }
 
 // bundleEnvelope mirrors the DSSE envelope shape carried inside a Sigstore

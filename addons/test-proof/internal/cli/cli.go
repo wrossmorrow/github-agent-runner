@@ -231,11 +231,13 @@ func trustedKeys(ctx context.Context, backend Backend) (map[string]ed25519.Publi
 }
 
 // lookupCandidates fetches the candidate payloads and pending leases for a
-// lookup key. PayloadSource backends (the github backend) establish
-// cryptographic provenance themselves and return decoded payloads directly;
-// every other backend's DSSE envelopes must verify against the published
-// trusted-key set before they can be candidates (design note §3 invariant
-// 4): invalid signatures and untrusted keyids are dropped, never trusted.
+// lookup key. PayloadSource backends (the github backend) return decoded
+// payloads that passed the backend's own cryptographic Sigstore bundle
+// verification — with no BundleVerifier configured the backend drops every
+// candidate (fail closed); every other backend's DSSE envelopes must verify
+// against the published trusted-key set before they can be candidates
+// (design note §3 invariant 4): invalid signatures and untrusted keyids are
+// dropped, never trusted.
 func lookupCandidates(ctx context.Context, backend Backend, q Query) ([]claims.ClaimPayload, []PendingLease, error) {
 	if ps, ok := backend.(PayloadSource); ok {
 		return ps.LookupPayloads(ctx, q)
@@ -550,13 +552,24 @@ func RunPending(ctx context.Context, w io.Writer, errW io.Writer, opts PendingOp
 		return 0
 	}
 	for _, lease := range res.Pending {
-		fmt.Fprintf(w, "%s\tkind=%s\tcommand_hash=%s\ttoolchain=%s\trun_url=%s\tlease_expires_at=%s\n",
-			lease.Status,
-			lease.Kind,
-			lease.CommandHash,
-			orDash(lease.Toolchain),
-			orDash(lease.RunURL),
-			lease.LeaseExpiresAt.UTC().Format(time.RFC3339))
+		// Check-Run-derived leases (github backend §4 mapping) carry no
+		// kind/command_hash and no lease expiry, so zero fields are omitted
+		// instead of printing zero values (lease_expires_at=0001-...).
+		fields := []string{lease.Status}
+		if lease.Kind != "" {
+			fields = append(fields, "kind="+lease.Kind)
+		}
+		if lease.CommandHash != "" {
+			fields = append(fields, "command_hash="+lease.CommandHash)
+		}
+		fields = append(fields, "toolchain="+orDash(lease.Toolchain))
+		fields = append(fields, "run_url="+orDash(lease.RunURL))
+		if lease.LeaseExpiresAt.IsZero() {
+			fields = append(fields, "lease_expires_at=-")
+		} else {
+			fields = append(fields, "lease_expires_at="+lease.LeaseExpiresAt.UTC().Format(time.RFC3339))
+		}
+		fmt.Fprintln(w, strings.Join(fields, "\t"))
 	}
 	return 0
 }
