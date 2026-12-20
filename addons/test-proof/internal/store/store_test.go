@@ -223,6 +223,7 @@ func TestGetSkipsAndDeletesUndecodableRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
+	st.SetNow(func() time.Time { return fixtureNow })
 	t.Cleanup(func() { _ = st.Close() })
 
 	ctx := context.Background()
