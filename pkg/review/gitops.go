@@ -731,14 +731,20 @@ func resolveBaseRef(ctx context.Context, workspace, baseRef string) string {
 // older default-branch commit) with "refusing to allow a GitHub App to create
 // or update workflow ... without `workflows` permission" even when the agent's
 // own commit touches no workflow paths. This replays the single local commit
-// onto the updated origin/<base>, re-validates the rebased diff against the
-// new base (fail closed), and retries the push exactly once.
+// onto the updated base, re-validates the rebased diff against the new base
+// (fail closed), and retries the push exactly once.
 //
 // It is only reached from the plain (non-force) push path of pushBranch, i.e.
 // when a fresh local commit exists; never for clean-worktree --force-with-lease
-// pushes. Fetch/rebase failures abort the rebase best-effort and return an
-// error wrapping the original push rejection; the caller (commitAndPush) then
-// rolls the local commit back so the agent's edits survive in the worktree as
+// pushes. It refuses (fail closed, wrapping the original push rejection) when
+// the bot commit is not the sole commit ahead of the updated base, since
+// replaying only HEAD~1..HEAD would silently drop every other local commit
+// (e.g. a fix-pr checkout carries the PR's commits). The updated base is read
+// from FETCH_HEAD rather than refs/remotes/origin/<base> so the recovery works
+// even under a restricted fetch refspec that does not update the tracking ref.
+// Fetch/rebase failures abort the rebase best-effort and return an error
+// wrapping the original push rejection; the caller (commitAndPush) then rolls
+// the local commit back so the agent's edits survive in the worktree as
 // uncommitted changes for save-dirty-workdir/wip.patch resume capture.
 func (p *GhPoster) rebaseOntoBaseAndRetryPush(ctx context.Context, workspace, token, branch string, req Request, pushErr error) error {
 	// Fail closed: only replay when the new local commit itself touches zero
@@ -766,21 +772,33 @@ func (p *GhPoster) rebaseOntoBaseAndRetryPush(ctx context.Context, workspace, to
 	if _, err := p.runGitRemote(ctx, workspace, token, "fetch", "origin", base); err != nil {
 		return fmt.Errorf("fetching %s after workflow-permission push rejection: %w: %w", upstream, pushErr, err)
 	}
+	// Replay only when the bot commit is the sole commit ahead of the updated
+	// base: `--onto <base> HEAD~1 HEAD` would silently drop every other local
+	// commit (e.g. a fix-pr checkout carries the PR's commits), and the retried
+	// push would be a guaranteed non-fast-forward rejection. Bail out instead so
+	// the commitAndPush rollback preserves the branch and the bot edits.
+	// FETCH_HEAD (not refs/remotes/origin/<base>) is authoritative even when a
+	// restricted fetch refspec skips the tracking ref.
+	if countOut, cerr := runGit(ctx, workspace, "", "rev-list", "--count", "FETCH_HEAD..HEAD"); cerr != nil {
+		return fmt.Errorf("pushing branch %q: %w: %w", branch, pushErr, cerr)
+	} else if ahead, aerr := strconv.Atoi(strings.TrimSpace(string(countOut))); aerr != nil || ahead != 1 {
+		return fmt.Errorf("pushing branch %q: refusing to replay onto %s: %d local commits ahead (want exactly 1): %w", branch, upstream, ahead, pushErr)
+	}
 	// Set the committer identity inline (mirroring the bot commit and
 	// rebaseAndRetryPush) so the rebase succeeds even in workspaces without
 	// git user configuration. Rebase the single local commit onto the updated
-	// base: git rebase --onto origin/<base> HEAD~1 HEAD.
+	// base: git rebase --onto FETCH_HEAD HEAD~1 HEAD.
 	if _, err := runGit(ctx, workspace, "",
 		"-c", "user.name=agentrunner-bot",
 		"-c", "user.email=agentrunner-bot@users.noreply.github.com",
-		"rebase", "--onto", upstream, "HEAD~1", "HEAD"); err != nil {
+		"rebase", "--onto", "FETCH_HEAD", "HEAD~1", "HEAD"); err != nil {
 		// Best-effort cleanup: never leave a rebase in progress.
 		_, _ = runGit(ctx, workspace, "", "rebase", "--abort")
 		return fmt.Errorf("pushing branch %q: replaying onto updated %s conflicted; original push error: %w: %w", branch, upstream, pushErr, err)
 	}
 	// Re-validate the rebased commit's diff against the new base (fail closed):
 	// the rebase must not smuggle CI workflows or CODEOWNERS.
-	rebasedOut, err := runGit(ctx, workspace, "", "diff", "--name-only", upstream+"...HEAD")
+	rebasedOut, err := runGit(ctx, workspace, "", "diff", "--name-only", "FETCH_HEAD...HEAD")
 	if err != nil {
 		return fmt.Errorf("pushing branch %q: %w: %w", branch, pushErr, err)
 	}

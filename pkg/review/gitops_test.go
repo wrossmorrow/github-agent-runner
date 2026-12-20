@@ -1571,6 +1571,88 @@ func TestGhPosterBranchCommitRecoversFromWorkflowPermissionRace(t *testing.T) {
 	}
 }
 
+// TestGhPosterBranchCommitWorkflowPermRefusesMultiCommitReplay verifies that
+// the stale-base workflow-permission recovery refuses to replay when the local
+// branch carries more than just the bot commit ahead of the updated base (the
+// fix-pr flow: HEAD is PR commits + bot commit). A `--onto <base> HEAD~1 HEAD`
+// replay would silently drop every other local commit, so the recovery must
+// bail out; the commitAndPush rollback then rolls back only the bot commit,
+// leaving the PR commits on the branch and the bot edits unstaged in the
+// worktree.
+func TestGhPosterBranchCommitWorkflowPermRefusesMultiCommitReplay(t *testing.T) {
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	branch := "bot/wf-multicomm"
+
+	// Simulate a fix-pr-style checkout: the local branch already carries PR
+	// commits on top of the original main before the bot commit lands.
+	if err := os.WriteFile(filepath.Join(workDir, "pr-feature.go"), []byte("package app\n\nfunc PrFeature() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, workDir, "add", "pr-feature.go")
+	runTestGit(t, workDir, "commit", "-m", "feat: PR feature commit")
+	prSHA := runTestGit(t, workDir, "rev-parse", "HEAD")
+
+	// Advance the default branch on the bare remote with a workflow commit so
+	// the local branch becomes stale-based.
+	second := filepath.Join(filepath.Dir(workDir), "second")
+	mustExec(t, "git", "clone", bareDir, second)
+	runTestGit(t, second, "checkout", "main")
+	wfDir := filepath.Join(second, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wfDir, "foo.yml"), []byte("name: foo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, second, "add", ".github/workflows/foo.yml")
+	runTestGit(t, second, "commit", "-m", "chore: add foo workflow")
+	runTestGit(t, second, "push", "origin", "main")
+
+	marker := installWorkflowPermRejectionHook(t, bareDir)
+
+	// The bot commit becomes the second commit ahead of the updated main.
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Fixed() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: branch,
+		BaseRef:      "main",
+	}, &Result{Verdict: "APPROVE", Title: "fix: add Fixed helper", Summary: "multi-commit branch: refuse replay"})
+	if err == nil || !strings.Contains(err.Error(), "refusing to replay") {
+		t.Fatalf("expected refusing-to-replay error, got %v", err)
+	}
+
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatal("pre-receive hook never rejected the first push; simulation not exercised")
+	}
+	// The bot commit is rolled back, but the branch (and worktree) must still
+	// carry the PR commit: the replay must not have rewritten history.
+	if head := runTestGit(t, workDir, "rev-parse", "HEAD"); head != prSHA {
+		t.Fatalf("HEAD not rolled back to PR tip: %s, want %s", head, prSHA)
+	}
+	if _, statErr := os.Stat(filepath.Join(workDir, "pr-feature.go")); statErr != nil {
+		t.Fatalf("PR commit's file vanished from the worktree (replay dropped commits): %v", statErr)
+	}
+	// The bot edits survive as uncommitted worktree changes.
+	status := runTestGit(t, workDir, "status", "--porcelain")
+	if !strings.Contains(status, "app.go") {
+		t.Fatalf("expected app.go edits preserved for save-dirty-workdir, got:\n%s", status)
+	}
+	// No branch was pushed: recovery refused before retrying.
+	if _, statErr := exec.Command("git", "-C", bareDir, "rev-parse", "--verify", "refs/heads/"+branch).CombinedOutput(); statErr == nil {
+		t.Fatal("bot branch must not exist on the remote after refusing the replay")
+	}
+}
+
 // TestGhPosterBranchCommitWorkflowPermRebaseConflictPreservesWIP verifies that
 // when the stale-base workflow-permission recovery hits a rebase conflict, the
 // rebase is aborted cleanly (no in-progress rebase state), HEAD is rolled back
