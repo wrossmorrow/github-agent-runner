@@ -1,0 +1,22 @@
+{{/*
+ClusterIP Service for the v1/claims API (addons/test-proof README): CI
+consumers and verifiers dial agentrunner-test-proof.<ns>.svc:8080. The
+/healthz endpoint rides the same port; kubelet probes are node-local and
+stay exempt from the NetworkPolicy.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "agentrunner-test-proof.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentrunner-test-proof.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "agentrunner-test-proof.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.httpPort }}
+      targetPort: http
+      protocol: TCP

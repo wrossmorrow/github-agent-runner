@@ -1,0 +1,82 @@
+{{/*
+NetworkPolicy — NOT a verbatim copy of charts/usage-sink's posture:
+
+- Ingress: TCP :8080 (the /v1/claims + well-known + /healthz listener) from
+  any caller. Reads are unauthenticated by design (claims are verified
+  cryptographically by consumers) and pre-signed/notary writes carry their
+  own credentials (DSSE signatures / OIDC JWT) checked at the application
+  layer, so scoping ingress here would only add operational coupling.
+- Egress is policyTypes-managed and DENY-ALL by default (pre-signed-only
+  deployments keep the air-gapped `egress: []` posture): the service needs
+  no outbound connections — token auth for /mcp callers is handled upstream
+  by addons/mcp-gateway (TokenReview), and the pod mounts no ServiceAccount
+  token, so Kubernetes API access is never needed (and stays unreachable).
+- With oidc.enabled, the notary must fetch GitHub's JWKS
+  (https://token.actions.githubusercontent.com/.well-known/jwks), so add:
+    * DNS (:53 UDP/TCP) to kube-dns / NodeLocal DNSCache, and
+    * a single-port TCP :443 egress rule. NetworkPolicy cannot match
+      hostnames and GitHub's JWKS sits behind rotating CDN IPs, so unless
+      oidc.jwksCidrs pins a mirror the :443 destination stays unrestricted —
+      port-scoped is the tightest the policy supports (trade-off documented
+      in values.yaml). The pod has no API credentials to misuse, and
+      Kubernetes API egress (:6443 or an apiServerCidr) is never granted.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "agentrunner-test-proof.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentrunner-test-proof.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "agentrunner-test-proof.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - port: {{ .Values.httpPort }}
+          protocol: TCP
+  egress:
+    {{- if .Values.oidc.enabled }}
+    # DNS (kube-dns / CoreDNS and GKE Autopilot NodeLocal DNSCache), needed
+    # to resolve the JWKS host.
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: node-local-dns
+        - ipBlock:
+            cidr: 169.254.20.10/32
+    # JWKS fetch: TCP :443 ONLY. Port-scoped is the tightest scope the
+    # policy supports for a hostname behind rotating CDN IPs; pin
+    # oidc.jwksCidrs to narrow the destination for mirrored installs.
+    - ports:
+        - protocol: TCP
+          port: 443
+      {{- with .Values.oidc.jwksCidrs }}
+      to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    {{- else }}
+    # oidc disabled (pre-signed-only): no outbound connections at all.
+    []
+    {{- end }}

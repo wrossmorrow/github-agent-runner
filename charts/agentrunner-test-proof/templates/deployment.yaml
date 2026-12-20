@@ -1,0 +1,171 @@
+{{/*
+Hardened Deployment, codifying the posture documented in
+addons/test-proof/README.md and charts/agentrunner-test-proof/README.md:
+
+- Nonroot, read-only root filesystem, ALL capabilities dropped,
+  RuntimeDefault seccomp; the SQLite DB (+ -wal/-shm sidecars) lives on a
+  writable volume — an emptyDir by default (claims are ephemeral and every
+  consumer fails open on a miss), or a PVC when persistence is opted into
+  (which forces replicas: 1 + strategy: Recreate: SQLite has no multi-writer
+  support).
+- automountServiceAccountToken: false and NO ServiceAccount/Role/RoleBinding:
+  the service never touches the Kubernetes API (token auth for /mcp callers
+  is handled upstream by addons/mcp-gateway TokenReview).
+- Signing + trusted verification keys arrive ONLY via Secret references
+  (signingKey.existingSecret -> TESTPROOF_SIGNING_KEY,
+  trustedKeys.existingSecret -> TESTPROOF_TRUSTED_KEYS secretKeyRef); key
+  material is never rendered from plaintext values.
+*/}}
+{{- if .Values.oidc.enabled -}}
+{{- if not .Values.signingKey.existingSecret -}}
+{{- fail "oidc.enabled is set but signingKey.existingSecret is empty: OIDC notary mode countersigns every claim and requires a signing key Secret reference (never plaintext values)" -}}
+{{- end -}}
+{{- if not .Values.signingKey.existingSecretKey -}}
+{{- fail "signingKey.existingSecretKey must be set when oidc.enabled (which Secret key holds the signing key?)" -}}
+{{- end -}}
+{{- end -}}
+{{- $persist := eq (include "agentrunner-test-proof.persistenceEnabled" .) "true" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agentrunner-test-proof.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentrunner-test-proof.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  {{- if $persist }}
+  # Forced: SQLite does not support multi-writer, so a persistent DB pins a
+  # single replica (see values.yaml persistence block).
+  replicas: 1
+  strategy:
+    type: Recreate
+  {{- else }}
+  replicas: {{ .Values.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "agentrunner-test-proof.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agentrunner-test-proof.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      # No ServiceAccount is created: the service needs zero Kubernetes API
+      # access, and the projected token is never mounted.
+      automountServiceAccountToken: false
+      # No TESTPROOF_*_SERVICE_HOST/PORT env injection into the pod.
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # fsGroup makes the kubelet-created emptyDir group-writable by
+        # gid 65532: without it the volume is root:root 0755 and SQLite's
+        # MkdirAll(/tmp/test-proof) fails EACCES under
+        # readOnlyRootFilesystem: true. (See charts/usage-sink.)
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: test-proof
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            # Tunables rendered from values; every default equals the
+            # binary default (addons/test-proof README table).
+            - name: TESTPROOF_HTTP_ADDR
+              value: {{ printf ":%d" (int .Values.httpPort) | quote }}
+            - name: TESTPROOF_DB_PATH
+              value: {{ .Values.dbPath | quote }}
+            - name: TESTPROOF_CLAIM_TTL
+              value: {{ .Values.claimTtl | quote }}
+            {{- with .Values.trustedKeys.existingSecret }}
+            # keyid=base64(pubkey) set verified on pre-signed POSTs; unset
+            # env means the service rejects every pre-signed write (4xx).
+            - name: TESTPROOF_TRUSTED_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.trustedKeys.existingSecretKey }}
+            {{- end }}
+            {{- if .Values.oidc.enabled }}
+            # OIDC notary mode (design note §3): the countersigning key is
+            # a Secret reference ONLY, never plaintext values.
+            - name: TESTPROOF_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.signingKey.existingSecret }}
+                  key: {{ .Values.signingKey.existingSecretKey }}
+            - name: TESTPROOF_LEASE_TTL
+              value: {{ .Values.leaseTtl | quote }}
+            # Workflow allowlist verified against the GitHub OIDC JWT; an
+            # empty list rejects every attestation (fail-closed).
+            - name: TESTPROOF_OIDC_REPOSITORIES
+              value: {{ join "," .Values.oidc.repositories | quote }}
+            - name: TESTPROOF_OIDC_JOB_WORKFLOW_REFS
+              value: {{ join "," .Values.oidc.jobWorkflowRefs | quote }}
+            - name: TESTPROOF_OIDC_REFS
+              value: {{ join "," .Values.oidc.refs | quote }}
+            - name: TESTPROOF_OIDC_EVENTS
+              value: {{ join "," .Values.oidc.events | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.httpPort }}
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            # SQLite DB (TESTPROOF_DB_PATH) + its -wal/-shm sidecars; the
+            # binary MkdirAll's the parent directory underneath.
+            - name: data
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        {{- if $persist }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "agentrunner-test-proof.persistenceClaimName" . }}
+        {{- else }}
+        # Ephemeral by default: claims carry a 6–24h TTL and every consumer
+        # fails open on a miss, so losing the DB on a pod restart is
+        # acceptable (cold store => suites re-run once). Opt into
+        # persistence.* for restart-surviving storage.
+        - name: data
+          emptyDir:
+            {{- if .Values.tmpSizeLimit }}
+            sizeLimit: {{ .Values.tmpSizeLimit }}
+            {{- else }}
+            {}
+            {{- end }}
+        {{- end }}

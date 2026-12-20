@@ -1,0 +1,21 @@
+{{/*
+PersistentVolumeClaim for the SQLite DB, rendered ONLY when
+persistence.size is set and no persistence.existingClaim is configured
+(see the persistence block in values.yaml). ReadWriteOnce matches the
+forced single-replica + Recreate posture (SQLite has no multi-writer).
+*/}}
+{{- if and (not .Values.persistence.existingClaim) .Values.persistence.size }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "agentrunner-test-proof.name" . }}-data
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agentrunner-test-proof.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size | quote }}
+{{- end }}
