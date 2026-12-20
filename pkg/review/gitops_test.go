@@ -1182,6 +1182,33 @@ func TestIsNonFastForwardPushError(t *testing.T) {
 	}
 }
 
+func TestIsWorkflowPermissionPushError(t *testing.T) {
+	positive := []string{
+		"git push failed: exit status 1: remote: error: GH006: refusing to allow a GitHub App to create or update workflow `.github/workflows/foo.yml` without `workflows` permission",
+		"remote: refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without 'workflows' permission",
+		`remote: error: WITHOUT "workflows" PERMISSION`,
+	}
+	for _, s := range positive {
+		if !isWorkflowPermissionPushError(errors.New(s)) {
+			t.Errorf("isWorkflowPermissionPushError(%q) = false, want true", s)
+		}
+	}
+	negative := []string{
+		"authentication failed for 'https://github.com/org/repo'",
+		"! [rejected] HEAD -> bot/fix-42 (fetch first)",
+		"remote: error: branch protection requires a signed commit",
+		"",
+	}
+	for _, s := range negative {
+		if isWorkflowPermissionPushError(errors.New(s)) {
+			t.Errorf("isWorkflowPermissionPushError(%q) = true, want false", s)
+		}
+	}
+	if isWorkflowPermissionPushError(nil) {
+		t.Error("isWorkflowPermissionPushError(nil) = true, want false")
+	}
+}
+
 // TestGhPosterBranchCommitRecoversFromNonFastForwardPush verifies that when
 // the remote target branch advanced after checkout (simulated by a second
 // clone pushing first), the plain push recovers via fetch + rebase + one
@@ -1253,6 +1280,7 @@ func TestGhPosterBranchCommitRecoversFromNonFastForwardPush(t *testing.T) {
 func TestGhPosterBranchCommitNonFastForwardRebaseConflict(t *testing.T) {
 	bareDir, workDir := initTestRepoWithBareRemote(t)
 	branch := "bot/fix-42"
+	initialSHA := runTestGit(t, workDir, "rev-parse", "HEAD")
 
 	// A prior run advanced the target branch by editing app.go.
 	second := filepath.Join(filepath.Dir(workDir), "second")
@@ -1286,9 +1314,16 @@ func TestGhPosterBranchCommitNonFastForwardRebaseConflict(t *testing.T) {
 		t.Fatalf("expected clear rebase-conflict error mentioning auto-rebase, got %v", err)
 	}
 
-	// Worktree must be clean and no rebase may be left in progress.
-	if status := runTestGit(t, workDir, "status", "--porcelain"); status != "" {
-		t.Fatalf("worktree not clean after failed rebase recovery:\n%s", status)
+	// The failed recovery rolls the local commit back (reset --mixed HEAD~1)
+	// so the agent's edits return to the worktree as uncommitted changes for
+	// save-dirty-workdir/wip.patch resume capture, and no rebase is left in
+	// progress.
+	preCommitSHA := initialSHA
+	if head := runTestGit(t, workDir, "rev-parse", "HEAD"); head != preCommitSHA {
+		t.Fatalf("HEAD not rolled back after failed rebase recovery: %s, want %s", head, preCommitSHA)
+	}
+	if status := runTestGit(t, workDir, "status", "--porcelain"); !strings.Contains(status, "app.go") {
+		t.Fatalf("agent edits not restored to worktree after failed rebase recovery:\n%s", status)
 	}
 	for _, dir := range []string{"rebase-merge", "rebase-apply"} {
 		if _, statErr := os.Stat(filepath.Join(workDir, ".git", dir)); !os.IsNotExist(statErr) {
@@ -1339,6 +1374,279 @@ func TestGhPosterBranchCommitNonRejectionPushErrorSkipsRebase(t *testing.T) {
 	log := string(logRaw)
 	if strings.Contains(log, "fetch origin ") || strings.Contains(log, "rebase FETCH_HEAD") {
 		t.Fatalf("non-rejection push error must not trigger fetch/rebase recovery, git log:\n%s", log)
+	}
+}
+
+// installWorkflowPermRejectionHook installs a pre-receive hook on the bare
+// remote simulating GitHub's stale-base workflow-permission rejection: the
+// first push of a bot/* branch is rejected with the "without `workflows`
+// permission" error, and subsequent pushes succeed. Returns the marker file
+// proving the first rejection fired.
+func installWorkflowPermRejectionHook(t *testing.T, bareDir string) string {
+	t.Helper()
+	marker := filepath.Join(t.TempDir(), "rejected")
+	hook := "#!/bin/sh\n" +
+		"while read _old _new ref; do\n" +
+		"  case \"$ref\" in\n" +
+		"    refs/heads/bot/*)\n" +
+		"      if [ ! -e " + shellQuote(marker) + " ]; then\n" +
+		"        touch " + shellQuote(marker) + "\n" +
+		"        cat >&2 <<'EOF'\n" +
+		"remote: error: GH006: refusing to allow a GitHub App to create or update workflow `.github/workflows/foo.yml` without `workflows` permission\n" +
+		"EOF\n" +
+		"        exit 1\n" +
+		"      fi\n" +
+		"      ;;\n" +
+		"  esac\n" +
+		"done\n" +
+		"exit 0\n"
+	if err := os.WriteFile(filepath.Join(bareDir, "hooks", "pre-receive"), []byte(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return marker
+}
+
+// TestGhPosterBranchCommitPushFailureRollsBackCommitPreservesWIP verifies that
+// a generic push failure after a newly created local commit rolls the commit
+// back (git reset --mixed HEAD~1) so the agent's edits — both modified tracked
+// files and untracked files — remain in the worktree unstaged for
+// save-dirty-workdir/wip.patch capture on resume.
+func TestGhPosterBranchCommitPushFailureRollsBackCommitPreservesWIP(t *testing.T) {
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	preSHA := runTestGit(t, workDir, "rev-parse", "HEAD")
+
+	// Point origin at a nonexistent repository so push fails with a generic
+	// non-rejection error after the local commit has been created.
+	runTestGit(t, workDir, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
+
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Fixed() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "extra.go"), []byte("package app\n\nfunc Extra() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: "bot/fix-42",
+	}, &Result{Verdict: "APPROVE", Title: "fix: add Fixed helper", Summary: "push to unreachable remote"})
+	if err == nil || !strings.Contains(err.Error(), "pushing branch") {
+		t.Fatalf("expected push error, got %v", err)
+	}
+
+	// HEAD must be back at the pre-commit SHA (reset --mixed HEAD~1).
+	if head := runTestGit(t, workDir, "rev-parse", "HEAD"); head != preSHA {
+		t.Fatalf("HEAD not rolled back after push failure: %s, want %s", head, preSHA)
+	}
+	// The edits must be present and unstaged in the worktree, ready for
+	// save-dirty-workdir to archive as wip.patch.
+	status := runTestGit(t, workDir, "status", "--porcelain")
+	if !strings.Contains(status, "app.go") || !strings.Contains(status, "extra.go") {
+		t.Fatalf("expected modified app.go and untracked extra.go preserved for save-dirty-workdir, got:\n%s", status)
+	}
+	if staged := runTestGit(t, workDir, "diff", "--cached", "--name-only"); staged != "" {
+		t.Fatalf("expected no staged changes after rollback, got:\n%s", staged)
+	}
+	// The bot branch must not exist on the remote.
+	if _, statErr := exec.Command("git", "-C", bareDir, "rev-parse", "--verify", "refs/heads/bot/fix-42").CombinedOutput(); statErr == nil {
+		t.Fatal("bot branch must not exist on the remote after push failure")
+	}
+}
+
+// TestGhPosterBranchCommitForceWithLeaseCleanPushFailureDoesNotReset verifies
+// that a push failure on the clean-worktree --force-with-lease path (where
+// commitAndPush created no new commit) leaves HEAD unchanged: no HEAD~1 reset
+// may run, and the worktree stays clean.
+func TestGhPosterBranchCommitForceWithLeaseCleanPushFailureDoesNotReset(t *testing.T) {
+	_, workDir, branch, _ := setupRebasedBotBranch(t)
+	rebasedSHA := runTestGit(t, workDir, "rev-parse", "HEAD")
+
+	// Point origin at a nonexistent repository so the clean rebased push fails.
+	runTestGit(t, workDir, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:      workDir,
+		Repo:           "org/repo",
+		Output:         OutputBranchCommit,
+		TargetBranch:   branch,
+		ForceWithLease: true,
+		BaseRef:        "main",
+	}, &Result{Verdict: "APPROVE", Title: "fix: rebased conflict fix", Summary: "force-with-lease push to unreachable remote"})
+	if err == nil || !strings.Contains(err.Error(), "pushing branch") {
+		t.Fatalf("expected push error, got %v", err)
+	}
+
+	// HEAD must be untouched: no HEAD~1 reset happened, and the worktree stays
+	// clean because no local commit was ever created on this path.
+	if head := runTestGit(t, workDir, "rev-parse", "HEAD"); head != rebasedSHA {
+		t.Fatalf("HEAD moved after force-with-lease push failure: %s, want unchanged %s", head, rebasedSHA)
+	}
+	if status := runTestGit(t, workDir, "status", "--porcelain"); status != "" {
+		t.Fatalf("clean-worktree force-with-lease failure must not roll back or dirty the worktree:\n%s", status)
+	}
+}
+
+// TestGhPosterBranchCommitRecoversFromWorkflowPermissionRace verifies that a
+// push rejection carrying GitHub's "without `workflows` permission" text —
+// the stale-base race where the default branch gained a .github/workflows/**
+// commit mid-run — is recovered by fetching origin/<base>, rebasing the single
+// local commit onto the updated origin/main, re-validating paths, and retrying
+// the push once.
+func TestGhPosterBranchCommitRecoversFromWorkflowPermissionRace(t *testing.T) {
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	branch := "bot/wf-race"
+
+	// Advance the default branch on the bare remote with a workflow commit so
+	// the local bot branch becomes stale-based (workDir's origin/main stays
+	// behind until the recovery fetch).
+	second := filepath.Join(filepath.Dir(workDir), "second")
+	mustExec(t, "git", "clone", bareDir, second)
+	runTestGit(t, second, "checkout", "main")
+	wfDir := filepath.Join(second, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wfDir, "foo.yml"), []byte("name: foo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, second, "add", ".github/workflows/foo.yml")
+	runTestGit(t, second, "commit", "-m", "chore: add foo workflow")
+	runTestGit(t, second, "push", "origin", "main")
+	newMain := runTestGit(t, second, "rev-parse", "HEAD")
+
+	// First push of bot/* is rejected with the workflow-permission error.
+	marker := installWorkflowPermRejectionHook(t, bareDir)
+
+	// Local work on the stale base touching only safe paths.
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Fixed() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logBuf bytes.Buffer
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: branch,
+		LogOut:       &logBuf,
+	}, &Result{Verdict: "APPROVE", Title: "fix: add Fixed helper", Summary: "replayed onto updated main"})
+	if err != nil {
+		t.Fatalf("PostReview workflow-permission recovery failed: %v", err)
+	}
+
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatal("pre-receive hook never rejected the first push; simulation not exercised")
+	}
+	// The retry push must have landed on the bare remote, rebased on top of
+	// the workflow commit that advanced main.
+	remoteTip := strings.TrimSpace(string(mustExec(t, "git", "-C", bareDir, "rev-parse", "refs/heads/"+branch)))
+	mustExec(t, "git", "-C", bareDir, "merge-base", "--is-ancestor", newMain, remoteTip)
+	tree := string(mustExec(t, "git", "-C", bareDir, "ls-tree", "-r", "--name-only", "refs/heads/"+branch))
+	if !strings.Contains(tree, "app.go") || !strings.Contains(tree, ".github/workflows/foo.yml") {
+		t.Fatalf("expected rebased remote tree with app.go and .github/workflows/foo.yml, got:\n%s", tree)
+	}
+	// The recovery fetch must have advanced the local origin/main tracking ref.
+	if got := runTestGit(t, workDir, "rev-parse", "origin/main"); got != newMain {
+		t.Fatalf("origin/main not updated by recovery fetch: %s, want %s", got, newMain)
+	}
+	if !strings.Contains(logBuf.String(), "rebasing "+branch+" onto updated origin/main") {
+		t.Fatalf("expected recovery log line, got:\n%s", logBuf.String())
+	}
+}
+
+// TestGhPosterBranchCommitWorkflowPermRebaseConflictPreservesWIP verifies that
+// when the stale-base workflow-permission recovery hits a rebase conflict, the
+// rebase is aborted cleanly (no in-progress rebase state), HEAD is rolled back
+// via reset --mixed HEAD~1, and the agent's edits are back in the worktree as
+// uncommitted changes.
+func TestGhPosterBranchCommitWorkflowPermRebaseConflictPreservesWIP(t *testing.T) {
+	bareDir, workDir := initTestRepoWithBareRemote(t)
+	branch := "bot/wf-conflict"
+	preSHA := runTestGit(t, workDir, "rev-parse", "HEAD")
+
+	// Advance main on the bare remote with a workflow commit that also edits
+	// the same app.go lines the local commit touches, so the recovery rebase
+	// conflicts.
+	second := filepath.Join(filepath.Dir(workDir), "second")
+	mustExec(t, "git", "clone", bareDir, second)
+	runTestGit(t, second, "checkout", "main")
+	wfDir := filepath.Join(second, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wfDir, "foo.yml"), []byte("name: foo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(second, "app.go"), []byte("package app\n\nfunc Upstream() bool { return true }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, second, "add", ".github/workflows/foo.yml", "app.go")
+	runTestGit(t, second, "commit", "-m", "chore: add foo workflow")
+	runTestGit(t, second, "push", "origin", "main")
+
+	marker := installWorkflowPermRejectionHook(t, bareDir)
+
+	// Local edits conflict with the upstream app.go change.
+	if err := os.WriteFile(filepath.Join(workDir, "app.go"), []byte("package app\n\nfunc Local() bool { return false }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "extra.go"), []byte("package app\n\nfunc Extra() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	poster := &GhPoster{TokenFile: tokenFile}
+	err := poster.PostReview(context.Background(), Request{
+		Workspace:    workDir,
+		Repo:         "org/repo",
+		Output:       OutputBranchCommit,
+		TargetBranch: branch,
+	}, &Result{Verdict: "APPROVE", Title: "fix: conflicting edit", Summary: "conflicts during recovery rebase"})
+	if err == nil || !strings.Contains(err.Error(), "conflicted") {
+		t.Fatalf("expected recovery rebase-conflict error, got %v", err)
+	}
+
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatal("pre-receive hook never rejected the first push; simulation not exercised")
+	}
+	// No half-rebased state may be left behind.
+	for _, dir := range []string{"rebase-merge", "rebase-apply"} {
+		if _, statErr := os.Stat(filepath.Join(workDir, ".git", dir)); !os.IsNotExist(statErr) {
+			t.Fatalf("rebase state %s still present after failed recovery (stat err: %v)", dir, statErr)
+		}
+	}
+	// HEAD is rolled back and the agent's edits are uncommitted in the
+	// worktree, ready for save-dirty-workdir/wip.patch capture.
+	if head := runTestGit(t, workDir, "rev-parse", "HEAD"); head != preSHA {
+		t.Fatalf("HEAD not rolled back after failed recovery: %s, want %s", head, preSHA)
+	}
+	status := runTestGit(t, workDir, "status", "--porcelain")
+	if !strings.Contains(status, "app.go") || !strings.Contains(status, "extra.go") {
+		t.Fatalf("expected app.go edits and untracked extra.go preserved for save-dirty-workdir, got:\n%s", status)
+	}
+	// The bot branch must not exist on the remote.
+	if _, statErr := exec.Command("git", "-C", bareDir, "rev-parse", "--verify", "refs/heads/"+branch).CombinedOutput(); statErr == nil {
+		t.Fatal("bot branch must not exist on the remote after failed recovery")
 	}
 }
 

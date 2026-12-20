@@ -674,13 +674,131 @@ func (p *GhPoster) pushBranch(ctx context.Context, workspace, token, branch stri
 	// Only plain (non-force) pushes are recovered: a --force-with-lease push
 	// encodes lease semantics the caller must resolve itself, so its rejections
 	// are returned as-is.
-	if forceWithLease || !isNonFastForwardPushError(err) {
+	if forceWithLease {
+		return fmt.Errorf("pushing branch %q: %w", branch, err)
+	}
+	// Stale-base workflow-permission race: the default branch received a
+	// .github/workflows/** commit while this run was in progress, so GitHub
+	// rejects pushing the (workflow-free) bot branch. Replay the single local
+	// commit onto the updated base and retry once.
+	if isWorkflowPermissionPushError(err) {
+		return p.rebaseOntoBaseAndRetryPush(ctx, workspace, token, branch, req, err)
+	}
+	if !isNonFastForwardPushError(err) {
 		return fmt.Errorf("pushing branch %q: %w", branch, err)
 	}
 	// The remote branch advanced after checkout (e.g. an earlier run pushed to
 	// the same bot branch). Replay the local commit(s) onto the new remote tip
 	// and retry the push once; never force.
 	return p.rebaseAndRetryPush(ctx, workspace, token, branch, req, err)
+}
+
+// isWorkflowPermissionPushError reports whether err is GitHub's workflow-
+// permission rejection raised when a branch based on an older default-branch
+// commit is pushed after the default branch received a .github/workflows/**
+// change ("refusing to allow a GitHub App to create or update workflow ...
+// without `workflows` permission"). Follows the same case-insensitive text-
+// detection pattern as isNonFastForwardPushError / isResolveForbiddenError.
+func isWorkflowPermissionPushError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "without `workflows` permission") ||
+		strings.Contains(s, "without 'workflows' permission") ||
+		strings.Contains(s, `without "workflows" permission`)
+}
+
+// resolveBaseRef resolves the default-branch name used to replay stale bot
+// branches: req.BaseRef when set, otherwise the remote HEAD resolved via
+// `git symbolic-ref refs/remotes/origin/HEAD`, with "main" as the final
+// fallback (mirroring maybeCreatePR's empty-base handling).
+func resolveBaseRef(ctx context.Context, workspace, baseRef string) string {
+	if b := strings.TrimSpace(baseRef); b != "" {
+		return strings.TrimPrefix(b, "refs/heads/")
+	}
+	if out, err := runGit(ctx, workspace, "", "symbolic-ref", "refs/remotes/origin/HEAD"); err == nil {
+		if name, ok := strings.CutPrefix(strings.TrimSpace(string(out)), "refs/remotes/origin/"); ok && name != "" {
+			return name
+		}
+	}
+	return "main"
+}
+
+// rebaseOntoBaseAndRetryPush recovers the stale-base workflow-permission race:
+// when the default branch receives a .github/workflows/** commit while a bot
+// run is in progress, GitHub rejects pushing the bot branch (based on the
+// older default-branch commit) with "refusing to allow a GitHub App to create
+// or update workflow ... without `workflows` permission" even when the agent's
+// own commit touches no workflow paths. This replays the single local commit
+// onto the updated origin/<base>, re-validates the rebased diff against the
+// new base (fail closed), and retries the push exactly once.
+//
+// It is only reached from the plain (non-force) push path of pushBranch, i.e.
+// when a fresh local commit exists; never for clean-worktree --force-with-lease
+// pushes. Fetch/rebase failures abort the rebase best-effort and return an
+// error wrapping the original push rejection; the caller (commitAndPush) then
+// rolls the local commit back so the agent's edits survive in the worktree as
+// uncommitted changes for save-dirty-workdir/wip.patch resume capture.
+func (p *GhPoster) rebaseOntoBaseAndRetryPush(ctx context.Context, workspace, token, branch string, req Request, pushErr error) error {
+	// Fail closed: only replay when the new local commit itself touches zero
+	// forbidden paths — a commit editing CI workflows or CODEOWNERS must never
+	// be replayed onto a newer base.
+	headOut, err := runGit(ctx, workspace, "", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD")
+	if err != nil {
+		return fmt.Errorf("pushing branch %q: %w: %w", branch, pushErr, err)
+	}
+	var headPaths []string
+	for _, line := range strings.Split(string(headOut), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			headPaths = append(headPaths, line)
+		}
+	}
+	if len(forbiddenChangedPaths(headPaths)) > 0 {
+		return fmt.Errorf("pushing branch %q: %w", branch, pushErr)
+	}
+
+	base := resolveBaseRef(ctx, workspace, req.BaseRef)
+	upstream := "origin/" + base
+	if req.LogOut != nil {
+		_, _ = fmt.Fprintf(req.LogOut, "agentrunner: workflow-permission push rejection; rebasing %s onto updated %s before push retry\n", branch, upstream)
+	}
+	if _, err := p.runGitRemote(ctx, workspace, token, "fetch", "origin", base); err != nil {
+		return fmt.Errorf("fetching %s after workflow-permission push rejection: %w: %w", upstream, pushErr, err)
+	}
+	// Set the committer identity inline (mirroring the bot commit and
+	// rebaseAndRetryPush) so the rebase succeeds even in workspaces without
+	// git user configuration. Rebase the single local commit onto the updated
+	// base: git rebase --onto origin/<base> HEAD~1 HEAD.
+	if _, err := runGit(ctx, workspace, "",
+		"-c", "user.name=agentrunner-bot",
+		"-c", "user.email=agentrunner-bot@users.noreply.github.com",
+		"rebase", "--onto", upstream, "HEAD~1", "HEAD"); err != nil {
+		// Best-effort cleanup: never leave a rebase in progress.
+		_, _ = runGit(ctx, workspace, "", "rebase", "--abort")
+		return fmt.Errorf("pushing branch %q: replaying onto updated %s conflicted; original push error: %w: %w", branch, upstream, pushErr, err)
+	}
+	// Re-validate the rebased commit's diff against the new base (fail closed):
+	// the rebase must not smuggle CI workflows or CODEOWNERS.
+	rebasedOut, err := runGit(ctx, workspace, "", "diff", "--name-only", upstream+"...HEAD")
+	if err != nil {
+		return fmt.Errorf("pushing branch %q: %w: %w", branch, pushErr, err)
+	}
+	var rebasedPaths []string
+	for _, line := range strings.Split(string(rebasedOut), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			rebasedPaths = append(rebasedPaths, line)
+		}
+	}
+	if err := validateChangedPaths(rebasedPaths); err != nil {
+		return fmt.Errorf("pushing branch %q: %w: rebased diff validation failed: %w", branch, pushErr, err)
+	}
+	if _, err := p.runGitRemote(ctx, workspace, token, "push", "origin", "HEAD:refs/heads/"+branch); err != nil {
+		// The rebase itself completed; abort is a harmless no-op safeguard here.
+		_, _ = runGit(ctx, workspace, "", "rebase", "--abort")
+		return fmt.Errorf("pushing branch %q after rebase onto updated %s: %w: %w", branch, upstream, pushErr, err)
+	}
+	return nil
 }
 
 // rebaseAndRetryPush recovers a non-fast-forward push rejection: fetch the
@@ -954,6 +1072,18 @@ func (p *GhPoster) commitAndPush(ctx context.Context, ghBin, token string, req R
 	}
 
 	if err := p.pushBranch(ctx, req.Workspace, token, branch, forceWithLease, req); err != nil {
+		// The agent's edits are now committed locally and the worktree is
+		// clean, so save-dirty-workdir would see nothing to archive and the
+		// finished work would be unrecoverable for /solve resume or /fix
+		// resume. Roll the just-created commit back (best effort) so the edits
+		// return to the worktree as uncommitted changes for wip.patch capture.
+		// This only runs on paths where a fresh commit exists (commitAndPush
+		// returns on any error before pushBranch, and the clean-worktree
+		// --force-with-lease path never reaches commitAndPush). Reset errors
+		// are logged but never mask the original push failure.
+		if _, resetErr := runGit(ctx, req.Workspace, "", "reset", "--mixed", "HEAD~1"); resetErr != nil && req.LogOut != nil {
+			_, _ = fmt.Fprintf(req.LogOut, "agentrunner: warning: failed to roll back local commit after push failure (edits may be unrecoverable for resume): %v\n", resetErr)
+		}
 		return err
 	}
 	// Post-fix-round PR feedback (general comment + allowlisted thread
