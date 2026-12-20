@@ -74,6 +74,28 @@ type PendingLease struct {
 	LeaseExpiresAt time.Time `json:"lease_expires_at"`
 }
 
+// MarshalJSON omits zero created_at / lease_expires_at: Check-Run-derived
+// leases (the github backend §4 mapping) carry neither, and the
+// `pending --json` output would otherwise serialize 0001-01-01T00:00:00Z as
+// if it were a real timestamp.
+func (p PendingLease) MarshalJSON() ([]byte, error) {
+	type alias PendingLease
+	out := struct {
+		alias
+		CreatedAt      *time.Time `json:"created_at,omitempty"`
+		LeaseExpiresAt *time.Time `json:"lease_expires_at,omitempty"`
+	}{alias: alias(p)}
+	if !p.CreatedAt.IsZero() {
+		ts := p.CreatedAt.UTC()
+		out.CreatedAt = &ts
+	}
+	if !p.LeaseExpiresAt.IsZero() {
+		ts := p.LeaseExpiresAt.UTC()
+		out.LeaseExpiresAt = &ts
+	}
+	return json.Marshal(out)
+}
+
 // LookupResult is the decoded GET /v1/claims response.
 type LookupResult struct {
 	Claims  []claims.Envelope

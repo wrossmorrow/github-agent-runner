@@ -129,7 +129,7 @@ Because the DSSE envelope carries the trust, one CLI/helper (`testproof attest` 
 
 | Backend | Transport / Storage | Auth / Signing | Best For |
 | :--- | :--- | :--- | :--- |
-| **`github` (native)** | GitHub Artifact Attestations API (`POST/GET /repos/{owner}/{repo}/attestations/{sha256_subject}`) + Check Runs for in-flight status | GitHub Actions OIDC + Sigstore/Fulcio (`actions/attest` / `gh attestation verify`) | Zero-infra standalone users (public repos & GitHub Enterprise Cloud). |
+| **`github` (native)** | GitHub Artifact Attestations API — listing `GET /repos/{owner}/{repo}/attestations/{sha256_subject}` (digest passed as `sha256:<hex>`), mint `POST /repos/{owner}/{repo}/attestations` with a `{"bundle": …}` Sigstore bundle (mint flow not yet implemented) — plus Check Runs for in-flight status | Sigstore/Fulcio + Rekor bundle signing (`actions/attest` / `gh attestation verify`); `attestations: write` + `checks: read` GitHub token | Zero-infra standalone users (public repos & GitHub Enterprise Cloud). |
 | **`http` (generic sink)** | Any service implementing `v1/claims` (e.g. `session-hub`) | GitHub OIDC JWT -> notary countersign (or pre-signed DSSE) | Multi-repo orgs already running `session-hub` + Postgres + `mcp-gateway`. |
 | **`addons/test-proof`** | Standalone Go service + Helm chart in this repo (SQLite/Postgres) | Same `v1/claims` OIDC notary contract + Ed25519/KMS key | Private repos without GHEC, or standalone operators who want notary + MCP without `session-hub`. |
 

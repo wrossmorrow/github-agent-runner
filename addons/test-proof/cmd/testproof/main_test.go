@@ -9,14 +9,14 @@ import (
 
 func TestResolveBackend(t *testing.T) {
 	// http is the default backend (§7.8).
-	if _, err := resolveBackend("http", "http://127.0.0.1:1", "owner/repo", 0); err != nil {
+	if _, err := resolveBackend("http", "http://127.0.0.1:1", "owner/repo"); err != nil {
 		t.Fatalf("http backend rejected: %v", err)
 	}
-	if _, err := resolveBackend("", "http://127.0.0.1:1", "owner/repo", 0); err != nil {
+	if _, err := resolveBackend("", "http://127.0.0.1:1", "owner/repo"); err != nil {
 		t.Fatalf("empty backend should default to http: %v", err)
 	}
 	// github is the zero-infra Sigstore/Check-Runs backend (#461).
-	gb, err := resolveBackend("github", "", "wrossmorrow/github-agent-runner", 0)
+	gb, err := resolveBackend("github", "", "wrossmorrow/github-agent-runner")
 	if err != nil {
 		t.Fatalf("github backend rejected: %v", err)
 	}
@@ -26,10 +26,10 @@ func TestResolveBackend(t *testing.T) {
 	if _, ok := gb.(cli.PayloadSource); !ok {
 		t.Fatal("github backend does not implement cli.PayloadSource")
 	}
-	if _, err := resolveBackend("github", "", "", 0); err == nil {
+	if _, err := resolveBackend("github", "", ""); err == nil {
 		t.Fatal("github backend without a repo should fail")
 	}
-	if _, err := resolveBackend("carrier-pigeon", "", "", 0); err == nil || !strings.Contains(err.Error(), "unknown backend") {
+	if _, err := resolveBackend("carrier-pigeon", "", ""); err == nil || !strings.Contains(err.Error(), "unknown backend") {
 		t.Fatalf("unknown backend error = %v, want an unknown-backend error", err)
 	}
 	// The http backend implements the pluggable contracts the CLI needs.

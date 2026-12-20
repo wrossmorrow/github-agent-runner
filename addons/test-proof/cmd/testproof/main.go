@@ -17,7 +17,6 @@ import (
 	"io"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/wrossmorrow/github-agent-runner/addons/test-proof/internal/cli"
 )
@@ -67,14 +66,13 @@ Run "testproof <subcommand> -h" for subcommand flags.
 // resolveBackend builds the pluggable backend (§7.8). The "github"
 // (Sigstore attestations + Check Runs) backend reads the ambient GitHub
 // Actions environment ($GITHUB_TOKEN/$GH_TOKEN, $GITHUB_API_URL,
-// $GITHUB_SHA); repo is the already-resolved owner/name lookup key, and
-// githubExpiresIn overrides the github-backend claim TTL when positive.
-func resolveBackend(name, serverURL, repo string, githubExpiresIn time.Duration) (cli.Backend, error) {
+// $GITHUB_SHA); repo is the already-resolved owner/name lookup key.
+func resolveBackend(name, serverURL, repo string) (cli.Backend, error) {
 	switch strings.TrimSpace(name) {
 	case "", "http":
 		return cli.NewHTTPBackend(serverURL, nil)
 	case "github":
-		return cli.NewGitHubBackendFromEnv(repo, githubExpiresIn, os.Getenv)
+		return cli.NewGitHubBackendFromEnv(repo, os.Getenv)
 	default:
 		return nil, fmt.Errorf("unknown backend %q (want \"http\" or \"github\")", name)
 	}
@@ -113,7 +111,7 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 		os.Exit(cli.ExitMiss)
 	}
 	serverURL := envServer(*server)
-	backend, err := resolveBackend(*backendName, serverURL, resolvedRepo(*repo), 0)
+	backend, err := resolveBackend(*backendName, serverURL, resolvedRepo(*repo))
 	if err != nil {
 		fmt.Fprintf(stderr, "testproof: %v (fail open, running tests)\n", err)
 		os.Exit(cli.ExitMiss)
@@ -145,26 +143,13 @@ func runAttest(args []string, stdout, stderr io.Writer) error {
 	summaryJSON := fs.String("summary-json", "", "JSON object for the claim summary {passed,failed,skipped,duration_ms}")
 	token := fs.String("token", "", "explicit OIDC bearer token for local runs; visible in /proc/*/cmdline and shell history — prefer $TESTPROOF_TOKEN or the ambient GitHub Actions OIDC")
 	audience := fs.String("audience", "", "OIDC audience for the ambient token exchange (default sts.amazonaws.com)")
-	expiresIn := fs.Duration("expires-in", 0, "github backend only: claim lifetime stamped as expires_at (default 24h; the http notary assigns its own TTL)")
 	backendName := fs.String("backend", "http", "proof-store backend: http (v1) or github (Sigstore attestations + Check Runs)")
 	server := fs.String("server", "", "v1/claims service URL (http backend; default $TESTPROOF_SERVER)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	serverURL := envServer(*server)
-	// --expires-in wins over $TESTPROOF_GITHUB_CLAIM_TTL, which in turn falls
-	// back to the backend default (24h).
-	claimTTL := *expiresIn
-	if claimTTL == 0 {
-		if raw := strings.TrimSpace(os.Getenv("TESTPROOF_GITHUB_CLAIM_TTL")); raw != "" {
-			d, err := time.ParseDuration(raw)
-			if err != nil {
-				return fmt.Errorf("invalid TESTPROOF_GITHUB_CLAIM_TTL %q: %w", raw, err)
-			}
-			claimTTL = d
-		}
-	}
-	backend, err := resolveBackend(*backendName, serverURL, resolvedRepo(*repo), claimTTL)
+	backend, err := resolveBackend(*backendName, serverURL, resolvedRepo(*repo))
 	if err != nil {
 		return err
 	}
@@ -203,7 +188,7 @@ func runPending(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	serverURL := envServer(*server)
-	backend, err := resolveBackend(*backendName, serverURL, resolvedRepo(*repo), 0)
+	backend, err := resolveBackend(*backendName, serverURL, resolvedRepo(*repo))
 	if err != nil {
 		return err
 	}

@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,25 +28,28 @@ const ghTestRef = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
 
 // ---------- fake GitHub API ----------
 
-type postedAttestation struct {
-	path  string
-	authz string
-	body  map[string]any
-}
-
 type fakeGitHubAPI struct {
 	t *testing.T
 
-	mu           sync.Mutex
-	posts        []postedAttestation
-	checkRuns    []map[string]any // served for check-runs; nil → empty list
-	attestStatus int              // status for POST attestations (default 201)
-	checkErr     int              // status for check-runs (default 200)
-	failAll      int              // non-zero: fail every request with this status
+	mu        sync.Mutex
+	requests  []string         // every request served, "METHOD path" (write-path assertions)
+	checkRuns []map[string]any // served for check-runs; nil → empty list
+	checkErr  int              // status for check-runs (default 200)
+	failAll   int              // non-zero: fail every request with this status
 
-	// attestItems, when non-nil, is served verbatim for attestation
-	// listings (bypassing attestations, e.g. to serve a bogus bundle).
+	// attestItems, when non-nil, is served verbatim inside the real
+	// {"attestations": [...]} listing envelope (bypassing attestations,
+	// e.g. to serve a bogus bundle or a bundle_url-only row).
 	attestItems []map[string]any
+	// rawListingResponse, when non-empty, is served verbatim for attestation
+	// listings instead of encoding items (e.g. to serve a wrong-shape body).
+	rawListingResponse string
+	// bundles serves the bodies behind bundle_url rows: GET /bundles/<id>
+	// returns bundles["<id>"].
+	bundles map[string]any
+	// bundleURLAuthz records the Authorization header of every bundle_url
+	// fetch (the token must never ride there).
+	bundleURLAuthz []string
 	// checkRunsFor scripts check-run responses per probe (1-based); nil
 	// falls back to checkRuns.
 	checkRunsFor func(probe int) []map[string]any
@@ -56,11 +61,12 @@ type fakeGitHubAPI struct {
 
 func newFakeGitHubAPI(t *testing.T) (*fakeGitHubAPI, *httptest.Server) {
 	t.Helper()
-	f := &fakeGitHubAPI{t: t, attestStatus: http.StatusCreated}
+	f := &fakeGitHubAPI{t: t}
 	f.attestations = func() []map[string]any { return nil }
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.requests = append(f.requests, r.Method+" "+r.URL.Path)
 		if f.failAll != 0 {
 			w.WriteHeader(f.failAll)
 			return
@@ -68,15 +74,11 @@ func newFakeGitHubAPI(t *testing.T) (*fakeGitHubAPI, *httptest.Server) {
 		w.Header().Set("Content-Type", "application/json")
 		base := "/repos/" + testRepo
 		switch {
-		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, base+"/attestations/"):
-			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			f.posts = append(f.posts, postedAttestation{
-				path: r.URL.Path, authz: r.Header.Get("Authorization"), body: body,
-			})
-			w.WriteHeader(f.attestStatus)
-			_, _ = w.Write([]byte(`{}`))
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, base+"/attestations/"):
+			if f.rawListingResponse != "" {
+				_, _ = io.WriteString(w, f.rawListingResponse)
+				return
+			}
 			var items []map[string]any
 			if f.attestItems != nil {
 				items = f.attestItems
@@ -87,7 +89,18 @@ func newFakeGitHubAPI(t *testing.T) (*fakeGitHubAPI, *httptest.Server) {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(items)
+			// The real API returns a {"attestations": [...]} envelope, never a
+			// bare top-level array.
+			_ = json.NewEncoder(w).Encode(map[string]any{"attestations": items})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/bundles/"):
+			f.bundleURLAuthz = append(f.bundleURLAuthz, r.Header.Get("Authorization"))
+			id := strings.TrimPrefix(r.URL.Path, "/bundles/")
+			bundle, ok := f.bundles[id]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(bundle)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, base+"/commits/"):
 			if f.checkErr != 0 {
 				w.WriteHeader(f.checkErr)
@@ -115,7 +128,7 @@ func (f *fakeGitHubAPI) setAttestations(payloads ...claims.ClaimPayload) {
 	defer f.mu.Unlock()
 	items := make([]map[string]any, 0, len(payloads))
 	for _, p := range payloads {
-		items = append(items, map[string]any{"bundle": sigstoreBundleB64(f.t, p)})
+		items = append(items, attestationItem(f.t, p))
 	}
 	f.attestations = func() []map[string]any { return items }
 }
@@ -126,15 +139,16 @@ func (f *fakeGitHubAPI) setAttestItems(items []map[string]any) {
 	f.attestItems = items
 }
 
-// sigstoreBundleB64 builds a base64 Sigstore-bundle-shaped object carrying
-// the payload in a top-level dsseEnvelope, like the attestations API returns.
-func sigstoreBundleB64(t *testing.T, payload claims.ClaimPayload) string {
+// sigstoreBundleObj builds a Sigstore-bundle-shaped object carrying the
+// payload in a top-level dsseEnvelope — the shape the real attestations API
+// embeds in a listing row (a nested JSON object, never a base64 string).
+func sigstoreBundleObj(t *testing.T, payload claims.ClaimPayload) map[string]any {
 	t.Helper()
 	body, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatalf("marshal payload: %v", err)
 	}
-	bundle := map[string]any{
+	return map[string]any{
 		"mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
 		"dsseEnvelope": map[string]any{
 			"payloadType": claims.PayloadType,
@@ -145,11 +159,19 @@ func sigstoreBundleB64(t *testing.T, payload claims.ClaimPayload) string {
 			}},
 		},
 	}
-	raw, err := json.Marshal(bundle)
-	if err != nil {
-		t.Fatalf("marshal bundle: %v", err)
+}
+
+// attestationItem builds a real-shaped listing row: {"attestations": [...]}
+// rows carry an inline bundle object plus repository metadata, mirroring the
+// published GitHub REST response schema.
+func attestationItem(t *testing.T, payload claims.ClaimPayload) map[string]any {
+	t.Helper()
+	return map[string]any{
+		"bundle":        sigstoreBundleObj(t, payload),
+		"repository_id": 1,
+		"bundle_url":    "https://example.test/bundle-url-placeholder",
+		"initiator":     "octocat",
 	}
-	return base64.StdEncoding.EncodeToString(raw)
 }
 
 func newGitHubTestBackend(t *testing.T, apiURL string) *cli.GitHubBackend {
@@ -163,15 +185,15 @@ func newGitHubTestBackend(t *testing.T, apiURL string) *cli.GitHubBackend {
 	return b
 }
 
-// stubVerifier is a test BundleVerifier: it records every bundle it is
-// asked to verify and returns the scripted error (nil = accept).
+// stubVerifier is a test BundleVerifier: it records every bundle (raw JSON
+// bytes) it is asked to verify and returns the scripted error (nil = accept).
 type stubVerifier struct {
-	err  error
-	seen []string
+	err       error
+	seenBytes [][]byte
 }
 
-func (v *stubVerifier) VerifyBundle(_ context.Context, bundleB64 string) error {
-	v.seen = append(v.seen, bundleB64)
+func (v *stubVerifier) VerifyBundle(_ context.Context, bundleJSON []byte) error {
+	v.seenBytes = append(v.seenBytes, bundleJSON)
 	return v.err
 }
 
@@ -218,69 +240,19 @@ func TestSubjectDigestShape(t *testing.T) {
 
 // ---------- attest ----------
 
-func TestGitHubAttestPostsPredicateWithSubjectDigest(t *testing.T) {
+func TestGitHubAttestIsNotImplementedAndNeverTouchesTheAPI(t *testing.T) {
+	// GitHub's attestations API (POST /repos/{owner}/{repo}/attestations)
+	// requires a fully-formed Sigstore bundle from the Fulcio/Rekor signing
+	// flow; until that lands, Attest must fail closed with an explicit
+	// not-implemented error and must not send any request at all (an
+	// invented route/body can only 404/422 against the real API).
 	api, srv := newFakeGitHubAPI(t)
 	backend := newGitHubTestBackend(t, srv.URL)
 
-	var stdout, stderr bytes.Buffer
-	opts := cli.AttestOptions{
-		Repo: testRepo, GitTree: testTree, Kind: testKind, Command: testCmd,
-		Toolchain: testToolcha, Egress: "blocked", Backend: backend, Token: "oidc-jwt",
+	_, err := backend.Attest(context.Background(), "tok", claims.ClaimPayload{})
+	if err == nil || !strings.Contains(err.Error(), "not implemented") || !strings.Contains(err.Error(), "POST /repos/"+testRepo+"/attestations") {
+		t.Fatalf("Attest = %v, want an explicit not-implemented error naming the real mint route", err)
 	}
-	if code := cli.RunAttest(context.Background(), &stdout, &stderr, opts); code != 0 {
-		t.Fatalf("attest failed (exit %d): %s", code, stderr.String())
-	}
-
-	api.mu.Lock()
-	defer api.mu.Unlock()
-	if len(api.posts) != 1 {
-		t.Fatalf("expected 1 attestation POST, got %d", len(api.posts))
-	}
-	p := api.posts[0]
-	wantPath := "/repos/" + testRepo + "/attestations/" + strings.TrimPrefix(cli.SubjectDigest(testTree), "sha256:")
-	if p.path != wantPath {
-		t.Fatalf("POST path = %q, want %q", p.path, wantPath)
-	}
-	if p.authz != "Bearer oidc-jwt" {
-		t.Fatalf("POST Authorization = %q, want the ambient OIDC bearer", p.authz)
-	}
-	if p.body["predicate_type"] != claims.PayloadType {
-		t.Fatalf("predicate_type = %v, want %q", p.body["predicate_type"], claims.PayloadType)
-	}
-	predB64, _ := p.body["predicate"].(string)
-	raw, err := base64.StdEncoding.DecodeString(predB64)
-	if err != nil {
-		t.Fatalf("predicate is not valid base64: %v", err)
-	}
-	var got claims.ClaimPayload
-	if err := json.Unmarshal(raw, &got); err != nil {
-		t.Fatalf("predicate is not ClaimPayload JSON: %v", err)
-	}
-	if got.Subject.Repo != testRepo || got.Subject.GitTree != testTree {
-		t.Fatalf("unexpected subject: %+v", got.Subject)
-	}
-	if got.Claim.Kind != testKind || got.Claim.CommandHash != cli.CommandHash(testCmd) ||
-		got.Claim.Toolchain != testToolcha || got.Claim.Egress != "blocked" {
-		t.Fatalf("unexpected claim: %+v", got.Claim)
-	}
-	if !strings.Contains(stdout.String(), "subject=sha256:") {
-		t.Fatalf("stdout missing subject digest: %q", stdout.String())
-	}
-}
-
-func TestGitHubAttestRequiresToken(t *testing.T) {
-	_, srv := newFakeGitHubAPI(t)
-	backend := newGitHubTestBackend(t, srv.URL)
-	_, err := backend.Attest(context.Background(), "  ", claims.ClaimPayload{})
-	if err == nil || !strings.Contains(err.Error(), "OIDC") {
-		t.Fatalf("Attest without a token = %v, want a clear error", err)
-	}
-}
-
-func TestGitHubAttestServer500Fails(t *testing.T) {
-	api, srv := newFakeGitHubAPI(t)
-	api.attestStatus = http.StatusInternalServerError
-	backend := newGitHubTestBackend(t, srv.URL)
 
 	var stdout, stderr bytes.Buffer
 	opts := cli.AttestOptions{
@@ -288,10 +260,16 @@ func TestGitHubAttestServer500Fails(t *testing.T) {
 		Backend: backend, Token: "oidc-jwt",
 	}
 	if code := cli.RunAttest(context.Background(), &stdout, &stderr, opts); code == 0 {
-		t.Fatal("attest against a failing API must exit non-zero")
+		t.Fatal("attest --backend github must exit non-zero until the bundle flow lands")
 	}
-	if !strings.Contains(stderr.String(), "attest failed") {
-		t.Fatalf("stderr missing failure reason: %q", stderr.String())
+	if !strings.Contains(stderr.String(), "not implemented") {
+		t.Fatalf("stderr missing not-implemented reason: %q", stderr.String())
+	}
+
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.requests) != 0 {
+		t.Fatalf("attest must not reach the network while unimplemented, got requests %v", api.requests)
 	}
 }
 
@@ -386,7 +364,7 @@ func TestRunVerifyGitHubBackendUndecodableEntryIsSkipped(t *testing.T) {
 	api, srv := newFakeGitHubAPI(t)
 	// A bundle whose DSSE payload does not decode to a ClaimPayload must be
 	// skipped (storage is untrusted, §3 invariant 4), reading as a miss.
-	bogusBundle := base64.StdEncoding.EncodeToString([]byte(`{"dsseEnvelope":{"payloadType":"x","payload":"not-json"}}`))
+	bogusBundle := map[string]any{"dsseEnvelope": map[string]any{"payloadType": "x", "payload": "not-json"}}
 	api.setAttestItems([]map[string]any{{"bundle": bogusBundle}})
 	backend := newGitHubVerifiedTestBackend(t, srv.URL, &stubVerifier{})
 
@@ -488,7 +466,7 @@ func TestRunVerifyGitHubWaitPollsUntilAttestationAppears(t *testing.T) {
 	// run is in flight; once the run "completes" (probe 2) the attestation
 	// exists.
 	var flipped atomic.Bool
-	good := sigstoreBundleB64(t, claimPayloadFor(nil, defaultClaimOpts()))
+	good := sigstoreBundleObj(t, claimPayloadFor(nil, defaultClaimOpts()))
 	api.checkRunsFor = func(probe int) []map[string]any {
 		// The attestation lands while the first (in_progress) probe is being
 		// served: subsequent listings serve the attested bundle.
@@ -526,6 +504,94 @@ func TestRunVerifyGitHubCheckRunsErrorIsFailOpen(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitHit {
 		t.Fatalf("attestation must still hit despite a failed check-run probe, got exit %d (stderr: %s)", code, stderr.String())
+	}
+}
+
+// ---------- listing contract (real GitHub REST shapes) ----------
+
+func TestRunVerifyGitHubListingUsesPrefixedSubjectDigest(t *testing.T) {
+	// The real API requires the sha256_subject path parameter to carry the
+	// full "sha256:<hex>" digest (URL-escaped).
+	api, srv := newFakeGitHubAPI(t)
+	api.setAttestations(claimPayloadFor(nil, defaultClaimOpts()))
+	backend := newGitHubVerifiedTestBackend(t, srv.URL, &stubVerifier{})
+
+	var stdout, stderr bytes.Buffer
+	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitHit {
+		t.Fatalf("well-formed attestation must hit, got exit %d (stderr: %s)", code, stderr.String())
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	wantPath := "/repos/" + testRepo + "/attestations/" + url.PathEscape(cli.SubjectDigest(testTree))
+	var found bool
+	for _, r := range api.requests {
+		if r == "GET "+wantPath {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("listing request %q (with the sha256: prefix) was never served; requests: %v", wantPath, api.requests)
+	}
+}
+
+func TestRunVerifyGitHubBareArrayListingIsRejected(t *testing.T) {
+	// A bare top-level array is not the real response shape
+	// ({"attestations": [...]}): decoding it must fail closed to a miss,
+	// never be trusted.
+	api, srv := newFakeGitHubAPI(t)
+	api.rawListingResponse = `[{"bundle": {"dsseEnvelope": {"payloadType": "x", "payload": "e30="}}}]`
+	backend := newGitHubVerifiedTestBackend(t, srv.URL, &stubVerifier{})
+
+	var stdout, stderr bytes.Buffer
+	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitMiss {
+		t.Fatalf("wrong-shape listing must be a clean miss, got exit %d", code)
+	}
+}
+
+func TestRunVerifyGitHubBundleURLRowIsFollowed(t *testing.T) {
+	// Listing rows may carry only a signed bundle_url instead of an inline
+	// bundle: the backend must fetch it (without the API token) and verify it.
+	api, srv := newFakeGitHubAPI(t)
+	good := sigstoreBundleObj(t, claimPayloadFor(nil, defaultClaimOpts()))
+	api.bundles = map[string]any{"42": good}
+	api.attestItems = []map[string]any{{
+		"bundle_url": srv.URL + "/bundles/42",
+		"initiator":  "octocat",
+	}}
+	v := &stubVerifier{}
+	backend := newGitHubVerifiedTestBackend(t, srv.URL, v)
+
+	var stdout, stderr bytes.Buffer
+	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitHit {
+		t.Fatalf("bundle_url row must hit after fetching, got exit %d (stderr: %s)", code, stderr.String())
+	}
+	if len(v.seenBytes) == 0 {
+		t.Fatal("verifier was never consulted for the fetched bundle")
+	}
+}
+
+func TestRunVerifyGitHubBundleURLFetchOmitsAuthHeader(t *testing.T) {
+	// The signed bundle_url is fetched without the backend's Authorization
+	// header: $GITHUB_TOKEN must never ride to a non-API host.
+	api, srv := newFakeGitHubAPI(t)
+	good := sigstoreBundleObj(t, claimPayloadFor(nil, defaultClaimOpts()))
+	api.bundles = map[string]any{"43": good}
+	api.attestItems = []map[string]any{{"bundle_url": srv.URL + "/bundles/43"}}
+	backend := newGitHubVerifiedTestBackend(t, srv.URL, &stubVerifier{})
+
+	var stdout, stderr bytes.Buffer
+	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitHit {
+		t.Fatalf("bundle_url row must hit, got exit %d (stderr: %s)", code, stderr.String())
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.bundleURLAuthz) == 0 {
+		t.Fatal("bundle_url was never fetched")
+	}
+	for _, authz := range api.bundleURLAuthz {
+		if authz != "" {
+			t.Fatalf("bundle_url fetch leaked an Authorization header: %q", authz)
+		}
 	}
 }
 
@@ -573,74 +639,15 @@ func TestRunVerifyGitHubVerifierReceivesListedBundles(t *testing.T) {
 	if code := cli.RunVerify(context.Background(), &stdout, &stderr, githubVerifyOpts(backend, nil)); code != cli.ExitHit {
 		t.Fatalf("verified attestation must hit, got exit %d (stderr: %s)", code, stderr.String())
 	}
-	if len(v.seen) == 0 {
+	if len(v.seenBytes) == 0 {
 		t.Fatal("verifier was never consulted for the listed bundle")
 	}
-}
-
-// ---------- attest TTL ----------
-
-func TestGitHubAttestStampsDefaultTTL(t *testing.T) {
-	api, srv := newFakeGitHubAPI(t)
-	backend := newGitHubTestBackend(t, srv.URL)
-
-	var stdout, stderr bytes.Buffer
-	opts := cli.AttestOptions{
-		Repo: testRepo, GitTree: testTree, Kind: testKind, Command: testCmd,
-		Backend: backend, Token: "oidc-jwt",
+	var bundle map[string]any
+	if err := json.Unmarshal(v.seenBytes[0], &bundle); err != nil {
+		t.Fatalf("verifier received non-JSON bundle bytes %q", v.seenBytes[0])
 	}
-	if code := cli.RunAttest(context.Background(), &stdout, &stderr, opts); code != 0 {
-		t.Fatalf("attest failed (exit %d): %s", code, stderr.String())
-	}
-
-	api.mu.Lock()
-	defer api.mu.Unlock()
-	if len(api.posts) != 1 {
-		t.Fatalf("expected 1 attestation POST, got %d", len(api.posts))
-	}
-	raw, err := base64.StdEncoding.DecodeString(api.posts[0].body["predicate"].(string))
-	if err != nil {
-		t.Fatalf("predicate is not valid base64: %v", err)
-	}
-	var got claims.ClaimPayload
-	if err := json.Unmarshal(raw, &got); err != nil {
-		t.Fatalf("predicate is not ClaimPayload JSON: %v", err)
-	}
-	// GitHub attestations have no notary-assigned TTL: the backend must
-	// stamp expires_at = issued_at + 24h so the proof cannot live forever.
-	if got.ExpiresAt.IsZero() {
-		t.Fatal("github attestation predicate must carry a stamped expires_at")
-	}
-	if d := got.ExpiresAt.Sub(got.IssuedAt); d != 24*time.Hour {
-		t.Fatalf("stamped TTL = %s, want the 24h default", d)
-	}
-}
-
-func TestGitHubAttestCustomTTL(t *testing.T) {
-	api, srv := newFakeGitHubAPI(t)
-	b, err := cli.NewGitHubBackend(cli.GitHubOptions{
-		Repo: testRepo, APIURL: srv.URL, Token: "read-token", ExpiresIn: time.Hour,
-	})
-	if err != nil {
-		t.Fatalf("new github backend: %v", err)
-	}
-	var stdout, stderr bytes.Buffer
-	opts := cli.AttestOptions{
-		Repo: testRepo, GitTree: testTree, Kind: testKind, Command: testCmd,
-		Backend: b, Token: "oidc-jwt",
-	}
-	if code := cli.RunAttest(context.Background(), &stdout, &stderr, opts); code != 0 {
-		t.Fatalf("attest failed (exit %d): %s", code, stderr.String())
-	}
-	api.mu.Lock()
-	defer api.mu.Unlock()
-	raw, _ := base64.StdEncoding.DecodeString(api.posts[0].body["predicate"].(string))
-	var got claims.ClaimPayload
-	if err := json.Unmarshal(raw, &got); err != nil {
-		t.Fatalf("predicate is not ClaimPayload JSON: %v", err)
-	}
-	if d := got.ExpiresAt.Sub(got.IssuedAt); d != time.Hour {
-		t.Fatalf("stamped TTL = %s, want the configured 1h", d)
+	if _, ok := bundle["dsseEnvelope"]; !ok {
+		t.Fatalf("verifier received bytes without the Sigstore bundle object: %q", v.seenBytes[0])
 	}
 }
 
@@ -663,7 +670,7 @@ func TestNewGitHubBackendFromEnv(t *testing.T) {
 		"GITHUB_SHA":     ghTestRef,
 		"GITHUB_API_URL": "https://ghe.example.test/api/v3",
 	}
-	b, err := cli.NewGitHubBackendFromEnv(testRepo, 0, func(k string) string { return env[k] })
+	b, err := cli.NewGitHubBackendFromEnv(testRepo, func(k string) string { return env[k] })
 	if err != nil {
 		t.Fatalf("NewGitHubBackendFromEnv: %v", err)
 	}
@@ -671,7 +678,7 @@ func TestNewGitHubBackendFromEnv(t *testing.T) {
 		t.Fatal("nil backend")
 	}
 	// GH_TOKEN fallback when GITHUB_TOKEN is unset.
-	b2, err := cli.NewGitHubBackendFromEnv(testRepo, 0, func(k string) string {
+	b2, err := cli.NewGitHubBackendFromEnv(testRepo, func(k string) string {
 		if k == "GH_TOKEN" {
 			return "gh-tok"
 		}

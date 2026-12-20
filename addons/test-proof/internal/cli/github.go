@@ -21,11 +21,13 @@ import (
 
 // The `github` backend (design note §5/§7.8) is the zero-infra path for
 // standalone users and public repos / GitHub Enterprise Cloud: proofs live in
-// GitHub Artifact Attestations (minted through the attestations API with the
-// ambient GitHub Actions OIDC identity, verifiable downstream with
-// `gh attestation verify` against GitHub's trusted Sigstore roots), and
-// in-flight single-flight detection (§4) rides the Check Runs API instead of
-// the notary's lease table.
+// GitHub Artifact Attestations (verifiable downstream with `gh attestation
+// verify` against GitHub's trusted Sigstore roots), and in-flight
+// single-flight detection (§4) rides the Check Runs API instead of the
+// notary's lease table. Minting (`attest --backend github`) is deliberately
+// not implemented yet — it requires a full Sigstore Fulcio/Rekor signing
+// flow this backend cannot perform locally (see Attest) — so the backend
+// fails closed with an explicit error on the write path until that lands.
 
 const (
 	// defaultGitHubAPIURL is the GitHub REST API base; GitHub Enterprise
@@ -40,13 +42,6 @@ const (
 	// test-proof subject can never collide with an artifact digest minted
 	// by some other tool for the same content.
 	subjectNamespace = "agentrunner-testproof:v1:"
-	// defaultGitHubClaimTTL is the default claim lifetime stamped onto
-	// github-backend attestations (§2: a short TTL bounds staleness from
-	// rolling runner images / toolchains). GitHub attestations have no
-	// notary assigning a server-side TTL the way the http backend does, so
-	// the backend stamps expires_at = issued_at + this TTL at mint time
-	// (override with --expires-in / $TESTPROOF_GITHUB_CLAIM_TTL).
-	defaultGitHubClaimTTL = 24 * time.Hour
 )
 
 // SubjectDigest returns the canonical "sha256:<hex>" attestation subject
@@ -56,11 +51,6 @@ const (
 func SubjectDigest(gitTree string) string {
 	sum := sha256.Sum256([]byte(subjectNamespace + strings.TrimSpace(gitTree)))
 	return "sha256:" + hex.EncodeToString(sum[:])
-}
-
-// subjectDigestHex returns the bare hex digest used in the REST API path.
-func subjectDigestHex(gitTree string) string {
-	return strings.TrimPrefix(SubjectDigest(gitTree), "sha256:")
 }
 
 // GitHubOptions configures NewGitHubBackend.
@@ -85,9 +75,6 @@ type GitHubOptions struct {
 	// — every attestation candidate is treated as unverified until
 	// verification is implemented (see BundleVerifier).
 	BundleVerifier BundleVerifier
-	// ExpiresIn overrides the github-backend claim TTL stamped onto
-	// expires_at at mint time; values <= 0 use defaultGitHubClaimTTL.
-	ExpiresIn time.Duration
 	// Client is the HTTP client; nil uses a default with per-request timeout.
 	Client *http.Client
 }
@@ -104,9 +91,6 @@ type GitHubBackend struct {
 	// bundleVerifier verifies Sigstore bundles before their predicates are
 	// trusted; nil means no verifier is configured (fail closed).
 	bundleVerifier BundleVerifier
-	// expiresIn is the github-backend claim TTL stamped onto expires_at at
-	// mint time (always > 0).
-	expiresIn time.Duration
 }
 
 // NewGitHubBackend validates options and applies defaults, writing the
@@ -155,10 +139,6 @@ func NewGitHubBackendWithWarn(opts GitHubOptions, warn io.Writer) (*GitHubBacken
 	if opts.Client == nil {
 		opts.Client = &http.Client{Timeout: 15 * time.Second}
 	}
-	expiresIn := opts.ExpiresIn
-	if expiresIn <= 0 {
-		expiresIn = defaultGitHubClaimTTL
-	}
 	return &GitHubBackend{
 		baseURL:        strings.TrimRight(apiURL, "/"),
 		owner:          owner,
@@ -168,39 +148,37 @@ func NewGitHubBackendWithWarn(opts GitHubOptions, warn io.Writer) (*GitHubBacken
 		checkFilters:   filters,
 		client:         opts.Client,
 		bundleVerifier: opts.BundleVerifier,
-		expiresIn:      expiresIn,
 	}, nil
 }
 
 // NewGitHubBackendFromEnv builds the github backend from ambient environment
 // variables: repo comes from the caller (already resolved from --repo /
 // $GITHUB_REPOSITORY), and $GITHUB_TOKEN / $GH_TOKEN, $GITHUB_API_URL, and
-// $GITHUB_SHA fill in the rest. expiresIn overrides the default claim TTL
-// when positive. A nil getenv uses os.Getenv.
-func NewGitHubBackendFromEnv(repo string, expiresIn time.Duration, getenv func(string) string) (*GitHubBackend, error) {
+// $GITHUB_SHA fill in the rest. A nil getenv uses os.Getenv.
+func NewGitHubBackendFromEnv(repo string, getenv func(string) string) (*GitHubBackend, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
 	token := firstNonEmpty(getenv("GITHUB_TOKEN"), getenv("GH_TOKEN"))
 	return NewGitHubBackend(GitHubOptions{
-		Repo:      repo,
-		Token:     token,
-		APIURL:    getenv("GITHUB_API_URL"),
-		Ref:       getenv("GITHUB_SHA"),
-		ExpiresIn: expiresIn,
+		Repo:   repo,
+		Token:  token,
+		APIURL: getenv("GITHUB_API_URL"),
+		Ref:    getenv("GITHUB_SHA"),
 	})
 }
 
-// BundleVerifier cryptographically verifies a base64 Sigstore bundle returned
-// by the attestations API before its predicate payload is trusted (design
-// note §3 invariant 4 / §7.8): the implementation must validate the DSSE
-// signature, the Fulcio certificate identity/issuer (which workflow/job
-// minted the attestation), and the Rekor tlog entry against GitHub's trusted
-// Sigstore roots. VerifyBundle must return nil only after a real
-// cryptographic check — a no-op verifier would re-open the forgery hole this
-// gate exists to close.
+// BundleVerifier cryptographically verifies a Sigstore bundle — the JSON
+// bytes exactly as the attestations API returns them (the inline `bundle`
+// object, or the body fetched from a row's signed `bundle_url`) — before its
+// predicate payload is trusted (design note §3 invariant 4 / §7.8): the
+// implementation must validate the DSSE signature, the Fulcio certificate
+// identity/issuer (which workflow/job minted the attestation), and the Rekor
+// tlog entry against GitHub's trusted Sigstore roots. VerifyBundle must
+// return nil only after a real cryptographic check — a no-op verifier would
+// re-open the forgery hole this gate exists to close.
 type BundleVerifier interface {
-	VerifyBundle(ctx context.Context, bundleB64 string) error
+	VerifyBundle(ctx context.Context, bundleJSON []byte) error
 }
 
 // PayloadSource is a Backend whose LookupPayloads returns decoded candidate
@@ -255,81 +233,32 @@ func (b *GitHubBackend) do(ctx context.Context, method, endpoint string, body []
 	return respBody, resp.StatusCode, nil
 }
 
-// attestationsEndpoint is the artifact-attestation collection for the
-// subject digest (§5 github backend): POST mints, GET lists.
+// attestationsEndpoint is the artifact-attestation listing endpoint for the
+// subject digest (§5 github backend). Per the GitHub REST API, the
+// sha256_subject path parameter carries the full "sha256:<hex>" digest
+// (URL-escaped), and the 200 response is a {"attestations": [...]} envelope,
+// not a bare array. There is no POST route under a subject digest: minting
+// goes to the collection POST /repos/{owner}/{repo}/attestations — see
+// Attest for why that flow is not implemented here.
 func (b *GitHubBackend) attestationsEndpoint(gitTree string) string {
-	return b.repoPath() + "/attestations/" + subjectDigestHex(gitTree)
+	return b.repoPath() + "/attestations/" + url.PathEscape(SubjectDigest(gitTree))
 }
 
 // ---------- attest ----------
 
-// attestRequest is the attestations API create body: the §2 ClaimPayload
-// rides verbatim as the predicate, so DSSE-style verification via
-// `gh attestation verify` works against GitHub's trusted Sigstore roots.
-type attestRequest struct {
-	PredicateType string `json:"predicate_type"`
-	Predicate     string `json:"predicate"` // base64(ClaimPayload JSON)
-}
-
-// Attest mints the proof through GitHub's attestations path
-// (POST /repos/{owner}/{repo}/attestations/{sha256_subject}) with the token
-// supplied by RunAttest (the ambient GitHub Actions OIDC bearer), and returns
-// the stored attestation's DSSE envelope (extracted from the returned
-// Sigstore bundle when present) for display.
-func (b *GitHubBackend) Attest(ctx context.Context, token string, payload claims.ClaimPayload) (*AttestResult, error) {
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return nil, errors.New("attest requires an ambient GitHub Actions OIDC token (id-token: write), $TESTPROOF_TOKEN, or --token")
-	}
-	// GitHub attestations have no notary assigning a server-side TTL the way
-	// the http backend does, so a zero expires_at would keep the proof valid
-	// forever — silently dropping the §2 short-TTL bound on runner-image /
-	// toolchain drift. Stamp issued_at + the configured claim TTL at mint
-	// time so RunVerify's TTL gate can never be bypassed by a zero value.
-	if payload.ExpiresAt.IsZero() {
-		issuedAt := payload.IssuedAt
-		if issuedAt.IsZero() {
-			issuedAt = time.Now().UTC()
-		}
-		payload.ExpiresAt = issuedAt.Add(b.expiresIn)
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("marshal claim payload: %w", err)
-	}
-	reqBody, err := json.Marshal(attestRequest{
-		PredicateType: claims.PayloadType,
-		Predicate:     base64.StdEncoding.EncodeToString(body),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("marshal attestation request: %w", err)
-	}
-	// The bearer is the ambient OIDC identity supplied by RunAttest, not the
-	// backend's read token.
-	endpoint := b.attestationsEndpoint(payload.Subject.GitTree)
-	respBody, status, err := b.do(ctx, http.MethodPost, endpoint, reqBody, token)
-	if err != nil {
-		return nil, err
-	}
-	if status != http.StatusCreated && status != http.StatusOK {
-		return nil, fmt.Errorf("POST %s: unexpected status %d: %s", endpoint, status, excerpt(respBody))
-	}
-	var resp struct {
-		Bundle string `json:"bundle"`
-	}
-	_ = json.Unmarshal(respBody, &resp) // best-effort; tolerate a missing bundle
-	env := claims.Envelope{
-		PayloadType: claims.PayloadType,
-		Payload:     base64.StdEncoding.EncodeToString(body),
-	}
-	if _, perr := predicateFromBundle(resp.Bundle); perr == nil {
-		// Prefer the envelope GitHub actually sealed into the bundle.
-		env = envelopeFromBundle(resp.Bundle)
-	}
-	return &AttestResult{
-		Envelope:      &env,
-		SubjectDigest: SubjectDigest(payload.Subject.GitTree),
-	}, nil
+// Attest does not reach the network: GitHub's attestations API
+// (POST /repos/{owner}/{repo}/attestations, returning 201 {"id": ...})
+// requires a fully-formed Sigstore bundle ({mediaType,
+// verificationMaterial, dsseEnvelope}) produced by the Fulcio/Rekor signing
+// flow driven by the ambient OIDC identity — the same flow actions/attest
+// runs — which this backend cannot construct locally, and the endpoint
+// authenticates with the standard GitHub token (attestations: write), not the
+// ambient notary-exchange JWT. Rather than POST a body GitHub will reject,
+// fail closed with an explicit error until the real bundle flow (Sigstore
+// client + POST {bundle}) lands. Callers should use the http backend, or
+// mint via actions/attest, in the meantime.
+func (b *GitHubBackend) Attest(_ context.Context, _ string, _ claims.ClaimPayload) (*AttestResult, error) {
+	return nil, fmt.Errorf("attest --backend github is not implemented: minting requires a Sigstore bundle from the Fulcio/Rekor signing flow (like actions/attest) posted to POST /repos/%s/%s/attestations; use --backend http or mint via actions/attest until this lands", b.owner, b.repo)
 }
 
 // ---------- lookup ----------
@@ -365,15 +294,28 @@ func (b *GitHubBackend) LookupPayloads(ctx context.Context, q Query) ([]claims.C
 	return payloads, pending, nil
 }
 
+// attestationListResponse decodes the real GitHub REST attestations-listing
+// envelope: {"attestations": [...]}. Each row carries an inline Sigstore
+// bundle object (never a base64 string), and rows may instead carry only a
+// signed bundle_url plus repository metadata.
+type attestationListResponse struct {
+	Attestations []struct {
+		Bundle       json.RawMessage `json:"bundle"`
+		RepositoryID int64           `json:"repository_id"`
+		BundleURL    string          `json:"bundle_url"`
+		Initiator    string          `json:"initiator"`
+	} `json:"attestations"`
+}
+
 // verifiedAttestationPayloads lists attestations for the subject digest and
 // returns the predicate payloads of every bundle that passes cryptographic
 // verification. Attestation rows are untrusted storage (design note §3
 // invariant 4): an entry is dropped — never trusted — unless its Sigstore
 // bundle verifies via the configured BundleVerifier, and entries carrying no
-// bundle at all are unverifiable. With no verifier configured every
-// candidate is unverified (fail closed), so verify reads as a clean miss
-// until bundle verification lands. A 404 (no attestations yet) is a clean
-// empty result, not an error.
+// bundle (inline or via bundle_url) at all are unverifiable. With no verifier
+// configured every candidate is unverified (fail closed), so verify reads as
+// a clean miss until bundle verification lands. A 404 (no attestations yet)
+// is a clean empty result, not an error.
 func (b *GitHubBackend) verifiedAttestationPayloads(ctx context.Context, gitTree string) ([]claims.ClaimPayload, error) {
 	endpoint := b.attestationsEndpoint(gitTree)
 	respBody, status, err := b.do(ctx, http.MethodGet, endpoint, nil, "")
@@ -386,31 +328,66 @@ func (b *GitHubBackend) verifiedAttestationPayloads(ctx context.Context, gitTree
 	if status != http.StatusOK {
 		return nil, fmt.Errorf("GET %s: unexpected status %d: %s", endpoint, status, excerpt(respBody))
 	}
-	var items []struct {
-		Bundle    string `json:"bundle"`
-		Predicate string `json:"predicate"`
-	}
-	if err := json.Unmarshal(respBody, &items); err != nil {
+	var listing attestationListResponse
+	if err := json.Unmarshal(respBody, &listing); err != nil {
 		return nil, fmt.Errorf("GET %s: response is not valid JSON: %w", endpoint, err)
 	}
 	var out []claims.ClaimPayload
-	for _, item := range items {
-		bundle := strings.TrimSpace(item.Bundle)
-		if bundle == "" {
+	for _, item := range listing.Attestations {
+		bundleJSON := bytes.TrimSpace(item.Bundle)
+		if len(bundleJSON) == 0 && strings.TrimSpace(item.BundleURL) != "" {
+			// Listing rows may carry only a signed bundle_url instead of an
+			// inline bundle: follow it (fail closed on any fetch error).
+			fetched, err := b.fetchBundleURL(ctx, item.BundleURL)
+			if err != nil {
+				continue
+			}
+			bundleJSON = bytes.TrimSpace(fetched)
+		}
+		if len(bundleJSON) == 0 {
 			// Listing rows without a Sigstore bundle carry nothing to verify:
 			// skip, never trust.
 			continue
 		}
-		if err := b.verifyBundle(ctx, bundle); err != nil {
+		if err := b.verifyBundle(ctx, bundleJSON); err != nil {
 			continue // unverified bundle: skip, never trust
 		}
-		payloads, err := predicateFromBundle(bundle)
+		payloads, err := predicateFromBundle(bundleJSON)
 		if err != nil {
 			continue // undecodable attestation entry: skip, never trust
 		}
 		out = append(out, payloads...)
 	}
 	return out, nil
+}
+
+// fetchBundleURL GETs a listing row's signed bundle_url. The URL is
+// pre-signed, so no Authorization header is sent — the backend's $GITHUB_TOKEN
+// must never ride to a non-API host — and only absolute http(s) URLs are
+// fetched.
+func (b *GitHubBackend) fetchBundleURL(ctx context.Context, rawURL string) ([]byte, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("bundle_url %q is not an absolute http(s) URL", rawURL)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build bundle_url request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("GET bundle_url: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return nil, fmt.Errorf("GET bundle_url: read response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET bundle_url: unexpected status %d", resp.StatusCode)
+	}
+	return body, nil
 }
 
 // verifyBundle cryptographically verifies one Sigstore bundle against the
@@ -420,11 +397,11 @@ func (b *GitHubBackend) verifiedAttestationPayloads(ctx context.Context, gitTree
 // production verifier ships with the backend: with none configured every
 // candidate fails closed here rather than being trusted on unauthenticated
 // attestations-listing JSON.
-func (b *GitHubBackend) verifyBundle(ctx context.Context, bundleB64 string) error {
+func (b *GitHubBackend) verifyBundle(ctx context.Context, bundleJSON []byte) error {
 	if b.bundleVerifier == nil {
 		return errors.New("no Sigstore bundle verifier configured: github-backend attestation candidates are unverified (fail closed) until bundle verification is implemented")
 	}
-	return b.bundleVerifier.VerifyBundle(ctx, bundleB64)
+	return b.bundleVerifier.VerifyBundle(ctx, bundleJSON)
 }
 
 // bundleEnvelope mirrors the DSSE envelope shape carried inside a Sigstore
@@ -442,15 +419,12 @@ type sigstoreBundle struct {
 	} `json:"tlogEntries"`
 }
 
-// bundleEnvelopes returns every DSSE envelope carried in a base64 Sigstore
-// bundle, in verification order.
-func bundleEnvelopes(bundleB64 string) ([]bundleEnvelope, error) {
-	raw, err := base64.StdEncoding.DecodeString(bundleB64)
-	if err != nil {
-		return nil, fmt.Errorf("bundle is not valid base64: %w", err)
-	}
+// bundleEnvelopes returns every DSSE envelope carried in a Sigstore bundle
+// (raw JSON bytes, as returned by the attestations API), in verification
+// order.
+func bundleEnvelopes(bundleJSON []byte) ([]bundleEnvelope, error) {
 	var b sigstoreBundle
-	if err := json.Unmarshal(raw, &b); err != nil {
+	if err := json.Unmarshal(bundleJSON, &b); err != nil {
 		return nil, fmt.Errorf("bundle is not valid JSON: %w", err)
 	}
 	var out []bundleEnvelope
@@ -493,9 +467,9 @@ func unwrapPredicate(payloadB64 string) (claims.ClaimPayload, bool) {
 }
 
 // predicateFromBundle extracts every valid ClaimPayload predicate carried in
-// a Sigstore bundle.
-func predicateFromBundle(bundleB64 string) ([]claims.ClaimPayload, error) {
-	envs, err := bundleEnvelopes(bundleB64)
+// a Sigstore bundle (raw JSON bytes).
+func predicateFromBundle(bundleJSON []byte) ([]claims.ClaimPayload, error) {
+	envs, err := bundleEnvelopes(bundleJSON)
 	if err != nil {
 		return nil, err
 	}
@@ -509,21 +483,6 @@ func predicateFromBundle(bundleB64 string) ([]claims.ClaimPayload, error) {
 		return nil, errors.New("bundle carries no decodable claim predicate")
 	}
 	return out, nil
-}
-
-// envelopeFromBundle returns the first DSSE envelope of the bundle (used for
-// attestation display), falling back to a predicate-only envelope.
-func envelopeFromBundle(bundleB64 string) claims.Envelope {
-	envs, err := bundleEnvelopes(bundleB64)
-	if err != nil || len(envs) == 0 {
-		return claims.Envelope{PayloadType: claims.PayloadType}
-	}
-	first := envs[0]
-	return claims.Envelope{
-		PayloadType: first.PayloadType,
-		Payload:     first.Payload,
-		Signatures:  first.Signatures,
-	}
 }
 
 // ---------- in-flight detection via Check Runs (§4 backend mapping) ----------

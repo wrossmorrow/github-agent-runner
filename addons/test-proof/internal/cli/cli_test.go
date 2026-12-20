@@ -873,6 +873,28 @@ func TestRunPendingTrimsLookupKeys(t *testing.T) {
 	}
 }
 
+func TestPendingLeaseJSONOmitsZeroLeaseExpiry(t *testing.T) {
+	// Check-Run-derived leases (github backend §4 mapping) carry no lease
+	// expiry: pending --json must omit lease_expires_at rather than serialize
+	// the zero time as 0001-01-01T00:00:00Z.
+	b, err := json.Marshal(cli.PendingLease{Repo: testRepo, Status: "pending"})
+	if err != nil {
+		t.Fatalf("marshal pending lease: %v", err)
+	}
+	if strings.Contains(string(b), "lease_expires_at") || strings.Contains(string(b), "created_at") || strings.Contains(string(b), "0001-01-01") {
+		t.Fatalf("zero timestamps must be omitted from JSON: %s", b)
+	}
+	// Real timestamps still serialize.
+	now := time.Now().UTC()
+	b, err = json.Marshal(cli.PendingLease{Repo: testRepo, Status: "pending", CreatedAt: now, LeaseExpiresAt: now})
+	if err != nil {
+		t.Fatalf("marshal pending lease: %v", err)
+	}
+	if !strings.Contains(string(b), "lease_expires_at") || !strings.Contains(string(b), "created_at") {
+		t.Fatalf("non-zero timestamps must serialize: %s", b)
+	}
+}
+
 func TestRunPendingEmpty(t *testing.T) {
 	svc := newFakeService(t, true)
 	var stdout, stderr bytes.Buffer
