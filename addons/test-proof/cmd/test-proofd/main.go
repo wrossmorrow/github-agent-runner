@@ -1,7 +1,8 @@
 // Command test-proofd serves the verifiable test-proof claims API
 // (docs/notes/test-proofs.md): a SQLite-backed DSSE claim store exposing the
-// v1/claims read + pre-signed-write contract, the trusted-key well-known
-// endpoint, and /healthz.
+// v1/claims read contract, the GitHub OIDC notary write path (POST
+// /v1/claims + POST /v1/claims/pending single-flight leases), the pre-signed
+// DSSE write path, the trusted-key well-known endpoint, and /healthz.
 package main
 
 import (
@@ -12,10 +13,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/wrossmorrow/github-agent-runner/addons/test-proof/internal/httpapi"
+	"github.com/wrossmorrow/github-agent-runner/addons/test-proof/internal/oidc"
 	"github.com/wrossmorrow/github-agent-runner/addons/test-proof/internal/store"
 )
 
@@ -25,6 +29,15 @@ func main() {
 		dbPath   = flag.String("db-path", envOr("TESTPROOF_DB_PATH", "/tmp/test-proof/claims.db"), "SQLite database file path")
 		ttlFlag  = flag.String("claim-ttl", envOr("TESTPROOF_CLAIM_TTL", store.DefaultTTL.String()), "Default claim TTL applied when a payload omits expires_at")
 		keysSpec = flag.String("trusted-keys", os.Getenv("TESTPROOF_TRUSTED_KEYS"), "Comma-separated keyid=base64(raw-ed25519-pubkey) entries trusted for pre-signed claims")
+
+		signingKeySpec = flag.String("signing-key", os.Getenv("TESTPROOF_SIGNING_KEY"), "Notary Ed25519 key: path to a key file (PKCS#8 PEM or raw 32-byte seed) or inline base64 raw seed. Enables notary mode; the private key never leaves the notary")
+		jwksURL        = flag.String("oidc-jwks-url", envOr("TESTPROOF_OIDC_JWKS_URL", oidc.DefaultJWKSURL), "JWKS URL used to verify GitHub Actions OIDC tokens (override for tests / air-gapped installs)")
+		audience       = flag.String("oidc-audience", envOr("TESTPROOF_OIDC_AUDIENCE", oidc.DefaultAudience), "Expected OIDC audience")
+		reposSpec      = flag.String("oidc-repositories", os.Getenv("TESTPROOF_OIDC_REPOSITORIES"), "Comma-separated repository allowlist (e.g. wrossmorrow/github-agent-runner)")
+		workflowSpec   = flag.String("oidc-workflow-refs", os.Getenv("TESTPROOF_OIDC_WORKFLOW_REFS"), "Comma-separated job_workflow_ref allowlist (e.g. owner/repo/.github/workflows/attest.yml@refs/heads/main)")
+		refSpec        = flag.String("oidc-refs", os.Getenv("TESTPROOF_OIDC_REFS"), "Comma-separated ref allowlist (e.g. refs/heads/main)")
+		eventSpec      = flag.String("oidc-events", os.Getenv("TESTPROOF_OIDC_EVENTS"), "Comma-separated event_name allowlist (e.g. workflow_dispatch)")
+		leaseTTLFlag   = flag.String("lease-ttl", envOr("TESTPROOF_LEASE_TTL", store.DefaultLeaseTTL.String()), "Default single-flight pending-lease TTL")
 	)
 	flag.Parse()
 
@@ -40,6 +53,14 @@ func main() {
 			slog.Any("error", err))
 		claimTTL = store.DefaultTTL
 	}
+	leaseTTL, err := time.ParseDuration(*leaseTTLFlag)
+	if err != nil {
+		logger.Warn("invalid lease TTL; using default",
+			slog.String("value", *leaseTTLFlag),
+			slog.Duration("default", store.DefaultLeaseTTL),
+			slog.Any("error", err))
+		leaseTTL = store.DefaultLeaseTTL
+	}
 
 	if dir := parentDir(*dbPath); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -52,16 +73,58 @@ func main() {
 		logger.Error("invalid trusted keys", slog.Any("error", err))
 		os.Exit(1)
 	}
+
+	// Notary mode (design note §3.3) is opt-in via a signing key: without it
+	// the server only serves pre-signed writes and reads.
+	var notary *httpapi.Notary
+	if signingKey := strings.TrimSpace(*signingKeySpec); signingKey != "" {
+		signKey, err := httpapi.ParseSigningKey(signingKey)
+		if err != nil {
+			logger.Error("invalid signing key", slog.Any("error", err))
+			os.Exit(1)
+		}
+		verifier, err := oidc.NewVerifier(oidc.Options{
+			JWKSURL:  *jwksURL,
+			Audience: *audience,
+			Logger:   logger,
+			Allowlist: oidc.Allowlist{
+				Repositories:    splitList(*reposSpec),
+				JobWorkflowRefs: splitList(*workflowSpec),
+				Refs:            splitList(*refSpec),
+				EventNames:      splitList(*eventSpec),
+			},
+		})
+		if err != nil {
+			logger.Error("invalid OIDC verifier configuration", slog.Any("error", err))
+			os.Exit(1)
+		}
+		notary, err = httpapi.NewNotary(signKey, verifier)
+		if err != nil {
+			logger.Error("invalid notary configuration", slog.Any("error", err))
+			os.Exit(1)
+		}
+		if len(splitList(*reposSpec)) == 0 && len(splitList(*workflowSpec)) == 0 &&
+			len(splitList(*refSpec)) == 0 && len(splitList(*eventSpec)) == 0 {
+			logger.Warn("notary enabled with no OIDC allowlist configured: any GitHub Actions workflow in any repository with the configured audience may attest claims")
+		}
+	}
+
 	st, err := store.Open(*dbPath, claimTTL)
 	if err != nil {
 		logger.Error("failed to open claim store", slog.Any("error", err))
 		os.Exit(1)
 	}
-	defer st.Close()
+	defer func() { _ = st.Close() }()
 
 	srv := &http.Server{
-		Addr:              *httpAddr,
-		Handler:           httpapi.NewServer(st, trusted, logger).Handler(),
+		Addr: *httpAddr,
+		Handler: httpapi.NewServer(httpapi.Options{
+			Store:       st,
+			TrustedKeys: trusted,
+			Notary:      notary,
+			LeaseTTL:    leaseTTL,
+			Logger:      logger,
+		}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -77,7 +140,9 @@ func main() {
 			slog.String("addr", *httpAddr),
 			slog.String("db_path", *dbPath),
 			slog.Duration("claim_ttl", claimTTL),
-			slog.Int("trusted_keys", len(trusted)))
+			slog.Duration("lease_ttl", leaseTTL),
+			slog.Int("trusted_keys", len(trusted)),
+			slog.Bool("notary_enabled", notary != nil))
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -103,6 +168,18 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// splitList parses a comma-separated allowlist spec into trimmed, non-empty
+// values.
+func splitList(spec string) []string {
+	var out []string
+	for _, item := range strings.Split(spec, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return slices.Clip(out)
 }
 
 func parentDir(path string) string {

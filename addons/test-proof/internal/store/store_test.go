@@ -230,7 +230,7 @@ func TestGetSkipsAndDeletesUndecodableRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open raw db: %v", err)
 	}
-	defer raw.Close()
+	defer func() { _ = raw.Close() }()
 	if _, err := raw.Exec(`UPDATE claims SET envelope = '{"payloadType":' WHERE id = ?`, id); err != nil {
 		t.Fatalf("corrupt row: %v", err)
 	}
@@ -250,5 +250,123 @@ func TestGetSkipsAndDeletesUndecodableRows(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatalf("undecodable row still present after Get (count = %d)", n)
+	}
+}
+
+// --- §4 single-flight lease tests ---
+
+func leaseFilter(tree string) store.Filter {
+	return store.Filter{
+		Repo:        "wrossmorrow/github-agent-runner",
+		GitTree:     tree,
+		Kind:        "test-pass",
+		CommandHash: "sha256:abcdef",
+		Toolchain:   "go1.26.0/linux-amd64",
+	}
+}
+
+func TestUpsertLeaseIdempotentRefresh(t *testing.T) {
+	st := newStore(t, store.DefaultTTL)
+	ctx := context.Background()
+	f := leaseFilter("tree-lease")
+
+	lease, err := st.UpsertLease(ctx, f, "run-1", "https://example.test/run/1", store.DefaultLeaseTTL)
+	if err != nil {
+		t.Fatalf("UpsertLease: %v", err)
+	}
+	if lease.Status != store.LeasePending || lease.ID <= 0 {
+		t.Fatalf("lease = %+v, want pending with positive id", lease)
+	}
+
+	// A second acquire for the same key refreshes the same lease row.
+	refreshed, err := st.UpsertLease(ctx, f, "run-1", "https://example.test/run/1", store.DefaultLeaseTTL)
+	if err != nil {
+		t.Fatalf("UpsertLease refresh: %v", err)
+	}
+	if refreshed.ID != lease.ID {
+		t.Fatalf("refreshed id = %d, want same id %d", refreshed.ID, lease.ID)
+	}
+	active, err := st.ListActiveLeases(ctx, f)
+	if err != nil {
+		t.Fatalf("ListActiveLeases: %v", err)
+	}
+	if len(active) != 1 {
+		t.Fatalf("active leases = %d, want 1", len(active))
+	}
+}
+
+func TestUpsertLeaseRequiresKeyFields(t *testing.T) {
+	st := newStore(t, store.DefaultTTL)
+	ctx := context.Background()
+	if _, err := st.UpsertLease(ctx, store.Filter{GitTree: "t", Kind: "k", CommandHash: "h"}, "run", "", store.DefaultLeaseTTL); err == nil {
+		t.Fatal("UpsertLease accepted a filter without repo")
+	}
+}
+
+func TestLeaseTransitions(t *testing.T) {
+	st := newStore(t, store.DefaultTTL)
+	ctx := context.Background()
+	f := leaseFilter("tree-transition")
+	if _, err := st.UpsertLease(ctx, f, "run-1", "https://example.test/run/1", store.DefaultLeaseTTL); err != nil {
+		t.Fatalf("UpsertLease: %v", err)
+	}
+
+	transitioned, err := st.TransitionLease(ctx, f, store.LeaseVerified)
+	if err != nil || !transitioned {
+		t.Fatalf("TransitionLease(verified) = (%t, %v), want (true, nil)", transitioned, err)
+	}
+	// A second transition finds no live pending lease.
+	transitioned, err = st.TransitionLease(ctx, f, store.LeaseFailed)
+	if err != nil || transitioned {
+		t.Fatalf("second TransitionLease = (%t, %v), want (false, nil)", transitioned, err)
+	}
+	if active, err := st.ListActiveLeases(ctx, f); err != nil || len(active) != 0 {
+		t.Fatalf("active leases after verified = %d (err %v), want 0", len(active), err)
+	}
+	// Invalid statuses are rejected.
+	if _, err := st.TransitionLease(ctx, f, "expired"); err == nil {
+		t.Fatal("TransitionLease accepted status \"expired\"")
+	}
+
+	// failed edge.
+	if _, err := st.UpsertLease(ctx, f, "run-2", "https://example.test/run/2", store.DefaultLeaseTTL); err != nil {
+		t.Fatalf("UpsertLease: %v", err)
+	}
+	transitioned, err = st.TransitionLease(ctx, f, store.LeaseFailed)
+	if err != nil || !transitioned {
+		t.Fatalf("TransitionLease(failed) = (%t, %v), want (true, nil)", transitioned, err)
+	}
+}
+
+func TestExpiredLeasesReadAsMisses(t *testing.T) {
+	st := newStore(t, store.DefaultTTL)
+	ctx := context.Background()
+	f := leaseFilter("tree-expired")
+	base := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+	now := base
+	st.SetNow(func() time.Time { return now })
+	if _, err := st.UpsertLease(ctx, f, "run-1", "", 10*time.Minute); err != nil {
+		t.Fatalf("UpsertLease: %v", err)
+	}
+	if active, err := st.ListActiveLeases(ctx, f); err != nil || len(active) != 1 {
+		t.Fatalf("active before expiry = %d (err %v), want 1", len(active), err)
+	}
+	now = base.Add(11 * time.Minute)
+	active, err := st.ListActiveLeases(ctx, f)
+	if err != nil || len(active) != 0 {
+		t.Fatalf("active after expiry = %d (err %v), want 0 (miss)", len(active), err)
+	}
+	// The expired row was deleted opportunistically.
+	n, err := st.DeleteExpiredLeases(ctx)
+	if err != nil {
+		t.Fatalf("DeleteExpiredLeases: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("DeleteExpiredLeases deleted %d, want 0 (already pruned)", n)
+	}
+	// An expired lease cannot transition to verified.
+	transitioned, err := st.TransitionLease(ctx, f, store.LeaseVerified)
+	if err != nil || transitioned {
+		t.Fatalf("TransitionLease on expired lease = (%t, %v), want (false, nil)", transitioned, err)
 	}
 }
