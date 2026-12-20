@@ -8,20 +8,29 @@ import (
 )
 
 func TestResolveBackend(t *testing.T) {
-	// http is the v1 backend (§7.8).
-	if _, err := resolveBackend("http", "http://127.0.0.1:1"); err != nil {
+	// http is the default backend (§7.8).
+	if _, err := resolveBackend("http", "http://127.0.0.1:1", "owner/repo"); err != nil {
 		t.Fatalf("http backend rejected: %v", err)
 	}
-	if _, err := resolveBackend("", "http://127.0.0.1:1"); err != nil {
+	if _, err := resolveBackend("", "http://127.0.0.1:1", "owner/repo"); err != nil {
 		t.Fatalf("empty backend should default to http: %v", err)
 	}
-	// github parses but must report a clear not-implemented error.
-	_, err := resolveBackend("github", "")
-	if err == nil || !strings.Contains(err.Error(), "not implemented") {
-		t.Fatalf("github backend error = %v, want a not-implemented error", err)
+	// github is the zero-infra Sigstore/Check-Runs backend (#461).
+	gb, err := resolveBackend("github", "", "wrossmorrow/github-agent-runner")
+	if err != nil {
+		t.Fatalf("github backend rejected: %v", err)
 	}
-	if _, err := resolveBackend("carrier-pigeon", ""); err == nil {
-		t.Fatal("unknown backend accepted")
+	if _, ok := gb.(cli.Attester); !ok {
+		t.Fatal("github backend does not implement cli.Attester")
+	}
+	if _, ok := gb.(cli.PayloadSource); !ok {
+		t.Fatal("github backend does not implement cli.PayloadSource")
+	}
+	if _, err := resolveBackend("github", "", ""); err == nil {
+		t.Fatal("github backend without a repo should fail")
+	}
+	if _, err := resolveBackend("carrier-pigeon", "", ""); err == nil || !strings.Contains(err.Error(), "unknown backend") {
+		t.Fatalf("unknown backend error = %v, want an unknown-backend error", err)
 	}
 	// The http backend implements the pluggable contracts the CLI needs.
 	b, _ := cli.NewHTTPBackend("http://127.0.0.1:1", nil)
@@ -30,5 +39,15 @@ func TestResolveBackend(t *testing.T) {
 	}
 	if _, ok := interface{}(b).(cli.Attester); !ok {
 		t.Fatal("http backend does not implement cli.Attester")
+	}
+}
+
+func TestResolvedRepo(t *testing.T) {
+	t.Setenv("GITHUB_REPOSITORY", "env-owner/env-repo")
+	if got := resolvedRepo(""); got != "env-owner/env-repo" {
+		t.Fatalf("resolvedRepo(\"\") = %q, want env fallback", got)
+	}
+	if got := resolvedRepo(" flag-owner/flag-repo "); got != "flag-owner/flag-repo" {
+		t.Fatalf("resolvedRepo(flag) = %q, want trimmed flag value", got)
 	}
 }

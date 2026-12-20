@@ -137,13 +137,6 @@ func RunVerify(ctx context.Context, w io.Writer, errW io.Writer, opts VerifyOpti
 		return miss("TESTPROOF_BYPASS=1 set; forcing a fresh run (§7.5)")
 	}
 
-	// Storage is untrusted (§3 invariant 4): every candidate envelope must
-	// verify against the published trusted-key set before it can be a hit.
-	keys, err := trustedKeys(ctx, opts.Backend)
-	if err != nil {
-		return miss("failed to fetch trusted keys (fail open, running tests): %v", err)
-	}
-
 	query := Query{
 		Repo:        repo,
 		GitTree:     gitTree,
@@ -158,20 +151,12 @@ func RunVerify(ctx context.Context, w io.Writer, errW io.Writer, opts VerifyOpti
 	deadline := time.Now().Add(opts.Wait)
 
 	for {
-		res, err := opts.Backend.Lookup(ctx, query)
+		candidates, pending, err := lookupCandidates(ctx, opts.Backend, query)
 		if err != nil {
 			return miss("proof store unreachable or errored (fail open, running tests): %v", err)
 		}
-		for _, env := range res.Claims {
-			payload, err := claims.Verify(env, func(keyID string) (ed25519.PublicKey, bool) {
-				pub, ok := keys[keyID]
-				return pub, ok
-			})
-			if err != nil {
-				// Invalid signature / untrusted keyid: never trust the row, but
-				// keep looking at the other candidates (§3 invariant 4).
-				continue
-			}
+		for i := range candidates {
+			payload := &candidates[i]
 			if !matchesKey(payload, query) {
 				continue
 			}
@@ -202,13 +187,20 @@ func RunVerify(ctx context.Context, w io.Writer, errW io.Writer, opts VerifyOpti
 			return ExitHit
 		}
 
-		// No verified claim: a live pending lease means verification is in
-		// flight (§4). Poll it only when --wait allows.
-		if len(res.Pending) > 0 {
+		// No verified claim: a live pending lease (or an in-flight Check Run,
+		// §4 backend mapping) means verification is in flight. Poll it only
+		// when --wait allows.
+		if len(pending) > 0 {
 			if opts.Wait <= 0 {
-				lease := res.Pending[0]
-				return miss("verification in progress (run_url=%s, lease_expires_at=%s); re-run with --wait to poll",
-					orDash(lease.RunURL), lease.LeaseExpiresAt.UTC().Format(time.RFC3339))
+				lease := pending[0]
+				reason := "verification in progress"
+				if u := strings.TrimSpace(lease.RunURL); u != "" {
+					reason += " (run_url=" + u + ")"
+				}
+				if !lease.LeaseExpiresAt.IsZero() {
+					reason += fmt.Sprintf(", lease_expires_at=%s", lease.LeaseExpiresAt.UTC().Format(time.RFC3339))
+				}
+				return miss("%s; re-run with --wait to poll", reason)
 			}
 			remaining := time.Until(deadline)
 			if remaining <= 0 {
@@ -236,6 +228,42 @@ func trustedKeys(ctx context.Context, backend Backend) (map[string]ed25519.Publi
 		return map[string]ed25519.PublicKey{}, nil
 	}
 	return ring.TrustedKeys(ctx)
+}
+
+// lookupCandidates fetches the candidate payloads and pending leases for a
+// lookup key. PayloadSource backends (the github backend) return decoded
+// payloads that passed the backend's own cryptographic Sigstore bundle
+// verification — with no BundleVerifier configured the backend drops every
+// candidate (fail closed); every other backend's DSSE envelopes must verify
+// against the published trusted-key set before they can be candidates
+// (design note §3 invariant 4): invalid signatures and untrusted keyids are
+// dropped, never trusted.
+func lookupCandidates(ctx context.Context, backend Backend, q Query) ([]claims.ClaimPayload, []PendingLease, error) {
+	if ps, ok := backend.(PayloadSource); ok {
+		return ps.LookupPayloads(ctx, q)
+	}
+	keys, err := trustedKeys(ctx, backend)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to fetch trusted keys: %w", err)
+	}
+	res, err := backend.Lookup(ctx, q)
+	if err != nil {
+		return nil, nil, err
+	}
+	var payloads []claims.ClaimPayload
+	for _, env := range res.Claims {
+		payload, err := claims.Verify(env, func(keyID string) (ed25519.PublicKey, bool) {
+			pub, ok := keys[keyID]
+			return pub, ok
+		})
+		if err != nil {
+			// Invalid signature / untrusted keyid: never trust the row, but
+			// keep looking at the other candidates (§3 invariant 4).
+			continue
+		}
+		payloads = append(payloads, *payload)
+	}
+	return payloads, res.Pending, nil
 }
 
 // matchesKey enforces full lookup-key equality client-side (§2): the server
@@ -378,7 +406,7 @@ func RunAttest(ctx context.Context, w io.Writer, errW io.Writer, opts AttestOpti
 	if err != nil {
 		return fail("%v", err)
 	}
-	if result.LeaseStatus == "failed" || result.ID == 0 {
+	if result.LeaseStatus == "failed" || (result.ID == 0 && result.Envelope == nil) {
 		// The server recorded the submission as a failed-lease transition
 		// (exit_code != 0) instead of storing a verified claim (§4).
 		return fail("claim not stored: the notary recorded a %q lease transition (exit_code=%d)",
@@ -389,8 +417,16 @@ func RunAttest(ctx context.Context, w io.Writer, errW io.Writer, opts AttestOpti
 	if err != nil {
 		return fail("marshal returned envelope: %v", err)
 	}
-	if _, err := fmt.Fprintf(w, "attested claim id=%d lease_status=%s\n", result.ID, result.LeaseStatus); err != nil {
-		return fail("%v", err)
+	if result.SubjectDigest != "" {
+		// github backend: the proof rides in an artifact attestation keyed on
+		// the subject digest, not in the notary's claim table.
+		if _, err := fmt.Fprintf(w, "attested subject=%s (GitHub artifact attestations)\n", result.SubjectDigest); err != nil {
+			return fail("%v", err)
+		}
+	} else {
+		if _, err := fmt.Fprintf(w, "attested claim id=%d lease_status=%s\n", result.ID, result.LeaseStatus); err != nil {
+			return fail("%v", err)
+		}
 	}
 	if _, err := fmt.Fprintln(w, string(envJSON)); err != nil {
 		return fail("%v", err)
@@ -516,13 +552,24 @@ func RunPending(ctx context.Context, w io.Writer, errW io.Writer, opts PendingOp
 		return 0
 	}
 	for _, lease := range res.Pending {
-		fmt.Fprintf(w, "%s\tkind=%s\tcommand_hash=%s\ttoolchain=%s\trun_url=%s\tlease_expires_at=%s\n",
-			lease.Status,
-			lease.Kind,
-			lease.CommandHash,
-			orDash(lease.Toolchain),
-			orDash(lease.RunURL),
-			lease.LeaseExpiresAt.UTC().Format(time.RFC3339))
+		// Check-Run-derived leases (github backend §4 mapping) carry no
+		// kind/command_hash and no lease expiry, so zero fields are omitted
+		// instead of printing zero values (lease_expires_at=0001-...).
+		fields := []string{lease.Status}
+		if lease.Kind != "" {
+			fields = append(fields, "kind="+lease.Kind)
+		}
+		if lease.CommandHash != "" {
+			fields = append(fields, "command_hash="+lease.CommandHash)
+		}
+		fields = append(fields, "toolchain="+orDash(lease.Toolchain))
+		fields = append(fields, "run_url="+orDash(lease.RunURL))
+		if lease.LeaseExpiresAt.IsZero() {
+			fields = append(fields, "lease_expires_at=-")
+		} else {
+			fields = append(fields, "lease_expires_at="+lease.LeaseExpiresAt.UTC().Format(time.RFC3339))
+		}
+		fmt.Fprintln(w, strings.Join(fields, "\t"))
 	}
 	return 0
 }

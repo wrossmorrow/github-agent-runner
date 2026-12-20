@@ -4,11 +4,12 @@
 // claim through the notary's OIDC write path from an agent-free CI job, and
 // `testproof pending` inspects in-flight single-flight leases.
 //
-// The backends are pluggable (§7.8): only the `http` backend (any service
-// implementing the v1/claims contract) is implemented in v1; the `github`
-// (Sigstore/Check-Runs) backend parses but reports a clear not-implemented
-// error. Verify is fail-open (§3.5): any store outage, unreachable server, or
-// invalid signature is a clean miss, never a CI blocker.
+// The backends are pluggable (§7.8): the `http` backend (any service
+// implementing the v1/claims contract) and the `github` backend (Sigstore
+// attestations + Check Runs, see github.go) are implemented; both plug into
+// the same Backend/Attester abstractions. Verify is fail-open (§3.5): any
+// store outage, unreachable server, or invalid signature is a clean miss,
+// never a CI blocker.
 package cli
 
 import (
@@ -73,6 +74,28 @@ type PendingLease struct {
 	LeaseExpiresAt time.Time `json:"lease_expires_at"`
 }
 
+// MarshalJSON omits zero created_at / lease_expires_at: Check-Run-derived
+// leases (the github backend §4 mapping) carry neither, and the
+// `pending --json` output would otherwise serialize 0001-01-01T00:00:00Z as
+// if it were a real timestamp.
+func (p PendingLease) MarshalJSON() ([]byte, error) {
+	type alias PendingLease
+	out := struct {
+		alias
+		CreatedAt      *time.Time `json:"created_at,omitempty"`
+		LeaseExpiresAt *time.Time `json:"lease_expires_at,omitempty"`
+	}{alias: alias(p)}
+	if !p.CreatedAt.IsZero() {
+		ts := p.CreatedAt.UTC()
+		out.CreatedAt = &ts
+	}
+	if !p.LeaseExpiresAt.IsZero() {
+		ts := p.LeaseExpiresAt.UTC()
+		out.LeaseExpiresAt = &ts
+	}
+	return json.Marshal(out)
+}
+
 // LookupResult is the decoded GET /v1/claims response.
 type LookupResult struct {
 	Claims  []claims.Envelope
@@ -94,11 +117,14 @@ type KeyRing interface {
 
 // AttestResult is the decoded POST /v1/claims response. ID is 0 when the
 // submission was recorded as a failed-lease transition instead of a stored
-// claim (exit_code != 0 submissions).
+// claim (exit_code != 0 submissions). SubjectDigest is set only by backends
+// that mint attestations keyed by a subject digest (the github backend) — it
+// is not part of the http notary response.
 type AttestResult struct {
-	ID          int64            `json:"id,omitempty"`
-	Envelope    *claims.Envelope `json:"envelope,omitempty"`
-	LeaseStatus string           `json:"lease_status,omitempty"`
+	ID            int64            `json:"id,omitempty"`
+	Envelope      *claims.Envelope `json:"envelope,omitempty"`
+	LeaseStatus   string           `json:"lease_status,omitempty"`
+	SubjectDigest string           `json:"-"`
 }
 
 // Attester is a Backend that can submit claims through the notary write path.
