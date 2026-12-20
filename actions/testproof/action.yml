@@ -1,0 +1,385 @@
+name: Test Proof
+description: >-
+  Composite action wrapping the testproof CLI (addons/test-proof/cmd/testproof)
+  for verifiable test-proof claims (docs/notes/test-proofs.md): mode verify
+  gates an expensive suite on a verified proof for the same git tree (skip the
+  suite on a hit), mode attest mints the claim after a green run, and mode
+  pending lists active single-flight leases for a tree. Resolves the binary
+  from PATH or downloads the pinned release asset, verifying it against the
+  pinned SHA-256 digest before executing. The attest mode relies on the ambient
+  GitHub Actions OIDC contract ($ACTIONS_ID_TOKEN_REQUEST_URL /
+  $ACTIONS_ID_TOKEN_REQUEST_TOKEN) inside the CLI and never echoes tokens.
+  Design note §3.1/§3.2 rule: only independent, agent-free jobs (needs: on the
+  verifying job, id-token: write, executing zero PR code) may run mode: attest;
+  a job that executes PR code must never be granted id-token: write. Backend
+  caveats: verify --backend github currently fails closed (every attestation
+  candidate unverified -> clean miss) until Sigstore bundle verification lands,
+  and attest --backend github fails fast with not-implemented — both surface as
+  state "miss" with a ::notice::/::warning::, never as an error (see the
+  backend caveats in addons/test-proof/README.md). Downloaded binaries are
+  Linux-only; non-Linux platforms warn and fail open like unsupported arches.
+
+inputs:
+  mode:
+    description: "Action mode: verify | attest | pending."
+    required: true
+  backend:
+    description: "Proof-store backend: http (v1/claims service) | github (Sigstore attestations + Check Runs; verify fails closed, attest not implemented yet)."
+    required: false
+    default: "http"
+  server:
+    description: "v1/claims service URL for the http backend; falls back to $TESTPROOF_SERVER. Ignored for the github backend."
+    required: false
+    default: ""
+  repo:
+    description: "Repository (owner/name); defaults to $GITHUB_REPOSITORY."
+    required: false
+    default: ""
+  tree:
+    description: "Git tree SHA; if empty and inside a git checkout, defaults to git rev-parse 'HEAD^{tree}'."
+    required: false
+    default: ""
+  kind:
+    description: "Claim kind (e.g. test-pass)."
+    required: false
+    default: "test-pass"
+  cmd:
+    description: "Verification command hashed into command_hash (e.g. 'just check')."
+    required: false
+    default: "just check"
+  toolchain:
+    description: "Optional toolchain fingerprint (e.g. go1.26.10/linux-amd64); part of the lookup key when set."
+    required: false
+    default: ""
+  wait:
+    description: "Pending-lease wait duration for verify (Go duration, e.g. 2m); 0 = no waiting."
+    required: false
+    default: "0"
+  egress:
+    description: "Egress mode for attest: blocked | allowed (only egress: blocked claims skip CI)."
+    required: false
+    default: "blocked"
+  version:
+    description: "testproof release tag used when downloading the binary (not on PATH)."
+    required: false
+    default: "v0.14.0"
+  sha256-amd64:
+    description: "Pinned SHA-256 digest for the testproof_linux_amd64 release asset (never trust the same-origin SHA256SUMS file)."
+    required: false
+    default: "440deed07ab1f7a4fa497288b96d8c38a5e2799ed7bcc48397c470d257f99a2a"
+  sha256-arm64:
+    description: "Pinned SHA-256 digest for the testproof_linux_arm64 release asset (never trust the same-origin SHA256SUMS file)."
+    required: false
+    default: "bc030ab9db17d1410a3fd3ac5de38ede75e75c68689fb759b7c47bd278810fbf"
+  fail-open:
+    description: "When true (default), verify misses/store outages and attest errors never fail the step (attest logs ::warning:: and exits 0; verify outputs hit=false). When false, a verify miss or an attest error fails the step."
+    required: false
+    default: "true"
+
+outputs:
+  hit:
+    description: "'true' | 'false' — verify only: a verified proof hit (skip the suite)."
+    value: ${{ steps.testproof.outputs.hit }}
+  state:
+    description: "'verified' | 'pending' | 'miss' | 'attested' | 'error'."
+    value: ${{ steps.testproof.outputs.state }}
+  tree-sha:
+    description: "Resolved git tree SHA used for the lookup."
+    value: ${{ steps.testproof.outputs.tree-sha }}
+  run-url:
+    description: "run_url from the matched verified/pending claim when available."
+    value: ${{ steps.testproof.outputs.run-url }}
+  banner:
+    description: "Concise single-paragraph harness banner for review prompts on verified/pending hits (empty on miss)."
+    value: ${{ steps.testproof.outputs.banner }}
+
+runs:
+  using: composite
+  steps:
+    - id: testproof
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        BACKEND: ${{ inputs.backend }}
+        SERVER: ${{ inputs.server }}
+        REPO: ${{ inputs.repo }}
+        TREE: ${{ inputs.tree }}
+        KIND: ${{ inputs.kind }}
+        CMD: ${{ inputs.cmd }}
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        WAIT: ${{ inputs.wait }}
+        EGRESS: ${{ inputs.egress }}
+        VERSION: ${{ inputs.version }}
+        SHA256_AMD64: ${{ inputs['sha256-amd64'] }}
+        SHA256_ARM64: ${{ inputs['sha256-arm64'] }}
+        FAIL_OPEN: ${{ inputs['fail-open'] }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+
+        mode="${MODE:?mode is required (verify | attest | pending)}"
+        backend="${BACKEND:-http}"
+        server="${SERVER:-}"
+        repo="${REPO:-${GITHUB_REPOSITORY:-}}"
+        tree="${TREE:-}"
+        kind="${KIND:-test-pass}"
+        cmd="${CMD:-just check}"
+        toolchain="${TOOLCHAIN:-}"
+        wait_dur="${WAIT:-0}"
+        egress="${EGRESS:-blocked}"
+        version="${VERSION:-v0.14.0}"
+        fail_open="${FAIL_OPEN:-true}"
+
+        hit="false"
+        state="error"
+        run_url=""
+        banner=""
+
+        if [ -z "$tree" ] && git rev-parse --git-dir >/dev/null 2>&1; then
+          tree="$(git rev-parse 'HEAD^{tree}')"
+        fi
+
+        # Emit action outputs (banner is multiline-safe via a randomized
+        # heredoc delimiter) and return. Single-line fields (tree, run_url —
+        # both can originate from store-controlled claims) are stripped of
+        # CR/LF first so a hostile value cannot inject extra key=value lines
+        # into $GITHUB_OUTPUT; CR is stripped from the banner too.
+        emit_outputs() {
+          {
+            printf 'hit=%s\n' "$hit"
+            printf 'state=%s\n' "$state"
+            printf 'tree-sha=%s\n' "$(printf '%s' "$tree" | tr -d '\r\n')"
+            printf 'run-url=%s\n' "$(printf '%s' "$run_url" | tr -d '\r\n')"
+          } >> "$GITHUB_OUTPUT"
+          banner_delim="TP_BANNER_$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+          {
+            printf 'banner<<%s\n' "$banner_delim"
+            printf '%s\n' "$(printf '%s' "$banner" | tr -d '\r')"
+            printf '%s\n' "$banner_delim"
+          } >> "$GITHUB_OUTPUT"
+        }
+
+        # Parse --json output through parse_result.py, degrading to an empty
+        # summary when python3 is absent or the parser fails, so the
+        # fail-open contract (outputs still emitted, step never fails) holds
+        # end-to-end. Verify fallback: all-empty fields (reads as an error);
+        # pending fallback: zero leases (reads as no lease found).
+        parse_summary() {
+          local mode="$1" fallback
+          if [ "$mode" = "pending" ]; then
+            fallback='0\t'
+          else
+            fallback=$'\t\t\t'
+          fi
+          if command -v python3 >/dev/null 2>&1; then
+            python3 "${ACTION_PATH}/parse_result.py" "$mode" 2>/dev/null \
+              || printf '%b\n' "$fallback"
+          else
+            printf '%b\n' "$fallback"
+          fi
+        }
+
+        pending_banner() {
+          banner="Verification in progress (testproof"
+          if [ -n "$run_url" ]; then
+            banner="${banner}, ${run_url}"
+          fi
+          banner="${banner}): do not run ${cmd} yet — call check_claim(tree=${tree}) before finishing if you need test confirmation."
+        }
+
+        # ---- backend caveats surfaced as miss + notice/warning, not error ----
+        if [ "$backend" = "github" ] && [ "$mode" = "attest" ]; then
+          # Known limitation: attest --backend github fails fast with
+          # not-implemented (no Sigstore bundle flow yet). Mint via
+          # actions/attest or use --backend http.
+          echo "::warning::testproof attest --backend github is not implemented yet; mint via actions/attest or use backend http (see addons/test-proof/README.md)"
+          state="miss"
+          emit_outputs
+          if [ "$fail_open" = "true" ]; then
+            exit 0
+          fi
+          echo "::error::testproof attest --backend github unavailable and fail-open disabled"
+          exit 1
+        fi
+
+        # ---- resolve the testproof binary ----
+        # Release assets are linux-only: gate on the OS as well as the arch
+        # so macOS runners warn + fail open instead of downloading a linux
+        # binary that cannot exec.
+        tp_bin="$(command -v testproof || true)"
+        uname_os="$(uname -s)"
+        uname_arch="$(uname -m)"
+        if [ -z "$tp_bin" ]; then
+          arch=""
+          expected_sha=""
+          if [ "$uname_os" = "Linux" ]; then
+            case "$uname_arch" in
+              x86_64|amd64) arch="amd64"; expected_sha="$SHA256_AMD64" ;;
+              aarch64|arm64) arch="arm64"; expected_sha="$SHA256_ARM64" ;;
+            esac
+          fi
+          if [ -n "$arch" ]; then
+            base_url="https://github.com/wrossmorrow/github-agent-runner/releases/download/${version}"
+            tmp_dir="${RUNNER_TEMP:-/tmp}/testproof"
+            mkdir -p "$tmp_dir"
+            # Always verify against the pinned input digest; never trust the
+            # same-origin testproof_SHA256SUMS.txt release file.
+            if curl -fsSL "${base_url}/testproof_linux_${arch}" -o "${tmp_dir}/testproof_linux_${arch}" \
+              && printf '%s  %s\n' "$expected_sha" "${tmp_dir}/testproof_linux_${arch}" | sha256sum -c --status -- >/dev/null 2>&1; then
+              chmod +x "${tmp_dir}/testproof_linux_${arch}"
+              tp_bin="${tmp_dir}/testproof_linux_${arch}"
+            fi
+          fi
+        fi
+
+        if [ -z "$tp_bin" ]; then
+          echo "::warning::testproof ${version} binary unavailable (not on PATH; unsupported platform ${uname_os}/${uname_arch} or download/SHA-256 verification failed); skipping ${mode} (fail-open)"
+          if [ "$mode" = "verify" ]; then
+            state="miss"
+          fi
+          emit_outputs
+          if [ "$fail_open" = "true" ]; then
+            exit 0
+          fi
+          echo "::error::testproof binary unavailable and fail-open disabled"
+          exit 1
+        fi
+
+        # Shared lookup-key args (repo omitted when empty so the CLI applies
+        # its own $GITHUB_REPOSITORY fallback).
+        common_args=(--backend "$backend" --kind "$kind" --cmd "$cmd")
+        if [ -n "$repo" ]; then
+          common_args+=(--repo "$repo")
+        fi
+        if [ -n "$toolchain" ]; then
+          common_args+=(--toolchain "$toolchain")
+        fi
+        if [ "$backend" = "http" ] && [ -n "$server" ]; then
+          common_args+=(--server "$server")
+        fi
+        pending_args=(pending --backend "$backend")
+        if [ -n "$repo" ]; then
+          pending_args+=(--repo "$repo")
+        fi
+        if [ "$backend" = "http" ] && [ -n "$server" ]; then
+          pending_args+=(--server "$server")
+        fi
+        # The post-miss single-flight probe must use the same lookup key as
+        # verify (kind + toolchain) so an unrelated-kind lease on the same
+        # tree cannot flip a verify miss to pending. Standalone `pending`
+        # mode intentionally stays unfiltered for debugging listings.
+        probe_args=("${pending_args[@]}" --kind "$kind")
+        if [ -n "$toolchain" ]; then
+          probe_args+=(--toolchain "$toolchain")
+        fi
+
+        # ---- mode dispatch ----
+        case "$mode" in
+          verify)
+            verify_args=(verify "${common_args[@]}" --tree "$tree" --json)
+            if [ -n "$wait_dur" ] && [ "$wait_dur" != "0" ]; then
+              verify_args+=(--wait "$wait_dur")
+            fi
+            set +e
+            verify_json="$("$tp_bin" "${verify_args[@]}" 2>/dev/null)"
+            verify_rc=$?
+            set -e
+            verify_summary="$(printf '%s' "$verify_json" | parse_summary verify)"
+            IFS=$'\t' read -r v_result v_reason v_run_url v_issuer <<<"$verify_summary"
+            if [ "$verify_rc" -eq 0 ] && [ "$v_result" = "hit" ]; then
+              hit="true"
+              state="verified"
+              run_url="$v_run_url"
+              issuer_part="${v_issuer:-unknown}"
+              banner="Verified test proof (issuer=${issuer_part}, tree=${tree}, egress=blocked): ${cmd} passed."
+              if [ -n "$run_url" ]; then
+                banner="${banner} (${run_url})."
+              fi
+              banner="${banner} Do not re-run the full suite unless reproducing a specific bug."
+            elif [ "$v_result" = "miss" ]; then
+              case "$v_reason" in
+                *"verification in progress"*)
+                  state="pending"
+                  v_run_url="$(printf '%s' "$v_reason" | sed -n 's/.*run_url=\([^,)]*\).*/\1/p')"
+                  run_url="$v_run_url"
+                  pending_banner
+                  ;;
+                *)
+                  state="miss"
+                  # Follow the miss with a pending --json probe to surface an
+                  # in-flight single-flight lease (design note §4).
+                  set +e
+                  pending_json="$("$tp_bin" "${probe_args[@]}" --tree "$tree" --json 2>/dev/null)"
+                  pending_rc=$?
+                  set -e
+                  pending_summary="$(printf '%s' "$pending_json" | parse_summary pending)"
+                  IFS=$'\t' read -r p_count p_run_url <<<"$pending_summary"
+                  if [ "$pending_rc" -eq 0 ] && [ "$p_count" != "0" ]; then
+                    state="pending"
+                    run_url="$p_run_url"
+                    pending_banner
+                  fi
+                  ;;
+              esac
+              if [ "$backend" = "github" ] && [ "$state" = "miss" ]; then
+                echo "::notice::verify --backend github fails closed until Sigstore bundle verification lands; reading as a clean miss by design (see addons/test-proof/README.md)"
+              fi
+            else
+              state="error"
+            fi
+            emit_outputs
+            if [ "$fail_open" != "true" ] && [ "$hit" != "true" ]; then
+              echo "::error::testproof verify did not hit (state=${state}) and fail-open disabled"
+              exit 1
+            fi
+            ;;
+          attest)
+            attest_args=(attest "${common_args[@]}" --tree "$tree" --egress "$egress")
+            set +e
+            # Never echo CLI stdout/stderr here: the ambient OIDC token is
+            # consumed inside the CLI and must never leak into logs.
+            "$tp_bin" "${attest_args[@]}" >/dev/null 2>&1
+            attest_rc=$?
+            set -e
+            if [ "$attest_rc" -eq 0 ]; then
+              state="attested"
+              echo "::notice::testproof attest succeeded for tree ${tree} (egress=${egress})"
+            elif [ "$fail_open" = "true" ]; then
+              state="error"
+              echo "::warning::testproof attest failed (non-blocking)"
+            else
+              emit_outputs
+              echo "::error::testproof attest failed and fail-open disabled"
+              exit 1
+            fi
+            emit_outputs
+            ;;
+          pending)
+            set +e
+            pending_json="$("$tp_bin" "${pending_args[@]}" --tree "$tree" --json 2>/dev/null)"
+            pending_rc=$?
+            set -e
+            pending_summary="$(printf '%s' "$pending_json" | parse_summary pending)"
+            IFS=$'\t' read -r p_count p_run_url <<<"$pending_summary"
+            if [ "$pending_rc" -ne 0 ]; then
+              echo "::warning::testproof pending failed (non-blocking)"
+              state="error"
+            elif [ "$p_count" != "0" ]; then
+              state="pending"
+              run_url="$p_run_url"
+              pending_banner
+            else
+              state="miss"
+            fi
+            emit_outputs
+            if [ "$fail_open" != "true" ] && [ "$pending_rc" -ne 0 ]; then
+              echo "::error::testproof pending failed and fail-open disabled"
+              exit 1
+            fi
+            ;;
+          *)
+            echo "::error::unsupported mode: '${mode}' (expected verify | attest | pending)"
+            exit 1
+            ;;
+        esac
+        exit 0

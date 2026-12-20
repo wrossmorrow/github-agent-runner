@@ -44,6 +44,39 @@ Prints the active single-flight leases (§4) for a tree — `state`, `run_url`, 
 
 All subcommands share `--backend` and `--server` (env `TESTPROOF_SERVER`; `--server` applies to the `http` backend only). `--backend github` selects the zero-infra GitHub backend described below — no notary service required.
 
+### Composite action (`actions/testproof`)
+
+[`actions/testproof`](../../actions/testproof/action.yml) wraps this CLI in a reusable composite action, so consumers adopt `verify` / `attest` / `pending` in a few lines instead of inlining the binary-resolution + pinned-SHA-256-verification + `--json` parsing shell that [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) carries. The action resolves `testproof` from `$PATH` first, otherwise downloads `testproof_linux_amd64` / `testproof_linux_arm64` from the `version` release tag and **verifies it against the pinned `sha256-amd64` / `sha256-arm64` input digests** (never the same-origin `testproof_SHA256SUMS.txt`); unsupported architectures fail open with a `::warning::`. Outputs: `hit` (`true`/`false`, verify), `state` (`verified` | `pending` | `miss` | `attested` | `error`), `tree-sha`, `run-url`, and `banner` (a review-prompt banner per [design note §6B](../../docs/notes/test-proofs.md) on verified/pending hits). With `fail-open: true` (default), verify misses/store outages and attest errors never fail the step; set it to `false` to gate strictly (a verify miss or attest error then fails the step).
+
+**http backend (notary / `v1/claims` service):**
+
+```yaml
+- uses: wrossmorrow/github-agent-runner/actions/testproof@v0
+  with:
+    mode: verify            # verify | attest | pending
+    backend: http
+    server: ${{ vars.TESTPROOF_SERVER }}   # falls back to $TESTPROOF_SERVER
+    kind: test-pass
+    cmd: just check
+    toolchain: go1.26.10/linux-amd64
+    wait: 2m                # verify only: poll a pending lease before giving up
+```
+
+**github backend (zero-infra standalone):**
+
+```yaml
+- uses: wrossmorrow/github-agent-runner/actions/testproof@v0
+  with:
+    mode: verify
+    backend: github         # needs checks: read on the job; no server required
+```
+
+> **Backend caveats (surfaced as `state: miss` + `::notice::`/`::warning::`, never an error):** `verify --backend github` **fails closed** — every attestation candidate is unverified until Sigstore bundle verification lands, so it always reads as a clean miss — and `attest --backend github` **fails fast with not-implemented** (the action short-circuits it with a warning). See the [GitHub backend](#github-backend-sigstore-attestations--check-runs) bullets above.
+
+> **§3.1/§3.2 rules — `mode: attest`:** only independent, agent-free jobs (`needs:` on the verifying job, `id-token: write`, executing **zero PR code**) may run it — the file writer never attests, and a job that runs PR code must never be granted `id-token: write` (design note §3.1/§3.2, [§6](../../docs/notes/test-proofs.md)). The action consumes the ambient OIDC contract (`$ACTIONS_ID_TOKEN_REQUEST_URL`/`$ACTIONS_ID_TOKEN_REQUEST_TOKEN`) inside the CLI and never echoes tokens.
+
+Key inputs (all optional except `mode`): `mode`, `backend` (`http` | `github`), `server`, `repo` (defaults to `$GITHUB_REPOSITORY`), `tree` (defaults to `git rev-parse 'HEAD^{tree}'` in a checkout), `kind` (`test-pass`), `cmd` (`just check`), `toolchain`, `wait` (`0`), `egress` (`blocked`), `version` (`v0.14.0`), `sha256-amd64` / `sha256-arm64` (pinned release-asset digests), and `fail-open` (`true`). Tests for the shipped action live in `actions/workflow-helper/test_testproof_action.py` (run via `python3 -m unittest discover -s actions/workflow-helper`).
+
 ### GitHub backend (Sigstore attestations + Check Runs)
 
 `--backend github` is the zero-infra backend for **standalone users and public repos / GitHub Enterprise Cloud** (§5): proofs live in GitHub Artifact Attestations and in-flight detection rides the Check Runs API, so **no notary service needs to run**. Use `--backend http` instead when you are a multi-repo org already running a notary / `v1/claims` service (shared claim store, MCP surface, operator allowlists).
