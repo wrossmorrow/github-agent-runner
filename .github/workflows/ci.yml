@@ -147,8 +147,12 @@ jobs:
       - name: Check verified test proof
         id: proof
         env:
+          # In-cluster notary service (reachable only from gar-ci on the trusted
+          # cluster pod network; override via vars.TESTPROOF_SERVER if using HTTPS).
           TESTPROOF_SERVER: ${{ vars.TESTPROOF_SERVER || 'http://agentrunner-test-proof.test-proof.svc.cluster.local:8080' }}
           TESTPROOF_VERSION: v0.14.0
+          TESTPROOF_SHA256_AMD64: 440deed07ab1f7a4fa497288b96d8c38a5e2799ed7bcc48397c470d257f99a2a
+          TESTPROOF_SHA256_ARM64: bc030ab9db17d1410a3fd3ac5de38ede75e75c68689fb759b7c47bd278810fbf
           USE_TESTPROOF: ${{ github.repository == 'wrossmorrow/github-agent-runner' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         run: |
           set -euo pipefail
@@ -161,16 +165,22 @@ jobs:
             tp_bin="$(command -v testproof || true)"
             if [ -z "$tp_bin" ]; then
               arch="$(go env GOARCH)"
-              base_url="https://github.com/wrossmorrow/github-agent-runner/releases/download/${TESTPROOF_VERSION}"
-              tmp_dir="${RUNNER_TEMP}/testproof"
-              mkdir -p "$tmp_dir"
-              if curl -fsSL "${base_url}/testproof_linux_${arch}" -o "${tmp_dir}/testproof_linux_${arch}" \
-                && curl -fsSL "${base_url}/testproof_SHA256SUMS.txt" -o "${tmp_dir}/testproof_SHA256SUMS.txt" \
-                && (cd "$tmp_dir" && sha256sum -c --ignore-missing testproof_SHA256SUMS.txt); then
-                chmod +x "${tmp_dir}/testproof_linux_${arch}"
-                tp_bin="${tmp_dir}/testproof_linux_${arch}"
-              else
-                echo "::warning::Could not fetch testproof ${TESTPROOF_VERSION}; failing open and running just check"
+              case "$arch" in
+                amd64) expected_sha="$TESTPROOF_SHA256_AMD64" ;;
+                arm64) expected_sha="$TESTPROOF_SHA256_ARM64" ;;
+                *) expected_sha="" ;;
+              esac
+              if [ -n "$expected_sha" ]; then
+                base_url="https://github.com/wrossmorrow/github-agent-runner/releases/download/${TESTPROOF_VERSION}"
+                tmp_dir="${RUNNER_TEMP}/testproof"
+                mkdir -p "$tmp_dir"
+                if curl -fsSL "${base_url}/testproof_linux_${arch}" -o "${tmp_dir}/testproof_linux_${arch}" \
+                  && printf '%s  %s\n' "$expected_sha" "${tmp_dir}/testproof_linux_${arch}" | sha256sum -c -; then
+                  chmod +x "${tmp_dir}/testproof_linux_${arch}"
+                  tp_bin="${tmp_dir}/testproof_linux_${arch}"
+                else
+                  echo "::warning::Could not fetch/verify testproof ${TESTPROOF_VERSION}; failing open and running just check"
+                fi
               fi
             fi
 
@@ -223,6 +233,8 @@ jobs:
         env:
           TESTPROOF_SERVER: ${{ vars.TESTPROOF_SERVER || 'http://agentrunner-test-proof.test-proof.svc.cluster.local:8080' }}
           TESTPROOF_VERSION: v0.14.0
+          TESTPROOF_SHA256_AMD64: 440deed07ab1f7a4fa497288b96d8c38a5e2799ed7bcc48397c470d257f99a2a
+          TESTPROOF_SHA256_ARM64: bc030ab9db17d1410a3fd3ac5de38ede75e75c68689fb759b7c47bd278810fbf
           TREE_SHA: ${{ needs.go.outputs.tree_sha }}
           TOOLCHAIN: ${{ needs.go.outputs.toolchain }}
         run: |
@@ -231,16 +243,15 @@ jobs:
           if [ -z "$tp_bin" ]; then
             uname_arch="$(uname -m)"
             case "$uname_arch" in
-              x86_64|amd64) arch="amd64" ;;
-              aarch64|arm64) arch="arm64" ;;
+              x86_64|amd64) arch="amd64"; expected_sha="$TESTPROOF_SHA256_AMD64" ;;
+              aarch64|arm64) arch="arm64"; expected_sha="$TESTPROOF_SHA256_ARM64" ;;
               *) echo "::warning::Unsupported arch ${uname_arch} for testproof; skipping attest"; exit 0 ;;
             esac
             base_url="https://github.com/wrossmorrow/github-agent-runner/releases/download/${TESTPROOF_VERSION}"
             tmp_dir="${RUNNER_TEMP}/testproof"
             mkdir -p "$tmp_dir"
             if ! (curl -fsSL "${base_url}/testproof_linux_${arch}" -o "${tmp_dir}/testproof_linux_${arch}" \
-              && curl -fsSL "${base_url}/testproof_SHA256SUMS.txt" -o "${tmp_dir}/testproof_SHA256SUMS.txt" \
-              && (cd "$tmp_dir" && sha256sum -c --ignore-missing testproof_SHA256SUMS.txt)); then
+              && printf '%s  %s\n' "$expected_sha" "${tmp_dir}/testproof_linux_${arch}" | sha256sum -c -); then
               echo "::warning::Could not fetch/verify testproof ${TESTPROOF_VERSION}; skipping attest (non-blocking)"
               exit 0
             fi
@@ -248,6 +259,8 @@ jobs:
             tp_bin="${tmp_dir}/testproof_linux_${arch}"
           fi
 
+          # gar-ci is egress-restricted by cluster NetworkPolicy and runs
+          # deterministic unit/vet/chart checks (just check).
           "$tp_bin" attest \
             --backend http \
             --server "$TESTPROOF_SERVER" \
