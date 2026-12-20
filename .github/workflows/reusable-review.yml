@@ -66,6 +66,11 @@ on:
         required: false
         type: string
         default: "test-pass"
+      testproof-toolchain:
+        description: Optional toolchain fingerprint for test-proof lookup (must match the fingerprint attested by CI, e.g. go1.26.10/linux-amd64)
+        required: false
+        type: string
+        default: ""
       testproof-wait:
         description: Optional pending-lease wait duration before review starts (e.g. 0 or 30s)
         required: false
@@ -147,6 +152,7 @@ jobs:
           server: ${{ inputs.testproof-server }}
           kind: ${{ inputs.testproof-kind }}
           cmd: ${{ inputs.testproof-cmd }}
+          toolchain: ${{ inputs.testproof-toolchain }}
           wait: ${{ inputs.testproof-wait }}
           fail-open: "true"
 
