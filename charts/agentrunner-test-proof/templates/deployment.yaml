@@ -115,7 +115,7 @@ spec:
             # empty list rejects every attestation (fail-closed).
             - name: TESTPROOF_OIDC_REPOSITORIES
               value: {{ join "," .Values.oidc.repositories | quote }}
-            - name: TESTPROOF_OIDC_JOB_WORKFLOW_REFS
+            - name: TESTPROOF_OIDC_WORKFLOW_REFS
               value: {{ join "," .Values.oidc.jobWorkflowRefs | quote }}
             - name: TESTPROOF_OIDC_REFS
               value: {{ join "," .Values.oidc.refs | quote }}

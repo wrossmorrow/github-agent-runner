@@ -105,7 +105,7 @@ oidc:
   # Allowed OIDC `repository` claims (rendered as TESTPROOF_OIDC_REPOSITORIES,
   # comma-joined), e.g. ["wrossmorrow/github-agent-runner"].
   repositories: []
-  # Allowed `job_workflow_ref` claims (TESTPROOF_OIDC_JOB_WORKFLOW_REFS),
+  # Allowed `job_workflow_ref` claims (TESTPROOF_OIDC_WORKFLOW_REFS),
   # e.g. ["wrossmorrow/github-agent-runner/.github/workflows/ci.yml@refs/heads/main"].
   jobWorkflowRefs: []
   # Allowed OIDC `ref` claims (TESTPROOF_OIDC_REFS), e.g. ["refs/heads/main"].
