@@ -30,15 +30,9 @@
 
 .ag-grid {
   display: grid;
-  grid-template-columns: 1.2fr 1fr;
+  grid-template-columns: 1fr;
   gap: 24px;
   align-items: stretch;
-}
-
-@media (max-width: 960px) {
-  .ag-grid {
-    grid-template-columns: 1fr;
-  }
 }
 
 .ag-card {
