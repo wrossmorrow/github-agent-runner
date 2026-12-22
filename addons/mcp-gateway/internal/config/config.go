@@ -71,9 +71,19 @@ type Upstream struct {
 }
 
 // ACLRule grants a (namespace, serviceAccount) caller a set of allowed
-// tool globs, e.g. ("runners", "arc-runner") → ["config-validator__*"].
+// tool globs, e.g. ("runners", "arc-runner-*") → ["config-validator__*"].
+//
+//   - ServiceAccount is a path.Match glob over the verified SA name
+//     (e.g. "arc-runner-*" covers a fleet of per-deployment runner SAs;
+//     a literal with no metacharacters matches exactly one name).
+//   - Namespace is exact and required: there is no "any namespace"
+//     wildcard, so a serviceAccount glob can never cross a namespace
+//     boundary.
 type ACLRule struct {
-	Namespace      string   `json:"namespace"`
+	// Namespace is the exact caller namespace (required, not a glob).
+	Namespace string `json:"namespace"`
+	// ServiceAccount is a path.Match glob over the caller's verified
+	// ServiceAccount name (required, must be valid glob syntax).
 	ServiceAccount string   `json:"serviceAccount"`
 	Tools          []string `json:"tools"`
 }
@@ -165,7 +175,9 @@ var serverNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
 //     non-empty authFile and a non-empty authFile requires an explicit
 //     scheme (the two are set together or not at all); AuthHeader is
 //     only meaningful for bearer/raw
-//   - every non-empty requireGrantTools / tools glob is valid glob syntax
+//   - every non-empty requireGrantTools / tools / ACL serviceAccount
+//     glob is valid glob syntax (ACL namespace stays exact and required:
+//     no "any namespace" wildcard)
 func (c *Config) Validate() error {
 	if len(c.Upstreams) == 0 {
 		return errors.New("config must define at least one upstream")
@@ -203,6 +215,13 @@ func (c *Config) Validate() error {
 		r := &c.ACL[i]
 		if r.Namespace == "" || r.ServiceAccount == "" {
 			return fmt.Errorf("acl[%d]: namespace and serviceAccount are required", i)
+		}
+		// The serviceAccount selector is a path.Match glob over the
+		// verified SA name; validate its syntax at load time like the
+		// tools globs. Namespace stays exact and literal — no glob
+		// support (a wildcard must never cross a namespace boundary).
+		if err := validateGlob(r.ServiceAccount); err != nil {
+			return fmt.Errorf("acl[%d] (%s/%s): serviceAccount: %w", i, r.Namespace, r.ServiceAccount, err)
 		}
 		for _, g := range r.Tools {
 			if err := validateGlob(g); err != nil {

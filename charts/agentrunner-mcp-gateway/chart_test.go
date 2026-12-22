@@ -949,6 +949,40 @@ func TestRenderApproverRole(t *testing.T) {
 	}
 }
 
+// TestRenderACLGlobRule guards the ACL glob selector contract (issue
+// #488): configMap.acl entries with a path.Match glob serviceAccount
+// round-trip verbatim into the rendered config.yaml (the gateway then
+// matches the SA glob within the one exact namespace).
+func TestRenderACLGlobRule(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+	docs := renderDocs(t, "--set-json", `configMap.acl=[{"namespace":"runners","serviceAccount":"arc-runner-*","tools":["config-validator__*"]}]`)
+	cm, ok := docs["ConfigMap/agentrunner-mcp-gateway"]
+	if !ok {
+		t.Fatal("missing ConfigMap/agentrunner-mcp-gateway")
+	}
+	configYAML, _ := cm["data"].(map[string]any)["config.yaml"].(string)
+	var cfg map[string]any
+	if err := yaml.Unmarshal([]byte(configYAML), &cfg); err != nil {
+		t.Fatalf("parse rendered config.yaml: %v\n%s", err, configYAML)
+	}
+	acl, _ := cfg["acl"].([]any)
+	if len(acl) != 1 {
+		t.Fatalf("rendered config.yaml acl = %v, want one rule", cfg["acl"])
+	}
+	rule, _ := acl[0].(map[string]any)
+	if rule["namespace"] != "runners" {
+		t.Errorf("acl[0].namespace = %v, want runners (exact)", rule["namespace"])
+	}
+	if rule["serviceAccount"] != "arc-runner-*" {
+		t.Errorf("acl[0].serviceAccount = %v, want the glob arc-runner-*", rule["serviceAccount"])
+	}
+	if got := toStringSlice(rule["tools"]); len(got) != 1 || got[0] != "config-validator__*" {
+		t.Errorf("acl[0].tools = %v, want [config-validator__*]", rule["tools"])
+	}
+}
+
 func TestPackageShipsCRD(t *testing.T) {
 	if !helmPresent() {
 		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
