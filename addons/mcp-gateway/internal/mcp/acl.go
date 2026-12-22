@@ -11,10 +11,24 @@ import (
 // the globs from every rule for the caller's (namespace, serviceAccount)
 // pair; it fails closed:
 //   - a caller with no matching rule is denied (empty tools/list),
-//   - an invalid glob never matches (it can only fail closed).
+//   - an invalid glob (tools or serviceAccount pattern) never matches
+//     (it can only fail closed).
+//
+// The namespace is matched exactly (a wildcard can never cross a
+// namespace boundary); the serviceAccount selector is a path.Match
+// glob over the verified SA name, so one rule like
+// ("runners", "arc-runner-*") covers a fleet of per-deployment runner
+// SAs. A literal pattern with no metacharacters is path.Match-
+// equivalent to ==, so exact selectors behave exactly as before.
 func callerAllowed(rules []config.ACLRule, caller Caller, tool string) bool {
 	for _, rule := range rules {
-		if rule.Namespace != caller.Namespace || rule.ServiceAccount != caller.ServiceAccount {
+		if rule.Namespace != caller.Namespace {
+			continue
+		}
+		saMatch, err := path.Match(rule.ServiceAccount, caller.ServiceAccount)
+		if err != nil || !saMatch {
+			// A malformed SA pattern fails closed (no match),
+			// mirroring the tools-glob behavior below.
 			continue
 		}
 		for _, glob := range rule.Tools {

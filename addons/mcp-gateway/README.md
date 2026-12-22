@@ -23,7 +23,11 @@ loading, and health/metrics plumbing (issues #382, #383, #385).
   (`name`, `url`, `authFile`, `authScheme: bearer|basic|raw`,
   `authHeader`, `timeout`, `requireGrantTools`) and ACL rules
   (`namespace` + `serviceAccount` → allowed tool globs such as
-  `config-validator__*`). Validation is strict: unknown YAML/JSON fields
+  `config-validator__*`). ACL identities are `(namespace, serviceAccount)`
+  pairs where `serviceAccount` may be a `path.Match` glob (e.g.
+  `arc-runner-*`) within one exact namespace — `namespace` is required and
+  never a glob, so a wildcard can never cross a namespace boundary. Validation
+  is strict: unknown YAML/JSON fields
   are rejected, server names are unique and match
   `[a-z0-9]([a-z0-9.-]*[a-z0-9])?` (no `__`, glob metacharacters, spaces,
   or control characters — tool names are `<server>__<tool>` and ACL
@@ -44,7 +48,9 @@ loading, and health/metrics plumbing (issues #382, #383, #385).
   upstream degrades its own tools to absent — the aggregate never
   fails and never invents tools). `tools/list` shows only tools
   matching the caller's verified `(namespace, serviceAccount)` ACL
-  globs (fail closed: no matching rule ⇒ empty list); `tools/call`
+  globs — the SA selector may be a glob within one exact namespace
+  (fail closed: no matching rule, or a malformed SA/tools pattern ⇒
+  empty list); `tools/call`
   re-checks the ACL, verifies the tool exists upstream, and then
   enforces the `requireGrantTools` gate through
   dynamic `ToolGrant` enforcement (issue #385: a call is allowed only

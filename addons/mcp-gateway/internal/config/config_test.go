@@ -56,6 +56,47 @@ func TestParseValidYAML(t *testing.T) {
 	}
 }
 
+func TestParseGlobServiceAccount(t *testing.T) {
+	doc := `
+upstreams:
+  - name: s
+    url: http://a:80/mcp
+acl:
+  - namespace: runners
+    serviceAccount: arc-runner-*
+    tools: [s__*]
+`
+	c, err := Parse([]byte(doc))
+	if err != nil {
+		t.Fatalf("Parse with glob serviceAccount: %v", err)
+	}
+	if len(c.ACL) != 1 || c.ACL[0].ServiceAccount != "arc-runner-*" || c.ACL[0].Namespace != "runners" {
+		t.Fatalf("acl = %+v, want (runners, arc-runner-*)", c.ACL)
+	}
+}
+
+func TestParseNamespaceNotAGlob(t *testing.T) {
+	// The namespace selector stays required and literal: it is never
+	// glob-validated or glob-matched, so no "any namespace" wildcard is
+	// introduced (cross-namespace wildcards remain impossible).
+	doc := `
+upstreams:
+  - name: s
+    url: http://a:80/mcp
+acl:
+  - namespace: "*"
+    serviceAccount: r
+    tools: [s__*]
+`
+	c, err := Parse([]byte(doc))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if c.ACL[0].Namespace != "*" {
+		t.Errorf("namespace = %q, want it stored verbatim as a literal", c.ACL[0].Namespace)
+	}
+}
+
 func TestParseJSON(t *testing.T) {
 	doc := `{"upstreams":[{"name":"hub","url":"http://hub:80/mcp"}],"acl":[]}`
 	c, err := Parse([]byte(doc))
@@ -122,6 +163,16 @@ func TestValidateFailsClosed(t *testing.T) {
 			"bad ACL glob",
 			"upstreams:\n  - name: s\n    url: http://a:80/mcp\nacl:\n  - namespace: runners\n    serviceAccount: r\n    tools:\n      - \"s__a[\"\n",
 			"invalid glob",
+		},
+		{
+			"bad ACL serviceAccount glob",
+			"upstreams:\n  - name: s\n    url: http://a:80/mcp\nacl:\n  - namespace: runners\n    serviceAccount: \"arc-runner[\"\n    tools: [s__*]\n",
+			"invalid glob",
+		},
+		{
+			"ACL rule without serviceAccount",
+			"upstreams:\n  - name: s\n    url: http://a:80/mcp\nacl:\n  - namespace: runners\n    tools: [s__*]\n",
+			"namespace and serviceAccount are required",
 		},
 		{
 			"ACL rule without namespace",
