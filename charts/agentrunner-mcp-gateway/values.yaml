@@ -75,9 +75,18 @@ configMap:
   #   - namespace: runners
   #     serviceAccount: "arc-runner-*"   # path.Match glob over the SA name
   #     tools: ["config-validator__*"]
+  #   - namespace: "*"                   # explicit cross-namespace opt-in
+  #     serviceAccount: "arc-runner-*"
+  #     tools: ["config-validator__*"]
   # serviceAccount may be a path.Match glob (e.g. "arc-runner-*") so one
-  # rule covers a fleet of per-deployment runner SAs; namespace is always
-  # exact and required, so a glob can never cross a namespace boundary.
+  # rule covers a fleet of per-deployment runner SAs. namespace is one
+  # exact namespace name, or the literal "*" (any namespace) as an
+  # explicit opt-in; any other namespace glob ("runners-*", "run?ers",
+  # ...) is rejected at load time.
+  # WARNING: namespace: "*" grants the rule's tools to every namespace's
+  # callers whose serviceAccount matches — pair it with a narrow
+  # serviceAccount selector (never "*") if the intent is cross-namespace
+  # reach.
   acl: []
 
 # Use an out-of-band ConfigMap (must carry key config.yaml) instead of the

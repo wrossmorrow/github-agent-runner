@@ -69,6 +69,126 @@ func TestCallerAllowedUnionSemantics(t *testing.T) {
 	}
 }
 
+// TestCallerAllowedNamespaceWildcard covers the issue #490 semantics:
+// namespace: "*" is an explicit cross-namespace opt-in (the
+// serviceAccount selector still narrows which callers it reaches), any
+// other metacharacter namespace that reaches the matcher without passing
+// Validate fails closed, and exact namespaces behave as before.
+func TestCallerAllowedNamespaceWildcard(t *testing.T) {
+	rules := []config.ACLRule{
+		// Explicit any-namespace opt-in, narrowed by an SA glob.
+		{Namespace: "*", ServiceAccount: "arc-runner-*", Tools: []string{"hub__shared"}},
+		// In-memory config that bypassed Validate: a glob-looking
+		// namespace never matches.
+		{Namespace: "runners-*", ServiceAccount: "arc-runner-*", Tools: []string{"hub__globns"}},
+	}
+
+	tests := []struct {
+		name   string
+		caller Caller
+		tool   string
+		want   bool
+	}{
+		{"wildcard namespace authorizes namespace A", Caller{Namespace: "runners", ServiceAccount: "arc-runner-review"}, "hub__shared", true},
+		{"wildcard namespace authorizes namespace B", Caller{Namespace: "other", ServiceAccount: "arc-runner-author"}, "hub__shared", true},
+		{"wildcard namespace still requires the SA selector", Caller{Namespace: "mallory-ns", ServiceAccount: "mallory"}, "hub__shared", false},
+		{"glob namespace from an unvalidated config denies", Caller{Namespace: "runners-1", ServiceAccount: "arc-runner-review"}, "hub__globns", false},
+		{"glob namespace does not leak its tools to an exact namespace", Caller{Namespace: "other", ServiceAccount: "arc-runner"}, "hub__globns", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := callerAllowed(rules, tt.caller, tt.tool); got != tt.want {
+				t.Errorf("callerAllowed(%+v, %q) = %v, want %v", tt.caller, tt.tool, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestServerNamespaceWildcardEndToEnd exercises the "*" namespace opt-in
+// through the HTTP surface: a caller in an unrelated namespace gets the
+// tool and a successful tools/call, while a caller whose SA misses the
+// selector is denied without reaching the upstream.
+func TestServerNamespaceWildcardEndToEnd(t *testing.T) {
+	up := newFakeUpstream(t, toolDef{Name: "echo"})
+	s := newTestServer(t, oneMinute,
+		fmt.Sprintf("  - name: hub\n    url: %s/mcp\n", up.url()),
+		"  - namespace: \"*\"\n    serviceAccount: \"arc-runner-*\"\n    tools: [\"hub__echo\"]\n",
+	)
+
+	t.Run("caller in another namespace gets the tool", func(t *testing.T) {
+		w := postJSONRPC(t, s, Caller{Namespace: "other", ServiceAccount: "arc-runner-review"},
+			`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+		if w.Code != 200 {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		resp := decodeResponse(t, w)
+		if !strings.Contains(string(resp.Result), "hub__echo") {
+			t.Errorf("tools/list = %s, want hub__echo", resp.Result)
+		}
+	})
+
+	t.Run("caller in another namespace may call", func(t *testing.T) {
+		w := postJSONRPC(t, s, Caller{Namespace: "other", ServiceAccount: "arc-runner-author"},
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hub__echo","arguments":{}}}`)
+		if w.Code != 200 {
+			t.Fatalf("status = %d, want 200 (body %q)", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("SA miss is denied and never reaches upstream", func(t *testing.T) {
+		before, _ := up.seenCalls()
+		w := postJSONRPC(t, s, Caller{Namespace: "other", ServiceAccount: "mallory"},
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hub__echo"}}`)
+		if w.Code != 403 {
+			t.Fatalf("status = %d, want 403", w.Code)
+		}
+		after, _ := up.seenCalls()
+		if len(after) != len(before) {
+			t.Errorf("denied call reached upstream (%d -> %d calls)", len(before), len(after))
+		}
+	})
+}
+
+// TestServerMalformedNamespaceDenies checks the runtime fail-closed
+// behavior for a namespace selector that never passed Validate: a
+// metacharacter namespace must deny instead of matching broadly.
+func TestServerMalformedNamespaceDenies(t *testing.T) {
+	up := newFakeUpstream(t, toolDef{Name: "echo"})
+	cfg := &config.Config{
+		Upstreams: []config.Upstream{{Name: "hub", URL: up.url() + "/mcp"}},
+		ACL: []config.ACLRule{
+			// Deliberately invalid: load-time Validate rejects this, but
+			// the runtime must still fail closed.
+			{Namespace: "runners-*", ServiceAccount: "arc-runner-*", Tools: []string{"hub__*"}},
+		},
+	}
+	s := NewServerWithTTL(cfg, oneMinute)
+
+	t.Run("tools/list is empty", func(t *testing.T) {
+		w := postJSONRPC(t, s, Caller{Namespace: "runners-1", ServiceAccount: "arc-runner"},
+			`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+		resp := decodeResponse(t, w)
+		if resp.Error != nil {
+			t.Fatalf("unexpected error: %+v", resp.Error)
+		}
+		if strings.Contains(string(resp.Result), "hub__") {
+			t.Errorf("glob namespace must deny (empty tools/list), saw: %s", resp.Result)
+		}
+	})
+
+	t.Run("tools/call is 403", func(t *testing.T) {
+		w := postJSONRPC(t, s, Caller{Namespace: "runners-1", ServiceAccount: "arc-runner"},
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hub__echo"}}`)
+		if w.Code != 403 {
+			t.Fatalf("status = %d, want 403", w.Code)
+		}
+		calls, _ := up.seenCalls()
+		if len(calls) != 0 {
+			t.Errorf("denied call reached upstream (%v calls)", len(calls))
+		}
+	})
+}
+
 // TestServerSAGlobACLEndToEnd exercises the glob selector through the
 // HTTP surface: a fleet member's tools/list is filtered by the glob rule
 // and tools/call succeeds; an exact selector's behavior is unchanged.

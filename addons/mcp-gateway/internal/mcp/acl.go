@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"path"
+	"strings"
 
 	"github.com/wrossmorrow/github-agent-runner/addons/mcp-gateway/internal/config"
 )
@@ -12,17 +13,20 @@ import (
 // pair; it fails closed:
 //   - a caller with no matching rule is denied (empty tools/list),
 //   - an invalid glob (tools or serviceAccount pattern) never matches
-//     (it can only fail closed).
+//     (it can only fail closed),
+//   - a namespace carrying glob metacharacters other than the literal
+//     "*" never matches (Validate rejects it at load; this only
+//     protects against a hand-built in-memory config).
 //
-// The namespace is matched exactly (a wildcard can never cross a
-// namespace boundary); the serviceAccount selector is a path.Match
-// glob over the verified SA name, so one rule like
-// ("runners", "arc-runner-*") covers a fleet of per-deployment runner
-// SAs. A literal pattern with no metacharacters is path.Match-
-// equivalent to ==, so exact selectors behave exactly as before.
+// The namespace is matched exactly, or by the explicit "*" opt-in (see
+// config.NamespaceAny); the serviceAccount selector is a path.Match
+// glob over the verified SA name, so one rule like ("runners",
+// "arc-runner-*") covers a fleet of per-deployment runner SAs. A literal
+// pattern with no metacharacters is path.Match-equivalent to ==, so
+// exact selectors behave exactly as before.
 func callerAllowed(rules []config.ACLRule, caller Caller, tool string) bool {
 	for _, rule := range rules {
-		if rule.Namespace != caller.Namespace {
+		if !namespaceMatches(rule, caller) {
 			continue
 		}
 		saMatch, err := path.Match(rule.ServiceAccount, caller.ServiceAccount)
@@ -41,6 +45,21 @@ func callerAllowed(rules []config.ACLRule, caller Caller, tool string) bool {
 		}
 	}
 	return false
+}
+
+// namespaceMatches reports whether rule's namespace selector applies to
+// caller: the literal "*" (config.NamespaceAny) matches every namespace,
+// anything else must be an exact equality match. A namespace carrying
+// other glob metacharacters never matches (fail closed for a config that
+// bypassed Validate).
+func namespaceMatches(rule config.ACLRule, caller Caller) bool {
+	if rule.Namespace == config.NamespaceAny {
+		return true
+	}
+	if strings.ContainsAny(rule.Namespace, "*?[]\\") {
+		return false
+	}
+	return rule.Namespace == caller.Namespace
 }
 
 // grantRequired reports whether the fully-qualified tool name matches

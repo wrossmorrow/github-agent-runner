@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -75,25 +76,55 @@ acl:
 	}
 }
 
-func TestParseNamespaceNotAGlob(t *testing.T) {
-	// The namespace selector stays required and literal: it is never
-	// glob-validated or glob-matched, so no "any namespace" wildcard is
-	// introduced (cross-namespace wildcards remain impossible).
-	doc := `
+func TestParseNamespaceSelector(t *testing.T) {
+	// The namespace selector accepts one exact namespace or the literal
+	// "*" (any namespace, an explicit cross-namespace opt-in). Every
+	// other glob-looking value is rejected at Parse/Validate time so a
+	// rule can never be silently dead at match time.
+	newDoc := func(ns string) string {
+		return fmt.Sprintf(`
 upstreams:
   - name: s
     url: http://a:80/mcp
 acl:
-  - namespace: "*"
+  - namespace: %s
     serviceAccount: r
     tools: [s__*]
-`
-	c, err := Parse([]byte(doc))
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
+`, ns)
 	}
-	if c.ACL[0].Namespace != "*" {
-		t.Errorf("namespace = %q, want it stored verbatim as a literal", c.ACL[0].Namespace)
+
+	for _, tc := range []struct {
+		name string
+		ns   string
+	}{
+		{"exact name", "runners"},
+		{"explicit any-namespace opt-in", `"*"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Parse([]byte(newDoc(tc.ns)))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			want := tc.ns
+			if want == `"*"` {
+				want = "*"
+			}
+			if c.ACL[0].Namespace != want {
+				t.Errorf("namespace = %q, want %q", c.ACL[0].Namespace, want)
+			}
+		})
+	}
+
+	for _, ns := range []string{`"runners-*"`, `"run?ers"`, `"r[a-z]ners"`, `"a\\b"`} {
+		t.Run("rejected glob "+ns, func(t *testing.T) {
+			_, err := Parse([]byte(newDoc(ns)))
+			if err == nil {
+				t.Fatalf("Parse with namespace %s: want an error, got nil", ns)
+			}
+			if !strings.Contains(err.Error(), "namespace") || !strings.Contains(err.Error(), "not supported") {
+				t.Errorf("error = %v, want an actionable namespace rejection", err)
+			}
+		})
 	}
 }
 
