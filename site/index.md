@@ -95,10 +95,10 @@ features:
           <text x="752" y="185" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="10">AgenticRunnerGitHubApp</text>
           <text x="752" y="200" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="10">least-priv App token :8585</text>
 
-          <!-- Tier 1 -> Tier 2 arrows -->
-          <path d="M132 226 V266" stroke="var(--vp-c-brand-1)" stroke-width="1.5" />
+          <!-- Tier 1 -> Tier 2 arrows (all originating from agent/envoy/sidecars, never stock runner) -->
+          <path d="M326 226 V246 H132 V266" stroke="var(--vp-c-brand-1)" stroke-width="1.5" fill="none" />
           <polygon points="132,270 128,263 136,263" fill="var(--vp-c-brand-1)" />
-          <text x="140" y="250" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="9.5">EGR-06 direct / :10001</text>
+          <text x="142" y="241" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="9.5">:10001 (RW) · EGR-06 direct (RO)</text>
 
           <path d="M366 226 V266" stroke="var(--vp-c-brand-1)" stroke-width="1.5" />
           <polygon points="366,270 362,263 370,263" fill="var(--vp-c-brand-1)" />
