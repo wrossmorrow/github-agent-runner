@@ -46,7 +46,7 @@ features:
         <svg class="ag-diagram" viewBox="0 0 960 448" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="agentrunner pod sidecar isolation and tiered egress security architecture">
           <!-- Tier 1: Ephemeral ARC v2 Runner Pod -->
           <rect x="8" y="8" width="944" height="218" rx="12" fill="var(--vp-c-bg)" stroke="var(--vp-c-divider)" stroke-width="1.5" />
-          <text x="24" y="30" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="11.5" font-weight="600">Tier 1 · Ephemeral ARC v2 Runner Pod (default-deny NetworkPolicy enforced · zero upstream secrets in runner or agent)</text>
+          <text x="24" y="30" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="11.5" font-weight="600">Tier 1 · Ephemeral ARC v2 Runner Pod (default-deny NetworkPolicy · zero LLM/MCP/cache secrets in runner or agent)</text>
 
           <!-- runner (stock) -->
           <rect x="24" y="46" width="196" height="72" rx="8" fill="var(--vp-c-bg-soft)" stroke="var(--vp-c-divider)" stroke-width="1.5" />
@@ -84,7 +84,7 @@ features:
           <rect x="550" y="148" width="176" height="64" rx="8" fill="var(--vp-c-bg-soft)" stroke="var(--vp-c-divider)" stroke-width="1.5" stroke-dasharray="5 3" />
           <text x="564" y="168" fill="var(--vp-c-text-1)" font-family="var(--vp-font-family-base)" font-size="12.5" font-weight="600">decision-point</text>
           <text x="564" y="185" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="10">optional dynamic mode</text>
-          <text x="564" y="200" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="10">UDS ext_authz -&gt; proctor</text>
+          <text x="564" y="200" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="10">UDS ext_proc -&gt; proctor</text>
 
           <!-- envoy <-> decision-point UDS link -->
           <path d="M538 180 H550" stroke="var(--vp-c-text-2)" stroke-width="1.5" stroke-dasharray="3 2" />
@@ -106,11 +106,11 @@ features:
 
           <path d="M510 226 V266" stroke="var(--vp-c-brand-1)" stroke-width="1.5" />
           <polygon points="510,270 506,263 514,263" fill="var(--vp-c-brand-1)" />
-          <text x="518" y="250" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="9.5">mTLS + H2 CONNECT</text>
+          <text x="518" y="250" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="9.5">TLS H2 CONNECT · JWT</text>
 
           <path d="M684 226 V266" stroke="var(--vp-c-text-2)" stroke-width="1.5" stroke-dasharray="4 3" />
           <polygon points="684,270 680,263 688,263" fill="var(--vp-c-text-2)" />
-          <text x="692" y="250" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="9.5">TokenReview</text>
+          <text x="692" y="250" fill="var(--vp-c-text-2)" font-family="var(--vp-font-family-mono)" font-size="9.5">mTLS + SA JWT</text>
 
           <path d="M844 226 V374" stroke="var(--vp-c-brand-1)" stroke-width="1.5" />
           <polygon points="844,378 840,371 848,371" fill="var(--vp-c-brand-1)" />
