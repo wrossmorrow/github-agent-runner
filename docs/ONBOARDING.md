@@ -242,7 +242,8 @@ Create the toolchain and deployment manifests (namespaced):
     per-deployment ACLs and doctor WARNs), then point an `AgenticRunnerMCPServer` (or inline `mcpServers[]`) at the
     gateway Service with `projectedToken: {audience: agentrunner-mcp-gateway}`. The gateway authenticates callers via
     cached `TokenReview`, filters `tools/list` per `(namespace, serviceAccount)` ACL globs (the `serviceAccount`
-    selector may be a `path.Match` glob like `arc-runner-*` within one exact namespace — no cross-namespace wildcards),
+    selector may be a `path.Match` glob like `arc-runner-*`; the `namespace` selector is one exact namespace or
+    the literal `"*"` opt-in for cross-namespace reach — other namespace globs are rejected at load time),
     gates `requireGrantTools`
     behind approvable `ToolGrant` CRs, and emits a structured audit record per `tools/call`. Architecture details:
     [ARCHITECTURE.md](ARCHITECTURE.md#mcp-gateway-optional). Static `authSecretRef` auth stays fully supported.

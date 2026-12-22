@@ -26,6 +26,12 @@ import (
 // upstream does not set one.
 const DefaultTimeout = 30 * time.Second
 
+// NamespaceAny is the only wildcard accepted for ACLRule.Namespace: an
+// explicit opt-in letting one rule grant its tools to callers in every
+// namespace (the serviceAccount selector still narrows which callers).
+// It must be spelled out — no other glob is accepted on namespace.
+const NamespaceAny = "*"
+
 // AuthScheme selects how the gateway authenticates itself to an upstream
 // MCP server.
 type AuthScheme string
@@ -76,11 +82,13 @@ type Upstream struct {
 //   - ServiceAccount is a path.Match glob over the verified SA name
 //     (e.g. "arc-runner-*" covers a fleet of per-deployment runner SAs;
 //     a literal with no metacharacters matches exactly one name).
-//   - Namespace is exact and required: there is no "any namespace"
-//     wildcard, so a serviceAccount glob can never cross a namespace
-//     boundary.
+//   - Namespace is one exact namespace, or the literal NamespaceAny
+//     ("*") as an explicit opt-in to cross-namespace reach. Any other
+//     namespace carrying glob metacharacters is rejected at load time,
+//     so a rule can never be silently dead or accidentally broad.
 type ACLRule struct {
-	// Namespace is the exact caller namespace (required, not a glob).
+	// Namespace is the caller namespace: one exact name, or the
+	// literal "*" (NamespaceAny) to match every caller namespace.
 	Namespace string `json:"namespace"`
 	// ServiceAccount is a path.Match glob over the caller's verified
 	// ServiceAccount name (required, must be valid glob syntax).
@@ -176,8 +184,8 @@ var serverNamePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`)
 //     scheme (the two are set together or not at all); AuthHeader is
 //     only meaningful for bearer/raw
 //   - every non-empty requireGrantTools / tools / ACL serviceAccount
-//     glob is valid glob syntax (ACL namespace stays exact and required:
-//     no "any namespace" wildcard)
+//     glob is valid glob syntax; every ACL namespace is either one exact
+//     name or the literal "*" opt-in (no other glob is accepted)
 func (c *Config) Validate() error {
 	if len(c.Upstreams) == 0 {
 		return errors.New("config must define at least one upstream")
@@ -216,10 +224,15 @@ func (c *Config) Validate() error {
 		if r.Namespace == "" || r.ServiceAccount == "" {
 			return fmt.Errorf("acl[%d]: namespace and serviceAccount are required", i)
 		}
+		// Namespace is one exact name or the explicit "*" opt-in; every
+		// other glob-looking value is rejected here so the rule cannot be
+		// silently dead at match time.
+		if err := validateNamespaceSelector(r.Namespace); err != nil {
+			return fmt.Errorf("acl[%d]: %w", i, err)
+		}
 		// The serviceAccount selector is a path.Match glob over the
 		// verified SA name; validate its syntax at load time like the
-		// tools globs. Namespace stays exact and literal — no glob
-		// support (a wildcard must never cross a namespace boundary).
+		// tools globs.
 		if err := validateGlob(r.ServiceAccount); err != nil {
 			return fmt.Errorf("acl[%d] (%s/%s): serviceAccount: %w", i, r.Namespace, r.ServiceAccount, err)
 		}
@@ -270,6 +283,24 @@ func validateAuth(u *Upstream) error {
 	}
 	if u.AuthHeader != "" && u.AuthScheme != AuthSchemeBearer && u.AuthScheme != AuthSchemeRaw {
 		return fmt.Errorf("authHeader %q is only valid with authScheme bearer or raw", u.AuthHeader)
+	}
+	return nil
+}
+
+// validateNamespaceSelector reports whether ns is an acceptable
+// namespace selector: the exact literal NamespaceAny ("*", any caller
+// namespace) or a single exact namespace name. Any other value carrying
+// glob metacharacters is rejected: unlike serviceAccount, namespace has
+// no glob semantics, so such a rule would silently match nothing.
+func validateNamespaceSelector(ns string) error {
+	if ns == "" {
+		return errors.New("namespace is required")
+	}
+	if ns == NamespaceAny {
+		return nil
+	}
+	if strings.ContainsAny(ns, "*?[]\\") {
+		return fmt.Errorf("namespace %q is not supported: only the exact literal %q (any namespace) or a single exact namespace name is allowed — globs are supported on serviceAccount only", ns, NamespaceAny)
 	}
 	return nil
 }

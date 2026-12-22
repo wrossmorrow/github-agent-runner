@@ -744,8 +744,9 @@ runners present a kubelet-projected ServiceAccount token:
   shows only the tools matching the verified `(namespace, serviceAccount)` caller's ACL globs (no
   matching rule ⇒ empty list, fail closed) and `tools/call` re-checks the ACL before forwarding.
   ACL identities are `(namespace, serviceAccount)` pairs where the `serviceAccount` selector may be a
-  `path.Match` glob (e.g. `arc-runner-*`) within one exact namespace — `namespace` is always required
-  and exact, so a wildcard can never cross a namespace boundary.
+  `path.Match` glob (e.g. `arc-runner-*`) and the `namespace` selector is one exact namespace or the
+  literal `"*"` opt-in for cross-namespace reach; any other namespace glob is rejected at load time, so a
+  rule can never be silently dead.
 - **Dynamic grants (`ToolGrant`):** tools an upstream marks `requireGrantTools` additionally require an
   approved, in-TTL `ToolGrant` CR (`agentrunner.wrossmorrow.org/v1alpha1`). A denied call records a
   pending `ToolGrant` carrying the caller's provenance (`system:serviceaccount:<ns>:<sa>` plus the pod)

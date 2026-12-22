@@ -25,8 +25,10 @@ loading, and health/metrics plumbing (issues #382, #383, #385).
   (`namespace` + `serviceAccount` → allowed tool globs such as
   `config-validator__*`). ACL identities are `(namespace, serviceAccount)`
   pairs where `serviceAccount` may be a `path.Match` glob (e.g.
-  `arc-runner-*`) within one exact namespace — `namespace` is required and
-  never a glob, so a wildcard can never cross a namespace boundary. Validation
+  `arc-runner-*`) and `namespace` is one exact namespace or the literal
+  `"*"` opt-in for cross-namespace reach — any other namespace glob is
+  rejected at load time, so a rule can never be silently dead.
+  Validation
   is strict: unknown YAML/JSON fields
   are rejected, server names are unique and match
   `[a-z0-9]([a-z0-9.-]*[a-z0-9])?` (no `__`, glob metacharacters, spaces,
