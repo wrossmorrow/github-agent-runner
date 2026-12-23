@@ -18,6 +18,38 @@ from gh_api import GhClient, append_step_summary, write_github_output
 
 GRAPHQL_URL = "https://api.github.com/graphql"
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+# Language-generic built-in test-file globs used by excludeTestsInChangedLines.
+# A policy-level `testPathPatterns` key overrides this list wholesale (not merged).
+DEFAULT_TEST_PATH_PATTERNS = [
+    "**/test_*.py",
+    "**/*_test.py",
+    "**/*_test.go",
+    "**/*.test.*",
+    "**/*.spec.*",
+    "**/tests/**",
+    "**/test/**",
+    "**/__tests__/**",
+]
+
+# Extension-keyed table of unambiguous single-line comment prefixes used by
+# ignoreCommentsInChangedLines. "/*" and "<!--" only count when the trimmed
+# line also closes on the same line (single-line "/* ... */" / "<!-- ... -->");
+# multiline block-comment state is never tracked across diff hunks.
+COMMENT_PREFIXES = {
+    "//": (".go", ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".c", ".h",
+           ".cc", ".cpp", ".hpp", ".java", ".kt", ".rs", ".swift", ".scala"),
+    "#": (".py", ".sh", ".bash", ".zsh", ".rb", ".yaml", ".yml", ".toml",
+          ".r", ".pl", ".pm", ".dockerfile", ".tf"),
+    "--": (".sql", ".lua", ".hs", ".ada"),
+    "/*": (".c", ".h", ".cc", ".cpp", ".hpp", ".java", ".kt", ".rs", ".swift",
+           ".scala", ".css", ".scss", ".less", ".js", ".mjs", ".cjs", ".ts",
+           ".jsx", ".tsx", ".go"),
+    "<!--": (".html", ".htm", ".xml", ".svg", ".md", ".markdown"),
+}
+
+_COMMENT_CLOSE = {"/*": "*/", "<!--": "-->"}
+
 DEFAULT_POLICY = {
     "dryRun": True,
     "requireAgentAudit": True,
@@ -27,6 +59,10 @@ DEFAULT_POLICY = {
     "maxChangedFiles": 10,
     "maxChangedLines": 500,
     "blockedPaths": [],
+    "excludeTestsInChangedLines": False,
+    "testPathPatterns": list(DEFAULT_TEST_PATH_PATTERNS),
+    "ignoreCommentsInChangedLines": False,
+    "automergeOnMaintainerApproval": False,
 }
 DEFAULT_POLICY_PATH = ".github/automerge-policy.json"
 
@@ -76,6 +112,112 @@ def match_glob(pattern: str, path: str) -> bool:
             i += 1
     out.append("$")
     return re.match("".join(out), path) is not None
+
+
+def is_test_file(file_entry: dict[str, Any], patterns: list[str]) -> bool:
+    """Return True when ``file_entry`` matches a test glob and may be excluded.
+
+    Renames fail closed: when ``previous_filename`` is present, both it and
+    ``filename`` must match a test pattern (a rename out of a test path is
+    counted; a rename into a non-test path is counted).
+    """
+    filename = file_entry.get("filename") or ""
+    if not filename:
+        return False
+    previous = file_entry.get("previous_filename")
+    if previous and not any(match_glob(p, previous) for p in patterns):
+        return False
+    return any(match_glob(p, filename) for p in patterns)
+
+
+def _line_is_comment(ext: str, stripped: str) -> bool:
+    """Return True when ``stripped`` (a diff content line, already trimmed) is
+    an unambiguous single-line comment for the file extension ``ext``."""
+    for prefix, exts in COMMENT_PREFIXES.items():
+        if ext in exts and stripped.startswith(prefix):
+            close = _COMMENT_CLOSE.get(prefix)
+            if close is None:
+                return True
+            # Single-line block comment: only count "/* ... */" / "<!-- ... -->"
+            # forms closed on the same line; anything else is counted.
+            return stripped.endswith(close) and len(stripped) > len(prefix) + len(close)
+    return False
+
+
+def changed_lines_from_patch(filename: str, patch: str) -> int:
+    """Count changed lines in a unified-diff ``patch``, skipping blank and
+    unambiguous comment lines. Ambiguous lines are counted (fail closed).
+    """
+    ext = os.path.splitext(filename or "")[1].lower()
+    count = 0
+    in_hunk = False
+    for line in patch.splitlines():
+        if not in_hunk:
+            if line.startswith("@@"):
+                in_hunk = True
+            else:
+                continue
+        if line.startswith("+"):
+            content = line[1:]
+        elif line.startswith("-"):
+            content = line[1:]
+        else:
+            continue  # context line or diff metadata (e.g. "\ No newline ...")
+        trimmed = content.strip()
+        if not trimmed:
+            continue
+        if _line_is_comment(ext, trimmed):
+            continue
+        count += 1
+    return count
+
+
+def compute_changed_lines(pr_files: list[dict[str, Any]], *, exclude_tests: bool, ignore_comments: bool,
+                          test_patterns: list[str]) -> int:
+    """Compute the maxChangedLines total from enumerated PR file entries.
+
+    Test files (when ``exclude_tests``) are skipped; comment/blank lines are
+    excluded from files with a ``patch`` when ``ignore_comments``; files without
+    a patch (binary/truncated) fall back to ``additions + deletions``.
+    """
+    total = 0
+    for f in pr_files:
+        if exclude_tests and is_test_file(f, test_patterns):
+            continue
+        patch = f.get("patch")
+        if ignore_comments and patch:
+            total += changed_lines_from_patch(f.get("filename") or "", patch)
+        else:
+            total += int(f.get("additions") or 0) + int(f.get("deletions") or 0)
+    return total
+
+
+def has_maintainer_approval(reviews: list[dict[str, Any]], head_sha: str, pr_author: str, bot_login: str) -> bool:
+    """Return True when a human maintainer APPROVED review exists for ``head_sha``.
+
+    A qualifying review has ``state == 'APPROVED'`` on the exact head sha, a
+    trusted ``author_association`` (OWNER/MEMBER/COLLABORATOR), a login that is
+    not the PR author, not the merge bot, not ``[bot]``-suffixed, and a body
+    that does not start with the merge-bot approval prefix. ``review_login``
+    from workflow inputs is never trusted; this checks the reviews API.
+    """
+    from automerge_merge import MERGE_BOT_APPROVAL_PREFIX  # local import: avoids import cycle
+    for r in reviews:
+        if r.get("state") != "APPROVED" or r.get("commit_id") != head_sha:
+            continue
+        login = ((r.get("user") or {}).get("login") or "")
+        if not login or login == pr_author:
+            continue
+        if bot_login and login == bot_login:
+            continue
+        if login.endswith("[bot]"):
+            continue
+        if r.get("author_association") not in TRUSTED_ASSOCIATIONS:
+            continue
+        if (r.get("body") or "").startswith(MERGE_BOT_APPROVAL_PREFIX):
+            continue
+        return True
+    return False
 
 
 def extract_linked_issue(pr_body: str | None) -> str:
@@ -161,6 +303,10 @@ def evaluate_policy(*, repo: str, pr_num: int | str, event_name: str, token: str
     max_files = int(policy.get("maxChangedFiles", 10))
     max_lines = int(policy.get("maxChangedLines", 500))
     blocked_patterns = list(policy.get("blockedPaths", []))
+    exclude_tests = bool(policy.get("excludeTestsInChangedLines", False))
+    ignore_comments = bool(policy.get("ignoreCommentsInChangedLines", False))
+    maintainer_fast = bool(policy.get("automergeOnMaintainerApproval", False))
+    test_patterns = [str(p) for p in (policy.get("testPathPatterns") or DEFAULT_TEST_PATH_PATTERNS)]
 
     client = gh or GhClient(token)
     api_base = f"https://api.github.com/repos/{repo}"
@@ -208,64 +354,97 @@ def evaluate_policy(*, repo: str, pr_num: int | str, event_name: str, token: str
     if blocked_found:
         return fail(f"PR carries blocking label(s): {', '.join(blocked_found)}")
 
-    branch_allowed = any(head_ref.startswith(p) for p in allowed_prefixes)
-    if not branch_allowed:
-        if opt_in_label not in labels:
-            return fail(
-                f"head ref {head_ref!r} does not match allowedBranchPrefixes {allowed_prefixes} "
-                f"and lacks {opt_in_label!r} label"
-            )
-        require_opt_in_label = opt_in_label
+    # Maintainer-approval fast path: verify against the reviews API (never trust
+    # workflow inputs, including on pull_request_review events) before honoring a
+    # claimed human maintainer approval. When it applies, the PR-structure speed
+    # bumps (branch prefix / opt-in label, file/line budgets, blocked paths,
+    # requireAgentAudit) are bypassed; core invariants still hold.
+    fast_path = False
+    reviews: list[Any] | None = None
+    if maintainer_fast:
+        reviews = client.paginate(f"{api_base}/pulls/{pr_num}/reviews")
+        fast_path = has_maintainer_approval(reviews or [], head_sha, pr_author, bot_login)
+        if fast_path:
+            require_audit = False
+
+    if not fast_path:
+        branch_allowed = any(head_ref.startswith(p) for p in allowed_prefixes)
+        if not branch_allowed:
+            if opt_in_label not in labels:
+                return fail(
+                    f"head ref {head_ref!r} does not match allowedBranchPrefixes {allowed_prefixes} "
+                    f"and lacks {opt_in_label!r} label"
+                )
+            require_opt_in_label = opt_in_label
 
     bot_approved_head = False
     if event_name == "pull_request_review":
-        if review_commit_id != head_sha:
+        if review_commit_id != head_sha and not fast_path:
             return fail(f"approval commit {review_commit_id} does not match current HEAD {head_sha}")
         bot_approved_head = bool(bot_login and review_login == bot_login)
     else:
-        reviews = client.paginate(f"{api_base}/pulls/{pr_num}/reviews")
-        current_approvals = [
-            r for r in reviews
-            if r.get("state") == "APPROVED"
-            and r.get("commit_id") == head_sha
-            and ((r.get("user") or {}).get("login") or "") != pr_author
-            and (
-                (bot_login and ((r.get("user") or {}).get("login") or "") == bot_login)
-                or r.get("author_association") in TRUSTED_ASSOCIATIONS
+        if reviews is None:
+            reviews = client.paginate(f"{api_base}/pulls/{pr_num}/reviews")
+        if not fast_path:
+            current_approvals = [
+                r for r in reviews
+                if r.get("state") == "APPROVED"
+                and r.get("commit_id") == head_sha
+                and ((r.get("user") or {}).get("login") or "") != pr_author
+                and (
+                    (bot_login and ((r.get("user") or {}).get("login") or "") == bot_login)
+                    or r.get("author_association") in TRUSTED_ASSOCIATIONS
+                )
+            ]
+            if not current_approvals:
+                return fail(f"no current-HEAD approval on {head_sha} from {bot_login or 'trusted maintainer'}")
+            bot_approved_head = bool(
+                bot_login and any(((r.get("user") or {}).get("login") or "") == bot_login for r in current_approvals)
             )
-        ]
-        if not current_approvals:
-            return fail(f"no current-HEAD approval on {head_sha} from {bot_login or 'trusted maintainer'}")
-        bot_approved_head = bool(
-            bot_login and any(((r.get("user") or {}).get("login") or "") == bot_login for r in current_approvals)
-        )
 
     changed_files = int(pr.get("changed_files") or 0)
-    changed_lines = int(pr.get("additions") or 0) + int(pr.get("deletions") or 0)
-    if changed_files > max_files:
-        return fail(f"changed files {changed_files} exceeds maxChangedFiles ({max_files})")
-    if changed_lines > max_lines:
-        return fail(f"changed lines {changed_lines} exceeds maxChangedLines ({max_lines})")
+    changed_lines = 0
+    pr_files: list[Any] = []
+    if not fast_path:
+        if changed_files > max_files:
+            return fail(f"changed files {changed_files} exceeds maxChangedFiles ({max_files})")
 
-    pr_files = client.paginate(f"{api_base}/pulls/{pr_num}/files")
+        # When test/comment exclusions are enabled, the line budget is computed
+        # from the enumerated PR files (fetched before the check); otherwise the
+        # cheap pr.additions + pr.deletions short-circuit is preserved.
+        line_filter = exclude_tests or ignore_comments
+        if line_filter:
+            pr_files = client.paginate(f"{api_base}/pulls/{pr_num}/files")
+            changed_lines = compute_changed_lines(
+                pr_files, exclude_tests=exclude_tests, ignore_comments=ignore_comments,
+                test_patterns=test_patterns,
+            )
+        else:
+            changed_lines = int(pr.get("additions") or 0) + int(pr.get("deletions") or 0)
+        if changed_lines > max_lines:
+            return fail(f"changed lines {changed_lines} exceeds maxChangedLines ({max_lines})")
 
-    if len(pr_files) > max_files:
-        return fail(f"enumerated changed files {len(pr_files)} exceeds maxChangedFiles ({max_files})")
+        if not line_filter:
+            pr_files = client.paginate(f"{api_base}/pulls/{pr_num}/files")
 
-    matched_blocked = []
-    for f in pr_files:
-        for path in filter(None, [f.get("filename"), f.get("previous_filename")]):
-            for pat in blocked_patterns:
-                if match_glob(pat, path):
-                    matched_blocked.append(f"{path} (matches {pat})")
-                    break
-    if matched_blocked:
-        return fail("touches blocked path(s): " + "; ".join(matched_blocked[:5]))
+        if len(pr_files) > max_files:
+            return fail(f"enumerated changed files {len(pr_files)} exceeds maxChangedFiles ({max_files})")
+
+        matched_blocked = []
+        for f in pr_files:
+            for path in filter(None, [f.get("filename"), f.get("previous_filename")]):
+                for pat in blocked_patterns:
+                    if match_glob(pat, path):
+                        matched_blocked.append(f"{path} (matches {pat})")
+                        break
+        if matched_blocked:
+            return fail("touches blocked path(s): " + "; ".join(matched_blocked[:5]))
 
     # Unresolved threads blocked by the pinned review bot are ignored once that
-    # bot has approved the current HEAD commit; unresolved human/other threads block.
+    # bot has approved the current HEAD commit (or the maintainer fast path
+    # applied); unresolved human/other threads still block.
     unresolved, threads_error = count_unresolved_blocking_threads(
-        client, repo, pr_num, bot_login, bot_approved_head
+        client, repo, pr_num, bot_login, bot_approved_head or fast_path
     )
     if threads_error:
         return fail(threads_error)
@@ -273,6 +452,10 @@ def evaluate_policy(*, repo: str, pr_num: int | str, event_name: str, token: str
     if unresolved > 0:
         return fail(f"PR has {unresolved} unresolved blocking review thread(s)")
 
+    if fast_path:
+        reason = f"maintainer approval on {head_sha} — PR-structure gates bypassed"
+    else:
+        reason = f"passed all policy gates ({changed_files} files, {changed_lines} lines, 0 unresolved blocking threads)"
     return {
         "eligible": "true",
         "dry_run": str(dry_run).lower(),
@@ -284,7 +467,7 @@ def evaluate_policy(*, repo: str, pr_num: int | str, event_name: str, token: str
         "linked_issue": linked_issue,
         "block_labels": block_labels_csv,
         "require_opt_in_label": require_opt_in_label,
-        "reason": f"passed all policy gates ({changed_files} files, {changed_lines} lines, 0 unresolved blocking threads)",
+        "reason": reason,
     }
 
 

@@ -33,6 +33,10 @@ POLICY_SCHEMA = {
     "maxChangedFiles": int,
     "maxChangedLines": int,
     "blockedPaths": list,
+    "excludeTestsInChangedLines": bool,
+    "testPathPatterns": list,
+    "ignoreCommentsInChangedLines": bool,
+    "automergeOnMaintainerApproval": bool,
 }
 
 

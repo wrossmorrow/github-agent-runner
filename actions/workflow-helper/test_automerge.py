@@ -79,6 +79,7 @@ class FakeGh:
         self.files = list(files or [])
         self.thread_pages = list(thread_pages or [threads_page([])])
         self.graphql_requests = []
+        self.paginate_calls: list[str] = []
         self._page = 0
 
     def request(self, url: str, data: dict[str, Any] | None = None) -> Any:
@@ -90,6 +91,7 @@ class FakeGh:
         return self.pr
 
     def paginate(self, url: str) -> list[Any]:
+        self.paginate_calls.append(url)
         if "/reviews" in url:
             return list(self.reviews)
         if "/files" in url:
@@ -110,6 +112,30 @@ def policy_kwargs(gh: Any, **overrides: Any) -> dict[str, Any]:
     )
     kwargs.update(overrides)
     return kwargs
+
+
+def policy_with(**overrides: Any) -> dict[str, Any]:
+    policy = dict(DEFAULT_POLICY)
+    policy.update(overrides)
+    return policy
+
+
+def maintainer_review(login: str = "maintainer", sha: str = HEAD_SHA,
+                      association: str = "MEMBER", body: str = "LGTM") -> dict[str, Any]:
+    return {
+        "state": "APPROVED",
+        "commit_id": sha,
+        "user": {"login": login},
+        "author_association": association,
+        "body": body,
+    }
+
+
+def patch_with(additions: list[str]) -> str:
+    """Build a unified-diff patch with the given post-image (+) lines."""
+    lines = [f"@@ -1,1 +1,{max(len(additions), 1)} @@"]
+    lines.extend("+" + a for a in additions)
+    return "\n".join(lines)
 
 
 class TestMatchGlob(unittest.TestCase):
@@ -435,6 +461,366 @@ class TestEvaluatePolicy(unittest.TestCase):
         # bot/ prefix -> allowed, no opt-in label required
         self.assertEqual(result["eligible"], "true")
         self.assertEqual(result["require_opt_in_label"], "")
+
+
+class TestExcludeTestsInChangedLines(unittest.TestCase):
+    def approvals(self) -> list[dict[str, Any]]:
+        return [maintainer_review()]
+
+    def test_test_files_excluded_from_line_budget(self) -> None:
+        gh = FakeGh(make_pr(), reviews=self.approvals(), files=[
+            {"filename": "pkg/x.py", "additions": 10, "deletions": 2},
+            {"filename": "tests/test_x.py", "additions": 400, "deletions": 200},
+        ])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(excludeTestsInChangedLines=True, maxChangedLines=12)))
+        self.assertEqual(result["eligible"], "true")
+        self.assertIn("12 lines", result["reason"])
+
+    def test_line_budget_boundary_still_applies_to_non_test_files(self) -> None:
+        gh = FakeGh(make_pr(), reviews=self.approvals(), files=[
+            {"filename": "pkg/x.py", "additions": 10, "deletions": 2},
+            {"filename": "tests/test_x.py", "additions": 400, "deletions": 200},
+        ])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(excludeTestsInChangedLines=True, maxChangedLines=11)))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("exceeds maxChangedLines", result["reason"])
+
+    def test_default_patterns_exclude_and_override_replaces_wholesale(self) -> None:
+        files = [{"filename": "pkg/x_test.py", "additions": 20, "deletions": 0}]
+        # Default built-in patterns match **/*_test.py -> excluded.
+        gh = FakeGh(make_pr(), reviews=self.approvals(), files=files)
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(excludeTestsInChangedLines=True, maxChangedLines=12)))
+        self.assertEqual(result["eligible"], "true")
+        # A testPathPatterns override replaces the list (no merge): the file no
+        # longer matches and counts toward the budget.
+        gh = FakeGh(make_pr(), reviews=self.approvals(), files=files)
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(excludeTestsInChangedLines=True, maxChangedLines=12,
+                                   testPathPatterns=["**/spec/**"])))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("exceeds maxChangedLines", result["reason"])
+
+    def test_test_file_under_blocked_path_still_blocks(self) -> None:
+        gh = FakeGh(make_pr(), reviews=self.approvals(),
+                    files=[{"filename": "tests/test_x.py", "additions": 1, "deletions": 0}])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(excludeTestsInChangedLines=True,
+                                   blockedPaths=["**/tests/**"])))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("blocked path", result["reason"])
+
+    def test_rename_from_non_test_path_counts_fail_closed(self) -> None:
+        gh = FakeGh(make_pr(), reviews=self.approvals(), files=[
+            {"filename": "tests/test_new.py", "previous_filename": "pkg/app.py",
+             "additions": 400, "deletions": 200},
+        ])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(excludeTestsInChangedLines=True, maxChangedLines=12)))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("exceeds maxChangedLines", result["reason"])
+
+    def test_rename_into_non_test_path_counts_fail_closed(self) -> None:
+        gh = FakeGh(make_pr(), reviews=self.approvals(), files=[
+            {"filename": "pkg/app.py", "previous_filename": "tests/test_old.py",
+             "additions": 400, "deletions": 200},
+        ])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(excludeTestsInChangedLines=True, maxChangedLines=12)))
+        self.assertEqual(result["eligible"], "false")
+
+    def test_rename_between_test_paths_excluded(self) -> None:
+        gh = FakeGh(make_pr(), reviews=self.approvals(), files=[
+            {"filename": "tests/test_b.py", "previous_filename": "tests/test_a.py",
+             "additions": 1, "deletions": 1},
+        ])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(excludeTestsInChangedLines=True, maxChangedLines=0)))
+        self.assertEqual(result["eligible"], "true")
+
+
+class TestIgnoreCommentsInChangedLines(unittest.TestCase):
+    def approvals(self) -> list[dict[str, Any]]:
+        return [maintainer_review()]
+
+    def test_comments_and_blank_lines_excluded_via_patch(self) -> None:
+        patch = "\n".join([
+            "@@ -1,2 +1,5 @@",
+            " # module docstring",
+            "+def f():",
+            "+    return 1",
+            "+",
+            "+# trailing note",
+        ])
+        gh = FakeGh(make_pr(additions=200, deletions=100), reviews=self.approvals(),
+                    files=[{"filename": "pkg/x.py", "additions": 200, "deletions": 100,
+                            "patch": patch}])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(ignoreCommentsInChangedLines=True, maxChangedLines=2)))
+        self.assertEqual(result["eligible"], "true")
+        self.assertIn("2 lines", result["reason"])
+
+    def test_missing_patch_falls_back_to_additions_deletions(self) -> None:
+        gh = FakeGh(make_pr(), reviews=self.approvals(),
+                    files=[{"filename": "pkg/x.py", "additions": 400, "deletions": 200}])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(ignoreCommentsInChangedLines=True, maxChangedLines=500)))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("changed lines 600 exceeds maxChangedLines", result["reason"])
+
+    def test_unknown_extension_counts_every_line(self) -> None:
+        patch = patch_with(["# comment-looking line", "plain line"])
+        gh = FakeGh(make_pr(), reviews=self.approvals(),
+                    files=[{"filename": "notes.txt", "patch": patch}])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(ignoreCommentsInChangedLines=True, maxChangedLines=1)))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("exceeds maxChangedLines", result["reason"])
+
+    def test_unclosed_block_comment_counted_closed_one_skipped(self) -> None:
+        # A ".css" line is a comment only when single-line "/* ... */" is closed.
+        closed = patch_with(["/* closed */"])
+        gh = FakeGh(make_pr(), reviews=self.approvals(),
+                    files=[{"filename": "style.css", "patch": closed}])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(ignoreCommentsInChangedLines=True, maxChangedLines=0)))
+        self.assertEqual(result["eligible"], "true")
+
+        both = patch_with(["/* closed */", "/* unclosed"])
+        gh = FakeGh(make_pr(), reviews=self.approvals(),
+                    files=[{"filename": "style.css", "patch": both}])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(ignoreCommentsInChangedLines=True, maxChangedLines=0)))
+        self.assertEqual(result["eligible"], "false")
+
+    def test_comment_prefixes_per_extension(self) -> None:
+        cases = [
+            ("main.go", ["// comment", "// another"]),
+            ("pkg/app.py", ["# comment", "## another"]),
+            ("q.sql", ["-- comment"]),
+            ("index.html", ["<!-- comment -->"]),
+            ("README.md", ["<!-- comment -->"]),
+        ]
+        for filename, adds in cases:
+            with self.subTest(filename=filename):
+                gh = FakeGh(make_pr(), reviews=self.approvals(),
+                            files=[{"filename": filename, "patch": patch_with(adds)}])
+                result = automerge_policy.evaluate_policy(**policy_kwargs(
+                    gh, policy=policy_with(ignoreCommentsInChangedLines=True, maxChangedLines=0)))
+                self.assertEqual(result["eligible"], "true", filename)
+
+    def test_files_fetched_before_line_check_when_enabled(self) -> None:
+        gh = FakeGh(make_pr(additions=600, deletions=0), reviews=self.approvals(),
+                    files=[{"filename": "pkg/x.py", "additions": 600, "deletions": 0}])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(ignoreCommentsInChangedLines=True, maxChangedLines=500)))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("exceeds maxChangedLines", result["reason"])
+        self.assertTrue(any(c.endswith("/files") for c in gh.paginate_calls),
+                        "pr_files should be fetched before the line check when enabled")
+
+    def test_files_not_fetched_before_line_check_when_disabled(self) -> None:
+        gh = FakeGh(make_pr(additions=600, deletions=0), reviews=self.approvals(),
+                    files=[{"filename": "pkg/x.py", "additions": 600, "deletions": 0}])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(maxChangedLines=500)))
+        self.assertEqual(result["eligible"], "false")
+        self.assertFalse(any(c.endswith("/files") for c in gh.paginate_calls),
+                         "disabled options must keep the additions+deletions short-circuit")
+
+
+class TestMaintainerApprovalFastPath(unittest.TestCase):
+    def fast_policy(self, **overrides: Any) -> dict[str, Any]:
+        return policy_with(automergeOnMaintainerApproval=True, **overrides)
+
+    def test_fast_path_bypasses_pr_structure_gates(self) -> None:
+        pr = make_pr(changed_files=99, additions=400, deletions=200)
+        pr["head"]["ref"] = "feature/x"  # no allowedBranchPrefixes match, no opt-in label
+        gh = FakeGh(pr, reviews=[maintainer_review()],
+                    files=[{"filename": ".github/workflows/x.yml", "additions": 400,
+                            "deletions": 200}])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "true")
+        self.assertIn("maintainer approval", result["reason"])
+        self.assertIn(HEAD_SHA, result["reason"])
+        self.assertEqual(result["require_agent_audit"], "false")
+        self.assertEqual(result["require_opt_in_label"], "")
+
+    def test_fast_path_declines_when_no_approval(self) -> None:
+        gh = FakeGh(make_pr(), reviews=[])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("no current-HEAD approval", result["reason"])
+        self.assertEqual(result["require_agent_audit"], "true")
+
+    def test_fast_path_declines_stale_approval(self) -> None:
+        gh = FakeGh(make_pr(), reviews=[maintainer_review(sha="stale-sha")])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("no current-HEAD approval", result["reason"])
+
+    def test_fast_path_declines_approval_from_pr_author(self) -> None:
+        gh = FakeGh(make_pr(), reviews=[maintainer_review(login="author1")])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "false")
+
+    def test_fast_path_ignores_bot_login_approval_but_normal_gate_still_allows(self) -> None:
+        # A bot approval never triggers the maintainer fast path, but the
+        # pre-existing bot-approval gate still applies (no behavior change).
+        reviews = [maintainer_review(login="review-bot[bot]", association="NONE")]
+        gh = FakeGh(make_pr(), reviews=reviews, files=[{"filename": "pkg/x.py"}])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "true")
+        self.assertNotIn("maintainer approval", result["reason"])
+        self.assertEqual(result["require_agent_audit"], "true")
+
+    def test_fast_path_declines_bot_suffixed_login_via_structure_gate(self) -> None:
+        # "someone[bot]" with a trusted association is excluded from the fast
+        # path; on an unmatched branch the normal prefix gate declines.
+        pr = make_pr()
+        pr["head"]["ref"] = "feature/x"
+        gh = FakeGh(pr, reviews=[maintainer_review(login="someone[bot]", association="OWNER")])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("allowedBranchPrefixes", result["reason"])
+
+    def test_fast_path_declines_merge_bot_prefix_body_via_structure_gate(self) -> None:
+        pr = make_pr()
+        pr["head"]["ref"] = "feature/x"
+        body = automerge_merge.MERGE_BOT_APPROVAL_PREFIX + " passed policy gate."
+        gh = FakeGh(pr, reviews=[maintainer_review(body=body)])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("allowedBranchPrefixes", result["reason"])
+
+    def test_fast_path_declines_untrusted_association(self) -> None:
+        gh = FakeGh(make_pr(), reviews=[maintainer_review(login="outsider", association="NONE")])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("no current-HEAD approval", result["reason"])
+
+    def test_fast_path_bot_threads_non_blocking(self) -> None:
+        gh = FakeGh(make_pr(), reviews=[maintainer_review()], files=[],
+                    thread_pages=[threads_page([thread("review-bot"), thread("review-bot[bot]")])])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "true")
+
+    def test_fast_path_human_threads_still_block(self) -> None:
+        gh = FakeGh(make_pr(), reviews=[maintainer_review()], files=[],
+                    thread_pages=[threads_page([thread("human-user")])])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("unresolved blocking review thread", result["reason"])
+
+    def test_core_invariants_still_enforced(self) -> None:
+        # dirty mergeable state
+        gh = FakeGh(make_pr(mergeable_state="dirty"), reviews=[maintainer_review()])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("merge conflicts", result["reason"])
+        # block label
+        gh = FakeGh(make_pr(labels=[{"name": "needs-human"}]), reviews=[maintainer_review()])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("blocking label", result["reason"])
+        # draft
+        gh = FakeGh(make_pr(draft=True), reviews=[maintainer_review()])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("draft", result["reason"])
+        # head repo mismatch
+        pr = make_pr()
+        pr["head"]["repo"]["full_name"] = "other/repo"
+        gh = FakeGh(pr, reviews=[maintainer_review()])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy()))
+        self.assertEqual(result["eligible"], "false")
+        # base ref mismatch
+        gh = FakeGh(make_pr(), reviews=[maintainer_review()])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy(),
+                                                                  default_branch="release"))
+        self.assertEqual(result["eligible"], "false")
+
+    def test_fast_path_honors_dry_run_output(self) -> None:
+        gh = FakeGh(make_pr(), reviews=[maintainer_review()])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh, policy=self.fast_policy(dryRun=True)))
+        self.assertEqual(result["eligible"], "true")
+        self.assertEqual(result["dry_run"], "true")
+
+    def test_review_event_unverified_login_not_honored_without_api_approval(self) -> None:
+        # A pull_request_review claiming a human login must still be verified
+        # against the reviews API; with no API approval there is no fast path
+        # and the normal prefix gate declines.
+        pr = make_pr()
+        pr["head"]["ref"] = "feature/x"
+        gh = FakeGh(pr, reviews=[])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=self.fast_policy(),
+            event_name="pull_request_review",
+            review_commit_id=HEAD_SHA,
+            review_login="maintainer",
+        ))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("allowedBranchPrefixes", result["reason"])
+
+    def test_review_event_fast_path_when_api_confirms_approval(self) -> None:
+        pr = make_pr()
+        pr["head"]["ref"] = "feature/x"
+        gh = FakeGh(pr, reviews=[maintainer_review(login="maintainer")])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=self.fast_policy(),
+            event_name="pull_request_review",
+            review_commit_id=HEAD_SHA,
+            review_login="maintainer",
+        ))
+        self.assertEqual(result["eligible"], "true")
+        self.assertIn("maintainer approval", result["reason"])
+        self.assertTrue(any(c.endswith("/reviews") for c in gh.paginate_calls),
+                        "reviews API must be consulted even on pull_request_review events")
+
+    def test_disabled_option_preserves_current_behavior(self) -> None:
+        # Without opt-in, an untrusted-but-[bot]-free association flow and the
+        # normal gates are unchanged: prefix mismatch declines even with the
+        # (trusted) approval present.
+        pr = make_pr()
+        pr["head"]["ref"] = "feature/x"
+        gh = FakeGh(pr, reviews=[maintainer_review()], files=[])
+        result = automerge_policy.evaluate_policy(**policy_kwargs(gh))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("allowedBranchPrefixes", result["reason"])
+        self.assertEqual(result["require_agent_audit"], "true")
+
+
+class TestChangedLinesHelpers(unittest.TestCase):
+    def test_is_test_file_basics(self) -> None:
+        patterns = list(automerge_policy.DEFAULT_TEST_PATH_PATTERNS)
+        self.assertTrue(automerge_policy.is_test_file({"filename": "pkg/test_x.py"}, patterns))
+        self.assertTrue(automerge_policy.is_test_file({"filename": "src/foo_test.go"}, patterns))
+        self.assertTrue(automerge_policy.is_test_file({"filename": "a/b/x.test.js"}, patterns))
+        self.assertFalse(automerge_policy.is_test_file({"filename": "pkg/app.py"}, patterns))
+        self.assertFalse(automerge_policy.is_test_file({}, patterns))
+
+    def test_changed_lines_from_patch_skips_headers_and_context(self) -> None:
+        patch = "\n".join([
+            "--- a/pkg/x.py",
+            "+++ b/pkg/x.py",
+            "@@ -1,2 +1,3 @@",
+            " context line",
+            "+new line",
+            "-# old comment",
+            "\\ No newline at end of file",
+        ])
+        self.assertEqual(automerge_policy.changed_lines_from_patch("pkg/x.py", patch), 1)
+
+    def test_has_maintainer_approval_ignores_merge_bot_prefix(self) -> None:
+        reviews = [{"state": "APPROVED", "commit_id": HEAD_SHA, "user": {"login": "maintainer"},
+                    "author_association": "MEMBER",
+                    "body": automerge_merge.MERGE_BOT_APPROVAL_PREFIX + " nope"}]
+        self.assertFalse(automerge_policy.has_maintainer_approval(reviews, HEAD_SHA, "author1", "bot[bot]"))
+        self.assertTrue(automerge_policy.has_maintainer_approval(
+            [maintainer_review()], HEAD_SHA, "author1", "bot[bot]"))
 
 
 class TestAutomergeMerge(unittest.TestCase):
