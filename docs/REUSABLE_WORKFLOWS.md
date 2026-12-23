@@ -619,7 +619,7 @@ over these defaults and ignores any unknown keys:
 | `maxChangedLines` | integer | `500` | Maximum additions + deletions |
 | `blockedPaths` | list[string] | `[]` | Globs (`**`, `**/`, `*`, `?`) whose files never merge |
 | `excludeTestsInChangedLines` | boolean | `false` | Exclude test files from the `maxChangedLines` total only (blocked-path matching is unaffected) |
-| `testPathPatterns` | list[string] | built-in list | Glob list replacing the built-in test globs (`**/test_*.py`, `**/*_test.py`, `**/*_test.go`, `**/*.test.*`, `**/*.spec.*`, `**/tests/**`, `**/test/**`, `**/__tests__/**`) wholesale when `excludeTestsInChangedLines` is true |
+| `testPathPatterns` | list[string] | built-in list | Glob list replacing the built-in test globs (`**/test_*.py`, `**/*_test.py`, `**/*_test.go`, `**/*.test.*`, `**/*.spec.*`, `**/tests/**`, `**/test/**`, `**/__tests__/**`) wholesale when `excludeTestsInChangedLines` is true. The key is authoritative when present: an explicit empty list (`[]`) matches no files (nothing is excluded from the line budget); the built-in list applies only when the key is absent |
 | `ignoreCommentsInChangedLines` | boolean | `false` | Recompute `maxChangedLines` from each file's unified-diff `patch`, skipping blank and unambiguous single-line comment lines (files without a patch fall back to `additions + deletions`) |
 | `automergeOnMaintainerApproval` | boolean | `false` | Fast path: a verified human maintainer `APPROVED` review on the exact head sha bypasses the PR-structure gates below |
 

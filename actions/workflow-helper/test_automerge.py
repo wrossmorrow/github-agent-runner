@@ -503,6 +503,40 @@ class TestExcludeTestsInChangedLines(unittest.TestCase):
         self.assertEqual(result["eligible"], "false")
         self.assertIn("exceeds maxChangedLines", result["reason"])
 
+    def test_empty_test_path_patterns_matches_no_files(self) -> None:
+        # Key-presence semantics: an explicit empty list is a valid wholesale
+        # override matching no files, so even a *_test.py file counts toward
+        # the line budget.
+        files = [{"filename": "tests/test_x.py", "additions": 13, "deletions": 0}]
+        gh = FakeGh(make_pr(), reviews=self.approvals(), files=files)
+        result = automerge_policy.evaluate_policy(**policy_kwargs(
+            gh, policy=policy_with(excludeTestsInChangedLines=True, maxChangedLines=12,
+                                   testPathPatterns=[])))
+        self.assertEqual(result["eligible"], "false")
+        self.assertIn("exceeds maxChangedLines", result["reason"])
+
+    def test_load_policy_preserves_explicit_empty_test_path_patterns(self) -> None:
+        # A policy file with an explicit empty testPathPatterns key survives
+        # the DEFAULT_POLICY merge (the key is only seeded when absent).
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump({"excludeTestsInChangedLines": True, "testPathPatterns": []}, fh)
+            path = fh.name
+        try:
+            policy = automerge_policy.load_policy(path)
+            self.assertEqual(policy["testPathPatterns"], [])
+        finally:
+            os.unlink(path)
+        # A policy file without the key falls back to the built-in list.
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump({"excludeTestsInChangedLines": True}, fh)
+            path = fh.name
+        try:
+            policy = automerge_policy.load_policy(path)
+            self.assertEqual(policy["testPathPatterns"],
+                             list(automerge_policy.DEFAULT_TEST_PATH_PATTERNS))
+        finally:
+            os.unlink(path)
+
     def test_test_file_under_blocked_path_still_blocks(self) -> None:
         gh = FakeGh(make_pr(), reviews=self.approvals(),
                     files=[{"filename": "tests/test_x.py", "additions": 1, "deletions": 0}])
