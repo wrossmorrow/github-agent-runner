@@ -20,7 +20,9 @@ GRAPHQL_URL = "https://api.github.com/graphql"
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 # Language-generic built-in test-file globs used by excludeTestsInChangedLines.
-# A policy-level `testPathPatterns` key overrides this list wholesale (not merged).
+# A policy-level `testPathPatterns` key overrides this list wholesale (not
+# merged); the built-in list applies only when the key is absent from the
+# policy (an explicit empty list matches no files).
 DEFAULT_TEST_PATH_PATTERNS = [
     "**/test_*.py",
     "**/*_test.py",
@@ -306,7 +308,13 @@ def evaluate_policy(*, repo: str, pr_num: int | str, event_name: str, token: str
     exclude_tests = bool(policy.get("excludeTestsInChangedLines", False))
     ignore_comments = bool(policy.get("ignoreCommentsInChangedLines", False))
     maintainer_fast = bool(policy.get("automergeOnMaintainerApproval", False))
-    test_patterns = [str(p) for p in (policy.get("testPathPatterns") or DEFAULT_TEST_PATH_PATTERNS)]
+    # Key-presence semantics: only fall back to the built-in list when the
+    # key is absent (None); an explicit empty list is a valid wholesale
+    # override that matches no files.
+    raw_test_patterns = policy.get("testPathPatterns")
+    if raw_test_patterns is None:
+        raw_test_patterns = DEFAULT_TEST_PATH_PATTERNS
+    test_patterns = [str(p) for p in raw_test_patterns]
 
     client = gh or GhClient(token)
     api_base = f"https://api.github.com/repos/{repo}"
