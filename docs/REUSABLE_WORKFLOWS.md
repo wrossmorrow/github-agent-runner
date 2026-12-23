@@ -618,12 +618,44 @@ over these defaults and ignores any unknown keys:
 | `maxChangedFiles` | integer | `10` | Maximum changed files |
 | `maxChangedLines` | integer | `500` | Maximum additions + deletions |
 | `blockedPaths` | list[string] | `[]` | Globs (`**`, `**/`, `*`, `?`) whose files never merge |
+| `excludeTestsInChangedLines` | boolean | `false` | Exclude test files from the `maxChangedLines` total only (blocked-path matching is unaffected) |
+| `testPathPatterns` | list[string] | built-in list | Glob list replacing the built-in test globs (`**/test_*.py`, `**/*_test.py`, `**/*_test.go`, `**/*.test.*`, `**/*.spec.*`, `**/tests/**`, `**/test/**`, `**/__tests__/**`) wholesale when `excludeTestsInChangedLines` is true |
+| `ignoreCommentsInChangedLines` | boolean | `false` | Recompute `maxChangedLines` from each file's unified-diff `patch`, skipping blank and unambiguous single-line comment lines (files without a patch fall back to `additions + deletions`) |
+| `automergeOnMaintainerApproval` | boolean | `false` | Fast path: a verified human maintainer `APPROVED` review on the exact head sha bypasses the PR-structure gates below |
 
 The gate also enforces independently of the file: open non-draft PR, head repo
 match, base is the default branch, not conflicted, no block labels, branch
 prefix/opt-in-label, current-HEAD approval (bot or trusted maintainer, never the
 PR author), file/line budgets, no blocked paths, and no unresolved blocking
 review threads (threads from the pinning bot's approval are ignored).
+
+All four new keys are opt-in and default to `false` (the built-in
+`testPathPatterns` list applies only when `excludeTestsInChangedLines` is
+true), so existing policy files see no behavior change until they opt in.
+Test exclusion never exempts a file from `blockedPaths`: a test file under a
+blocked path still blocks, and renames fail closed (a file whose
+`previous_filename` does not match a test pattern counts toward the budget).
+Comment/whitespace exclusion parses unified-diff hunks and only treats a line
+as a comment when its trimmed form starts with an unambiguous single-line
+prefix for the file's extension (`//`, `#`, `--`, single-line `/* ... */`,
+single-line `<!-- ... -->`); ambiguous lines and files without a `patch`
+(binary/truncated diffs) are counted.
+
+With `automergeOnMaintainerApproval` enabled, the gate verifies approval
+against `GET /pulls/{n}/reviews` — it never trusts `review_login` workflow
+inputs, including on `pull_request_review` events. A qualifying review is
+`APPROVED` on the exact current head sha from a trusted association
+(OWNER/MEMBER/COLLABORATOR) whose login is not the PR author, not the merge
+bot, not `[bot]`-suffixed, and whose body does not start with
+`Approved by merge-bot:`. When such an approval exists, the PR-structure
+speed bumps are bypassed — `allowedBranchPrefixes`/`optInLabel`,
+`maxChangedFiles`, `maxChangedLines`, `blockedPaths`, and `requireAgentAudit`
+(the `require_agent_audit` output is emitted as `false`) — and unresolved
+bot-authored review threads are treated as non-blocking (unresolved human
+threads still block). The core safety invariants always hold regardless:
+dry-run is still honored, and the PR must be open and non-draft, with the head
+repo matching, the base the default branch, no conflicts, no block labels, and
+no unresolved human threads.
 
 ## Pinning & releases
 
