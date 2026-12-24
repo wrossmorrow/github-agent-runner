@@ -710,36 +710,37 @@ func TestRenderPodRequestsEnv(t *testing.T) {
 	})
 }
 
-// TestRenderPodRequestsSpecAudit is the issue #500 anti-drift guard: for
-// BOTH egress modes it iterates every container in the rendered runner pod
-// spec (containers + initContainers) — the same scope the render now sums
-// over — parses each container's resources.requests independently with
-// apimachinery quantities, and asserts the injected AGENTRUNNER_POD_REQUESTS_*
-// env equals that union. Any container added to the runner pod spec in the
-// future that escapes the sum fails this test instead of silently
-// under-reporting. The listener container lives in the listenerTemplate
-// Deployment, not the runner pod, so it never appears in podSpec.
-func TestRenderPodRequestsSpecAudit(t *testing.T) {
-	const (
-		envCPU = "AGENTRUNNER_POD_REQUESTS_CPU_MILLIS"
-		envMem = "AGENTRUNNER_POD_REQUESTS_MEM_BYTES"
-		envEph = "AGENTRUNNER_POD_REQUESTS_EPHEMERAL_BYTES"
-	)
-
-	audit := func(t *testing.T, bundle *Bundle) {
-		t.Helper()
-		podSpec := envoyPodSpec(t, bundle)
-		var want [3]int64
-		seen := 0
-		for _, key := range []string{"containers", "initContainers"} {
-			list, _ := podSpec[key].([]K8sObject)
-			for _, c := range list {
-				seen++
-				res, ok := c["resources"].(K8sObject)
-				if !ok {
-					t.Fatalf("container %v has no resources block; totals would be unknown", c["name"])
-				}
-				var reqs map[string]any
+// auditExpectedTotals independently recomputes the expected
+// AGENTRUNNER_POD_REQUESTS_* totals from a rendered pod spec, mirroring
+// podRequestsTotals's Kubernetes/Autopilot scheduling math: plain containers
+// and initContainers with restartPolicy: Always (native sidecars) sum into
+// the steady state; any other initContainer is one-shot and feeds a
+// per-dimension max, and the expectation is max(steady_sum,
+// max_one_shot_init) per dimension. ok is false when any container lacks a
+// parseable requests block — the documented unknown ⇒ omit contract where
+// the render omits the env entirely instead of under-reporting. Requests
+// blocks missing individual keys contribute 0 for those dimensions (K8s
+// treats unspecified request keys as 0).
+func auditExpectedTotals(t *testing.T, podSpec K8sObject) (want [3]int64, ok bool) {
+	t.Helper()
+	dims := []struct {
+		key  string
+		pick func(resource.Quantity) int64
+	}{
+		{"cpu", func(q resource.Quantity) int64 { return q.MilliValue() }},
+		{"memory", func(q resource.Quantity) int64 { return q.Value() }},
+		{"ephemeral-storage", func(q resource.Quantity) int64 { return q.Value() }},
+	}
+	var steady, maxOneShot [3]int64
+	for _, key := range []string{"containers", "initContainers"} {
+		list, _ := podSpec[key].([]K8sObject)
+		for _, c := range list {
+			// Accept both representations of requests: literal K8sObject
+			// builders and the toolchain pass-through's map[string]string
+			// (same shapes containerRequestTotals decodes in production).
+			var reqs map[string]any
+			res, hasRes := c["resources"].(K8sObject)
+			if hasRes {
 				switch r := res["requests"].(type) {
 				case K8sObject:
 					reqs = make(map[string]any, len(r))
@@ -751,36 +752,92 @@ func TestRenderPodRequestsSpecAudit(t *testing.T) {
 					for k, v := range r {
 						reqs[k] = v
 					}
-				default:
-					t.Fatalf("container %v has no requests block; totals would be unknown", c["name"])
-				}
-				for i, dim := range []struct {
-					key  string
-					pick func(resource.Quantity) int64
-				}{
-					{"cpu", func(q resource.Quantity) int64 { return q.MilliValue() }},
-					{"memory", func(q resource.Quantity) int64 { return q.Value() }},
-					{"ephemeral-storage", func(q resource.Quantity) int64 { return q.Value() }},
-				} {
-					raw, exists := reqs[dim.key]
-					if !exists {
-						continue
-					}
-					str, ok := raw.(string)
-					if !ok {
-						t.Fatalf("container %v: %s request is %T, want string", c["name"], dim.key, raw)
-					}
-					want[i] += dim.pick(resource.MustParse(str))
 				}
 			}
+			if reqs == nil {
+				// Unknown: the render omits the env entirely; the audit
+				// asserts env absence instead of fataling.
+				return [3]int64{}, false
+			}
+			var totals [3]int64
+			for i, dim := range dims {
+				raw, exists := reqs[dim.key]
+				if !exists {
+					continue
+				}
+				q, err := resource.ParseQuantity(fmt.Sprint(raw))
+				if err != nil {
+					return [3]int64{}, false
+				}
+				totals[i] = dim.pick(q)
+			}
+			if key == "containers" || c["restartPolicy"] == "Always" {
+				for i := range totals {
+					steady[i] += totals[i]
+				}
+				continue
+			}
+			for i := range totals {
+				if totals[i] > maxOneShot[i] {
+					maxOneShot[i] = totals[i]
+				}
+			}
+		}
+	}
+	for i := range steady {
+		if maxOneShot[i] > steady[i] {
+			steady[i] = maxOneShot[i]
+		}
+	}
+	return steady, true
+}
+
+// TestRenderPodRequestsSpecAudit is the issue #500 anti-drift guard: for
+// BOTH egress modes it recomputes the expected AGENTRUNNER_POD_REQUESTS_*
+// totals over every container in the rendered runner pod spec (containers +
+// initContainers) — the same scope the render sums over — using the same
+// classification podRequestsTotals applies (steady-state sum plus per-dimension
+// max(steady, one-shot init)), and asserts the injected env equals that
+// expectation. Any container added to the runner pod spec in the future that
+// escapes the sum fails this test instead of silently under-reporting. A
+// resource-less pod-spec container (the agent sidecar when the toolchain
+// omits resources) makes the totals unknown, and the guard then asserts the
+// env is absent — the documented unknown ⇒ omit contract. The listener
+// container lives in the listenerTemplate Deployment, not the runner pod, so
+// it never appears in podSpec.
+func TestRenderPodRequestsSpecAudit(t *testing.T) {
+	const (
+		envCPU = "AGENTRUNNER_POD_REQUESTS_CPU_MILLIS"
+		envMem = "AGENTRUNNER_POD_REQUESTS_MEM_BYTES"
+		envEph = "AGENTRUNNER_POD_REQUESTS_EPHEMERAL_BYTES"
+	)
+
+	audit := func(t *testing.T, bundle *Bundle) {
+		t.Helper()
+		podSpec := envoyPodSpec(t, bundle)
+		seen := 0
+		for _, key := range []string{"containers", "initContainers"} {
+			list, _ := podSpec[key].([]K8sObject)
+			seen += len(list)
 		}
 		if seen < 2 {
 			t.Fatalf("expected multiple containers in the runner pod spec, saw %d", seen)
 		}
+		want, known := auditExpectedTotals(t, podSpec)
 		env := containerEnvByName(sidecarByName(t, podSpec, "agent"))
+		if !known {
+			// Unknown ⇒ omit: some pod-spec container has no parseable
+			// requests block, so the render must omit the env entirely.
+			for _, key := range []string{envCPU, envMem, envEph} {
+				if got, ok := env[key]; ok {
+					t.Fatalf("%s = %q, want absent (a pod-spec container has no requests block; totals unknown ⇒ omit)", key, got)
+				}
+			}
+			return
+		}
 		for i, key := range []string{envCPU, envMem, envEph} {
 			if got := env[key]; got != strconv.FormatInt(want[i], 10) {
-				t.Fatalf("%s = %q, want %d (union of all pod-spec containers' resources.requests)", key, got, want[i])
+				t.Fatalf("%s = %q, want %d (max(steady-state sum, one-shot init totals) over pod-spec containers' resources.requests)", key, got, want[i])
 			}
 		}
 	}
@@ -797,6 +854,150 @@ func TestRenderPodRequestsSpecAudit(t *testing.T) {
 	t.Run("dynamic-mode", func(t *testing.T) {
 		bundle, _, _ := envoyRenderBundle(t)
 		audit(t, bundle)
+	})
+
+	t.Run("static-mode-resource-less-toolchain-takes-unknown-path", func(t *testing.T) {
+		// Exercises the audit closure's unknown ⇒ omit branch: with the
+		// toolchain setting no resources at all, the agent sidecar renders
+		// without a resources block, totals are unknown, and the env must
+		// be absent (the sampleInputs/envoyRenderBundle fixtures above all
+		// set requests, so they always take the known path).
+		dep, tc := sampleInputs()
+		tc.Spec.Resources = v1alpha1.ResourceRequirements{}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		podSpec := envoyPodSpec(t, bundle)
+		if _, known := auditExpectedTotals(t, podSpec); known {
+			t.Fatal("expected unknown totals for a resource-less toolchain, got known")
+		}
+		audit(t, bundle)
+	})
+}
+
+// TestAuditExpectedTotals pins the audit's independent reimplementation of
+// podRequestsTotals's K8s/Autopilot scheduling math: steady-state sum over
+// containers + restartPolicy: Always initContainers, per-dimension
+// max(steady, one-shot init) over remaining initContainers, and unknown
+// (⇒ omit) when any container lacks a parseable requests block.
+func TestAuditExpectedTotals(t *testing.T) {
+	podSpec := func(cs, ics []K8sObject) K8sObject {
+		return K8sObject{"containers": cs, "initContainers": ics}
+	}
+	reqs := func(cpu, mem, eph string) K8sObject {
+		return K8sObject{"resources": K8sObject{"requests": map[string]string{
+			"cpu": cpu, "memory": mem, "ephemeral-storage": eph,
+		}}}
+	}
+	const (
+		gib = 1073741824
+		mib = 1048576
+	)
+
+	t.Run("steady-sum-beats-smaller-one-shots", func(t *testing.T) {
+		// steady = 100m/1Gi/1Gi (container) + 50m/128Mi/64Mi (Always
+		// sidecar) = 150m/1Gi+128Mi/1Gi+64Mi; one-shot 2000m/512Mi/512Mi
+		// exceeds steady on CPU only, so the other dims keep the sum.
+		spec := podSpec(
+			[]K8sObject{reqs("100m", "1Gi", "1Gi")},
+			[]K8sObject{
+				{"name": "sidecar", "restartPolicy": "Always", "resources": reqs("50m", "128Mi", "64Mi")["resources"]},
+				{"name": "one-shot", "resources": reqs("2", "512Mi", "512Mi")["resources"]},
+			},
+		)
+		got, ok := auditExpectedTotals(t, spec)
+		if !ok {
+			t.Fatal("expected known totals")
+		}
+		wantCPU := int64(2000)
+		wantMem := int64(gib + 128*mib)
+		wantEph := int64(gib + 64*mib)
+		if got != [3]int64{wantCPU, wantMem, wantEph} {
+			t.Fatalf("totals = %v, want [%d %d %d]", got, wantCPU, wantMem, wantEph)
+		}
+	})
+
+	t.Run("one-shot-beats-steady-per-dimension", func(t *testing.T) {
+		// steady = 100m/512Mi/512Mi; one-shot 4/8Gi/4Gi exceeds every
+		// dimension, so the max wins outright.
+		spec := podSpec(
+			[]K8sObject{reqs("100m", "512Mi", "512Mi")},
+			[]K8sObject{{"name": "one-shot", "resources": reqs("4", "8Gi", "4Gi")["resources"]}},
+		)
+		got, ok := auditExpectedTotals(t, spec)
+		if !ok {
+			t.Fatal("expected known totals")
+		}
+		want := [3]int64{4000, 8 * gib, 4 * gib}
+		if got != want {
+			t.Fatalf("totals = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("multiple-one-shots-max-per-dimension", func(t *testing.T) {
+		// steady = 100m/512Mi/512Mi; one-shot maxes independently per
+		// dimension: cpu 2, memory 4Gi, ephemeral 1Gi.
+		spec := podSpec(
+			[]K8sObject{reqs("100m", "512Mi", "512Mi")},
+			[]K8sObject{
+				{"name": "a", "resources": reqs("2", "512Mi", "64Mi")["resources"]},
+				{"name": "b", "resources": reqs("1", "4Gi", "1Gi")["resources"]},
+			},
+		)
+		got, ok := auditExpectedTotals(t, spec)
+		if !ok {
+			t.Fatal("expected known totals")
+		}
+		want := [3]int64{2000, 4 * gib, gib}
+		if got != want {
+			t.Fatalf("totals = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("missing-request-key-counts-as-zero", func(t *testing.T) {
+		spec := podSpec(
+			[]K8sObject{{"resources": K8sObject{"requests": map[string]string{"cpu": "250m"}}}},
+			[]K8sObject{{"restartPolicy": "Always", "resources": reqs("100m", "64Mi", "64Mi")["resources"]}},
+		)
+		got, ok := auditExpectedTotals(t, spec)
+		if !ok {
+			t.Fatal("expected known totals")
+		}
+		want := [3]int64{350, 64 * mib, 64 * mib}
+		if got != want {
+			t.Fatalf("totals = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("no-resources-block-is-unknown", func(t *testing.T) {
+		spec := podSpec(
+			[]K8sObject{reqs("100m", "1Gi", "1Gi")},
+			[]K8sObject{{"name": "agent"}},
+		)
+		if got, ok := auditExpectedTotals(t, spec); ok || got != ([3]int64{}) {
+			t.Fatalf("expected unknown totals, got %v, ok=%v", got, ok)
+		}
+	})
+
+	t.Run("limits-only-block-is-unknown", func(t *testing.T) {
+		spec := podSpec(
+			[]K8sObject{{"resources": K8sObject{"limits": map[string]string{"cpu": "1"}}}},
+			[]K8sObject{},
+		)
+		if got, ok := auditExpectedTotals(t, spec); ok || got != ([3]int64{}) {
+			t.Fatalf("expected unknown totals, got %v, ok=%v", got, ok)
+		}
+	})
+
+	t.Run("unparseable-quantity-is-unknown", func(t *testing.T) {
+		spec := podSpec(
+			[]K8sObject{{"resources": K8sObject{"requests": map[string]string{"cpu": "lots"}}}},
+			[]K8sObject{},
+		)
+		if got, ok := auditExpectedTotals(t, spec); ok || got != ([3]int64{}) {
+			t.Fatalf("expected unknown totals, got %v, ok=%v", got, ok)
+		}
 	})
 }
 
