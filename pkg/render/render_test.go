@@ -607,6 +607,106 @@ func TestRenderContainerResources(t *testing.T) {
 	})
 }
 
+// TestRenderPodRequestsEnv pins the issue #498 pod_requests telemetry: the
+// render sums resources.requests across the runner container plus the
+// restartable sidecars and injects the totals as AGENTRUNNER_POD_REQUESTS_*
+// env on the agent sidecar. Static mode excludes the enforcement sidecars;
+// a toolchain without requests leaves the totals unknown, so no env is
+// injected at all rather than under-reporting.
+func TestRenderPodRequestsEnv(t *testing.T) {
+	const (
+		envCPU = "AGENTRUNNER_POD_REQUESTS_CPU_MILLIS"
+		envMem = "AGENTRUNNER_POD_REQUESTS_MEM_BYTES"
+		envEph = "AGENTRUNNER_POD_REQUESTS_EPHEMERAL_BYTES"
+	)
+
+	hasAnyPodRequestsEnv := func(t *testing.T, podSpec K8sObject) bool {
+		t.Helper()
+		env := containerEnvByName(sidecarByName(t, podSpec, "agent"))
+		for _, k := range []string{envCPU, envMem, envEph} {
+			if _, ok := env[k]; ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Dynamic mode: runner 100m + github-auth 25m + toolchain agent 2 (2000m)
+	// + decision-point 50m + envoy 100m = 2275m; memory
+	// 512Mi+32Mi+4Gi+64Mi+128Mi = 5066719232; ephemeral
+	// 1Gi+64Mi+128Mi+128Mi = 1409286144.
+	t.Run("dynamic-mode", func(t *testing.T) {
+		bundle, _, _ := envoyRenderBundle(t)
+		podSpec := envoyPodSpec(t, bundle)
+		env := containerEnvByName(sidecarByName(t, podSpec, "agent"))
+		if env[envCPU] != "2275" {
+			t.Fatalf("%s = %q, want 2275", envCPU, env[envCPU])
+		}
+		if env[envMem] != "5066719232" {
+			t.Fatalf("%s = %q, want 5066719232", envMem, env[envMem])
+		}
+		if env[envEph] != "1409286144" {
+			t.Fatalf("%s = %q, want 1409286144", envEph, env[envEph])
+		}
+	})
+
+	// Static mode: the envoy enforcement sidecar is out of scope, so the
+	// totals cover only runner 100m + github-auth 25m + toolchain agent
+	// 2000m = 2125m; memory 512Mi+32Mi+4Gi = 4865392640; ephemeral
+	// 1Gi+64Mi = 1140850688.
+	t.Run("static-mode-excludes-enforcement-sidecars", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+		env := containerEnvByName(sidecarByName(t, podSpec, "agent"))
+		if env[envCPU] != "2125" {
+			t.Fatalf("%s = %q, want 2125", envCPU, env[envCPU])
+		}
+		if env[envMem] != "4865392640" {
+			t.Fatalf("%s = %q, want 4865392640", envMem, env[envMem])
+		}
+		if env[envEph] != "1140850688" {
+			t.Fatalf("%s = %q, want 1140850688", envEph, env[envEph])
+		}
+	})
+
+	// Unknown => omit: a toolchain without requests renders the agent
+	// sidecar resource-less, so the true totals are unknowable and no env is
+	// injected (rather than under-reporting).
+	t.Run("toolchain-without-resources-omits-env", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		tc.Spec.Resources = v1alpha1.ResourceRequirements{}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+		if hasAnyPodRequestsEnv(t, podSpec) {
+			t.Fatal("agent sidecar must not carry AGENTRUNNER_POD_REQUESTS_* env when the toolchain omits requests")
+		}
+	})
+
+	// Unknown => omit also covers a toolchain that sets only limits (no
+	// requests block on the agent sidecar).
+	t.Run("toolchain-limits-only-omits-env", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		tc.Spec.Resources = v1alpha1.ResourceRequirements{
+			Limits: map[string]string{"cpu": "4", "memory": "8Gi"},
+		}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
+		if hasAnyPodRequestsEnv(t, podSpec) {
+			t.Fatal("agent sidecar must not carry AGENTRUNNER_POD_REQUESTS_* env when the toolchain sets only limits")
+		}
+	})
+}
+
 func TestRenderToolchainMismatch(t *testing.T) {
 	dep, tc := sampleInputs()
 	tc.Metadata.Name = "python-3.12"

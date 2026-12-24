@@ -134,6 +134,129 @@ func TestUploadSessionArchive(t *testing.T) {
 	}
 }
 
+// TestUploadSessionArchivePodRequests pins the issue #498 pod_requests wire
+// contract: omitted entirely when nil or when every sub-field is 0 (the
+// uploader collapses such records to nil so "pod_requests":{} never
+// serializes), and emitted with exactly cpu_millis/mem_bytes/ephemeral_bytes
+// when set.
+func TestUploadSessionArchivePodRequests(t *testing.T) {
+	sessionFile := filepath.Join(t.TempDir(), "abc.jsonl")
+	if err := os.WriteFile(sessionFile, []byte("{\"type\":\"turn_start\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	captureMeta := func(t *testing.T, meta SessionArchiveMetadata) map[string]any {
+		t.Helper()
+		var rawMeta map[string]any
+		client := &http.Client{
+			Transport: handlerRoundTripper{handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mr, err := r.MultipartReader()
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				for {
+					part, err := mr.NextPart()
+					if err != nil {
+						break
+					}
+					if part.FormName() == "metadata" {
+						rawMeta = nil
+						if err := json.NewDecoder(part).Decode(&rawMeta); err != nil {
+							http.Error(w, err.Error(), http.StatusBadRequest)
+							return
+						}
+					}
+				}
+				w.WriteHeader(http.StatusAccepted)
+			})},
+		}
+		if err := uploadSessionArchive(context.Background(), client, "http://session-hub.local/v1/sessions", "", meta, sessionFile, nil, nil); err != nil {
+			t.Fatalf("uploadSessionArchive failed: %v", err)
+		}
+		if rawMeta == nil {
+			t.Fatal("metadata part not decoded")
+		}
+		return rawMeta
+	}
+
+	base := func() SessionArchiveMetadata {
+		return SessionArchiveMetadata{
+			SessionID:   "uuid-podreq",
+			SessionKind: "review",
+			SessionName: "org/repo",
+			StartedAt:   time.Now().UTC(),
+		}
+	}
+
+	// Nil PodRequests: no pod_requests key at all.
+	_, hasNil := captureMeta(t, base())["pod_requests"]
+	if hasNil {
+		t.Fatal("nil PodRequests must omit pod_requests")
+	}
+
+	// All-zero PodRequests: collapses to nil before send (no "{}").
+	_, hasZero := captureMeta(t, baseWithPodRequests(&PodResourceRequests{}))["pod_requests"]
+	if hasZero {
+		t.Fatal("all-zero PodRequests must omit pod_requests")
+	}
+
+	// Negative field: defensively collapsed to nil (no negative totals).
+	_, hasNeg := captureMeta(t, baseWithPodRequests(&PodResourceRequests{CPUMillis: -1, MemBytes: 5, EphemeralBytes: 5}))["pod_requests"]
+	if hasNeg {
+		t.Fatal("negative PodRequests must omit pod_requests")
+	}
+
+	// Set: exactly cpu_millis/mem_bytes/ephemeral_bytes, partial fields
+	// omitted via omitempty.
+	raw := captureMeta(t, baseWithPodRequests(&PodResourceRequests{CPUMillis: 2500, MemBytes: 5368709120, EphemeralBytes: 10737418240}))
+	pr, ok := raw["pod_requests"].(map[string]any)
+	if !ok {
+		t.Fatalf("pod_requests missing or not an object: %v", raw["pod_requests"])
+	}
+	if pr["cpu_millis"] != float64(2500) || pr["mem_bytes"] != float64(5368709120) || pr["ephemeral_bytes"] != float64(10737418240) {
+		t.Fatalf("pod_requests fields = %v", pr)
+	}
+	partial := captureMeta(t, baseWithPodRequests(&PodResourceRequests{CPUMillis: 2500}))
+	if pr, ok := partial["pod_requests"].(map[string]any); !ok {
+		t.Fatalf("partial pod_requests missing: %v", partial["pod_requests"])
+	} else if len(pr) != 1 || pr["cpu_millis"] != float64(2500) {
+		t.Fatalf("partial pod_requests must emit only set fields, got %v", pr)
+	}
+}
+
+func baseWithPodRequests(p *PodResourceRequests) SessionArchiveMetadata {
+	return SessionArchiveMetadata{
+		SessionID:   "uuid-podreq",
+		SessionKind: "review",
+		SessionName: "org/repo",
+		StartedAt:   time.Now().UTC(),
+		PodRequests: p,
+	}
+}
+
+// TestSessionArchiveMetadataUnknownKeyTolerance pins sink-side compatibility:
+// metadata.json carrying future/unknown keys (including pod_requests shape
+// drift) decodes without error, so older hubs keep working as the contract
+// grows additively.
+func TestSessionArchiveMetadataUnknownKeyTolerance(t *testing.T) {
+	payload := `{
+		"session_id": "uuid-1",
+		"session_kind": "review",
+		"session_name": "org/repo",
+		"started_at": "2026-01-01T00:00:00Z",
+		"future_field": {"nested": true},
+		"pod_requests": {"cpu_millis": 2500, "mem_bytes": 5368709120, "ephemeral_bytes": 10737418240, "future_field": 1}
+	}`
+	var meta SessionArchiveMetadata
+	if err := json.Unmarshal([]byte(payload), &meta); err != nil {
+		t.Fatalf("unknown-key metadata must decode: %v", err)
+	}
+	if meta.PodRequests == nil || meta.PodRequests.CPUMillis != 2500 || meta.PodRequests.MemBytes != 5368709120 || meta.PodRequests.EphemeralBytes != 10737418240 {
+		t.Fatalf("pod_requests did not round-trip: %+v", meta.PodRequests)
+	}
+}
+
 func TestRunnerSessionArchiveFailOpen(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
