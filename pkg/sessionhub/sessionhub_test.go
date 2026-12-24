@@ -827,6 +827,71 @@ func TestArchiveMetadataFullFieldRoundTrip(t *testing.T) {
 	}
 }
 
+// TestArchiveMetadataPodRequestsRoundTrip pins the issue #498 pod_requests
+// mirror: the hub stores/serves the runner client's pod_requests record
+// instead of silently dropping it, so sinks watching the reference hub see
+// the requested cpu/mem/ephemeral totals.
+func TestArchiveMetadataPodRequestsRoundTrip(t *testing.T) {
+	ts := newTestServer(t)
+	meta := ArchiveMetadata{
+		Status:          "active",
+		SessionID:       "sess-podreq",
+		SessionKind:     "write-branch",
+		StartedAt:       time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		PodRequests:     &PodResourceRequests{CPUMillis: 2500, MemBytes: 5368709120, EphemeralBytes: 10737418240},
+		Turns:           1,
+		ResourceSummary: &ResourceSummary{CPUSec: 1.5, PeakMemBytes: 1024},
+	}
+	if resp := ts.postArchive(t, testToken, meta, "{\"l\":1}\n", true); resp.StatusCode != http.StatusOK {
+		t.Fatalf("archive: got %d, want 200", resp.StatusCode)
+	}
+	got := ts.sink.Store.State("sess-podreq").Metadata
+	if got.PodRequests == nil {
+		t.Fatal("pod_requests dropped by hub")
+	}
+	if got.PodRequests.CPUMillis != 2500 || got.PodRequests.MemBytes != 5368709120 || got.PodRequests.EphemeralBytes != 10737418240 {
+		t.Fatalf("pod_requests fields = %+v", got.PodRequests)
+	}
+
+	// Nil PodRequests: no pod_requests key on the wire (omitempty), and
+	// the stored snapshot stays nil rather than zero-filled.
+	if resp := ts.postArchive(t, testToken, ArchiveMetadata{
+		Status:    "closed",
+		SessionID: "sess-podreq-nil",
+		StartedAt: meta.StartedAt,
+		EndedAt:   meta.StartedAt.Add(time.Minute),
+	}, "", false); resp.StatusCode != http.StatusOK {
+		t.Fatalf("archive: got %d, want 200", resp.StatusCode)
+	}
+	gotNil := ts.sink.Store.State("sess-podreq-nil").Metadata
+	if gotNil.PodRequests != nil {
+		t.Fatalf("nil pod_requests must stay nil, got %+v", gotNil.PodRequests)
+	}
+}
+
+// TestArchiveMetadataPodRequestsUnknownKeyTolerance mirrors the runner
+// client's TestSessionArchiveMetadataUnknownKeyTolerance: metadata.json
+// carrying future/unknown keys (including pod_requests shape drift) decodes
+// without error and the known pod_requests fields survive, so the hub keeps
+// working as the contract grows additively.
+func TestArchiveMetadataPodRequestsUnknownKeyTolerance(t *testing.T) {
+	payload := `{
+		"session_id": "uuid-1",
+		"session_kind": "review",
+		"session_name": "org/repo",
+		"started_at": "2026-01-01T00:00:00Z",
+		"future_field": {"nested": true},
+		"pod_requests": {"cpu_millis": 2500, "mem_bytes": 5368709120, "ephemeral_bytes": 10737418240, "future_field": 1}
+	}`
+	var meta ArchiveMetadata
+	if err := json.Unmarshal([]byte(payload), &meta); err != nil {
+		t.Fatalf("unknown-key metadata must decode: %v", err)
+	}
+	if meta.PodRequests == nil || meta.PodRequests.CPUMillis != 2500 || meta.PodRequests.MemBytes != 5368709120 || meta.PodRequests.EphemeralBytes != 10737418240 {
+		t.Fatalf("pod_requests did not round-trip: %+v", meta.PodRequests)
+	}
+}
+
 // --- Closed-session retention/eviction -------------------------------------------
 
 func TestStoreClosedRetentionEviction(t *testing.T) {

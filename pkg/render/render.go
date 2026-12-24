@@ -1908,6 +1908,113 @@ func smallContainerResources(cpuReq, memReq, ephemeralReq, cpuLim, memLim, ephem
 	}
 }
 
+// podRequestsTotals computes the total requested resources of the rendered
+// runner pod (CPU millicores, memory bytes, ephemeral-storage bytes) per the
+// Kubernetes/Autopilot scheduling math: sum resources.requests across the
+// restartable containers (plain containers plus initContainers with
+// restartPolicy: Always), and for any one-shot (non-restartable) init
+// containers take max(steady_state_sum, max_one_shot_init) per dimension.
+// The render has no one-shot init containers today, so the formula reduces
+// to the plain sum; the helper stays generic so future additions are counted
+// correctly. known is false when any in-scope container renders without a
+// requests block or carries an unparseable quantity: the true requests are
+// then unknowable and the caller must omit rather than under-report. A
+// requests block missing individual keys sums those dimensions as 0 (K8s
+// treats unspecified request keys as 0).
+func podRequestsTotals(containers []K8sObject, initContainers []K8sObject) (cpuMillis int64, memBytes int64, ephemeralBytes int64, known bool) {
+	var steady, maxOneShot [3]int64
+	for _, c := range containers {
+		totals, ok := containerRequestTotals(c)
+		if !ok {
+			return 0, 0, 0, false
+		}
+		steady[0] += totals[0]
+		steady[1] += totals[1]
+		steady[2] += totals[2]
+	}
+	for _, c := range initContainers {
+		totals, ok := containerRequestTotals(c)
+		if !ok {
+			return 0, 0, 0, false
+		}
+		if c["restartPolicy"] == "Always" {
+			steady[0] += totals[0]
+			steady[1] += totals[1]
+			steady[2] += totals[2]
+			continue
+		}
+		for i := range totals {
+			if totals[i] > maxOneShot[i] {
+				maxOneShot[i] = totals[i]
+			}
+		}
+	}
+	for i := range steady {
+		if maxOneShot[i] > steady[i] {
+			steady[i] = maxOneShot[i]
+		}
+	}
+	return steady[0], steady[1], steady[2], true
+}
+
+// containerRequestTotals parses one rendered container's resources.requests
+// block into {cpuMillis, memBytes, ephemeralBytes}. ok is false when the
+// container has no resources block, no requests block, or an unparseable
+// quantity. The requests map may be a K8sObject (literal builders and
+// egresswireObject's typed decode, values string/json.Number) or the
+// toolchain pass-through's map[string]string.
+func containerRequestTotals(c K8sObject) ([3]int64, bool) {
+	var totals [3]int64
+	res, ok := c["resources"].(K8sObject)
+	if !ok {
+		return totals, false
+	}
+	var reqs map[string]any
+	switch r := res["requests"].(type) {
+	case K8sObject:
+		reqs = make(map[string]any, len(r))
+		for k, v := range r {
+			reqs[k] = v
+		}
+	case map[string]string:
+		reqs = make(map[string]any, len(r))
+		for k, v := range r {
+			reqs[k] = v
+		}
+	default:
+		return totals, false
+	}
+	for i, key := range []string{"cpu", "memory", "ephemeral-storage"} {
+		raw, exists := reqs[key]
+		if !exists {
+			continue
+		}
+		q, err := resource.ParseQuantity(containerRequestQuantityString(raw))
+		if err != nil {
+			return [3]int64{}, false
+		}
+		if i == 0 {
+			totals[0] = q.MilliValue()
+		} else {
+			totals[i] = q.Value()
+		}
+	}
+	return totals, true
+}
+
+// containerRequestQuantityString renders a request quantity value as the
+// string resource.ParseQuantity expects.
+func containerRequestQuantityString(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case json.Number:
+		return t.String()
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
 // buildDecisionPointSidecar renders the decision-point ext_proc native sidecar
 // (initContainer with restartPolicy: Always, first in the sidecar pair) via
 // the upstream egresswire.DecisionPointContainer builder (issue #307):
@@ -2516,6 +2623,32 @@ func buildAutoscalingRunnerSet(
 	// still injected with service links disabled, so dynamic mode's decision
 	// point keeps rest.InClusterConfig().
 	podSpec["enableServiceLinks"] = false
+
+	// Issue #498: pod_requests telemetry. Compute the rendered runner pod's
+	// total requested resources and inject them into the agent sidecar (where
+	// agentrunnerd runs) so session sinks can bill run cost from the pod's
+	// actual requests instead of per-kind guesses. Unknown => omit: when any
+	// in-scope container renders without a requests block (the agent sidecar
+	// deliberately renders resource-less when the toolchain omits them, so
+	// GKE Autopilot platform defaults apply and the true requests are
+	// unknowable), no env is injected rather than under-reporting. The
+	// listener container (listenerTemplate Deployment) is not part of the
+	// runner pod and stays out of scope.
+	podInitScope := []K8sObject{ghAuthSidecar, agentSidecar}
+	if dynamic {
+		// Dynamic egress mode adds the enforcement native sidecars
+		// (decision-point + envoy, both restartPolicy: Always) to the
+		// steady-state sum; static mode's envoy sidecar is out of scope.
+		podInitScope = append(append([]K8sObject{}, enforcementSidecars...), ghAuthSidecar, agentSidecar)
+	}
+	if cpuMillis, memBytes, ephemeralBytes, known := podRequestsTotals([]K8sObject{runnerContainer}, podInitScope); known {
+		agentEnvOut, _ := agentSidecar["env"].([]K8sObject)
+		agentSidecar["env"] = append(agentEnvOut,
+			K8sObject{"name": "AGENTRUNNER_POD_REQUESTS_CPU_MILLIS", "value": strconv.FormatInt(cpuMillis, 10)},
+			K8sObject{"name": "AGENTRUNNER_POD_REQUESTS_MEM_BYTES", "value": strconv.FormatInt(memBytes, 10)},
+			K8sObject{"name": "AGENTRUNNER_POD_REQUESTS_EPHEMERAL_BYTES", "value": strconv.FormatInt(ephemeralBytes, 10)},
+		)
+	}
 
 	// ARC v2 natively supports spec.listenerTemplate (the listener
 	// Deployment's pod template; the injected container is named

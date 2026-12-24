@@ -78,6 +78,48 @@ type SessionArchiveMetadata struct {
 	// ResourceSummary carries the delta-folded resource roll-up for the run
 	// (CPU/throttle totals + peak mem/disk/pids/threads).
 	ResourceSummary *ResourceSummary `json:"resource_summary,omitempty"`
+	// PodRequests carries the total requested resources for the rendered
+	// runner pod (issue #498), sourced from AGENTRUNNER_POD_REQUESTS_* env
+	// vars the render injects into the agent sidecar. Nil on runs where the
+	// requests are unknown (local runs, GitHub-hosted runners, or any
+	// in-scope container without explicit requests) and on all-zero totals,
+	// so it is omitted from metadata.json in those cases.
+	PodRequests *PodResourceRequests `json:"pod_requests,omitempty"`
+}
+
+// PodResourceRequests carries the total requested compute for the runner pod
+// the session ran in: the sum of resources.requests across the main runner
+// container plus all restartable sidecars (agent, github-auth, and the
+// dynamic-egress enforcement sidecars), following the Kubernetes/Autopilot
+// scheduling math (max of the steady-state sum and the largest one-shot init
+// container).
+
+type PodResourceRequests struct {
+	// CPUMillis is the total requested CPU in millicores (1000 = 1 vCPU).
+	CPUMillis int64 `json:"cpu_millis,omitempty"`
+	// MemBytes is the total requested memory in bytes (1Gi = 1073741824).
+	MemBytes int64 `json:"mem_bytes,omitempty"`
+	// EphemeralBytes is the total requested ephemeral storage in bytes.
+	EphemeralBytes int64 `json:"ephemeral_bytes,omitempty"`
+}
+
+// normalizePodRequests collapses an unusable pod-request record to nil so
+// "pod_requests":{} never serializes and negative (nonsensical) totals are
+// never shipped: nil stays nil, any negative field collapses to nil (a
+// parsed quantity is never negative upstream, so this is defensive), and an
+// all-zero record collapses to nil. The argument is passed by value
+// defensively; callers should assign the result back.
+func normalizePodRequests(p *PodResourceRequests) *PodResourceRequests {
+	if p == nil {
+		return nil
+	}
+	if p.CPUMillis < 0 || p.MemBytes < 0 || p.EphemeralBytes < 0 {
+		return nil
+	}
+	if p.CPUMillis == 0 && p.MemBytes == 0 && p.EphemeralBytes == 0 {
+		return nil
+	}
+	return p
 }
 
 // maxSessionArchiveErrorBytes bounds the terminal error text shipped in
@@ -272,6 +314,9 @@ func runPatchGitWithEnv(ctx context.Context, workspace string, extraEnv []string
 // non-empty patch is provided it is secret-redacted, gzipped, and attached as
 // `patch` (wip.patch.gz). The redactor is nil-safe (pattern-only redaction).
 func uploadSessionArchive(ctx context.Context, client *http.Client, endpoint, token string, meta SessionArchiveMetadata, sessionFile string, patch []byte, red *SecretRedactor) error {
+	// Normalize before send so an all-zero/negative pod-request record never
+	// serializes as "pod_requests":{} (or negative totals) on the wire.
+	meta.PodRequests = normalizePodRequests(meta.PodRequests)
 	metaBytes, err := json.Marshal(meta)
 	if err != nil {
 		return fmt.Errorf("marshal session metadata: %w", err)

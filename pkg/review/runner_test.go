@@ -4294,3 +4294,187 @@ func TestResultThreadRepliesRoundTrip(t *testing.T) {
 		t.Fatalf("threadReplies must be omitted when empty: %s", empty)
 	}
 }
+
+// TestPodRequestsFromEnv pins the fail-open parsing of the
+// AGENTRUNNER_POD_REQUESTS_* env triple (issue #498): unset, unparseable, or
+// negative values leave PodRequests nil; an all-zero record collapses to nil;
+// a valid triple parses into the archive metadata record.
+func TestPodRequestsFromEnv(t *testing.T) {
+	const (
+		envCPU = "AGENTRUNNER_POD_REQUESTS_CPU_MILLIS"
+		envMem = "AGENTRUNNER_POD_REQUESTS_MEM_BYTES"
+		envEph = "AGENTRUNNER_POD_REQUESTS_EPHEMERAL_BYTES"
+	)
+	tests := []struct {
+		name          string
+		cpu, mem, eph string
+		want          *PodResourceRequests
+	}{
+		{name: "unset", want: nil},
+		{name: "partial-unset", cpu: "100", want: nil},
+		{name: "garbage", cpu: "abc", mem: "1", eph: "1", want: nil},
+		{name: "negative", cpu: "-5", mem: "1", eph: "1", want: nil},
+		{name: "all-zero", cpu: "0", mem: "0", eph: "0", want: nil},
+		{name: "full", cpu: "2275", mem: "5066719232", eph: "1409286144", want: &PodResourceRequests{CPUMillis: 2275, MemBytes: 5066719232, EphemeralBytes: 1409286144}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envCPU, tc.cpu)
+			t.Setenv(envMem, tc.mem)
+			t.Setenv(envEph, tc.eph)
+			got := podRequestsFromEnv()
+			if tc.want == nil {
+				if got != nil {
+					t.Fatalf("podRequestsFromEnv() = %+v, want nil", got)
+				}
+				return
+			}
+			if got == nil || *got != *tc.want {
+				t.Fatalf("podRequestsFromEnv() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRunnerArchivesCarryPodRequests pins that the pod_requests record built
+// from the AGENTRUNNER_POD_REQUESTS_* env triple flows into both the repeated
+// status="active" snapshots and the final status="closed" archive metadata
+// (issue #498).
+func TestRunnerArchivesCarryPodRequests(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "ok")
+	t.Setenv("AGENTRUNNER_POD_REQUESTS_CPU_MILLIS", "2275")
+	t.Setenv("AGENTRUNNER_POD_REQUESTS_MEM_BYTES", "5066719232")
+	t.Setenv("AGENTRUNNER_POD_REQUESTS_EPHEMERAL_BYTES", "1409286144")
+
+	var mu sync.Mutex
+	var activeMetas, closedMetas []SessionArchiveMetadata
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var meta SessionArchiveMetadata
+		if mr, err := r.MultipartReader(); err == nil {
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				if part.FormName() == "metadata" {
+					raw, _ := io.ReadAll(part)
+					_ = json.Unmarshal(raw, &meta)
+				}
+			}
+		}
+		mu.Lock()
+		switch meta.Status {
+		case "active":
+			activeMetas = append(activeMetas, meta)
+		case "closed":
+			closedMetas = append(closedMetas, meta)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               exe,
+			PiArgs:              []string{"-test.run=TestHelperPiReview"},
+			SessionSinkEndpoint: server.URL,
+		},
+	}
+	if _, err := runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+		SessionID:    "test-session-pod-requests",
+	}, nil); err != nil {
+		t.Fatalf("Runner.Run failed: %v", err)
+	}
+
+	want := &PodResourceRequests{CPUMillis: 2275, MemBytes: 5066719232, EphemeralBytes: 1409286144}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(activeMetas) == 0 {
+		t.Fatal("expected at least one status=\"active\" upload")
+	}
+	for i, am := range activeMetas {
+		if am.PodRequests == nil || *am.PodRequests != *want {
+			t.Fatalf("active upload %d PodRequests = %+v, want %+v", i, am.PodRequests, want)
+		}
+	}
+	if len(closedMetas) == 0 {
+		t.Fatal("expected a final status=\"closed\" upload")
+	}
+	cm := closedMetas[len(closedMetas)-1]
+	if cm.PodRequests == nil || *cm.PodRequests != *want {
+		t.Fatalf("closed upload PodRequests = %+v, want %+v", cm.PodRequests, want)
+	}
+}
+
+// TestRunnerArchivesOmitPodRequestsWhenEnvUnset pins the GitHub-hosted /
+// local-run path: without the render-injected env the metadata carries no
+// pod_requests at all.
+func TestRunnerArchivesOmitPodRequestsWhenEnvUnset(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GO_WANT_REVIEW_HELPER", "1")
+	t.Setenv("HELPER_MODE", "ok")
+
+	var mu sync.Mutex
+	var allMetas []SessionArchiveMetadata
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var meta SessionArchiveMetadata
+		if mr, err := r.MultipartReader(); err == nil {
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				if part.FormName() == "metadata" {
+					raw, _ := io.ReadAll(part)
+					_ = json.Unmarshal(raw, &meta)
+				}
+			}
+		}
+		mu.Lock()
+		allMetas = append(allMetas, meta)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+
+	runner := &Runner{
+		Config: Config{
+			PiBin:               exe,
+			PiArgs:              []string{"-test.run=TestHelperPiReview"},
+			SessionSinkEndpoint: server.URL,
+		},
+	}
+	if _, err := runner.Run(context.Background(), Request{
+		Workspace:    t.TempDir(),
+		Instructions: "Check tests",
+		Repo:         "org/repo",
+		SessionID:    "test-session-no-pod-requests",
+	}, nil); err != nil {
+		t.Fatalf("Runner.Run failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(allMetas) == 0 {
+		t.Fatal("expected at least one archive upload")
+	}
+	for i, am := range allMetas {
+		if am.PodRequests != nil {
+			t.Fatalf("upload %d (status=%q) PodRequests = %+v, want nil", i, am.Status, am.PodRequests)
+		}
+	}
+}

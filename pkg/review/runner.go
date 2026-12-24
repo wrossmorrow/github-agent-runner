@@ -129,6 +129,43 @@ func sessionSinkFlushIntervalFromEnv() time.Duration {
 	return time.Duration(n) * time.Second
 }
 
+// podRequestsFromEnv reads the AGENTRUNNER_POD_REQUESTS_* env triple the
+// render injects into the agent sidecar (issue #498) and builds the
+// SessionArchiveMetadata pod_requests record. Fail-open: any var unset,
+// unparseable, or negative leaves PodRequests nil, and an all-zero record
+// collapses to nil via normalizePodRequests. Non-k8s / GitHub-hosted runs
+// never see the vars and omit pod_requests from the archive metadata.
+func podRequestsFromEnv() *PodResourceRequests {
+	read := func(name string) (int64, bool) {
+		raw := strings.TrimSpace(os.Getenv(name))
+		if raw == "" {
+			return 0, false
+		}
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			return 0, false
+		}
+		return v, true
+	}
+	cpuMillis, ok := read("AGENTRUNNER_POD_REQUESTS_CPU_MILLIS")
+	if !ok {
+		return nil
+	}
+	memBytes, ok := read("AGENTRUNNER_POD_REQUESTS_MEM_BYTES")
+	if !ok {
+		return nil
+	}
+	ephemeralBytes, ok := read("AGENTRUNNER_POD_REQUESTS_EPHEMERAL_BYTES")
+	if !ok {
+		return nil
+	}
+	return normalizePodRequests(&PodResourceRequests{
+		CPUMillis:      cpuMillis,
+		MemBytes:       memBytes,
+		EphemeralBytes: ephemeralBytes,
+	})
+}
+
 // Run spawns `pi`, executes the review prompt, streams GitHub Actions log
 // groups to logOut, optionally posts to GitHub, and returns the Outcome.
 // For write outputs the returned Outcome carries the daemon-stamped run
@@ -262,6 +299,11 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 	liveStats := newLiveStatsCollector(liveStatsRefreshInterval)
 	var sinkWg sync.WaitGroup
 	var sinkCancel context.CancelFunc
+	// podRequests carries the rendered runner pod's total requested resources
+	// (issue #498) into both the repeated active snapshots and the final
+	// closed metadata. Fail-open: nil when the env vars are unset (local /
+	// GitHub-hosted runs) or malformed.
+	podRequests := podRequestsFromEnv()
 	baseMeta := SessionArchiveMetadata{
 		Status:      "active",
 		SessionID:   sessionID,
@@ -279,6 +321,7 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 		Mode:        r.Config.Mode,
 		Output:      req.Output,
 		StartedAt:   startedAt,
+		PodRequests: podRequests,
 	}
 	// Live metrics uploader reused on every active flush. It is shared across
 	// flushes so an idle re-flush is a no-op; each flush PUTs the whole current
@@ -452,6 +495,7 @@ func (r *Runner) run(ctx context.Context, req Request, logOut io.Writer) (outcom
 				StartedAt:   startedAt,
 				EndedAt:     time.Now().UTC(),
 				Stats:       stats,
+				PodRequests: podRequests,
 			}
 			if IsWriteOutput(req.Output) {
 				meta.RunStatus = runStatusFor(req, outcome, err)

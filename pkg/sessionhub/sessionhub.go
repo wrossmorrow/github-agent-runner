@@ -47,6 +47,15 @@ type ResourceSummary struct {
 	PeakThreads   int64   `json:"peak_threads,omitempty"`
 }
 
+// PodResourceRequests mirrors the metadata pod_requests shape shipped by
+// the runner client (pkg/review.PodResourceRequests): total requested CPU,
+// memory, and ephemeral storage for the rendered runner pod.
+type PodResourceRequests struct {
+	CPUMillis      int64 `json:"cpu_millis,omitempty"`
+	MemBytes       int64 `json:"mem_bytes,omitempty"`
+	EphemeralBytes int64 `json:"ephemeral_bytes,omitempty"`
+}
+
 // ArchiveMetadata is the metadata.json part of a POST /internal/archive
 // multipart upload. Status is "active" for initial and repeated full
 // snapshots and "closed" for the final authoritative archive. It mirrors the
@@ -84,7 +93,13 @@ type ArchiveMetadata struct {
 	HasWIPPatch     bool             `json:"has_wip_patch,omitempty"`
 	WIPPatchBaseSHA string           `json:"wip_patch_base_sha,omitempty"`
 	ResourceSummary *ResourceSummary `json:"resource_summary,omitempty"`
-	Stats           map[string]any   `json:"stats,omitempty"`
+	// PodRequests carries the total requested resources for the rendered
+	// runner pod (issue #498). Nil on runs where the requests are unknown
+	// (local runs, GitHub-hosted runners, or any in-scope container without
+	// explicit requests) and on all-zero totals, so it is omitted from
+	// metadata.json in those cases.
+	PodRequests *PodResourceRequests `json:"pod_requests,omitempty"`
+	Stats       map[string]any       `json:"stats,omitempty"`
 }
 
 // EventsRequest is the JSON body of POST /internal/sessions/{sessionID}/events.
