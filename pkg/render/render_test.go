@@ -855,6 +855,25 @@ func TestRenderPodRequestsSpecAudit(t *testing.T) {
 		bundle, _, _ := envoyRenderBundle(t)
 		audit(t, bundle)
 	})
+
+	t.Run("static-mode-resource-less-toolchain-takes-unknown-path", func(t *testing.T) {
+		// Exercises the audit closure's unknown ⇒ omit branch: with the
+		// toolchain setting no resources at all, the agent sidecar renders
+		// without a resources block, totals are unknown, and the env must
+		// be absent (the sampleInputs/envoyRenderBundle fixtures above all
+		// set requests, so they always take the known path).
+		dep, tc := sampleInputs()
+		tc.Spec.Resources = v1alpha1.ResourceRequirements{}
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		podSpec := envoyPodSpec(t, bundle)
+		if _, known := auditExpectedTotals(t, podSpec); known {
+			t.Fatal("expected unknown totals for a resource-less toolchain, got known")
+		}
+		audit(t, bundle)
+	})
 }
 
 // TestAuditExpectedTotals pins the audit's independent reimplementation of
