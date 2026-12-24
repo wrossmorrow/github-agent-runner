@@ -8,11 +8,13 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/wrossmorrow/github-agent-runner/api/v1alpha1"
 	"github.com/wrossmorrow/github-agent-runner/pkg/egresswire"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"sigs.k8s.io/yaml"
 )
 
@@ -608,9 +610,9 @@ func TestRenderContainerResources(t *testing.T) {
 }
 
 // TestRenderPodRequestsEnv pins the issue #498 pod_requests telemetry: the
-// render sums resources.requests across the runner container plus the
-// restartable sidecars and injects the totals as AGENTRUNNER_POD_REQUESTS_*
-// env on the agent sidecar. Static mode excludes the enforcement sidecars;
+// render sums resources.requests across EVERY container in the rendered
+// runner pod spec and injects the totals as AGENTRUNNER_POD_REQUESTS_* env
+// on the agent sidecar. Envoy contributes in both modes (issue #500);
 // a toolchain without requests leaves the totals unknown, so no env is
 // injected at all rather than under-reporting.
 func TestRenderPodRequestsEnv(t *testing.T) {
@@ -650,11 +652,12 @@ func TestRenderPodRequestsEnv(t *testing.T) {
 		}
 	})
 
-	// Static mode: the envoy enforcement sidecar is out of scope, so the
-	// totals cover only runner 100m + github-auth 25m + toolchain agent
-	// 2000m = 2125m; memory 512Mi+32Mi+4Gi = 4865392640; ephemeral
-	// 1Gi+64Mi = 1140850688.
-	t.Run("static-mode-excludes-enforcement-sidecars", func(t *testing.T) {
+	// Static mode (issue #500): the envoy enforcement sidecar consumes real
+	// schedulable capacity here too, so it is IN scope: runner 100m +
+	// github-auth 25m + envoy 100m + toolchain agent 2000m = 2225m;
+	// memory 512Mi+32Mi+128Mi+4Gi = 4999610368; ephemeral
+	// 1Gi+64Mi+128Mi = 1275068416.
+	t.Run("static-mode-includes-envoy", func(t *testing.T) {
 		dep, tc := sampleInputs()
 		bundle, err := Render(dep, tc, Options{})
 		if err != nil {
@@ -662,14 +665,14 @@ func TestRenderPodRequestsEnv(t *testing.T) {
 		}
 		podSpec := bundle.AutoscalingRunnerSet["spec"].(K8sObject)["template"].(K8sObject)["spec"].(K8sObject)
 		env := containerEnvByName(sidecarByName(t, podSpec, "agent"))
-		if env[envCPU] != "2125" {
-			t.Fatalf("%s = %q, want 2125", envCPU, env[envCPU])
+		if env[envCPU] != "2225" {
+			t.Fatalf("%s = %q, want 2225", envCPU, env[envCPU])
 		}
-		if env[envMem] != "4865392640" {
-			t.Fatalf("%s = %q, want 4865392640", envMem, env[envMem])
+		if env[envMem] != "4999610368" {
+			t.Fatalf("%s = %q, want 4999610368", envMem, env[envMem])
 		}
-		if env[envEph] != "1140850688" {
-			t.Fatalf("%s = %q, want 1140850688", envEph, env[envEph])
+		if env[envEph] != "1275068416" {
+			t.Fatalf("%s = %q, want 1275068416", envEph, env[envEph])
 		}
 	})
 
@@ -704,6 +707,96 @@ func TestRenderPodRequestsEnv(t *testing.T) {
 		if hasAnyPodRequestsEnv(t, podSpec) {
 			t.Fatal("agent sidecar must not carry AGENTRUNNER_POD_REQUESTS_* env when the toolchain sets only limits")
 		}
+	})
+}
+
+// TestRenderPodRequestsSpecAudit is the issue #500 anti-drift guard: for
+// BOTH egress modes it iterates every container in the rendered runner pod
+// spec (containers + initContainers) — the same scope the render now sums
+// over — parses each container's resources.requests independently with
+// apimachinery quantities, and asserts the injected AGENTRUNNER_POD_REQUESTS_*
+// env equals that union. Any container added to the runner pod spec in the
+// future that escapes the sum fails this test instead of silently
+// under-reporting. The listener container lives in the listenerTemplate
+// Deployment, not the runner pod, so it never appears in podSpec.
+func TestRenderPodRequestsSpecAudit(t *testing.T) {
+	const (
+		envCPU = "AGENTRUNNER_POD_REQUESTS_CPU_MILLIS"
+		envMem = "AGENTRUNNER_POD_REQUESTS_MEM_BYTES"
+		envEph = "AGENTRUNNER_POD_REQUESTS_EPHEMERAL_BYTES"
+	)
+
+	audit := func(t *testing.T, bundle *Bundle) {
+		t.Helper()
+		podSpec := envoyPodSpec(t, bundle)
+		var want [3]int64
+		seen := 0
+		for _, key := range []string{"containers", "initContainers"} {
+			list, _ := podSpec[key].([]K8sObject)
+			for _, c := range list {
+				seen++
+				res, ok := c["resources"].(K8sObject)
+				if !ok {
+					t.Fatalf("container %v has no resources block; totals would be unknown", c["name"])
+				}
+				var reqs map[string]any
+				switch r := res["requests"].(type) {
+				case K8sObject:
+					reqs = make(map[string]any, len(r))
+					for k, v := range r {
+						reqs[k] = v
+					}
+				case map[string]string:
+					reqs = make(map[string]any, len(r))
+					for k, v := range r {
+						reqs[k] = v
+					}
+				default:
+					t.Fatalf("container %v has no requests block; totals would be unknown", c["name"])
+				}
+				for i, dim := range []struct {
+					key  string
+					pick func(resource.Quantity) int64
+				}{
+					{"cpu", func(q resource.Quantity) int64 { return q.MilliValue() }},
+					{"memory", func(q resource.Quantity) int64 { return q.Value() }},
+					{"ephemeral-storage", func(q resource.Quantity) int64 { return q.Value() }},
+				} {
+					raw, exists := reqs[dim.key]
+					if !exists {
+						continue
+					}
+					str, ok := raw.(string)
+					if !ok {
+						t.Fatalf("container %v: %s request is %T, want string", c["name"], dim.key, raw)
+					}
+					want[i] += dim.pick(resource.MustParse(str))
+				}
+			}
+		}
+		if seen < 2 {
+			t.Fatalf("expected multiple containers in the runner pod spec, saw %d", seen)
+		}
+		env := containerEnvByName(sidecarByName(t, podSpec, "agent"))
+		for i, key := range []string{envCPU, envMem, envEph} {
+			if got := env[key]; got != strconv.FormatInt(want[i], 10) {
+				t.Fatalf("%s = %q, want %d (union of all pod-spec containers' resources.requests)", key, got, want[i])
+			}
+		}
+	}
+
+	t.Run("static-mode", func(t *testing.T) {
+		dep, tc := sampleInputs()
+		bundle, err := Render(dep, tc, Options{})
+		if err != nil {
+			t.Fatalf("Render failed: %v", err)
+		}
+		audit(t, bundle)
+	})
+
+	t.Run("dynamic-mode", func(t *testing.T) {
+		bundle, _, _ := envoyRenderBundle(t)
+		audit(t, bundle)
 	})
 }
 

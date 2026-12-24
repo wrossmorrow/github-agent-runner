@@ -88,9 +88,10 @@ type SessionArchiveMetadata struct {
 }
 
 // PodResourceRequests carries the total requested compute for the runner pod
-// the session ran in: the sum of resources.requests across the main runner
-// container plus all restartable sidecars (agent, github-auth, and the
-// dynamic-egress enforcement sidecars), following the Kubernetes/Autopilot
+// the session ran in: the sum of resources.requests across ALL runner-pod
+// containers (the main runner container plus every native sidecar in the
+// pod spec — agent, github-auth, Envoy in both egress modes, and
+// decision-point in dynamic-egress mode), following the Kubernetes/Autopilot
 // scheduling math (max of the steady-state sum and the largest one-shot init
 // container).
 

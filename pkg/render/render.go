@@ -2627,21 +2627,29 @@ func buildAutoscalingRunnerSet(
 	// Issue #498: pod_requests telemetry. Compute the rendered runner pod's
 	// total requested resources and inject them into the agent sidecar (where
 	// agentrunnerd runs) so session sinks can bill run cost from the pod's
-	// actual requests instead of per-kind guesses. Unknown => omit: when any
-	// in-scope container renders without a requests block (the agent sidecar
-	// deliberately renders resource-less when the toolchain omits them, so
-	// GKE Autopilot platform defaults apply and the true requests are
-	// unknowable), no env is injected rather than under-reporting. The
-	// listener container (listenerTemplate Deployment) is not part of the
-	// runner pod and stays out of scope.
-	podInitScope := []K8sObject{ghAuthSidecar, agentSidecar}
-	if dynamic {
-		// Dynamic egress mode adds the enforcement native sidecars
-		// (decision-point + envoy, both restartPolicy: Always) to the
-		// steady-state sum; static mode's envoy sidecar is out of scope.
-		podInitScope = append(append([]K8sObject{}, enforcementSidecars...), ghAuthSidecar, agentSidecar)
-	}
-	if cpuMillis, memBytes, ephemeralBytes, known := podRequestsTotals([]K8sObject{runnerContainer}, podInitScope); known {
+	// actual requests instead of per-kind guesses.
+	//
+	// Issue #500: the scope is derived from the FINAL rendered pod spec —
+	// every container in podSpec["containers"] plus every entry in
+	// podSpec["initContainers"] — instead of a hand-assembled list, so a
+	// container added to the pod spec in the future cannot silently escape
+	// the sum. podRequestsTotals does the classification: plain containers
+	// and initContainers with restartPolicy: Always (the native sidecars —
+	// envoy in both modes, decision-point in dynamic mode, github-auth,
+	// agent) sum into the steady state; any one-shot init container goes
+	// through max(steady_sum, max_one_shot_init). This block runs after
+	// podSpec["containers"] is set; env injection does not affect
+	// resources, so the ordering is safe.
+	//
+	// Unknown => omit: when any in-scope container renders without a
+	// requests block (the agent sidecar deliberately renders resource-less
+	// when the toolchain omits them, so GKE Autopilot platform defaults
+	// apply and the true requests are unknowable), no env is injected rather
+	// than under-reporting. The listener container (listenerTemplate
+	// Deployment) is not part of the runner pod and stays out of scope.
+	podContainers, _ := podSpec["containers"].([]K8sObject)
+	podInitContainers, _ := podSpec["initContainers"].([]K8sObject)
+	if cpuMillis, memBytes, ephemeralBytes, known := podRequestsTotals(podContainers, podInitContainers); known {
 		agentEnvOut, _ := agentSidecar["env"].([]K8sObject)
 		agentSidecar["env"] = append(agentEnvOut,
 			K8sObject{"name": "AGENTRUNNER_POD_REQUESTS_CPU_MILLIS", "value": strconv.FormatInt(cpuMillis, 10)},
