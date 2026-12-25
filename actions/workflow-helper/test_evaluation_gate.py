@@ -215,7 +215,9 @@ class TestFixPr(unittest.TestCase):
         should_run, reason = evaluate(
             comment_event(body="/fix"), "issue_comment", "fix-pr", REPO)
         self.assertFalse(should_run)
-        self.assertIn("issue.pull_request", reason)
+        # Names the normal not-a-PR condition, not a missing-field error.
+        self.assertIn("comment is on an issue", reason)
+        self.assertNotIn("missing required field", reason)
 
     def test_wrong_body_prefix_declined(self):
         should_run, reason = evaluate(
@@ -493,6 +495,23 @@ class TestAutomerge(unittest.TestCase):
     def test_missing_review_body_fails_closed(self):
         event = review_event(state="approved")
         del event["review"]["body"]
+        should_run, reason = evaluate(event, "pull_request_review", "automerge", REPO)
+        self.assertFalse(should_run)
+        self.assertIn("review.body", reason)
+
+    def test_null_review_body_fails_closed_as_comment_less_approval(self):
+        # Webhook approvals without a comment carry review.body: null. The
+        # gate deliberately fails closed (the YAML !startsWith() arm would
+        # let null through), with a reason that names the condition rather
+        # than mislabeling it as a missing field.
+        event = review_event(state="approved", body=None)
+        should_run, reason = evaluate(event, "pull_request_review", "automerge", REPO)
+        self.assertFalse(should_run)
+        self.assertIn("review body is null", reason)
+        self.assertNotIn("missing required field", reason)
+
+    def test_non_string_review_body_fails_closed(self):
+        event = review_event(state="approved", body=123)
         should_run, reason = evaluate(event, "pull_request_review", "automerge", REPO)
         self.assertFalse(should_run)
         self.assertIn("review.body", reason)

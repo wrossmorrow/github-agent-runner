@@ -17,7 +17,10 @@ a missing required field must all return ``should_run=false`` with a specific
 one-line reason (never an unhandled traceback, never a silent pass). Note that
 an absent ``issue.pull_request`` is the normal "not a PR" case for the
 issue_comment / issues guards (GitHub expressions treat it as falsy), not a
-missing-field error.
+missing-field error. The automerge gate deliberately fails closed on a null
+``review.body`` (a comment-less approval): a webhook approval without a body
+carries ``review.body: null``, and unlike the current YAML arm it will not
+trigger automerge through the gate; this is intentional, not a payload error.
 
 Outputs (via ``write_github_output``): ``should_run`` (``true`` | ``false``)
 and ``reason`` (single line). A one-line summary is printed to stdout and
@@ -156,9 +159,12 @@ def _gate_fix_pr(event: Any, event_name: str, repo: str,
     if event_name == "workflow_dispatch":
         return True, "workflow_dispatch always runs fix-pr"
     if event_name == "issue_comment":
+        # An absent issue.pull_request is the normal "not a PR" case.
         pull_request = _field(event, "issue.pull_request")
         if pull_request is _MISSING or not pull_request:
-            raise _FailClosed("missing required field: issue.pull_request")
+            raise _FailClosed(
+                "comment is on an issue; fix-pr only runs on pull request comments"
+            )
         _comment_author_trusted(event, session_hub_bot)
         body = _require_str(event, "comment.body")
         if not body.startswith("/fix"):
@@ -242,6 +248,14 @@ def _gate_automerge(event: Any, event_name: str, repo: str,
         return True, "workflow_dispatch always runs automerge"
     if event_name == "pull_request_review":
         review_state = _require_str(event, "review.state")
+        review_body_field = _require(event, "review.body")
+        if review_body_field is None:
+            # Deliberate fail-closed: webhook approvals without a comment
+            # carry review.body: null. The current YAML arm would let a null
+            # body through the !startsWith() check, but the gate requires a
+            # real body string and declines comment-less approvals (see
+            # module docstring).
+            raise _FailClosed("review body is null (comment-less approval)")
         review_body = _require_str(event, "review.body")
         review_login = _require_str(event, "review.user.login")
         review_association = _require(event, "review.author_association")
