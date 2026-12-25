@@ -10,12 +10,14 @@ description: >-
   server-side update-branch; dirty PR flagging), find-ready-dependents (chained
   issue solving: claim queued issues whose dependencies are all completed),
   upsert-issue (generic marker-based
-  rolling audit tracking issue) and escalation-directive (fail-soft parse and
-  validation of the escalation agent's fix directive into a workflow artifact).
+  rolling audit tracking issue), escalation-directive (fail-soft parse and
+  validation of the escalation agent's fix directive into a workflow artifact)
+  and evaluation-gate (fail-closed trigger-eligibility evaluation of a loaded
+  webhook event for a reusable-workflow target).
 
 inputs:
   mode:
-    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | find-ready-dependents | upsert-issue | escalation-directive"
+    description: "Helper mode to dispatch: hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | find-ready-dependents | upsert-issue | escalation-directive | evaluation-gate"
     required: true
   repo:
     description: "GitHub repository (owner/name). Defaults to the repository running the workflow."
@@ -26,7 +28,7 @@ inputs:
     required: false
     default: ""
   event-name:
-    description: "Event name driving the helper (issue_comment | pull_request_review | workflow_dispatch)."
+    description: "Event name driving the helper (issue_comment | pull_request_review | pull_request | issues | workflow_dispatch)."
     required: false
     default: ""
   issue-number:
@@ -98,7 +100,7 @@ inputs:
     required: false
     default: ""
   bot-login:
-    description: "Automerge/resolve-threads modes: pinned agent bot login (e.g. review-bot[bot])."
+    description: "Automerge/resolve-threads/evaluation-gate modes: pinned agent bot login (e.g. review-bot[bot]); evaluation-gate maps it to vars.AGENT_REVIEW_BOT_LOGIN for the fix-pr/automerge review arms."
     required: false
     default: ""
   thread-ids:
@@ -241,6 +243,14 @@ inputs:
     description: "Escalation-directive: path to write the normalized, validated directive JSON to (workflow artifact consumed by the spun-off fix round; required for the artifact hand-off — when empty the directive is only available via the instructions output)."
     required: false
     default: ""
+  gate-workflow:
+    description: "Evaluation-gate: reusable-workflow target to evaluate (solve-issue | fix-pr | review | automerge | chain-issues)."
+    required: false
+    default: ""
+  session-hub-bot:
+    description: "Evaluation-gate: session-hub bot login (maps to vars.SESSION_HUB_BOT in the caller workflows; empty disables the session-hub-bot comment-author bypass)."
+    required: false
+    default: ""
 
 outputs:
   skip:
@@ -313,7 +323,7 @@ outputs:
     description: "Opt-in label required to automerge, when the branch prefix does not match (automerge-policy)"
     value: ${{ steps.helper.outputs.require_opt_in_label }}
   reason:
-    description: "Human-readable eligibility reason (automerge-policy)"
+    description: "Human-readable eligibility reason (automerge-policy, evaluation-gate)"
     value: ${{ steps.helper.outputs.reason }}
   already_approved:
     description: "true when the merge-bot approval already exists for this sha (automerge-merge)"
@@ -375,6 +385,9 @@ outputs:
   directive_summary:
     description: "Escalation-directive: table-cell-safe one-liner for the sticky status comment (escalation-directive)"
     value: ${{ steps.helper.outputs.summary }}
+  should_run:
+    description: "Evaluation-gate: 'true' when the loaded event is eligible to trigger the gate-workflow target; 'false' on any decline or fail-closed condition (see the reason output)"
+    value: ${{ steps.helper.outputs.should_run }}
 
 runs:
   using: composite
@@ -440,6 +453,8 @@ runs:
         AUTO_CLOSE_CLEAN: ${{ inputs['auto-close-clean'] }}
         AGENT_RESPONSE_PATH: ${{ inputs['agent-response'] }}
         DIRECTIVE_OUT_PATH: ${{ inputs['directive-out'] }}
+        GATE_WORKFLOW: ${{ inputs['gate-workflow'] }}
+        SESSION_HUB_BOT: ${{ inputs['session-hub-bot'] }}
       run: |
         set -euo pipefail
         case "$MODE" in
@@ -477,8 +492,11 @@ runs:
           escalation-directive)
             python3 "$ACTION_PATH/escalation_directive.py"
             ;;
+          evaluation-gate)
+            python3 "$ACTION_PATH/evaluation_gate.py"
+            ;;
           *)
-            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | find-ready-dependents | upsert-issue | escalation-directive)"
+            echo "::error::unsupported mode: '$MODE' (expected hydrate-issue | hydrate-pr-fix | automerge-policy | automerge-merge | status-comment | resolve-threads | save-dirty-workdir | sync-prs | find-ready-dependents | upsert-issue | escalation-directive | evaluation-gate)"
             exit 1
             ;;
         esac
