@@ -499,22 +499,29 @@ class TestAutomerge(unittest.TestCase):
         self.assertFalse(should_run)
         self.assertIn("review.body", reason)
 
-    def test_null_review_body_fails_closed_as_comment_less_approval(self):
-        # Webhook approvals without a comment carry review.body: null. The
-        # gate deliberately fails closed (the YAML !startsWith() arm would
-        # let null through), with a reason that names the condition rather
-        # than mislabeling it as a missing field.
-        event = review_event(state="approved", body=None)
+    def test_null_review_body_treated_as_empty_string_pinned_bot(self):
+        # Comment-less approvals (UI "Approve" without a comment) carry
+        # review.body: null. The gate accepts null as "" (matching the YAML
+        # !startsWith() guard) and proceeds through the pinned-bot check.
+        event = review_event(state="approved", body=None, login="review-bot[bot]",
+                             assoc="NONE")
+        should_run, reason = evaluate(event, "pull_request_review", "automerge", REPO,
+                                      review_bot_login="review-bot[bot]")
+        self.assertTrue(should_run, reason)
+
+    def test_null_review_body_treated_as_empty_string_trusted_association(self):
+        # Same null-as-"" handling via the trusted-association path.
+        event = review_event(state="approved", body=None, login="maintainer",
+                             assoc="MEMBER")
         should_run, reason = evaluate(event, "pull_request_review", "automerge", REPO)
-        self.assertFalse(should_run)
-        self.assertIn("review body is null", reason)
-        self.assertNotIn("missing required field", reason)
+        self.assertTrue(should_run, reason)
 
     def test_non_string_review_body_fails_closed(self):
-        event = review_event(state="approved", body=123)
-        should_run, reason = evaluate(event, "pull_request_review", "automerge", REPO)
-        self.assertFalse(should_run)
-        self.assertIn("review.body", reason)
+        for body in (123, {}, []):
+            event = review_event(state="approved", body=body)
+            should_run, reason = evaluate(event, "pull_request_review", "automerge", REPO)
+            self.assertFalse(should_run, body)
+            self.assertIn("review.body", reason)
 
     def test_unsupported_event_name_fails_closed(self):
         should_run, reason = evaluate({}, "issue_comment", "automerge", REPO)

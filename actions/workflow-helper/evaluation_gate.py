@@ -17,10 +17,11 @@ a missing required field must all return ``should_run=false`` with a specific
 one-line reason (never an unhandled traceback, never a silent pass). Note that
 an absent ``issue.pull_request`` is the normal "not a PR" case for the
 issue_comment / issues guards (GitHub expressions treat it as falsy), not a
-missing-field error. The automerge gate deliberately fails closed on a null
-``review.body`` (a comment-less approval): a webhook approval without a body
-carries ``review.body: null``, and unlike the current YAML arm it will not
-trigger automerge through the gate; this is intentional, not a payload error.
+missing-field error. In the automerge gate a null ``review.body`` (a comment-
+less approval: a UI "Approve" click without a typed comment) is accepted as
+the empty string ``""``, matching the YAML arm's
+``!startsWith(github.event.review.body, 'Approved by merge-bot:')`` guard,
+since an empty string does not start with the merge-bot marker.
 
 Outputs (via ``write_github_output``): ``should_run`` (``true`` | ``false``)
 and ``reason`` (single line). A one-line summary is printed to stdout and
@@ -250,13 +251,15 @@ def _gate_automerge(event: Any, event_name: str, repo: str,
         review_state = _require_str(event, "review.state")
         review_body_field = _require(event, "review.body")
         if review_body_field is None:
-            # Deliberate fail-closed: webhook approvals without a comment
-            # carry review.body: null. The current YAML arm would let a null
-            # body through the !startsWith() check, but the gate requires a
-            # real body string and declines comment-less approvals (see
-            # module docstring).
-            raise _FailClosed("review body is null (comment-less approval)")
-        review_body = _require_str(event, "review.body")
+            # Comment-less approvals (UI "Approve" without a comment) carry
+            # review.body: null. Match the YAML !startsWith() guard, which
+            # treats a null body as passing, by coercing null to "" (an empty
+            # string never starts with the merge-bot marker). A missing key
+            # or non-string/non-null value still fails closed via _require /
+            # _require_str (see module docstring).
+            review_body = ""
+        else:
+            review_body = _require_str(event, "review.body")
         review_login = _require_str(event, "review.user.login")
         review_association = _require(event, "review.author_association")
         pr_state = _require_str(event, "pull_request.state")
