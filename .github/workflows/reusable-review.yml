@@ -76,6 +76,11 @@ on:
         required: false
         type: string
         default: "0"
+      evaluate-runnable:
+        description: Evaluate trigger eligibility via workflow-helper evaluation-gate before running downstream jobs
+        required: false
+        type: boolean
+        default: false
     outputs:
       verdict:
         description: Structured review verdict returned by the agent
@@ -95,9 +100,28 @@ permissions:
   pull-requests: write
 
 jobs:
+  gate:
+    name: Evaluate Trigger Gate
+    if: ${{ inputs.evaluate-runnable }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      should_run: ${{ steps.eval.outputs.should_run }}
+      reason: ${{ steps.eval.outputs.reason }}
+    steps:
+      - id: eval
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: evaluation-gate
+          gate-workflow: review
+          event-name: ${{ github.event_name }}
+          repo: ${{ github.repository }}
+
   status_start:
     name: Status Reviewing PR
-    if: ${{ inputs.status-comments && (inputs.pr-number != '' || github.event.pull_request.number != '') }}
+    needs: gate
+    if: ${{ !cancelled() && inputs.status-comments && (inputs.pr-number != '' || github.event.pull_request.number != '') && (!inputs.evaluate-runnable || (needs.gate.result == 'success' && needs.gate.outputs.should_run == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -116,6 +140,8 @@ jobs:
 
   review:
     name: Review PR
+    needs: gate
+    if: ${{ !cancelled() && (!inputs.evaluate-runnable || (needs.gate.result == 'success' && needs.gate.outputs.should_run == 'true')) }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
@@ -196,8 +222,8 @@ jobs:
 
   status_end:
     name: Status Review Result
-    needs: review
-    if: ${{ always() && inputs.status-comments && (inputs.pr-number != '' || github.event.pull_request.number != '') }}
+    needs: [gate, review]
+    if: ${{ always() && inputs.status-comments && (inputs.pr-number != '' || github.event.pull_request.number != '') && (!inputs.evaluate-runnable || (needs.gate.result == 'success' && needs.gate.outputs.should_run == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

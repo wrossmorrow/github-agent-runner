@@ -55,6 +55,11 @@ on:
         required: false
         type: string
         default: ""
+      evaluate-runnable:
+        description: Evaluate trigger eligibility via workflow-helper evaluation-gate before running downstream jobs
+        required: false
+        type: boolean
+        default: false
     secrets:
       MERGE_BOT_PRIVATE_KEY:
         description: Optional merge-bot GitHub App private key PEM
@@ -66,8 +71,29 @@ permissions:
   issues: read
 
 jobs:
+  gate:
+    name: Evaluate Trigger Gate
+    if: ${{ inputs.evaluate-runnable }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      should_run: ${{ steps.eval.outputs.should_run }}
+      reason: ${{ steps.eval.outputs.reason }}
+    steps:
+      - id: eval
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: evaluation-gate
+          gate-workflow: automerge
+          event-name: ${{ inputs.event-name }}
+          repo: ${{ github.repository }}
+          bot-login: ${{ inputs.review-bot-login }}
+
   policy:
     name: "Policy Gate PR #${{ inputs.pr-number }}"
+    needs: gate
+    if: ${{ !cancelled() && (!inputs.evaluate-runnable || (needs.gate.result == 'success' && needs.gate.outputs.should_run == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -286,8 +312,8 @@ jobs:
 
   report:
     name: "Status Report PR #${{ inputs.pr-number }}"
-    needs: [policy, audit, merge]
-    if: ${{ always() && inputs.status-comments }}
+    needs: [gate, policy, audit, merge]
+    if: ${{ always() && inputs.status-comments && (!inputs.evaluate-runnable || (needs.gate.result == 'success' && needs.gate.outputs.should_run == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

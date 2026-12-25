@@ -120,6 +120,21 @@ on:
         required: false
         type: boolean
         default: false
+      evaluate-runnable:
+        description: Evaluate trigger eligibility via workflow-helper evaluation-gate before running downstream jobs
+        required: false
+        type: boolean
+        default: false
+      session-hub-bot:
+        description: Optional Session Hub bot login trusted for /fix comments when evaluate-runnable is true (e.g. vars.SESSION_HUB_BOT)
+        required: false
+        type: string
+        default: ""
+      review-bot-login:
+        description: Optional pinned review bot login trusted for pull_request_review triggers when evaluate-runnable is true (e.g. vars.AGENT_REVIEW_BOT_LOGIN)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -128,9 +143,30 @@ permissions:
   actions: read
 
 jobs:
+  gate:
+    name: Evaluate Trigger Gate
+    if: ${{ inputs.evaluate-runnable }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      should_run: ${{ steps.eval.outputs.should_run }}
+      reason: ${{ steps.eval.outputs.reason }}
+    steps:
+      - id: eval
+        uses: wrossmorrow/github-agent-runner/actions/workflow-helper@main
+        with:
+          mode: evaluation-gate
+          gate-workflow: fix-pr
+          event-name: ${{ inputs.event-name }}
+          repo: ${{ github.repository }}
+          session-hub-bot: ${{ inputs.session-hub-bot }}
+          bot-login: ${{ inputs.review-bot-login }}
+
   status_start:
     name: "Status: Fixing PR #${{ inputs.pr-number }}"
-    if: ${{ inputs.status-comments }}
+    needs: gate
+    if: ${{ !cancelled() && inputs.status-comments && (!inputs.evaluate-runnable || (needs.gate.result == 'success' && needs.gate.outputs.should_run == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -149,6 +185,8 @@ jobs:
 
   fix:
     name: "Fix PR #${{ inputs.pr-number }}"
+    needs: gate
+    if: ${{ !cancelled() && (!inputs.evaluate-runnable || (needs.gate.result == 'success' && needs.gate.outputs.should_run == 'true')) }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
@@ -464,8 +502,8 @@ jobs:
 
   status_end:
     name: "Status: Fix Result PR #${{ inputs.pr-number }}"
-    needs: [fix, escalate, escalated_fix]
-    if: ${{ always() && inputs.status-comments }}
+    needs: [gate, fix, escalate, escalated_fix]
+    if: ${{ always() && inputs.status-comments && (!inputs.evaluate-runnable || (needs.gate.result == 'success' && needs.gate.outputs.should_run == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
