@@ -91,6 +91,7 @@ Read-only PR review; skips the agent run when the commit message contains
 | `testproof-kind` | no | `test-pass` | Claim kind for `test-proof` lookup |
 | `testproof-toolchain` | no | `""` | Optional toolchain fingerprint for `test-proof` lookup (must match the fingerprint attested by CI, e.g. `go1.26.10/linux-amd64`) |
 | `testproof-wait` | no | `"0"` | Optional pending-lease wait duration before review starts (e.g. `30s`) |
+| `evaluate-runnable` | no | `false` | Run `workflow-helper` (`evaluation-gate` mode) before downstream jobs so callers can drop duplicated YAML `if:` guards |
 
 Secrets: none. Permissions: `contents: read`, `pull-requests: write` (`review` runner job stays `contents: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
 
@@ -170,6 +171,8 @@ the caller's responsibility (e.g. `/solve` comment from a trusted author).
 | `resume-run-id` | no | `""` | Optional workflow run ID whose WIP patch artifact to restore before solving |
 | `max-consecutive-failures` | no | `"2"` | Consecutive timeout/max-turns kills before the circuit breaker skips and adds `needs-human` (`"0"` disables) |
 | `force` | no | `false` | Bypass the consecutive-kill circuit breaker for this dispatch without resetting the streak |
+| `evaluate-runnable` | no | `false` | Run `workflow-helper` (`evaluation-gate` mode) before downstream jobs so callers can drop duplicated YAML `if:` guards |
+| `session-hub-bot` | no | `""` | Optional Session Hub bot login trusted for `/solve` comments when `evaluate-runnable` is `true` (e.g. `vars.SESSION_HUB_BOT`) |
 
 Secrets: none. Permissions: `contents: read`, `issues: write`, `actions: read` (`solve` runner job holds `contents: read`, `issues: read`, `actions: read`; `ubuntu-latest` status jobs hold `issues: write`).
 
@@ -232,6 +235,9 @@ pushes.
 | `escalation-fix-model` | no | `""` | Optional per-run model override for the escalated fix round (defaults to `model` when unset; bounded by `spec.agent.allowedModels`) |
 | `max-consecutive-failures` | no | `"2"` | Consecutive timeout/max-turns kills before the circuit breaker skips and adds `needs-human` (`"0"` disables) |
 | `force` | no | `false` | Bypass the consecutive-kill circuit breaker for this dispatch without resetting the streak |
+| `evaluate-runnable` | no | `false` | Run `workflow-helper` (`evaluation-gate` mode) before downstream jobs so callers can drop duplicated YAML `if:` guards |
+| `session-hub-bot` | no | `""` | Optional Session Hub bot login trusted for `/fix` comments when `evaluate-runnable` is `true` (e.g. `vars.SESSION_HUB_BOT`) |
+| `review-bot-login` | no | `""` | Optional pinned review bot login trusted for `pull_request_review` triggers when `evaluate-runnable` is `true` (e.g. `vars.AGENT_REVIEW_BOT_LOGIN`) |
 
 Secrets: none. Permissions: `contents: read`, `pull-requests: write`, `issues: read`, `actions: read` (`fix` and `escalated_fix` author jobs hold `contents: read`, `pull-requests: read`, `issues: read`, `actions: read`, pushing via the author App in-pod; `escalate` runs on a **read-only** `escalation-runner` with `contents: read`, `pull-requests: read`, `issues: read`; `ubuntu-latest` status jobs hold `pull-requests: write`).
 
@@ -364,6 +370,7 @@ Policy-gated automerge in three jobs:
 | `audit-model` | no | `""` | Per-run model override for the audit step |
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comment on PR |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
+| `evaluate-runnable` | no | `false` | Run `workflow-helper` (`evaluation-gate` mode) before `policy` so callers can drop duplicated YAML `if:` guards |
 
 - Secrets: `MERGE_BOT_PRIVATE_KEY` (optional; required with `merge-bot-app-id`)
 - Permissions: `contents: write`, `pull-requests: write`, `issues: read`
@@ -566,6 +573,7 @@ Automatically advances dependent issue chains (`1A → 1B → 1C`) when an upstr
 | `timeout-minutes` | no | `60` | Job timeout in minutes for each chained solve run (outer safety net; prefer `spec.agent.limits.maxDuration` on the CRD) |
 | `status-comments` | no | `true` | Post/update sticky `<!-- agentrunner:status -->` timeline comments on claimed issues |
 | `session-hub-url` | no | `""` | Optional Session Hub base URL for clickable `[Session]` links |
+| `evaluate-runnable` | no | `false` | Run `workflow-helper` (`evaluation-gate` mode) before `find_ready` so callers can drop duplicated YAML `if:` guards |
 
 - Secrets: none
 - Permissions: `contents: read`, `issues: write`, `pull-requests: read`, `actions: read` (`find_ready` holds `issues: write` + `pull-requests: read`; `solve` keeps `contents: read`, `issues: read`, `actions: read`; `solve_status_start` holds `issues: write`; `solve_status_end` holds `issues: write` + `actions: read`)

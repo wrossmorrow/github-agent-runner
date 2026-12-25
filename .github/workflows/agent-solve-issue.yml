@@ -42,19 +42,9 @@ concurrency:
 jobs:
   solve:
     name: "Solve Issue #${{ inputs.issue_number || github.event.issue.number }}"
-    if: >-
-      ${{
-        github.event_name == 'workflow_dispatch' ||
-        (
-          github.event_name == 'issue_comment' &&
-          !github.event.issue.pull_request &&
-          (
-            contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) ||
-            (vars.SESSION_HUB_BOT != '' && github.event.comment.user.login == vars.SESSION_HUB_BOT)
-          ) &&
-          startsWith(github.event.comment.body, '/solve')
-        )
-      }}
+    # Cheap pre-filter so non-/solve issue comments never boot a runner;
+    # full author/PR/event eligibility is enforced by evaluation-gate.
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.issue.pull_request && startsWith(github.event.comment.body, '/solve')) }}
     uses: ./.github/workflows/reusable-solve-issue.yml
     with:
       runner: github-agent-runner-author
@@ -66,3 +56,5 @@ jobs:
       verify-command: "just check"
       resume-run-id: ${{ inputs.resume_run_id }}
       force: ${{ inputs.force || false }}
+      evaluate-runnable: true
+      session-hub-bot: ${{ vars.SESSION_HUB_BOT }}
